@@ -1,0 +1,50 @@
+{
+  "name": "image-provenance",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vp dev",
+    "build": "tsc -b && vp build",
+    "preview": "vp preview",
+    "deploy": "wrangler deploy",
+    "lint": "vp lint",
+    "typecheck": "tsc -b",
+    "test": "vp test run",
+    "test:workers": "vp exec vitest run --config vitest.workers.config.ts",
+    "test:e2e": "playwright test",
+    "test:preview": "vp build && playwright test --config playwright.preview.config.ts",
+    "prepare": "vp config"
+  },
+  "dependencies": {
+    "@contentauth/c2pa-web": "0.14.6",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^1.54.9",
+    "@cloudflare/vitest-pool-workers": "^0.22.0",
+    "@cloudflare/workers-types": "^5.20260914.1",
+    "@playwright/test": "^1.63.0",
+    "@types/node": "^24.13.3",
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.7",
+    "@vitejs/plugin-react": "^6.1.1",
+    "typescript": "~6.0.2",
+    "vite": "catalog:",
+    "vite-plus": "catalog:",
+    "vitest": "4.1.11"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.4.1",
+      "onFail": "download"
+    },
+    "runtime": {
+      "name": "node",
+      "version": "24.18.0",
+      "onFail": "download"
+    }
+  }
+}

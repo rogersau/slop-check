@@ -1,0 +1,44 @@
+import type { C2paReport } from "./c2paReport";
+import type { MetadataReport } from "./metadata";
+
+export type LocalCheckReport = {
+  c2pa: C2paReport | null;
+  c2paError: string | null;
+  metadata: MetadataReport | null;
+  metadataError: string | null;
+};
+
+export type LocalCheckRequest = {
+  type: "check";
+  scanId: string;
+  requestId: number;
+  format: string;
+  blob: Blob;
+  /** Local-development only trust override; ignored outside localhost. */
+  testTrustAnchorsPem?: string;
+};
+
+export type LocalResetRequest = {
+  type: "reset";
+};
+
+export type LocalWorkerRequest = LocalCheckRequest | LocalResetRequest;
+
+export type LocalWorkerResult = {
+  type: "result";
+  scanId: string;
+  requestId: number;
+  local: LocalCheckReport;
+  durationMs: number;
+};
+
+export type LocalWorkerFailure = {
+  type: "error";
+  scanId: string;
+  requestId: number;
+  code: string;
+  message: string;
+  durationMs: number;
+};
+
+export type LocalWorkerResponse = LocalWorkerResult | LocalWorkerFailure;

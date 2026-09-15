@@ -1,0 +1,93 @@
+{
+  "generatedAt": "2026-09-15",
+  "generator": "scripts/generate-test-fixtures.mjs",
+  "c2patool": "0.9.12",
+  "signingCertificates": "c2patool sample es256 test certificates (FOR TESTING_ONLY)",
+  "trustRoots": "c2patool sample trust_anchors.pem (test-only)",
+  "fixtures": [
+    {
+      "file": "no-manifest.png",
+      "expected": "no manifest present",
+      "synthetic": true,
+      "sha256": "3883ded45e3230e120d4b0c1f94fc724271ca876b841ed03344f9feed819ed52",
+      "bytes": 12420
+    },
+    {
+      "file": "ai-claim-test-root.png",
+      "expected": "valid AI generation claim; trusted only with test roots",
+      "synthetic": true,
+      "sha256": "112981a2caf6af99094f3965b0dcf5e5f5d03620af072e965768f5bd1acc94e9",
+      "bytes": 29851
+    },
+    {
+      "file": "capture-claim-test-root.png",
+      "expected": "valid camera capture claim; trusted only with test roots",
+      "synthetic": true,
+      "sha256": "e1679f044ebe38dc16c8f38d385cd26257d2ff5812174eed7bf40de90ce4f87c",
+      "bytes": 29848
+    },
+    {
+      "file": "corrupted-asset.png",
+      "expected": "asset binding mismatch after signing",
+      "synthetic": true,
+      "sha256": "285caccf08b6555797ff1ea4629d2d29dd9294be0fea30807ec9877eef12919e",
+      "bytes": 29851
+    },
+    {
+      "file": "contradictory-claim-test-root.png",
+      "expected": "trusted claim records both AI generation and camera capture",
+      "synthetic": true,
+      "sha256": "c366494a9e4736c6fba3ca21d46971b116b5cb9378a085b25393fd71ed7add4f",
+      "bytes": 29965
+    },
+    {
+      "file": "remote-manifest.png",
+      "expected": "remote manifest reference; manifest data not embedded",
+      "synthetic": true,
+      "sha256": "2354ade0f36bde50b29bdcf6ea74e44321e137d8728c0ad0ccdb3b07ea2ad6ac",
+      "bytes": 12846
+    },
+    {
+      "file": "metadata-ai-tool.png",
+      "expected": "unsigned AI tool name in a PNG text field",
+      "synthetic": true,
+      "sha256": "33d8df1de8ae8f69638c5a080e79734c72354f248a3035f79c18e1a4d2ecaf58",
+      "bytes": 12470
+    },
+    {
+      "file": "metadata-edit-tool.png",
+      "expected": "unsigned editing tool name; not an AI signal",
+      "synthetic": true,
+      "sha256": "16a1433afe43055333cc3dd84141d2a69a25865d655595ca8ea00d7255e13f58",
+      "bytes": 12481
+    },
+    {
+      "file": "metadata-params.png",
+      "expected": "generation parameters field; value redacted from findings",
+      "synthetic": true,
+      "sha256": "8a8da33385de2236e8348b9985de4b92feb4fec3285e5d3bc6a16f39e3f22586",
+      "bytes": 12503
+    },
+    {
+      "file": "metadata-workflow.png",
+      "expected": "AI workflow field; value redacted from findings",
+      "synthetic": true,
+      "sha256": "3ebc6d94b7530729b790f82f5063b7400d06c615c19ac98c256b367299cbbf85",
+      "bytes": 12472
+    },
+    {
+      "file": "metadata-unsigned-software.png",
+      "expected": "hostile string in an unsigned software field",
+      "synthetic": true,
+      "sha256": "224b27fa8593c1f14fce3156e8e3c471ba39a981d29a5b94e657d41f4a1a4896",
+      "bytes": 12498
+    },
+    {
+      "file": "large-dimensions.png",
+      "expected": "18 megapixels; preview skipped, byte checks still run",
+      "synthetic": true,
+      "sha256": "78fdcc93a21e95dc9140ced627930729dd0d74c2e026de900ac6e12bd409b8db",
+      "bytes": 65
+    }
+  ]
+}

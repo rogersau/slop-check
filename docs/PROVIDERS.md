@@ -1,0 +1,81 @@
+# Provider register and activation gates
+
+Documentation reviewed **14 September 2026**. This is a documentation review, **not** a live credential, billing or integration test. No provider is configured in this specification package. All remote adapters start disabled.
+
+## Decisions
+
+| Checker        | Documented capability                                                               | MVP decision          | Cost/access position                                                                                                              |
+| -------------- | ----------------------------------------------------------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Local C2PA     | Browser SDK for reading/validating supported Content Credentials [S1]               | Required              | Local execution; no remote verification API required. Hosting/build costs remain.                                                 |
+| Local metadata | Inspect supported fields in received bytes                                          | Required              | Local execution; no detector API required.                                                                                        |
+| OpenAI         | Content Provenance API; image C2PA and SynthID results [S2, S3]                     | First remote target   | Organisation access and strict limits apply. A detector price has not been established in this review.                            |
+| Microsoft      | Microsoft-issued C2PA and imperceptible watermark detection [S4, S5]                | Conditional extension | Microsoft describes free verification tools, including an API [S6]. Confirm account eligibility and related infrastructure costs. |
+| AWS            | Titan Image Generator G1 / Nova Canvas watermark API, public preview [S7]           | Conditional extension | Preview access/SDK path needs testing; price not established.                                                                     |
+| Google         | Private-preview AI Content Detection API, documented as probabilistic analysis [S8] | Deferred              | This is not evidence that we have an authoritative general-purpose SynthID endpoint.                                              |
+| Meta           | No production detector integration independently verified in this review            | Deferred              | Do not equate a research implementation with production coverage.                                                                 |
+
+**Unknown price is not zero price.** Do not substitute image-generation or generic moderation pricing for verification pricing. Do not activate paid services, change account plans, or accept material new terms just to complete a coding task.
+
+## OpenAI adapter
+
+The documented synchronous endpoint is `POST https://api.openai.com/v1/content_provenance_checks`, taking a multipart `file`. Images produce separate C2PA/SynthID results. The guide lists JPEG/PNG/WebP, a 50 MiB file maximum, access-related 404s and rate-related 429s. Crucially, this endpoint is **not eligible for Zero Data Retention**. [S2, S3]
+
+Implementation decisions: send directly from the Worker with a secret bearer key; retain our stricter application size limit; preserve unknown model/time as null; do not upload to the Files API or invent polling. Normalise each returned technique separately. An omitted technique is not a negative result.
+
+Treat untrusted/invalid C2PA states conservatively even when other entries are positive. Never assume the API checks Google's own images merely because its watermark technique is called SynthID.
+
+**Gate:** real account access, provider terms/retention reviewed, cost position recorded, quota configured, known-positive and negative fixture tests, schema/error tests. Failure keeps the adapter unavailable, not a mock.
+
+## Microsoft adapter
+
+The documented request is `POST {endpoint}/contentsafety/provenance:detect?api-version=2026-07-01-preview`. It accepts a media `content.uri`, returns `202` and an `Operation-Location`, and checks Microsoft-issued signals. This is not the same upload/synchronous contract as OpenAI. [S4, S5]
+
+**Gate:** test the exact resource/region, authentication, polling contract and permitted media-URI storage. Do not assume an R2 URL is accepted merely because it is HTTPS. If temporary storage is required, obtain owner approval for that architecture and privacy change before activation. Define restricted access, expiry, deletion and failure cleanup; no public bucket or permanent image URL.
+
+An asynchronous adapter must validate the operation URL against its configured provider origin and path, honour polling guidance, enforce a deadline, and avoid duplicate submission. Polling status is not repeatedly resubmitting the image.
+
+Microsoft describes its provenance verification tools as free [S6]; that does not establish free storage, egress, Worker execution, unlimited volume, or permanent commercial terms.
+
+## AWS adapter
+
+AWS documents a public-preview watermark detector for Titan Image Generator G1 and Nova Canvas in `us-east-1` and `us-west-2`. Its guide warns that the detector APIs are not available in the latest SDKs and describes a preview SDK arrangement. The console section accepts JPG/PNG up to 18 MB; do not assume that console limit alone defines the complete API contract. [S7]
+
+**Gate:** obtain and record the actual preview API/SDK request schema, account permission, limits, response fields, pricing and retention terms. Demonstrate a signed request from the Cloudflare runtime. Do not invent a REST route or assume the current JavaScript Bedrock package exports the preview method.
+
+A documented, tested raw REST integration may avoid a large SDK, but only once its contract and AWS request signing are verified. Otherwise ship without this adapter. Do not run a Python service solely to pretend an unverified preview API is a finished MVP feature.
+
+## Google and Meta
+
+Google's current AI Content Detection documentation describes a **private preview**, probabilistic pixel-analysis service and explicitly excludes C2PA metadata detection. [S8] Keep it outside the authoritative watermark pipeline. An eventual classifier would be a separately labelled product feature requiring a scope decision, not a replacement for SynthID verification.
+
+A consumer web verifier, access application, or open research model is not an approved production API. Do not scrape logged-in verification pages, ask a general vision model to guess whether a watermark is present, or use a research checkpoint to assert a vendor watermark without evidence of compatibility. Meta remains unverified/deferred in this register.
+
+## Activation record required for every remote provider
+
+Create a dated entry under `docs/provider-validation/<provider>.md` only when the work has actually happened. It must record:
+
+1. Official documentation and exact API version/SDK; account/region eligibility without exposing secrets.
+2. Tested image formats, byte/dimension restrictions, response mapping, rate limits and timeout behaviour.
+3. Cost evidence or a documented account/provider confirmation; owner-approved maximum daily request count. Missing price remains `unknown` and disabled.
+4. Provider data handling, training/retention terms and the exact disclosure shown to uploaders.
+5. Real positive/negative tests, separately labelled mock tests, date, and a redacted result fixture.
+6. An explicit enable decision, owner approval where needed, and a working disable switch.
+
+Use a known source file for positive tests; a transformed image is a robustness test, not guaranteed positive ground truth. Do not use users' private photos as fixtures. Do not commit keys, raw service logs, prompts or identifiable image content.
+
+## Sources
+
+- **S1 — Content Authenticity Initiative, browser SDK:** https://opensource.contentauthenticity.org/docs/sdk-repos/c2pa-js/packages/c2pa-web/
+- **S2 — OpenAI, endpoint reference:** https://developers.openai.com/api/reference/cli/resources/content_provenance_checks/methods/create
+- **S3 — OpenAI, content provenance guide:** https://developers.openai.com/api/docs/guides/content-provenance
+- **S4 — Microsoft, provenance overview:** https://learn.microsoft.com/en-us/azure/ai-services/content-safety/concepts/provenance-detection
+- **S5 — Microsoft, REST contract:** https://learn.microsoft.com/en-us/rest/api/contentsafety/content-provenance-operations/detect?view=rest-contentsafety-2026-07-01-preview
+- **S6 — Microsoft, provenance disclosure and free tools:** https://learn.microsoft.com/en-us/azure/foundry/responsible-ai/content-safety/provenance-disclosure
+- **S7 — AWS, Titan guide / watermark detection section:** https://docs.aws.amazon.com/bedrock/latest/userguide/titan-image-models.html
+- **S8 — Google Cloud, AI Content Detection:** https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/ai-content-detection
+- **S9 — Cloudflare, React + Vite:** https://developers.cloudflare.com/workers/framework-guides/web-apps/react/
+- **S10 — Cloudflare, static assets:** https://developers.cloudflare.com/workers/static-assets/
+- **S11 — Cloudflare, runtime limits:** https://developers.cloudflare.com/workers/platform/limits/
+- **S12 — GitHub CLI, repository creation:** https://cli.github.com/manual/gh_repo_create
+
+These pages establish documented capabilities, not access to James's accounts. Recheck them when implementing and enabling each feature.

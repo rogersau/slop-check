@@ -1,0 +1,31 @@
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.env.example
+!.dev.vars.example
+coverage/
+playwright-report/
+test-results/
+.DS_Store
+*.log
+private-fixtures/
+user-uploads/
+
+# Vite+ / build output
+dist-ssr
+*.local
+.vite/
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

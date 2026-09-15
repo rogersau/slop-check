@@ -1,0 +1,20 @@
+{
+  "alg": "es256",
+  "private_key": "${C2PATOOL_DIR}/sample/es256_private.key",
+  "sign_cert": "${C2PATOOL_DIR}/sample/es256_certs.pem",
+  "claim_generator": "image-provenance-fixtures/0.1 c2patool/0.9.12",
+  "title": "Synthetic AI-generation fixture",
+  "assertions": [
+    {
+      "label": "c2pa.actions.v2",
+      "data": {
+        "actions": [
+          {
+            "action": "c2pa.created",
+            "digitalSourceType": "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
+          }
+        ]
+      }
+    }
+  ]
+}
