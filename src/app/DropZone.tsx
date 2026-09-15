@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
+import { UploadIcon } from "./icons";
 
 type DropZoneProps = {
   onFiles: (files: File[]) => void;
   onNotice: (message: string | null) => void;
+  compact?: boolean;
 };
 
-export function DropZone({ onFiles, onNotice }: DropZoneProps) {
+export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) {
   const [dragging, setDragging] = useState(false);
   const dragDepth = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -77,15 +79,25 @@ export function DropZone({ onFiles, onNotice }: DropZoneProps) {
 
   return (
     <div
-      className={`drop-zone${dragging ? " drop-zone-active" : ""}`}
+      className={`drop-zone${dragging ? " drop-zone-active" : ""}${
+        compact ? " drop-zone-compact" : ""
+      }`}
       onDragOver={onDragOver}
       onDragEnter={onDragEnter}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
       data-testid="drop-zone"
     >
-      <p className="drop-instruction">Drop an image here</p>
-      <label className="button" htmlFor="image-input">
+      {compact ? null : (
+        <div className="drop-zone-icon" aria-hidden="true">
+          <UploadIcon />
+        </div>
+      )}
+      <p className="drop-instruction">
+        {compact ? "Drop another image here" : "Drop an image here"}
+      </p>
+      {compact ? null : <p className="drop-hint">JPEG, PNG or WebP · up to 10 MiB</p>}
+      <label className="button button-primary" htmlFor="image-input">
         Choose image
       </label>
       <input

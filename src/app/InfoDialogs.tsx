@@ -10,14 +10,18 @@ function Dialog({ label, title, children }: DialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   return (
     <>
-      <button type="button" className="link-button" onClick={() => dialogRef.current?.showModal()}>
+      <button type="button" className="ghost-button" onClick={() => dialogRef.current?.showModal()}>
         {label}
       </button>
       <dialog ref={dialogRef} aria-label={title}>
-        <h2>{title}</h2>
-        {children}
-        <form method="dialog">
-          <button type="submit">Close</button>
+        <div className="dialog-head">
+          <h2>{title}</h2>
+        </div>
+        <div className="dialog-body">{children}</div>
+        <form method="dialog" className="dialog-actions">
+          <button type="submit" className="button">
+            Close
+          </button>
         </form>
       </dialog>
     </>
@@ -36,6 +40,10 @@ export function InfoDialogButton({ id, label }: { id: "coverage" | "privacy"; la
             <strong>Content Credentials (C2PA):</strong> manifest presence, signature integrity,
             signer trust against the C2PA Conformance Program trust list snapshot dated{" "}
             {TRUST_SNAPSHOT_DATE}, and what the signed claim actually asserts.
+          </li>
+          <li>
+            <strong>File metadata:</strong> bounded EXIF, XMP and PNG text fields for documented
+            creation/editing tools and common generation metadata, with prompt values redacted.
           </li>
         </ul>
         <p>Not covered:</p>

@@ -1,16 +1,60 @@
 import { useMemo } from "react";
 import { TRUST_SNAPSHOT } from "../analysis/trust/snapshot";
-import type { Finding } from "../domain/analysis";
-import { deriveHeadline, NEGATIVE_CAVEAT, summarizeCoverage } from "../domain/headline";
+import type { CredentialValidation, Detection, Finding, FindingScope } from "../domain/analysis";
+import {
+  deriveHeadline,
+  NEGATIVE_CAVEAT,
+  summarizeCoverage,
+  type HeadlineKind,
+} from "../domain/headline";
 import { localEvidence } from "../domain/localEvidence";
 import { buildSanitisedReport } from "../domain/report";
 import type { ScanState } from "../domain/scan";
+import {
+  AlertIcon,
+  CheckIcon,
+  DownloadIcon,
+  FileIcon,
+  InfoIcon,
+  QuestionIcon,
+  RefreshIcon,
+} from "./icons";
 import "./App.css";
 
 type ResultViewProps = {
   state: ScanState;
   onReset: () => void;
 };
+
+const DETECTION_LABELS: Record<Detection, string> = {
+  detected: "Detected",
+  not_detected: "Not detected",
+  inconclusive: "Inconclusive",
+};
+
+const VALIDATION_LABELS: Record<CredentialValidation, string> = {
+  trusted: "Trusted",
+  valid_untrusted: "Valid · untrusted signer",
+  invalid: "Invalid",
+  not_present: "Not present",
+  incomplete: "Incomplete",
+  not_applicable: "Not applicable",
+};
+
+const SCOPE_LABELS: Record<FindingScope, string> = {
+  generation: "Generation",
+  edit: "Edit",
+  ingredient: "Ingredient",
+  capture: "Capture",
+  unknown: "Unknown",
+};
+
+function HeadlineIcon({ kind }: { kind: HeadlineKind }) {
+  if (kind === "credentials") return <CheckIcon />;
+  if (kind === "review") return <QuestionIcon />;
+  if (kind === "no-signals" || kind === "incomplete") return <InfoIcon />;
+  return <AlertIcon />;
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -102,13 +146,18 @@ export function ResultView({ state, onReset }: ResultViewProps) {
       data-outcome={state.status}
     >
       <div className="result-head">
-        {state.previewUrl ? (
-          <img src={state.previewUrl} alt="Preview of the checked image" width="160" />
-        ) : (
-          <p className="preview-skipped">Preview skipped for this image size.</p>
-        )}
-        <div>
-          <p className="source-label">{sourceKindLabel(state.source?.kind)}</p>
+        <div className="preview-frame">
+          {state.previewUrl ? (
+            <img src={state.previewUrl} alt="Preview of the checked image" width="160" />
+          ) : (
+            <p className="preview-skipped">Preview skipped for this image size.</p>
+          )}
+        </div>
+        <div className="result-meta">
+          <p className="source-label">
+            <FileIcon />
+            {sourceKindLabel(state.source?.kind)}
+          </p>
           {info ? (
             <dl className="image-facts">
               <dt>Format</dt>
@@ -128,8 +177,13 @@ export function ResultView({ state, onReset }: ResultViewProps) {
 
       {headline ? (
         <div className={`headline headline-${headline.kind}`}>
-          <h3>{headline.title}</h3>
-          <p>{headline.detail}</p>
+          <span className="headline-icon" aria-hidden="true">
+            <HeadlineIcon kind={headline.kind} />
+          </span>
+          <div>
+            <h3>{headline.title}</h3>
+            <p>{headline.detail}</p>
+          </div>
         </div>
       ) : null}
 
@@ -149,12 +203,22 @@ export function ResultView({ state, onReset }: ResultViewProps) {
           <tbody>
             {evidence.findings.map((finding, index) => (
               <tr key={index}>
-                <td>{checkerLabel(finding)}</td>
-                <td>{finding.technique}</td>
-                <td>{finding.detection}</td>
-                <td>{finding.validation}</td>
-                <td>{finding.scope}</td>
-                <td>{finding.summary}</td>
+                <td data-label="Checker">{checkerLabel(finding)}</td>
+                <td data-label="Technique">
+                  <code>{finding.technique}</code>
+                </td>
+                <td data-label="Result">
+                  <span className={`badge badge-${finding.detection}`}>
+                    {DETECTION_LABELS[finding.detection]}
+                  </span>
+                </td>
+                <td data-label="Validation">
+                  <span className={`badge badge-${finding.validation}`}>
+                    {VALIDATION_LABELS[finding.validation]}
+                  </span>
+                </td>
+                <td data-label="Scope">{SCOPE_LABELS[finding.scope]}</td>
+                <td data-label="Summary">{finding.summary}</td>
               </tr>
             ))}
             {evidence.findings.length === 0 ? (
@@ -171,20 +235,32 @@ export function ResultView({ state, onReset }: ResultViewProps) {
           <h4 id="coverage-heading">Coverage</h4>
           <ul>
             {coverage.completed.map((label) => (
-              <li key={`done-${label}`}>{label}: completed</li>
+              <li key={`done-${label}`} className="coverage-completed">
+                <span className="coverage-dot" aria-hidden="true" />
+                <span>{label}: completed</span>
+              </li>
             ))}
             {coverage.failed.map((item) => (
-              <li key={`fail-${item.label}`}>
-                {item.label}: failed ({item.reason})
+              <li key={`fail-${item.label}`} className="coverage-failed">
+                <span className="coverage-dot" aria-hidden="true" />
+                <span>
+                  {item.label}: failed ({item.reason})
+                </span>
               </li>
             ))}
             {coverage.unavailable.map((item) => (
-              <li key={`unavailable-${item.label}`}>
-                {item.label}: unavailable ({item.reason})
+              <li key={`unavailable-${item.label}`} className="coverage-unavailable">
+                <span className="coverage-dot" aria-hidden="true" />
+                <span>
+                  {item.label}: unavailable ({item.reason})
+                </span>
               </li>
             ))}
             {coverage.notRun.map((label) => (
-              <li key={`notrun-${label}`}>{label}: not run</li>
+              <li key={`notrun-${label}`} className="coverage-notRun">
+                <span className="coverage-dot" aria-hidden="true" />
+                <span>{label}: not run</span>
+              </li>
             ))}
           </ul>
         </section>
@@ -218,11 +294,13 @@ export function ResultView({ state, onReset }: ResultViewProps) {
       <p className="caveat">{NEGATIVE_CAVEAT}</p>
 
       <div className="actions">
-        <button type="button" onClick={onReset}>
+        <button type="button" className="button-primary" onClick={onReset}>
+          <RefreshIcon />
           Check another image
         </button>
         {evidence && headline && coverage ? (
           <button type="button" onClick={onDownloadReport}>
+            <DownloadIcon />
             Download report
           </button>
         ) : null}

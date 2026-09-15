@@ -1,4 +1,5 @@
 import { type FormEvent, type RefObject } from "react";
+import { LinkIcon } from "./icons";
 
 type UrlFieldProps = {
   inputRef: RefObject<HTMLInputElement | null>;
@@ -18,18 +19,21 @@ export function UrlField({ inputRef, checkRef, value, onChange, onSubmit }: UrlF
     <form className="url-field" onSubmit={handleSubmit}>
       <label htmlFor="url-input">Or paste a direct image link</label>
       <div className="url-row">
-        <input
-          id="url-input"
-          ref={inputRef}
-          type="url"
-          inputMode="url"
-          autoComplete="off"
-          spellCheck={false}
-          placeholder="https://"
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-        />
-        <button ref={checkRef} type="submit">
+        <div className="url-input-wrap">
+          <LinkIcon />
+          <input
+            id="url-input"
+            ref={inputRef}
+            type="url"
+            inputMode="url"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="https://"
+            value={value}
+            onChange={(event) => onChange(event.target.value)}
+          />
+        </div>
+        <button className="button" ref={checkRef} type="submit">
           Check
         </button>
       </div>

@@ -12,6 +12,7 @@ import { InfoDialogButton } from "./InfoDialogs";
 import { DropZone } from "./DropZone";
 import { UrlField } from "./UrlField";
 import { ResultView } from "./ResultView";
+import { AlertIcon, BrandMark, InfoIcon } from "./icons";
 import "./App.css";
 
 const CLIPBOARD_WARNING =
@@ -215,26 +216,41 @@ export default function App() {
     dispatch({ type: "reset" });
   }
 
+  const showResult =
+    state.status === "completed" || (state.status === "error" && state.localCheck !== null);
+
   return (
     <main>
       <header className="page-header">
-        <p className="product-name">Image Provenance</p>
+        <div className="brand-row">
+          <div className="brand">
+            <BrandMark className="brand-mark" />
+            <p className="product-name">Image Provenance</p>
+          </div>
+          <div className="header-actions">
+            <InfoDialogButton id="coverage" label="Coverage" />
+            <InfoDialogButton id="privacy" label="Privacy" />
+          </div>
+        </div>
         <h1>Drop an image or paste one here.</h1>
         <p className="supporting">
           Local checks run in your browser. Additional provider checks are optional.
         </p>
-        <div className="header-actions">
-          <InfoDialogButton id="coverage" label="Coverage" />
-          <InfoDialogButton id="privacy" label="Privacy" />
-        </div>
       </header>
 
       <section className="input-card" aria-labelledby="input-heading">
         <h2 id="input-heading" className="visually-hidden">
           Choose an image
         </h2>
-        <DropZone onFiles={(files) => onFiles(files, "file")} onNotice={setInputError} />
-        <p className="clipboard-warning">{CLIPBOARD_WARNING}</p>
+        <DropZone
+          onFiles={(files) => onFiles(files, "file")}
+          onNotice={setInputError}
+          compact={showResult}
+        />
+        <p className="clipboard-warning">
+          <InfoIcon />
+          <span>{CLIPBOARD_WARNING}</span>
+        </p>
         <UrlField
           inputRef={urlInputRef}
           checkRef={urlCheckRef}
@@ -244,7 +260,8 @@ export default function App() {
         />
         {inputError ? (
           <p className="inline-error" role="alert" data-testid="input-error">
-            {inputError}
+            <AlertIcon />
+            <span>{inputError}</span>
           </p>
         ) : null}
       </section>
@@ -254,35 +271,40 @@ export default function App() {
           Result
         </h2>
         {state.status === "acquiring" ? (
-          <p role="status">
-            Reading the image…{" "}
-            <button type="button" onClick={onCancel}>
+          <div className="status-bar" role="status">
+            <span className="spinner" aria-hidden="true" />
+            <span>Reading the image…</span>
+            <button type="button" className="button-quiet" onClick={onCancel}>
               Cancel
             </button>
-          </p>
+          </div>
         ) : null}
         {state.status === "analyzing" ? (
-          <p role="status">
-            Checking locally…{" "}
-            <button type="button" onClick={onCancel}>
+          <div className="status-bar" role="status">
+            <span className="spinner" aria-hidden="true" />
+            <span>Checking locally…</span>
+            <button type="button" className="button-quiet" onClick={onCancel}>
               Cancel
             </button>
-          </p>
+          </div>
         ) : null}
         {state.status === "cancelled" ? (
-          <p role="status">Cancelled. The image was released.</p>
+          <div className="status-bar" role="status">
+            <span>Cancelled. The image was released.</span>
+          </div>
         ) : null}
         {state.status === "error" && state.failure ? (
           <p className="inline-error" role="alert" data-testid="scan-error">
-            {state.failure.message}{" "}
-            <button type="button" onClick={onReset}>
+            <AlertIcon />
+            <span>{state.failure.message}</span>
+            <button type="button" className="button-quiet" onClick={onReset}>
               Start over
             </button>
           </p>
         ) : null}
         {state.status === "completed" || (state.status === "error" && state.localCheck) ? (
           <ResultView state={state} onReset={onReset} />
-        ) : null}
+        ) : null}{" "}
       </section>
     </main>
   );
