@@ -1055,6 +1055,14 @@ input::placeholder {
   border-left: 2px solid var(--border-strong);
   background: var(--surface);
 }
+.turnstile-gate {
+  margin: 0.85rem 0 0.5rem;
+}
+.turnstile-note {
+  margin: 0.4rem 0 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
 .remote-check > button {
   margin-top: 0.5rem;
 }

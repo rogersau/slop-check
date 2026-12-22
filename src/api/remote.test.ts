@@ -220,4 +220,62 @@ describe("remote transport boundaries", () => {
     globalThis.fetch = async () => responseFor([`${started}\n`, " \n".repeat(530_000)]);
     await expect(consume()).rejects.toThrow(RemoteCheckProtocolError);
   });
+
+  it("sends the Turnstile header when provided and maps Turnstile/rate-limit errors safely", async () => {
+    const sentHeaders: Record<string, string>[] = [];
+    globalThis.fetch = async (_url, init) => {
+      sentHeaders.push((init?.headers as Record<string, string>) ?? {});
+      return responseFor([`${started}\n${checked}\n${complete}`]);
+    };
+
+    const events: unknown[] = [];
+    for await (const event of runRemoteCheck(new Blob(["image"]), {
+      ...options,
+      turnstileToken: " 0.fresh-token-abc ",
+    })) {
+      events.push(event);
+    }
+    expect(events).toHaveLength(3);
+    expect(sentHeaders[0]?.["x-turnstile-token"]).toBe("0.fresh-token-abc");
+
+    for (const code of [
+      "turnstile_required",
+      "turnstile_failed",
+      "turnstile_replayed",
+      "turnstile_unavailable",
+      "rate_limited",
+      "forbidden_origin",
+    ]) {
+      globalThis.fetch = async () =>
+        new Response(JSON.stringify({ error: code, message: "secret internal detail" }), {
+          status: code === "rate_limited" ? 429 : 403,
+          headers: { "content-type": "application/json" },
+        });
+      await expect(consume()).rejects.toMatchObject({
+        code,
+        message: expect.not.stringContaining("secret internal detail"),
+      });
+    }
+  });
+
+  it("parses Turnstile capabilities and rejects malformed Turnstile payloads", async () => {
+    const base = {
+      schemaVersion: 1,
+      generatedAt: "2026-09-18T00:00:00Z",
+      documentationReviewedAt: "2026-09-14",
+      checkers: [],
+      consent: { policyVersion: "2026-09-15-local", providers: [] },
+    };
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ ...base, turnstile: { required: true, siteKey: "site-1" } }));
+    expect((await loadRemoteCapabilities())?.turnstile).toEqual({
+      required: true,
+      siteKey: "site-1",
+    });
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ ...base, turnstile: { required: "yes", siteKey: 123 } }));
+    expect(await loadRemoteCapabilities()).toBeNull();
+  });
 });

@@ -15,10 +15,29 @@ export interface Env {
   /** Owner-approved maximum external requests per day; absent or non-positive means disabled. */
   OPENAI_DAILY_QUOTA?: string;
   /**
-   * Only the exact string "development" permits external checks. No production
-   * deployment has an approved activation record, so this stays unset there.
+   * Explicit owner sign-off for public production remote checks ("true").
+   * Keeps public deployments fail-closed even if other bindings are staged early.
+   */
+  OPENAI_PUBLIC_APPROVED?: string;
+  /**
+   * Deployment environment:
+   * - "development": local development (Turnstile enforced when configured)
+   * - "production": public deployment (requires Turnstile, per-IP rate limit,
+   *   Durable Object quota, public approval, credential, flag, and positive quota)
+   * - unset, "preview", or any other value: remote checks always fail closed.
    */
   ENVIRONMENT?: string;
-  /** Durable Object that atomically reserves the per-provider daily quota. */
+  /**
+   * Optional comma-separated exact origin allowlist for POST /api/check
+   * (e.g. "https://provenance.maybalco.com"). Enforced outside local development.
+   */
+  ALLOWED_ORIGINS?: string;
+  /** Cloudflare Turnstile public site key (safe to advertise via /api/capabilities). */
+  TURNSTILE_SITE_KEY?: string;
+  /** Cloudflare Turnstile secret key (Worker secret only; never exposed to clients). */
+  TURNSTILE_SECRET_KEY?: string;
+  /** Durable Object that atomically reserves daily provider quotas and replay IDs. */
   QUOTA?: DurableObjectNamespace<ProviderQuota>;
+  /** Cloudflare Workers Rate Limiting binding for conservative per-IP short-window limits. */
+  IP_RATE_LIMITER?: RateLimit;
 }

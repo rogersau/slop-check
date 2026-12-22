@@ -290,15 +290,22 @@ export default function App() {
   }, [onFiles]);
 
   const runRemote = useCallback(
-    async (providerId: string) => {
+    async (providerId: string, turnstileToken?: string) => {
       const scanId = state.scanId;
       const blob = state.bytes;
       const info = state.info;
       const provider = capabilities?.consent.providers.find((item) => item.id === providerId);
       if (!scanId || !blob || !info || !capabilities || !provider) return;
       const policyVersion = capabilities.consent.policyVersion;
+      const turnstileRequired = capabilities.turnstile?.required ?? false;
+      const turnstileReady =
+        !turnstileRequired ||
+        (capabilities.turnstile?.siteKey !== null &&
+          typeof turnstileToken === "string" &&
+          turnstileToken.trim().length > 0);
       if (
         !hasRemoteConsent(state.remote, providerId, policyVersion) ||
+        !turnstileReady ||
         !capabilities.checkers.some(
           (checker) => checker.id === providerId && checker.kind === "remote" && checker.available,
         ) ||
@@ -319,6 +326,7 @@ export default function App() {
           providerId,
           policyVersion,
           mime: info.mime,
+          turnstileToken,
           signal: controller.signal,
         })) {
           if (event.type === "check_result") {

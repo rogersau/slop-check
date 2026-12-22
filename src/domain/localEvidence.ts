@@ -28,6 +28,11 @@ function remoteFailureReason(reasonCode: string | null): string {
     network_error: "The provider could not be reached.",
     invalid_input: "The provider could not use this image.",
     activation_missing: "The provider is not activated for this environment.",
+    turnstile_required: "Human verification is required before sending.",
+    turnstile_failed: "Human verification did not pass.",
+    turnstile_replayed: "Human verification expired or was already used.",
+    turnstile_unavailable: "Human verification is temporarily unavailable.",
+    rate_limiter_unavailable: "Request limiting is temporarily unavailable.",
   };
   return (reasonCode && reasons[reasonCode]) ?? "The provider check did not complete.";
 }

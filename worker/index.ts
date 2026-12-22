@@ -4,6 +4,7 @@ import {
   type RemoteCapabilities,
 } from "../shared/remote";
 import { handleCheck } from "./check";
+import { assessTurnstileConfig, isTurnstileRequired } from "./controls/turnstile";
 import type { Env } from "./env";
 import { errorEnvelope, jsonResponse, SECURITY_HEADERS } from "./http";
 import { assessOpenAIActivation } from "./providers/activation";
@@ -16,9 +17,9 @@ type CheckerCapability = RemoteCapabilities["checkers"][number];
 
 /**
  * Capabilities are derived from the activation gates. Remote providers stay
- * disabled until an approved dated activation record exists; enablement
- * additionally requires a credential binding, a feature flag and a positive
- * quota, none of which are configured outside local development.
+ * strictly disabled until every required gate passes: environment approval,
+ * Turnstile verification (in production), per-IP rate limiting, Durable Object
+ * daily quota, credential binding, explicit feature flag, and positive quota.
  */
 function checkers(env: Env): CheckerCapability[] {
   const openai = assessOpenAIActivation(env);
@@ -76,11 +77,24 @@ function checkers(env: Env): CheckerCapability[] {
 }
 
 function capabilities(env: Env): RemoteCapabilities {
+  const listedCheckers = checkers(env);
+  const anyRemoteAvailable = listedCheckers.some(
+    (checker) => checker.kind === "remote" && checker.available,
+  );
+  const turnstile = assessTurnstileConfig(env);
+  const required = isTurnstileRequired(env);
+
   return {
     schemaVersion: SCHEMA_VERSION,
     generatedAt: new Date().toISOString(),
     documentationReviewedAt: DOCUMENTATION_REVIEWED_AT,
-    checkers: checkers(env),
+    checkers: listedCheckers,
+    turnstile: {
+      required,
+      // Only advertise the public site key when Turnstile is fully configured
+      // and at least one remote provider is active; never expose secret keys.
+      siteKey: anyRemoteAvailable && turnstile.configured ? turnstile.siteKey : null,
+    },
     consent: {
       policyVersion: REMOTE_CONSENT_POLICY_VERSION,
       providers: REMOTE_PROVIDERS.map((provider) => ({ ...provider })),

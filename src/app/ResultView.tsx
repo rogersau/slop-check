@@ -17,6 +17,7 @@ import { CredentialChecks } from "./CredentialChecks";
 import { ImagePreview } from "./ImagePreview";
 import { ImageFingerprint } from "./ImageFingerprint";
 import { RecordedHistory } from "./RecordedHistory";
+import { TurnstileWidget } from "./TurnstileWidget";
 import { deriveRecordedHistory } from "../domain/recordedHistory";
 import { deriveCredentialChecks } from "../domain/credentialChecks";
 import { formatTechnicalDetails } from "../domain/technicalDetails";
@@ -39,7 +40,7 @@ type ResultViewProps = {
   onReset: () => void;
   onRetryLocal: () => void;
   onRemoteConsent: (checkerId: string, policyVersion: string, consent: boolean) => void;
-  onRunRemote: (providerId: string) => void;
+  onRunRemote: (providerId: string, turnstileToken?: string) => void;
   onCancelRemote: () => void;
 };
 
@@ -144,6 +145,8 @@ export function ResultView({
   const [copyState, setCopyState] = useState<"idle" | "copied" | "manual">("idle");
   const [manualSummary, setManualSummary] = useState("");
   const [findingPage, setFindingPage] = useState(0);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetNonce, setTurnstileResetNonce] = useState(0);
   const evidenceHeading = useRef<HTMLHeadingElement>(null);
   const { info, localCheck } = state;
   const local =
@@ -199,6 +202,18 @@ export function ResultView({
   const remoteConsent =
     remoteChecker !== undefined &&
     hasRemoteConsent(state.remote, remoteChecker.id, capabilities?.consent.policyVersion ?? "");
+  const turnstileRequired = capabilities?.turnstile?.required ?? false;
+  const turnstileSiteKey = capabilities?.turnstile?.siteKey ?? null;
+  const canSendRemote =
+    remoteConsent && (!turnstileRequired || (turnstileSiteKey !== null && turnstileToken !== null));
+
+  function handleRunRemote(providerId: string) {
+    if (!canSendRemote) return;
+    const token = turnstileToken ?? undefined;
+    setTurnstileToken(null);
+    setTurnstileResetNonce((current) => current + 1);
+    onRunRemote(providerId, token);
+  }
 
   const headline = useMemo(() => (evidence ? deriveHeadline(evidence.outcomes) : null), [evidence]);
   const guide = useMemo(
@@ -560,6 +575,23 @@ export function ResultView({
           <p id="remote-disclosure" className="remote-disclosure">
             {remoteProvider.disclosure}
           </p>
+          {turnstileRequired &&
+          remoteConsent &&
+          state.remote.status !== "running" &&
+          state.remote.status !== "completed" ? (
+            turnstileSiteKey ? (
+              <TurnstileWidget
+                siteKey={turnstileSiteKey}
+                resetNonce={turnstileResetNonce}
+                onToken={setTurnstileToken}
+              />
+            ) : (
+              <p className="turnstile-note" role="alert">
+                Human verification is not configured for this deployment. Additional checks are
+                unavailable.
+              </p>
+            )
+          ) : null}
           {state.remote.status === "running" ? (
             <div className="remote-status" role="status" aria-live="polite">
               <span className="spinner" aria-hidden="true" />
@@ -574,8 +606,8 @@ export function ResultView({
               <span>{state.remote.message ?? "The additional check could not be completed."}</span>
               <button
                 type="button"
-                disabled={!remoteConsent}
-                onClick={() => onRunRemote(remoteChecker.id)}
+                disabled={!canSendRemote}
+                onClick={() => handleRunRemote(remoteChecker.id)}
               >
                 Try again
               </button>
@@ -593,8 +625,8 @@ export function ResultView({
             <button
               type="button"
               className="button-primary"
-              disabled={!remoteConsent}
-              onClick={() => onRunRemote(remoteChecker.id)}
+              disabled={!canSendRemote}
+              onClick={() => handleRunRemote(remoteChecker.id)}
             >
               Send to {remoteProvider.label} and check
             </button>

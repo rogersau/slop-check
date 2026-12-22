@@ -7,6 +7,14 @@ import type { CheckResult, Finding } from "./analysis";
  */
 export const REMOTE_CONSENT_POLICY_VERSION = "2026-09-15-local";
 
+export const TURNSTILE_ACTION = "remote-check";
+export const TURNSTILE_TOKEN_HEADER = "x-turnstile-token";
+
+export type TurnstileCapabilities = {
+  required: boolean;
+  siteKey: string | null;
+};
+
 export type RemoteProviderDefinition = {
   id: string;
   label: string;
@@ -39,6 +47,7 @@ export type RemoteCapabilities = {
   generatedAt: string;
   documentationReviewedAt: string;
   checkers: CapabilitiesChecker[];
+  turnstile: TurnstileCapabilities;
   consent: {
     policyVersion: string;
     providers: RemoteProviderDefinition[];

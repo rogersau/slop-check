@@ -24,6 +24,7 @@ const capabilities: RemoteCapabilities = {
       techniques: ["c2pa", "synthid"],
     },
   ],
+  turnstile: { required: false, siteKey: null },
   consent: {
     policyVersion: "policy",
     providers: [

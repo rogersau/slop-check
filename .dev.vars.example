@@ -1,9 +1,15 @@
 # Copy to `.dev.vars` (gitignored) for local `wrangler`/vite development.
-# Production secrets are set with: wrangler secret put OPENAI_API_KEY
+# Production secrets are set with:
+#   wrangler secret put OPENAI_API_KEY
+#   wrangler secret put TURNSTILE_SECRET_KEY
 # Never commit a real key or paste one into an issue.
+ENVIRONMENT=development
 OPENAI_API_KEY=
 OPENAI_FEATURE_FLAG=false
 OPENAI_DAILY_QUOTA=0
-# Only "development" permits external provider checks. No production
-# deployment is approved for remote checks.
-ENVIRONMENT=
+# Public activation requires explicit sign-off in production alongside Turnstile,
+# per-IP rate limiting, and a configured Durable Object quota.
+OPENAI_PUBLIC_APPROVED=false
+# Optional in local development; required together in production.
+TURNSTILE_SITE_KEY=
+TURNSTILE_SECRET_KEY=

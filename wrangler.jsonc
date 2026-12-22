@@ -5,9 +5,24 @@
   // @cloudflare/vitest-pool-workers 0.22.0 (miniflare 5.20260815.0-alpha).
   "compatibility_date": "2026-08-22",
   "main": "./worker/index.ts",
-  // Provider activation defaults. The secret itself is never in this file:
-  // local development uses .dev.vars, production uses `wrangler secret put`.
+  "workers_dev": false,
+  "preview_urls": false,
+  // Disable Cloudflare Workers invocation/body/header log tracing per privacy boundary.
+  "observability": {
+    "enabled": false,
+  },
+  "routes": [
+    {
+      "pattern": "provenance.maybalco.com",
+      "custom_domain": true,
+    },
+  ],
+  // Fail-closed production defaults. Secrets (OPENAI_API_KEY, TURNSTILE_SECRET_KEY)
+  // are never stored here: local dev uses .dev.vars, production uses `wrangler secret put`.
   "vars": {
+    "ENVIRONMENT": "production",
+    "ALLOWED_ORIGINS": "https://provenance.maybalco.com",
+    "OPENAI_PUBLIC_APPROVED": "false",
     "OPENAI_FEATURE_FLAG": "false",
     "OPENAI_DAILY_QUOTA": "0",
   },
@@ -15,6 +30,18 @@
     "bindings": [{ "name": "QUOTA", "class_name": "ProviderQuota" }],
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ProviderQuota"] }],
+  // Conservative per-IP short-window throttle (5 requests / 60s per Cloudflare PoP).
+  // Global daily provider spend is enforced atomically by the ProviderQuota DO above.
+  "ratelimits": [
+    {
+      "name": "IP_RATE_LIMITER",
+      "namespace_id": "4101",
+      "simple": {
+        "limit": 5,
+        "period": 60,
+      },
+    },
+  ],
   "assets": {
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*"],

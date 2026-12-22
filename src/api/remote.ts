@@ -7,7 +7,12 @@ import type {
   FindingScope,
   RunStatus,
 } from "../domain/analysis";
-import type { RemoteCapabilities, RemoteEvent } from "../../shared/remote";
+import {
+  TURNSTILE_TOKEN_HEADER,
+  type RemoteCapabilities,
+  type RemoteEvent,
+  type TurnstileCapabilities,
+} from "../../shared/remote";
 
 const CLIENT_MESSAGES: Record<string, string> = {
   remote_checks_disabled: "Additional checks are not available right now.",
@@ -18,6 +23,15 @@ const CLIENT_MESSAGES: Record<string, string> = {
   payload_too_large: "This image is too large for the additional check.",
   invalid_body: "The image could not be sent for the additional check.",
   invalid_image: "The provider could not read this image.",
+  forbidden_origin: "This request could not be verified from the current page.",
+  rate_limited: "Too many requests right now. Please wait a moment and try again.",
+  rate_limiter_unavailable: "Additional checks are temporarily unavailable.",
+  turnstile_not_configured: "Additional checks are not available right now.",
+  turnstile_required: "Please complete the verification check before sending.",
+  turnstile_failed: "Verification failed. Please complete the check again.",
+  turnstile_replayed: "That verification check was already used. Please complete a fresh check.",
+  turnstile_unavailable:
+    "Verification is temporarily unavailable. Your local findings are still available.",
   quota_exhausted: "Additional checks are temporarily unavailable.",
   quota_unavailable: "Additional checks are temporarily unavailable.",
   timeout: "The additional check took too long. Your local findings are still available.",
@@ -280,8 +294,17 @@ async function* readRemoteEvents(
   }
 }
 
-function isCapabilities(value: unknown): value is RemoteCapabilities {
-  if (!isRecord(value)) return false;
+function parseTurnstileCapabilities(value: unknown): TurnstileCapabilities | null {
+  if (value === undefined) return { required: false, siteKey: null };
+  if (!isRecord(value)) return null;
+  if (typeof value.required !== "boolean") return null;
+  const siteKey = value.siteKey;
+  if (siteKey !== null && typeof siteKey !== "string") return null;
+  return { required: value.required, siteKey };
+}
+
+function parseCapabilities(value: unknown): RemoteCapabilities | null {
+  if (!isRecord(value)) return null;
   if (
     value.schemaVersion !== 1 ||
     typeof value.generatedAt !== "string" ||
@@ -291,8 +314,11 @@ function isCapabilities(value: unknown): value is RemoteCapabilities {
     typeof value.consent.policyVersion !== "string" ||
     !Array.isArray(value.consent.providers)
   ) {
-    return false;
+    return null;
   }
+  const turnstile = parseTurnstileCapabilities(value.turnstile);
+  if (!turnstile) return null;
+
   const checkersValid = value.checkers.every((checker) => {
     if (!isRecord(checker)) return false;
     return (
@@ -310,7 +336,18 @@ function isCapabilities(value: unknown): value is RemoteCapabilities {
       hasString(provider, "id") && hasString(provider, "label") && hasString(provider, "disclosure")
     );
   });
-  return checkersValid && providersValid;
+  if (!checkersValid || !providersValid) return null;
+  return {
+    schemaVersion: 1,
+    generatedAt: value.generatedAt,
+    documentationReviewedAt: value.documentationReviewedAt,
+    checkers: value.checkers as RemoteCapabilities["checkers"],
+    turnstile,
+    consent: {
+      policyVersion: value.consent.policyVersion,
+      providers: value.consent.providers as RemoteCapabilities["consent"]["providers"],
+    },
+  };
 }
 
 export async function loadRemoteCapabilities(
@@ -326,7 +363,7 @@ export async function loadRemoteCapabilities(
     });
     if (!response.ok) return null;
     const value = await boundedJson(response);
-    return isCapabilities(value) ? value : null;
+    return parseCapabilities(value);
   } catch {
     return null;
   } finally {
@@ -339,6 +376,7 @@ export type RemoteCheckOptions = {
   providerId: string;
   policyVersion: string;
   mime: string;
+  turnstileToken?: string;
   signal?: AbortSignal;
 };
 
@@ -348,17 +386,21 @@ export async function* runRemoteCheck(
 ): AsyncGenerator<RemoteEvent> {
   const deadline = requestDeadline(options.signal, REMOTE_DEADLINE_MS);
   try {
+    const headers: Record<string, string> = {
+      "content-type": options.mime,
+      "x-provider": options.providerId,
+      "x-consent-policy": options.policyVersion,
+      "x-scan-id": options.scanId,
+    };
+    if (options.turnstileToken && options.turnstileToken.trim().length > 0) {
+      headers[TURNSTILE_TOKEN_HEADER] = options.turnstileToken.trim();
+    }
     const response = await fetch("/api/check", {
       method: "POST",
       credentials: "omit",
       cache: "no-store",
       redirect: "error",
-      headers: {
-        "content-type": options.mime,
-        "x-provider": options.providerId,
-        "x-consent-policy": options.policyVersion,
-        "x-scan-id": options.scanId,
-      },
+      headers,
       body: blob,
       signal: deadline.signal,
     });

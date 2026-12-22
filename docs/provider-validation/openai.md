@@ -11,10 +11,12 @@ Documentation: `POST https://api.openai.com/v1/content_provenance_checks`, multi
 ## Implemented
 
 - `worker/providers/openai.ts` — request construction from the exact received bytes (no re-encoding), bounded response reading, documented field/state mapping, fixed provider origin, `redirect: "manual"` with explicit redirect rejection, no raw upstream bodies in client errors.
-- `worker/providers/activation.ts` — gate: local-development environment, credential binding, feature flag and positive daily quota are all required.
-- `worker/controls/quota.ts` — Durable Object that atomically reserves the per-provider daily count and stores counts only (7-day cleanup). Missing or zero quota fails closed.
-- `worker/check.ts` — `POST /api/check`: origin, method, provider allowlist, consent-policy version, scan-id, media-type, declared/streamed size, server-side container re-validation, quota reservation before the external call, and NDJSON `started`/`check_result`/`complete` streaming with cancellation propagated to the provider request.
-- Browser: capabilities-driven consent UI (unchecked by default, per-scan, disclosure shown before sending), provider results labelled external, failures kept as failures. Turnsstile and per-IP limiter are **not** implemented; the environment gate keeps them out of scope until public activation is reviewed.
+- `worker/providers/activation.ts` — fail-closed activation gate: local development requires credential, feature flag, and positive daily quota; public production additionally requires `OPENAI_PUBLIC_APPROVED=true`, both Turnstile keys (`TURNSTILE_SITE_KEY` + `TURNSTILE_SECRET_KEY`), `IP_RATE_LIMITER`, and the `QUOTA` Durable Object. Preview/unset environments always fail closed.
+- `worker/controls/quota.ts` — Durable Object (`ProviderQuota`) that atomically reserves the per-provider daily count (7-day cleanup) and claims short-lived SHA-256 Turnstile token replay IDs (5-minute TTL). Stores counters and hashed replay IDs only — never image bytes, hashes, URLs, or results. Missing or zero quota fails closed.
+- `worker/controls/rateLimit.ts` — conservative per-IP short-window throttle (`IP_RATE_LIMITER`, 5 requests / 60s, keyed by SHA-256 hash of `CF-Connecting-IP`). Fails closed if unavailable in production.
+- `worker/controls/turnstile.ts` — server-side Cloudflare Turnstile verification (`siteverify` with hostname & action binding, 10s deadline, bounded JSON read, redirect rejection) paired with atomic replay protection in `ProviderQuota`.
+- `worker/check.ts` — `POST /api/check`: method, exact origin + `ALLOWED_ORIGINS` + `Sec-Fetch-Site`, per-IP rate limiting (`429` + `Retry-After`), activation gate, provider allowlist, consent-policy version, scan-id, media-type, declared/streamed size, Turnstile + replay verification before reading image bytes, server-side container re-validation, atomic quota reservation before the external call, and bounded NDJSON `started`/`check_result`/`complete` streaming with 45s overall / 30s adapter deadlines and cancellation propagation.
+- Browser: capabilities-driven consent UI (unchecked by default, per-scan, disclosure shown before sending), lazy-loaded Cloudflare Turnstile widget (`TurnstileWidget.tsx`, never loaded during local-only scans, reset per attempt), provider results labelled external, failures kept as failures.
 - `scripts/openai-live-check.mjs` — opt-in single-request diagnostic; requires `--confirm-send` and an environment-provided key.
 - `GET /api/capabilities` advertises OpenAI only when every gate passes and reports the first missing requirement otherwise.
 
@@ -39,10 +41,9 @@ Commands run on 15 September 2026:
 ## Missing before public activation
 
 1. **Terms, retention and disclosure review.** The wording shown in the consent UI and privacy dialog needs owner sign-off against the provider's current data-handling terms.
-2. **Cost position.** Detector price remains `unknown`; a public daily request cap must be chosen by the owner and matched to the Durable Object quota.
+2. **Cost position.** Detector price remains `unknown`; a public daily request cap must be chosen by the owner and matched to `OPENAI_DAILY_QUOTA`.
 3. **Known-positive live fixture.** A `detected` result has not been observed from a known OpenAI-generated source.
-4. **Abuse controls.** Turnstile validation, per-IP short-window limiting, and a public-deployment review are not implemented.
-5. **Deployment approval.** `ENVIRONMENT=development` must stay out of any public deployment; enabling it there would also require the items above.
+4. **Manual secret & widget provisioning.** Turnstile enforcement, per-IP rate limiting, replay protection, and fail-closed production gating are implemented and tested; activating OpenAI publicly still requires creating a Cloudflare Turnstile widget for `provenance.maybalco.com`, setting `TURNSTILE_SECRET_KEY` and `OPENAI_API_KEY` via `wrangler secret put`, and enabling `TURNSTILE_SITE_KEY`, `OPENAI_PUBLIC_APPROVED=true`, `OPENAI_FEATURE_FLAG=true`, and `OPENAI_DAILY_QUOTA` (see [docs/DEPLOYMENT.md](../DEPLOYMENT.md)).
 
 ## How to test locally (owner, consumes requests)
 

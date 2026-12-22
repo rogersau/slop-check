@@ -10,9 +10,13 @@ export default defineConfig({
       miniflare: {
         bindings: {
           ENVIRONMENT: "",
+          ALLOWED_ORIGINS: "",
+          OPENAI_PUBLIC_APPROVED: "false",
           OPENAI_API_KEY: "",
           OPENAI_FEATURE_FLAG: "false",
           OPENAI_DAILY_QUOTA: "0",
+          TURNSTILE_SITE_KEY: "",
+          TURNSTILE_SECRET_KEY: "",
         },
       },
     }),
