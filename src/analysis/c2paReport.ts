@@ -2,21 +2,41 @@ import type { ManifestStore, ValidationStatus } from "@contentauth/c2pa-web";
 import type { CredentialValidation, Finding, FindingScope } from "../domain/analysis";
 import { TRUST_SNAPSHOT } from "./trust/snapshot";
 
-const AI_SOURCE_TYPES = new Set([
-  "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+const AI_GENERATION_SOURCE_TYPE =
+  "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia";
+const AI_EDIT_SOURCE_TYPES = new Set([
   "http://cv.iptc.org/newscodes/digitalsourcetype/compositeWithTrainedAlgorithmicMedia",
   "http://cv.iptc.org/newscodes/digitalsourcetype/algorithmicallyEnhanced",
 ]);
+const AI_SOURCE_TYPES = new Set([AI_GENERATION_SOURCE_TYPE, ...AI_EDIT_SOURCE_TYPES]);
+const CAPTURE_SOURCE_TYPES = new Set([
+  "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture",
+  "http://cv.iptc.org/newscodes/digitalsourcetype/computationalCapture",
+]);
+const EDIT_ACTIONS = new Set([
+  "c2pa.opened",
+  "c2pa.edited",
+  "c2pa.cropped",
+  "c2pa.placed",
+  "c2pa.removed",
+  "c2pa.styled",
+  "c2pa.watermarked",
+]);
+const NON_FATAL_TRUST_FAILURES = new Set(["signingCredential.untrusted"]);
 
 export type C2paAction = {
   action: string;
   digitalSourceType: string | null;
   aiRelated: boolean;
+  scope: FindingScope;
+  sourceFieldPath?: string;
+  actionFieldPath?: string;
 };
 
 export type C2paIngredient = {
   title: string | null;
   relationship: string | null;
+  digitalSourceType: string | null;
   aiRelated: boolean;
 };
 
@@ -48,13 +68,13 @@ export type C2paReport = {
 };
 
 const NO_MANIFEST_LIMITATIONS = [
-  "No C2PA manifest was found. This does not prove the image is unedited or human-made.",
-  "Absent provenance is not evidence of absence.",
+  "No signed record was found in this image. That doesn't prove it wasn't edited or that it's human-made.",
+  "Missing information isn't proof of anything.",
 ];
 
 const OFFLINE_LIMITATIONS = [
-  "Local verification does not fetch remote manifests, ingredient assets or revocation endpoints.",
-  "A cryptographically valid signature is not proof that the signer is who they claim to be.",
+  "This check runs on your device and doesn't download anything from the internet, including online records or certificate updates.",
+  "A valid signature shows the record hasn't changed. It doesn't prove who created it.",
 ];
 
 function readCodes(statuses: ValidationStatus[] | null | undefined): string[] {
@@ -64,33 +84,133 @@ function readCodes(statuses: ValidationStatus[] | null | undefined): string[] {
     .filter((code): code is string => typeof code === "string" && code.length > 0);
 }
 
+function dedupeValidationCodes(
+  codes: C2paReport["validationCodes"],
+): C2paReport["validationCodes"] {
+  return {
+    success: [...new Set(codes.success)],
+    informational: [...new Set(codes.informational)],
+    failure: [...new Set(codes.failure)],
+  };
+}
+
+function readValidationCodes(store: ManifestStore): C2paReport["validationCodes"] {
+  const activeResults = store.validation_results?.activeManifest;
+  const validationCodes = {
+    success: readCodes(activeResults?.success),
+    informational: readCodes(activeResults?.informational),
+    failure: readCodes(activeResults?.failure),
+  };
+
+  // `validation_results.activeManifest` is scoped to the active manifest.
+  // The legacy `validation_status` list is aggregate and may include
+  // ingredient failures, so use it only when the scoped result is absent.
+  if (activeResults === null || activeResults === undefined) {
+    for (const status of store.validation_status ?? []) {
+      const list =
+        status.success === false
+          ? validationCodes.failure
+          : status.success === true
+            ? validationCodes.success
+            : validationCodes.informational;
+      if (typeof status.code === "string" && status.code.length > 0) list.push(status.code);
+    }
+  }
+
+  return dedupeValidationCodes(validationCodes);
+}
+
 function normaliseState(state: unknown): C2paReport["validationState"] {
   if (state === "Invalid" || state === "Valid" || state === "Trusted") return state;
   return null;
 }
 
+type ManifestMap = NonNullable<ManifestStore["manifests"]>;
+
+function hasOwn(record: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+function activeManifest(store: ManifestStore): {
+  label: string | null;
+  manifest: ManifestMap[string] | undefined;
+} {
+  const manifests = store.manifests;
+  const requestedLabel =
+    typeof store.active_manifest === "string" && store.active_manifest.length > 0
+      ? store.active_manifest
+      : null;
+  if (!manifests || requestedLabel === null || !hasOwn(manifests, requestedLabel)) {
+    return { label: null, manifest: undefined };
+  }
+  const manifest = manifests[requestedLabel];
+  if (!manifest || typeof manifest !== "object") {
+    return { label: null, manifest: undefined };
+  }
+  return { label: requestedLabel, manifest };
+}
+
+function actionScope(action: string, digitalSourceType: string | null): FindingScope {
+  if (digitalSourceType === AI_GENERATION_SOURCE_TYPE) return "generation";
+  if (digitalSourceType !== null && AI_EDIT_SOURCE_TYPES.has(digitalSourceType)) return "edit";
+  if (digitalSourceType !== null && CAPTURE_SOURCE_TYPES.has(digitalSourceType)) return "capture";
+  if (EDIT_ACTIONS.has(action)) return "edit";
+  return "unknown";
+}
+
 function readActions(store: ManifestStore): C2paAction[] {
-  const manifests = store.manifests ?? {};
-  const label = store.active_manifest;
-  const active = label ? manifests[label] : Object.values(manifests)[0];
+  const { manifest: active } = activeManifest(store);
   const assertions = active?.assertions ?? [];
   const actions: C2paAction[] = [];
 
   for (const assertion of assertions) {
     if (assertion.label !== "c2pa.actions" && assertion.label !== "c2pa.actions.v2") continue;
-    const data = assertion.data as { actions?: unknown } | null;
+    const data = assertion.data as { actions?: unknown; templates?: unknown } | null;
     if (!data || !Array.isArray(data.actions)) continue;
-    for (const raw of data.actions) {
+    // C2PA v2 applies wildcard templates first, then matching templates in
+    // declaration order, then explicit action fields. Only read the one
+    // supported source-type field; descriptions and software names are not AI signals.
+    const templates =
+      assertion.label === "c2pa.actions.v2" && Array.isArray(data.templates) ? data.templates : [];
+    const sourceDefaults = new Map<string, { value: unknown; path: string }>();
+    for (const [templateIndex, template] of templates.entries()) {
+      if (typeof template !== "object" || template === null) continue;
+      const fields = template as { action?: unknown; digitalSourceType?: unknown };
+      if (typeof fields.action === "string" && hasOwn(fields, "digitalSourceType")) {
+        sourceDefaults.set(fields.action, {
+          value: fields.digitalSourceType,
+          path: `${assertion.label}.templates[${templateIndex}].digitalSourceType`,
+        });
+      }
+    }
+    for (const [actionIndex, raw] of data.actions.entries()) {
       if (typeof raw !== "object" || raw === null) continue;
       const entry = raw as { action?: unknown; digitalSourceType?: unknown };
       const action = typeof entry.action === "string" ? entry.action : "";
-      const sourceType =
-        typeof entry.digitalSourceType === "string" ? entry.digitalSourceType : null;
       if (!action) continue;
+      let sourceValue: unknown;
+      let sourceFieldPath: string | undefined;
+      const defaultSource = sourceDefaults.get(action) ?? sourceDefaults.get("*");
+      if (defaultSource) {
+        sourceValue = defaultSource.value;
+        sourceFieldPath = defaultSource.path;
+      }
+      if (hasOwn(entry, "digitalSourceType")) {
+        sourceValue = entry.digitalSourceType;
+        sourceFieldPath = `${assertion.label}.actions[${actionIndex}].digitalSourceType`;
+      }
+      const sourceType = typeof sourceValue === "string" ? sourceValue : null;
+      const scope = actionScope(action, sourceType);
       actions.push({
         action,
         digitalSourceType: sourceType,
-        aiRelated: sourceType !== null && AI_SOURCE_TYPES.has(sourceType),
+        aiRelated:
+          scope === "generation" || scope === "edit"
+            ? sourceType !== null && AI_SOURCE_TYPES.has(sourceType)
+            : false,
+        scope,
+        sourceFieldPath,
+        actionFieldPath: `${assertion.label}.actions[${actionIndex}].action`,
       });
     }
   }
@@ -99,140 +219,199 @@ function readActions(store: ManifestStore): C2paAction[] {
 }
 
 function readIngredients(store: ManifestStore): C2paIngredient[] {
-  const manifests = store.manifests ?? {};
-  const label = store.active_manifest;
-  const active = label ? manifests[label] : Object.values(manifests)[0];
+  const { manifest: active } = activeManifest(store);
   const ingredients = active?.ingredients ?? [];
 
   return ingredients.map((ingredient) => {
-    const dataTypes = ingredient.data_types ?? [];
-    const description = typeof ingredient.description === "string" ? ingredient.description : "";
-    const aiHint =
-      /trainedAlgorithmicMedia|algorithmic/i.test(description) ||
-      dataTypes.some((t) => /trainedAlgorithmicMedia/i.test(t.type ?? ""));
+    const rawSourceType = ingredientHistoryReferenced(ingredient)
+      ? undefined
+      : (ingredient as { digitalSourceType?: unknown }).digitalSourceType;
+    const digitalSourceType = typeof rawSourceType === "string" ? rawSourceType : null;
     return {
       title: ingredient.title ?? null,
       relationship: ingredient.relationship ?? null,
-      aiRelated: aiHint,
+      digitalSourceType,
+      aiRelated: digitalSourceType !== null && AI_SOURCE_TYPES.has(digitalSourceType),
     };
   });
+}
+
+function ingredientHistoryReferenced(ingredient: unknown): boolean {
+  if (typeof ingredient !== "object" || ingredient === null) return false;
+  const value = ingredient as {
+    active_manifest?: unknown;
+    activeManifest?: unknown;
+    manifest_data?: unknown;
+    manifestData?: unknown;
+    c2pa_manifest?: unknown;
+    c2paManifest?: unknown;
+    validation_results?: unknown;
+    validationResults?: unknown;
+  };
+  return [
+    value.active_manifest,
+    value.activeManifest,
+    value.manifest_data,
+    value.manifestData,
+    value.c2pa_manifest,
+    value.c2paManifest,
+    value.validation_results,
+    value.validationResults,
+  ].some((reference) => reference !== null && reference !== undefined);
 }
 
 function deriveValidation(
   state: C2paReport["validationState"],
   codes: C2paReport["validationCodes"],
 ): CredentialValidation {
-  if (state === "Trusted") return "trusted";
-  if (state === "Invalid") return "invalid";
-  if (state === "Valid") {
-    const incomplete = [...codes.success, ...codes.informational, ...codes.failure].some((code) =>
-      /remote|external|incomplete|missing/i.test(code),
-    );
-    return incomplete ? "incomplete" : "valid_untrusted";
+  const hardFailures = codes.failure.filter((code) => !NON_FATAL_TRUST_FAILURES.has(code));
+  if (hardFailures.length > 0 || state === "Invalid") return "invalid";
+  const incomplete = [...codes.success, ...codes.informational, ...codes.failure].some((code) =>
+    /remote|external|incomplete|missing|unknown/i.test(code),
+  );
+  if (incomplete) return "incomplete";
+  if (state === "Trusted") {
+    return codes.failure.some((code) => NON_FATAL_TRUST_FAILURES.has(code))
+      ? "valid_untrusted"
+      : "trusted";
   }
+  if (state === "Valid") return "valid_untrusted";
+  if (codes.failure.some((code) => NON_FATAL_TRUST_FAILURES.has(code))) return "incomplete";
   if (codes.failure.length > 0) return "invalid";
   return "incomplete";
 }
 
-function primaryScope(
-  actions: C2paAction[],
-  ingredients: C2paIngredient[],
-): { scope: FindingScope; aiRelated: boolean; detail: string | null } {
-  const aiAction = actions.find((a) => a.aiRelated);
-  if (aiAction) {
-    return {
-      scope: "generation",
-      aiRelated: true,
-      detail: aiAction.digitalSourceType,
-    };
+function effectiveValidationState(
+  state: C2paReport["validationState"],
+  activeManifestAvailable: boolean,
+  codes: C2paReport["validationCodes"],
+): C2paReport["validationState"] {
+  if (!activeManifestAvailable) return null;
+  switch (deriveValidation(state, codes)) {
+    case "trusted":
+      return "Trusted";
+    case "valid_untrusted":
+      return "Valid";
+    case "invalid":
+      return "Invalid";
+    default:
+      return null;
   }
-  if (ingredients.some((i) => i.aiRelated)) {
-    return { scope: "ingredient", aiRelated: true, detail: null };
-  }
-  const capture = actions.find((a) => a.digitalSourceType?.includes("digitalCapture"));
-  if (capture) {
-    return { scope: "capture", aiRelated: false, detail: capture.digitalSourceType };
-  }
-  if (actions.length > 0) {
-    return { scope: "edit", aiRelated: false, detail: actions[0]?.action ?? null };
-  }
-  return { scope: "unknown", aiRelated: false, detail: null };
 }
 
 function baseFindings(report: Omit<C2paReport, "findings">): Finding[] {
   const findings: Finding[] = [];
-  const validation: CredentialValidation = deriveValidation(
-    report.validationState,
-    report.validationCodes,
-  );
+  const validation: CredentialValidation = !report.manifestPresent
+    ? "not_present"
+    : report.activeLabel === null
+      ? "incomplete"
+      : deriveValidation(report.validationState, report.validationCodes);
+
+  const manifestSummary = (() => {
+    if (!report.manifestPresent) return "No signed digital record was found in this image.";
+    if (report.activeLabel === null)
+      return "A signed record was found, but its active manifest could not be identified.";
+    if (validation === "trusted")
+      return "This image has a signed digital record, and it checks out.";
+    if (validation === "valid_untrusted")
+      return "This image has a signed digital record, but the signer isn't confirmed.";
+    if (validation === "invalid")
+      return "This image has a signed digital record, but it failed verification.";
+    return "This image has a signed digital record, but it couldn't be fully checked.";
+  })();
 
   findings.push({
     kind: "c2pa",
     technique: "c2pa",
-    detection: report.manifestPresent ? "detected" : "not_detected",
-    validation: report.manifestPresent ? validation : "not_present",
+    detection: !report.manifestPresent
+      ? "not_detected"
+      : report.activeLabel === null
+        ? "inconclusive"
+        : "detected",
+    validation,
     scope: "unknown",
     aiRelated: false,
     issuer: report.signature?.issuer ?? null,
     model: null,
-    generatedAt: report.signature?.time ?? null,
+    generatedAt: null,
     fieldPath: null,
-    summary: report.manifestPresent
-      ? `C2PA manifest present (validation state: ${report.validationState ?? "unknown"}).`
-      : "No C2PA manifest present.",
+    summary: manifestSummary,
   });
 
-  const { scope, aiRelated } = primaryScope(report.actions, report.ingredients);
-  const captureAction = report.actions.find((action) =>
-    action.digitalSourceType?.includes("digitalCapture"),
-  );
+  for (const [index, action] of report.actions.entries()) {
+    if (action.aiRelated) {
+      const scope =
+        action.scope === "generation" || action.scope === "edit" ? action.scope : "unknown";
+      findings.push({
+        kind: "c2pa",
+        technique: "c2pa.actions",
+        detection: "detected",
+        validation,
+        scope,
+        aiRelated: true,
+        issuer: report.signature?.issuer ?? null,
+        model: null,
+        generatedAt: null,
+        fieldPath: action.sourceFieldPath ?? `c2pa.actions[${index}].digitalSourceType`,
+        summary:
+          scope === "generation"
+            ? "The signed record says AI was used to create this image."
+            : "The signed record says AI changed part of this image.",
+      });
+      continue;
+    }
 
-  if (aiRelated) {
+    if (action.scope === "capture") {
+      findings.push({
+        kind: "c2pa",
+        technique: "c2pa.actions",
+        detection: "detected",
+        validation,
+        scope: "capture",
+        aiRelated: false,
+        issuer: report.signature?.issuer ?? null,
+        model: null,
+        generatedAt: null,
+        fieldPath: action.sourceFieldPath ?? `c2pa.actions[${index}].digitalSourceType`,
+        summary: "The signed record says this image came from a capture device.",
+      });
+      continue;
+    }
+
+    if (action.scope === "edit") {
+      findings.push({
+        kind: "c2pa",
+        technique: "c2pa.actions",
+        detection: "detected",
+        validation,
+        scope: "edit",
+        aiRelated: false,
+        issuer: report.signature?.issuer ?? null,
+        model: null,
+        generatedAt: null,
+        fieldPath: action.digitalSourceType
+          ? (action.sourceFieldPath ?? `c2pa.actions[${index}].digitalSourceType`)
+          : (action.actionFieldPath ?? `c2pa.actions[${index}].action`),
+        summary: "The signed record shows an edit, but doesn't mention AI.",
+      });
+    }
+  }
+
+  for (const [index, ingredient] of report.ingredients.entries()) {
+    if (!ingredient.aiRelated) continue;
     findings.push({
       kind: "c2pa",
-      technique: "c2pa.actions",
+      technique: "c2pa.ingredients",
       detection: "detected",
       validation,
-      scope,
+      scope: "ingredient",
       aiRelated: true,
       issuer: report.signature?.issuer ?? null,
       model: null,
-      generatedAt: report.signature?.time ?? null,
-      fieldPath: "c2pa.actions[].digitalSourceType",
+      generatedAt: null,
+      fieldPath: `c2pa.ingredients[${index}].digitalSourceType`,
       summary:
-        scope === "generation"
-          ? "Signed claim records an AI generation source type."
-          : "Signed claim uses an AI-related ingredient.",
-    });
-  }
-
-  if (captureAction) {
-    findings.push({
-      kind: "c2pa",
-      technique: "c2pa.actions",
-      detection: "detected",
-      validation,
-      scope: "capture",
-      aiRelated: false,
-      issuer: report.signature?.issuer ?? null,
-      model: null,
-      generatedAt: report.signature?.time ?? null,
-      fieldPath: "c2pa.actions[].digitalSourceType",
-      summary: "Signed claim records a camera capture source type.",
-    });
-  } else if (!aiRelated && report.actions.length > 0) {
-    findings.push({
-      kind: "c2pa",
-      technique: "c2pa.actions",
-      detection: "detected",
-      validation,
-      scope,
-      aiRelated: false,
-      issuer: report.signature?.issuer ?? null,
-      model: null,
-      generatedAt: report.signature?.time ?? null,
-      fieldPath: "c2pa.actions[].action",
-      summary: "Signed claim records editing actions without an AI source type.",
+        "The signed record identifies an AI-related source ingredient; that does not establish the whole image was AI-generated.",
     });
   }
 
@@ -261,8 +440,8 @@ export function buildC2paReport(
         ingredients: [],
         trustSnapshot: TRUST_SNAPSHOT,
         limitations: [
-          "A remote C2PA manifest is referenced but was not fetched: local mode never contacts external hosts.",
-          "External material that was not fetched makes this credential incomplete, not absent.",
+          "This image points to an online record. Local checks don't download anything from the internet, so that record wasn't read.",
+          "Because the record wasn't read, we can't say the image has no history — only that we couldn't check it.",
           ...OFFLINE_LIMITATIONS,
         ],
       };
@@ -280,7 +459,8 @@ export function buildC2paReport(
             model: null,
             generatedAt: null,
             fieldPath: null,
-            summary: "Remote C2PA manifest referenced but not fetched in local mode.",
+            summary:
+              "This image points to an online record that wasn't downloaded, so its history couldn't be checked.",
           },
         ],
       };
@@ -301,20 +481,16 @@ export function buildC2paReport(
     return { ...empty, findings: baseFindings(empty) };
   }
 
-  const manifests = store.manifests ?? {};
-  const label = store.active_manifest ?? Object.keys(manifests)[0] ?? null;
-  const active = label ? manifests[label] : undefined;
+  const { label, manifest: active } = activeManifest(store);
 
-  const results = store.validation_results?.activeManifest;
-  const validationCodes = {
-    success: readCodes(results?.success),
-    informational: readCodes(results?.informational),
-    failure: readCodes(results?.failure),
-  };
-  for (const status of store.validation_status ?? []) {
-    const list = status.success === false ? validationCodes.failure : validationCodes.success;
-    if (typeof status.code === "string" && status.code.length > 0) list.push(status.code);
-  }
+  const validationCodes = readValidationCodes(store);
+
+  const validationState = effectiveValidationState(
+    normaliseState(store.validation_state),
+    active !== undefined,
+    validationCodes,
+  );
+  const ingredientHistoryIsPartial = (active?.ingredients ?? []).some(ingredientHistoryReferenced);
 
   const signature = active?.signature_info
     ? {
@@ -336,7 +512,7 @@ export function buildC2paReport(
   const partial: Omit<C2paReport, "findings"> = {
     manifestPresent: true,
     activeLabel: label,
-    validationState: normaliseState(store.validation_state),
+    validationState,
     validationCodes,
     signature,
     claimGenerator,
@@ -346,9 +522,29 @@ export function buildC2paReport(
     limitations: [...OFFLINE_LIMITATIONS],
   };
 
-  if (partial.validationState === null) {
+  if (label === null) {
     partial.limitations = [
-      "The SDK reported no overall validation state; treat this credential as incompletely validated.",
+      "The local SDK returned a manifest store without a usable active manifest, so its history could not be interpreted.",
+      ...partial.limitations,
+    ];
+  } else if (partial.validationState === null) {
+    partial.limitations = [
+      "The checker couldn't confirm whether this image's record is valid, so treat it as unchecked.",
+      ...partial.limitations,
+    ];
+  }
+  if (ingredientHistoryIsPartial) {
+    partial.limitations = [
+      "Some ingredient history was referenced but was not expanded or fetched by this local check.",
+      ...partial.limitations,
+    ];
+  }
+  if (
+    normaliseState(store.validation_state) === "Trusted" &&
+    partial.validationState !== "Trusted"
+  ) {
+    partial.limitations = [
+      "The SDK reported a trust state, but other validation information prevented treating this record as trusted.",
       ...partial.limitations,
     ];
   }

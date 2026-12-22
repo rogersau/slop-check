@@ -20,6 +20,7 @@ export type CoverageSummary = {
   failed: { label: string; reason: string }[];
   unavailable: { label: string; reason: string }[];
   notRun: string[];
+  running?: string[];
 };
 
 export type CheckOutcome = {
@@ -35,47 +36,61 @@ export const NEGATIVE_CAVEAT =
 
 const HEADLINES: Record<HeadlineKind, { title: string; detail: string }> = {
   "ai-provenance": {
-    title: "AI provenance found",
+    title: "Made with AI",
     detail:
-      "A supported mechanism explicitly records AI generation or modification. This is provenance evidence, not a guarantee about the depicted event.",
+      "A trusted signed record says AI was used to generate this image. That does not prove the depicted scene or event is accurate.",
   },
   "ai-related": {
-    title: "AI-related information found",
+    title: "Possible AI involvement",
     detail:
-      "AI-related evidence is present but its origin is not verified. Treat it as a hint, not confirmed origin.",
+      "We found hints of AI in the image's details, but they aren't verified and are easy to fake. Treat this as a clue, not proof.",
   },
   credentials: {
-    title: "Content Credentials found",
+    title: "Image history found",
     detail:
-      "Validated credentials were found without sufficient AI-generation evidence. This is not proof that an image is unaltered or human-made.",
+      "This image carries a digital record of where it came from or how it was made, and the record checks out. It doesn't prove the image is genuine or accurate.",
   },
   "unverified-credentials": {
-    title: "Credentials could not be verified",
+    title: "Image history couldn't be verified",
     detail:
-      "A credential is present but did not validate completely. This is not an accusation of tampering.",
+      "There is a digital record attached to this image, but it didn't fully pass our checks. That can mean missing information — not necessarily that someone tampered with it.",
   },
   "no-signals": {
-    title: "No supported provenance signals found",
+    title: "No background information found",
     detail:
-      "Completed checks found no supported provenance signals. Absence of provenance is not evidence of absence.",
+      "We didn't find a signed record or AI hints in this image. Many images have none, so this doesn't mean the image is original, real or human-made.",
   },
   incomplete: {
-    title: "Checks incomplete",
-    detail: "No meaningful check completed, so nothing can be concluded from this scan.",
+    title: "We couldn't finish checking",
+    detail:
+      "Something stopped the checks before they completed, so there is nothing reliable to report yet.",
   },
   review: {
-    title: "Findings need review",
+    title: "Conflicting information found",
     detail:
-      "Evidence appears inconsistent. The underlying claims are shown below without choosing one.",
+      "Different parts of this image's history contradict each other. We're showing all of it rather than guessing which is right.",
   },
 };
 
-function headline(kind: HeadlineKind): Headline {
-  return { kind, ...HEADLINES[kind] };
+function headline(kind: HeadlineKind, overrides: Partial<Omit<Headline, "kind">> = {}): Headline {
+  return { kind, ...HEADLINES[kind], ...overrides };
+}
+
+function pendingHeadline(): Headline {
+  return headline("incomplete", {
+    title: "Checks still running",
+    detail: "The remaining checks may add more evidence. Any completed findings are shown below.",
+  });
 }
 
 export function summarizeCoverage(outcomes: CheckOutcome[]): CoverageSummary {
-  const coverage: CoverageSummary = { completed: [], failed: [], unavailable: [], notRun: [] };
+  const coverage: CoverageSummary = {
+    completed: [],
+    failed: [],
+    unavailable: [],
+    notRun: [],
+    running: [],
+  };
   for (const outcome of outcomes) {
     if (outcome.status === "completed") {
       coverage.completed.push(outcome.label);
@@ -86,6 +101,8 @@ export function summarizeCoverage(outcomes: CheckOutcome[]): CoverageSummary {
       });
     } else if (outcome.status === "error") {
       coverage.failed.push({ label: outcome.label, reason: outcome.reasonCode ?? "failed" });
+    } else if (outcome.status === "running") {
+      coverage.running?.push(outcome.label);
     } else {
       coverage.notRun.push(outcome.label);
     }
@@ -97,12 +114,52 @@ function credentialFindings(findings: Finding[]): Finding[] {
   return findings.filter((finding) => finding.kind === "c2pa");
 }
 
+function aiProvenanceHeadline(findings: Finding[], providerWatermark: boolean): Headline {
+  const trustedAi = findings.filter(
+    (finding) =>
+      finding.aiRelated && finding.detection === "detected" && finding.validation === "trusted",
+  );
+
+  if (trustedAi.some((finding) => finding.scope === "generation")) {
+    return headline("ai-provenance");
+  }
+  if (trustedAi.some((finding) => finding.scope === "edit")) {
+    return headline("ai-provenance", {
+      title: "AI editing found",
+      detail:
+        "A trusted signed record says AI changed part of this image. That does not mean the entire image was AI-generated or that it is accurate.",
+    });
+  }
+  if (trustedAi.some((finding) => finding.scope === "ingredient")) {
+    return headline("ai-provenance", {
+      title: "AI in source material",
+      detail:
+        "A trusted signed record identifies AI-related source material. That does not mean the entire image was AI-generated or that it is accurate.",
+    });
+  }
+  if (providerWatermark) {
+    return headline("ai-provenance", {
+      title: "AI provenance found",
+      detail:
+        "A provider reported its AI watermark in this image. This supports AI involvement, but does not establish that the entire image was AI-generated or that it is accurate.",
+    });
+  }
+  return headline("ai-provenance", {
+    title: "AI provenance found",
+    detail:
+      "A trusted signed record reports AI involvement, but its scope is not identified here. That does not prove the image is accurate.",
+  });
+}
+
 export function deriveHeadline(outcomes: CheckOutcome[]): Headline {
   const completed = outcomes.filter((outcome) => outcome.status === "completed");
   const findings = completed.flatMap((outcome) => outcome.findings);
+  const pending = outcomes.some(
+    (outcome) => outcome.status === "running" || outcome.status === "queued",
+  );
 
   if (completed.length === 0) {
-    return headline("incomplete");
+    return pending ? pendingHeadline() : headline("incomplete");
   }
 
   const aiEvidence = findings.filter(
@@ -113,16 +170,26 @@ export function deriveHeadline(outcomes: CheckOutcome[]): Headline {
       finding.validation !== "incomplete",
   );
   const trustedAi = aiEvidence.filter((finding) => finding.validation === "trusted");
+  const providerWatermark = findings.some(
+    (finding) =>
+      finding.kind === "watermark" &&
+      finding.detection === "detected" &&
+      finding.aiRelated &&
+      finding.validation === "not_applicable",
+  );
   const trustedCapture = findings.some(
     (finding) => finding.scope === "capture" && finding.validation === "trusted",
   );
+  const trustedGeneration = trustedAi.some((finding) => finding.scope === "generation");
 
-  if (trustedAi.length > 0 && trustedCapture) {
+  const provenanceAi = trustedAi.length > 0 || providerWatermark;
+
+  if (trustedGeneration && trustedCapture) {
     return headline("review");
   }
 
-  if (trustedAi.length > 0) {
-    return headline("ai-provenance");
+  if (provenanceAi) {
+    return aiProvenanceHeadline(findings, providerWatermark);
   }
   if (aiEvidence.length > 0) {
     return headline("ai-related");
@@ -144,13 +211,28 @@ export function deriveHeadline(outcomes: CheckOutcome[]): Headline {
       (finding.validation === "trusted" || finding.validation === "valid_untrusted"),
   );
   if (established.length > 0) {
-    return headline("credentials");
+    const trustedRecord = established.some((finding) => finding.validation === "trusted");
+    return trustedRecord
+      ? headline("credentials")
+      : headline("credentials", {
+          detail:
+            "This image carries a signed digital record, but the signer is not confirmed by the current trust policy.",
+        });
   }
 
   const detections = findings.filter(
     (finding) =>
       finding.detection === "detected" && (finding.kind === "c2pa" || finding.kind === "watermark"),
   );
+  if (pending) {
+    return pendingHeadline();
+  }
+  if (
+    outcomes.some((outcome) => outcome.status === "error" || outcome.status === "cancelled") ||
+    findings.some((finding) => finding.detection === "inconclusive")
+  ) {
+    return headline("incomplete");
+  }
   if (detections.length === 0) {
     return headline("no-signals");
   }

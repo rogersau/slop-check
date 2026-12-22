@@ -1,0 +1,11 @@
+{
+  "id": "onnx-community/ai-image-detect-distilled-ONNX",
+  "revision": "7f067e23521eeb6d6525221af82c613fb746aaff",
+  "localName": "visual-clues",
+  "dtype": "q8",
+  "files": [
+    { "path": "config.json", "bytes": 714, "sha256": "a8cb06606a9b596713e29deb15a57de19c564e4106470f62e045c8bebc69d358" },
+    { "path": "preprocessor_config.json", "bytes": 353, "sha256": "ae9bb157b9629887cc74913a4e7c12c9308f374f0930e8072320e8f2e1583c5e" },
+    { "path": "onnx/model_quantized.onnx", "bytes": 15258532, "sha256": "2851ac1386acd399576a205efce6d9e10e4167363317b74fa8259065a9ee7540" }
+  ]
+}

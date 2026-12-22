@@ -2,6 +2,7 @@
 
 - Read `docs/MVP.md`, `docs/ARCHITECTURE.md`, and `docs/PROVIDERS.md`; implement in the order in `docs/IMPLEMENTATION.md`.
 - Keep the UI one page and the implementation small. No accounts, dashboards, analytics, image storage, classifiers, or speculative infrastructure.
+- Authorized evaluation exception (19 September 2026): a separate local browser visual-classifier prototype and benchmark may be developed under `experiments/visual-clues`. It must not change provenance verdicts or ship in the public app before its evaluation supports a release decision. Record source, license, original-byte handling and measured limitations; never interpret raw model scores as calibrated probabilities.
 - Preserve the exact received image bytes. Preview transformations must never become detector inputs.
 - Run local checks automatically. Never send image bytes, metadata, hashes, or embedded references to external services without the specified consent.
 - Parsing C2PA is not verification; a valid signature is not trusted identity; an absent signal is not proof of human authorship.

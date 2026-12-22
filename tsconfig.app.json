@@ -26,5 +26,6 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src", "shared"]
+  "include": ["src", "shared", "experiments/visual-clues/**/*.ts", "tests/unit/visualClues.test.ts"],
+  "exclude": ["experiments/visual-clues/vite.config.ts"]
 }

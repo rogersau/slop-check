@@ -47,7 +47,7 @@ test("built Worker serves the app, security headers and fail-closed API", async 
   await page.setInputFiles("#image-input", join(FIXTURES, "no-manifest.png"));
   const article = page.locator("article[data-scan-id]");
   await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
-  await expect(page.locator(".headline h3")).toHaveText("No supported provenance signals found");
+  await expect(page.locator(".headline h3")).toHaveText("No background information found");
 
   expect(consoleErrors).toEqual([]);
   expect(external).toEqual([]);

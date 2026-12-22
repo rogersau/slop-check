@@ -102,7 +102,7 @@ test.describe("local C2PA verification", () => {
       detection: "inconclusive",
       validation: "incomplete",
     });
-    expect(remote.limitations.join(" ")).toMatch(/remote C2PA manifest/i);
+    expect(remote.limitations.join(" ")).toMatch(/online record/i);
 
     const absent = await checkFixture(page, "no-manifest.png");
     expect(absent.manifestPresent).toBe(false);

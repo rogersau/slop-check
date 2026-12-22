@@ -21,11 +21,19 @@ describe("metadataFindings", () => {
   it("has exactly one finding per rule for its supporting fixture entry", () => {
     const cases: { entry: ReturnType<typeof entry>; ruleId: string }[] = [
       { entry: entry("Software", "DALL·E 3", "png-text"), ruleId: "generator-tool" },
+      { entry: entry("Software", "Stable Diffusion", "png-exif"), ruleId: "generator-tool" },
+      { entry: entry("xmp:CreatorTool", "Midjourney", "png-xmp"), ruleId: "generator-tool" },
+      { entry: entry("Generator", "Stable Diffusion", "png-text"), ruleId: "generator-tool" },
       { entry: entry("parameters", null, "png-text"), ruleId: "png-parameters" },
       { entry: entry("workflow", null, "png-text"), ruleId: "png-workflow" },
       { entry: entry("Software", "Adobe Photoshop 25.0", "png-text"), ruleId: "edit-tool" },
+      { entry: entry("Software", "Adobe Photoshop 25.0", "webp-exif"), ruleId: "edit-tool" },
       {
         entry: entry("Software", "Synthetic Camera App", "jpeg-exif"),
+        ruleId: "unsigned-software",
+      },
+      {
+        entry: entry("Generator", "Custom renderer", "png-text"),
         ruleId: "unsigned-software",
       },
     ];
@@ -44,6 +52,21 @@ describe("metadataFindings", () => {
 
     const edit = metadataFindings(report([entry("Software", "GIMP 3", "png-text")]));
     expect(edit[0]).toMatchObject({ aiRelated: false, scope: "edit" });
+  });
+
+  it("maps EXIF software hints from PNG and WebP to the existing EXIF technique", () => {
+    const ai = metadataFindings(report([entry("Software", "Midjourney", "png-exif")]));
+    expect(ai[0]).toMatchObject({ technique: "exif", aiRelated: true, scope: "generation" });
+
+    const ordinary = metadataFindings(report([entry("Software", "Camera Utility", "webp-exif")]));
+    expect(ordinary[0]).toMatchObject({ technique: "exif", aiRelated: false, scope: "unknown" });
+  });
+
+  it("does not treat a longer software name containing a tool name as an AI signal", () => {
+    const findings = metadataFindings(report([entry("Software", "Midjourneyish exporter", "png-text")]));
+
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatchObject({ aiRelated: false, scope: "unknown" });
   });
 
   it("records the exact field path and never the redacted value", () => {

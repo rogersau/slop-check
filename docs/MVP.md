@@ -16,6 +16,11 @@ The core release must work without provider credentials. Launch it as a **Conten
 
 No accounts, subscriptions, saved scans, batch processing, public result URLs, browser extension, camera capture flow, reverse-image search, video/audio support, or generic “looks AI-generated” classifier. No mandatory setup for the person checking an image.
 
+**Evaluation exception approved 19 September 2026:** an isolated local visual-classifier prototype
+and benchmark is permitted under `experiments/visual-clues`. It is not part of the public checker
+or its provenance verdict. See [model research](visual-clues-model-research.md) and the experiment's
+README for its measured results and release decision.
+
 ## 2. The page
 
 ### Empty state

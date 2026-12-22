@@ -1,0 +1,9 @@
+# Copy to `.dev.vars` (gitignored) for local `wrangler`/vite development.
+# Production secrets are set with: wrangler secret put OPENAI_API_KEY
+# Never commit a real key or paste one into an issue.
+OPENAI_API_KEY=
+OPENAI_FEATURE_FLAG=false
+OPENAI_DAILY_QUOTA=0
+# Only "development" permits external provider checks. No production
+# deployment is approved for remote checks.
+ENVIRONMENT=

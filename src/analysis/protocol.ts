@@ -41,4 +41,11 @@ export type LocalWorkerFailure = {
   durationMs: number;
 };
 
-export type LocalWorkerResponse = LocalWorkerResult | LocalWorkerFailure;
+export type LocalWorkerProgress = {
+  type: "progress";
+  scanId: string;
+  requestId: number;
+  local: LocalCheckReport;
+};
+
+export type LocalWorkerResponse = LocalWorkerResult | LocalWorkerFailure | LocalWorkerProgress;

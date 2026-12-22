@@ -28,7 +28,8 @@ export function UrlField({ inputRef, checkRef, value, onChange, onSubmit }: UrlF
             inputMode="url"
             autoComplete="off"
             spellCheck={false}
-            placeholder="https://"
+            placeholder="https://example.com/image.jpg"
+            aria-describedby="url-help"
             value={value}
             onChange={(event) => onChange(event.target.value)}
           />
@@ -37,6 +38,10 @@ export function UrlField({ inputRef, checkRef, value, onChange, onSubmit }: UrlF
           Check
         </button>
       </div>
+      <p id="url-help" className="field-help">
+        Use a direct image link. If the site blocks access, download the original and choose the
+        file.
+      </p>
     </form>
   );
 }

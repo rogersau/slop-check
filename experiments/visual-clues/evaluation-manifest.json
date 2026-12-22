@@ -1,0 +1,141 @@
+{
+  "samples": [
+    {
+      "id": "generated-midjourney-galaxy-pool",
+      "path": "images/generated/midjourney-galaxy-pool.png",
+      "label": "generated",
+      "sourceUrl": "https://commons.wikimedia.org/wiki/File:Midjourney_artificial_intelligence_art.png",
+      "license": "Public domain",
+      "generator": "Midjourney",
+      "sha256": "2a72376a3fe259a03064dd8f8ed9e051b0fd28d711fe880e5daba3b0d8b1fd02",
+      "bytes": 1200902,
+      "title": "Midjourney artificial intelligence art.png",
+      "downloadUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2b/Midjourney_artificial_intelligence_art.png?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail_unscaled"
+    },
+    {
+      "id": "generated-midjourney-dream-machine",
+      "path": "images/generated/midjourney-dream-machine.png",
+      "label": "generated",
+      "sourceUrl": "https://commons.wikimedia.org/wiki/File:A_machine_that_reads_dreams_and_translates_them_into_images_-_by_Midjourney.png",
+      "license": "Public domain",
+      "generator": "Midjourney",
+      "sha256": "6d5cafcb4042388a10e99b295603d3c7f261ce1b405448a312c7d421124e04b6",
+      "bytes": 1222338,
+      "title": "A machine that reads dreams and translates them into images - by Midjourney.png",
+      "downloadUrl": "https://upload.wikimedia.org/wikipedia/commons/7/78/A_machine_that_reads_dreams_and_translates_them_into_images_-_by_Midjourney.png?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail_unscaled"
+    },
+    {
+      "id": "generated-midjourney-abandoned-windmill",
+      "path": "images/generated/midjourney-abandoned-windmill.png",
+      "label": "generated",
+      "sourceUrl": "https://commons.wikimedia.org/wiki/File:Abandoned_windmill_field.png",
+      "license": "Public domain",
+      "generator": "Midjourney",
+      "sha256": "9be2b7754438bb25c6e10491b4691f19d99eddf1a8be19e0a94f009f78b91bb7",
+      "bytes": 1216030,
+      "title": "Abandoned windmill field.png",
+      "downloadUrl": "https://upload.wikimedia.org/wikipedia/commons/d/d7/Abandoned_windmill_field.png?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail_unscaled"
+    },
+    {
+      "id": "generated-stable-diffusion-cyberpunk-city",
+      "path": "images/generated/stable-diffusion-cyberpunk-city.webp",
+      "label": "generated",
+      "sourceUrl": "https://commons.wikimedia.org/wiki/File:Cyberpunk_city_created_by_Stable_Diffusion.webp",
+      "license": "CC0",
+      "generator": "Stable Diffusion",
+      "sha256": "ff70969a916674e6623027d4cfe601d63d42475ebb68ea8ca7ce939df64ca9ff",
+      "bytes": 43870,
+      "title": "Cyberpunk city created by Stable Diffusion.webp",
+      "downloadUrl": "https://upload.wikimedia.org/wikipedia/commons/6/63/Cyberpunk_city_created_by_Stable_Diffusion.webp?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail_unscaled"
+    },
+    {
+      "id": "generated-stable-diffusion-3-5-cloudy-valley",
+      "path": "images/generated/stable-diffusion-3-5-cloudy-valley.webp",
+      "label": "generated",
+      "sourceUrl": "https://commons.wikimedia.org/wiki/File:Late_Afternoon_Cloudy_Valley_(SD3.5).webp",
+      "license": "Public domain",
+      "generator": "Stable Diffusion 3.5 Large",
+      "sha256": "5cedd932471ae12a16be2d9f93ec245026df76742a5509dc7dc6e95d82e49177",
+      "bytes": 136076,
+      "title": "Late Afternoon Cloudy Valley (SD3.5).webp",
+      "downloadUrl": "https://upload.wikimedia.org/wikipedia/commons/7/79/Late_Afternoon_Cloudy_Valley_%28SD3.5%29.webp?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail_unscaled"
+    },
+    {
+      "id": "generated-stable-diffusion-1-5-scenic-valley",
+      "path": "images/generated/stable-diffusion-1-5-scenic-valley.jpg",
+      "label": "generated",
+      "sourceUrl": "https://commons.wikimedia.org/wiki/File:Scenic_Valley_in_the_Afternoon_(SD1.5).jpg",
+      "license": "Public domain",
+      "generator": "Stable Diffusion 1.5",
+      "sha256": "9c5c5fadbd89917a629b671e5e5f4578899a06225da2f6988fea0320f2ebba39",
+      "bytes": 176077,
+      "title": "Scenic Valley in the Afternoon (SD1.5).jpg",
+      "downloadUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a6/Scenic_Valley_in_the_Afternoon_%28SD1.5%29.jpg/1280px-Scenic_Valley_in_the_Afternoon_%28SD1.5%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail"
+    },
+    {
+      "id": "skimage-coffee",
+      "path": "images/photo/coffee.png",
+      "label": "photo",
+      "sourceUrl": "https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.coffee",
+      "downloadUrl": "https://raw.githubusercontent.com/scikit-image/scikit-image/v0.25.2/skimage/data/coffee.png",
+      "license": "CC0-1.0 (scikit-image source documentation)",
+      "bytes": 466706,
+      "sha256": "cc02f8ca188b167c775a7101b5d767d1e71792cf762c33d6fa15a4599b5a8de7",
+      "note": "Source-described photograph, not an independently verified capture credential."
+    },
+    {
+      "id": "skimage-chelsea",
+      "path": "images/photo/chelsea.png",
+      "label": "photo",
+      "sourceUrl": "https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.chelsea",
+      "downloadUrl": "https://raw.githubusercontent.com/scikit-image/scikit-image/v0.25.2/skimage/data/chelsea.png",
+      "license": "CC0-1.0 (scikit-image source documentation)",
+      "bytes": 240512,
+      "sha256": "596aa1e7cb875eb79f437e310381d26b338a81c2da23439704a73c4651e8c4bb",
+      "note": "Source-described photograph, not an independently verified capture credential."
+    },
+    {
+      "id": "skimage-grass",
+      "path": "images/photo/grass.png",
+      "label": "photo",
+      "sourceUrl": "https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.grass",
+      "downloadUrl": "https://raw.githubusercontent.com/scikit-image/scikit-image/v0.25.2/skimage/data/grass.png",
+      "license": "CC0-1.0 (scikit-image source documentation)",
+      "bytes": 217893,
+      "sha256": "b6b6022426b38936c43a4ac09635cd78af074e90f42ffa8227ac8b7452d39f89",
+      "note": "Historical source photograph transformed to a grayscale texture by scikit-image. Not a modern unedited photograph."
+    },
+    {
+      "id": "skimage-brick",
+      "path": "images/photo/brick.png",
+      "label": "photo",
+      "sourceUrl": "https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.brick",
+      "downloadUrl": "https://raw.githubusercontent.com/scikit-image/scikit-image/v0.25.2/skimage/data/brick.png",
+      "license": "CC0-1.0 (scikit-image source documentation)",
+      "bytes": 106634,
+      "sha256": "7966caf324f6ba843118d98f7a07746d22f6a343430add0233eca5f6eaaa8fcf",
+      "note": "Historical source photograph transformed to a grayscale texture by scikit-image. Not a modern unedited photograph."
+    },
+    {
+      "id": "van-gogh-wheat-field",
+      "path": "images/artwork/van-gogh-wheat-field.jpg",
+      "label": "artwork",
+      "sourceUrl": "https://collectionapi.metmuseum.org/public/collection/v1/objects/436535",
+      "downloadUrl": "https://images.metmuseum.org/CRDImages/ep/web-large/DP-42549-001.jpg",
+      "license": "Public domain / Met Open Access CC0 (isPublicDomain=true)",
+      "bytes": 221383,
+      "sha256": "af0e3486621c210b54932d055294051b5601aa3362af4b84ab97e2831f8163bc",
+      "note": "Wheat Field with Cypresses, Vincent van Gogh. Historical painting sourced from the Metropolitan Museum of Art."
+    },
+    {
+      "id": "browser-chart",
+      "path": "images/screenshot/browser-chart.png",
+      "label": "screenshot",
+      "sourceUrl": "local:purpose-made-browser-rendered-html",
+      "license": "Purpose-made evaluation fixture; no third-party content",
+      "bytes": 23449,
+      "sha256": "a73e5df38e9569d65c8f8773fd1c6ca0d8e79da3e2bf4f213b9a370d47231a78",
+      "note": "Rendered by Chromium 153.0.8010.12. Assistant-authored HTML/CSS, not an image-model output or evidence of human authorship."
+    }
+  ]
+}

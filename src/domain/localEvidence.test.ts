@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 import { localEvidence } from "./localEvidence";
 import type { LocalCheckReport } from "../analysis/protocol";
+import type { RemoteCapabilities } from "../../shared/remote";
+import { initialRemoteState, type RemoteScanState } from "./scan";
 
 const emptyLocal: LocalCheckReport = {
   c2pa: null,
@@ -9,7 +11,50 @@ const emptyLocal: LocalCheckReport = {
   metadataError: null,
 };
 
+const capabilities: RemoteCapabilities = {
+  schemaVersion: 1,
+  generatedAt: "2026-09-15T00:00:00Z",
+  documentationReviewedAt: "2026-09-15",
+  checkers: [
+    {
+      id: "openai-provenance",
+      kind: "remote",
+      available: true,
+      reasonCode: null,
+      techniques: ["c2pa", "synthid"],
+    },
+  ],
+  consent: {
+    policyVersion: "policy",
+    providers: [
+      {
+        id: "openai-provenance",
+        label: "OpenAI",
+        disclosure: "Disclosure",
+      },
+    ],
+  },
+};
+
+function remote(overrides: Partial<RemoteScanState>): RemoteScanState {
+  return { ...initialRemoteState, ...overrides };
+}
+
 describe("localEvidence", () => {
+  it("marks truncated or unsupported metadata as inconclusive rather than absent", () => {
+    const evidence = localEvidence({
+      ...emptyLocal,
+      metadata: { entries: [], limitsHit: ["entry limit reached"], skippedReason: null },
+    });
+    expect(evidence.findings).toContainEqual(
+      expect.objectContaining({
+        kind: "metadata",
+        detection: "inconclusive",
+        validation: "incomplete",
+        aiRelated: false,
+      }),
+    );
+  });
   it("keeps metadata findings when the C2PA adapter fails", () => {
     const evidence = localEvidence({
       ...emptyLocal,
@@ -65,11 +110,69 @@ describe("localEvidence", () => {
     expect(evidence.outcomes[1]).toMatchObject({ checkerId: "local-metadata", status: "error" });
   });
 
-  it("always reports remote providers as unavailable in this build", () => {
+  it("does not claim unavailable integrations when capability discovery failed", () => {
     const evidence = localEvidence(emptyLocal);
     expect(evidence.outcomes[2]).toMatchObject({
       checkerId: "remote-providers",
       status: "unavailable",
+      reasonCode: "Availability could not be checked. Local checks still work.",
+    });
+  });
+
+  it("shows an available provider as skipped until it is run", () => {
+    expect(localEvidence(emptyLocal, capabilities, initialRemoteState).outcomes[2]).toMatchObject({
+      checkerId: "openai-provenance",
+      label: "OpenAI",
+      status: "skipped",
+    });
+  });
+
+  it("maps remote completion, failure and cancellation without creating negatives", () => {
+    const completed = localEvidence(
+      emptyLocal,
+      capabilities,
+      remote({
+        status: "completed",
+        checkerId: "openai-provenance",
+        findings: [
+          {
+            kind: "unknown",
+            technique: "future",
+            detection: "inconclusive",
+            validation: "not_applicable",
+            scope: "unknown",
+            aiRelated: false,
+            issuer: null,
+            model: null,
+            generatedAt: null,
+            fieldPath: "result.future",
+            summary: "Unknown result.",
+          },
+        ],
+      }),
+    );
+    expect(completed.outcomes[2]).toMatchObject({ status: "completed" });
+    expect(completed.findings.at(-1)?.kind).toBe("unknown");
+
+    const failed = localEvidence(
+      emptyLocal,
+      capabilities,
+      remote({ status: "error", reasonCode: "rate_limited", findings: [] }),
+    );
+    expect(failed.outcomes[2]).toMatchObject({
+      status: "error",
+      reasonCode: "The provider is limiting requests right now.",
+    });
+    expect(failed.findings).toHaveLength(0);
+
+    const cancelled = localEvidence(
+      emptyLocal,
+      capabilities,
+      remote({ status: "cancelled", reasonCode: "cancelled", findings: [] }),
+    );
+    expect(cancelled.outcomes[2]).toMatchObject({
+      status: "cancelled",
+      reasonCode: "The additional check was cancelled.",
     });
   });
 });

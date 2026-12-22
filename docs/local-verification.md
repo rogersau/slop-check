@@ -150,12 +150,15 @@ worker as C2PA verification:
   Generator names are matched only in tool-name fields, never in prompts.
   Every rule has a supporting fixture in `tests/fixtures/`.
 
-`src/domain/headline.ts` implements the MVP headline order (AI provenance, AI
-related, Content Credentials, unverified credentials, no signals, incomplete)
-plus `Findings need review` for contradictory trusted claims. AI assertions
-from an invalid signature are not promoted to AI evidence; the scan reports
-unverified credentials instead. A failed adapter stays a failure and cannot
-produce a negative finding.
+`src/domain/headline.ts` implements the MVP headline order in plain language:
+AI provenance ("Made with AI"), AI related ("Possible AI involvement"), Content
+Credentials ("Image history found"), unverified credentials ("Image history
+couldn't be verified"), no signals ("No background information found") and
+incomplete, plus "Conflicting information found" for contradictory trusted
+claims. The machine-readable `kind` in the report is unchanged, so the six rule
+outcomes remain distinct. AI assertions from an invalid signature are not
+promoted to AI evidence; the scan reports unverified credentials instead. A
+failed adapter stays a failure and cannot produce a negative finding.
 
 `src/domain/report.ts` builds the downloadable JSON report from an explicit
 allowlist: schema version, app version, UTC time, local SHA-256, input method,
@@ -167,7 +170,7 @@ Additional end-to-end coverage in `tests/e2e/headlines.spec.ts`:
 
 - all eight headline outcomes through real fixtures, including contradictory
   claims and the metadata-only AI hint;
-- positive evidence with partial coverage (provider checks unavailable);
+- positive evidence with partial coverage (extra services unavailable);
 - the per-check deadline firing, then the worker recovering for the next scan;
 - large-image preview skipped while byte-level checks still complete;
 - hostile metadata rendered as inert text and redacted;
@@ -212,24 +215,56 @@ The compatibility date is `2026-08-22`, the newest date supported by the
 workerd binary bundled with the worker test pool; the Vite plugin's own workerd
 accepts it.
 
-Deferred to the first real provider (Phase 4): per-scan consent, the streaming
-result reader and partial-results UI. No development mocks were added for them,
-because with zero available providers there is nothing a user could consent to
-and mock plumbing would risk implying coverage that does not exist. Turnstile
-verification and the Durable Object quota gate are likewise deferred until
-remote traffic exists; they are activation prerequisites, not missing local
-functionality.
+The subsequent development integration adds per-scan consent, bounded streaming
+responses and a Durable Object quota gate. Automated provider transport is
+mocked and does not establish live detector coverage. Public abuse controls and
+activation still have the gates recorded in
+[the OpenAI validation record](provider-validation/openai.md).
 
 ## Current limitations
 
-- Remote provider integrations are not implemented, so no watermark or
-  provider check can run. The remote shell exists only as a fail-closed
-  capability endpoint.
+- Public provider checks remain disabled. The optional OpenAI development
+  integration requires explicit environment configuration and per-image
+  consent; its existence does not establish approved public watermark coverage.
 - The production trust list is a dated snapshot; it must be refreshed
   deliberately, with the new hash recorded here.
-- Only Chromium 153 was exercised. Firefox, WebKit, Safari and mobile browsers
-  are untested at this phase.
+- Chromium 153 has the full browser suite. Additional Firefox and Linux WebKit
+  checks, their environment and limitations are recorded in
+  [browser compatibility](browser-compatibility.md). Physical iOS/Android devices
+  and Apple's Safari application have not been exercised.
 - No online revocation (OCSP) checking is performed, and no claim of
   certification or conformance is made by using the SDK.
 - Test-only trust anchors are injected only on `localhost`/`127.0.0.1`.
   A deployed host never accepts them.
+
+## Addendum: PNG and WebP Exif coverage
+
+Recorded **18 September 2026**. The local metadata parser now reads bounded
+`Software` and `DateTime` fields from the raw TIFF payload in PNG `eXIf`
+chunks and WebP `EXIF` chunks. PNG `eXIf` data is parsed without the JPEG
+`Exif` identifier, as required by the PNG specification; WebP metadata is read
+only inside the bounded RIFF chunk declared by its length. Existing limits,
+offset checks, redaction, and unsigned-hint treatment remain in force.
+
+This layout is based on the [PNG eXIf profile](https://www.w3.org/TR/png-3/#eXIf)
+and the [WebP container metadata specification](https://developers.google.com/speed/webp/docs/riff_container#metadata).
+
+The parser also recognizes the exact `XML:com.adobe.xmp` PNG iTXt keyword.
+It accepts the documented empty language and translated-keyword fields, and
+supports the PNG-defined deflate option within the same decompressed-size
+bound. It scans only bounded `xmp:CreatorTool` element or compact RDF
+attribute forms; XMP packets and prompt-bearing properties are never retained.
+Other XML layouts, entity expansion, and external references are outside this
+local check. The bounded scanner requires the exact XMP and RDF namespace
+bindings, skips comments and CDATA, and reports malformed tags rather than
+matching text that only looks like a property. References: the [PNG
+textual-data specification](https://w3c.github.io/png/#textual-information),
+[Adobe XMP Part 3](https://github.com/adobe/XMP-Toolkit-SDK/blob/main/docs/XMPSpecificationPart3.pdf),
+and [Adobe's XMP basic namespace](https://developer.adobe.com/xmp/docs/xmp-namespaces/xmp/).
+
+The scanner accepts one bounded document root: a bare RDF root or an `x:xmpmeta`
+root with the exact `adobe:ns:meta/` binding. It attributes `CreatorTool` only
+to a direct top-level `rdf:Description` whose `rdf:about` is absent or empty;
+other-resource descriptions are reported as incomplete. QName syntax, XML
+whitespace, nesting depth (128), and element count (4096) are bounded, and
+outside-root text or multiple roots are rejected as malformed.

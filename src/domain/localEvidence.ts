@@ -2,8 +2,11 @@ import type { LocalCheckReport } from "../analysis/protocol";
 import { metadataFindings } from "../analysis/metadataRules";
 import type { Finding } from "./analysis";
 import type { CheckOutcome } from "./headline";
+import type { RemoteCapabilities } from "../../shared/remote";
+import type { RemoteScanState } from "./scan";
 
-export const REMOTE_UNAVAILABLE_REASON = "No provider checks are enabled in this build.";
+export const REMOTE_UNAVAILABLE_REASON = "Not included in this version.";
+export const REMOTE_UNKNOWN_REASON = "Availability could not be checked. Local checks still work.";
 
 export type LocalEvidence = {
   outcomes: CheckOutcome[];
@@ -14,32 +17,96 @@ export type LocalEvidence = {
  * Builds the check outcome list from the local worker report. A failed adapter
  * stays a failure and never becomes a negative finding.
  */
-export function localEvidence(local: LocalCheckReport): LocalEvidence {
+function remoteFailureReason(reasonCode: string | null): string {
+  const reasons: Record<string, string> = {
+    access_denied: "The provider denied access to this check.",
+    rate_limited: "The provider is limiting requests right now.",
+    provider_error: "The provider could not complete the check.",
+    malformed_response: "The provider returned an unreadable result.",
+    timeout: "The provider took too long to respond.",
+    cancelled: "The additional check was cancelled.",
+    network_error: "The provider could not be reached.",
+    invalid_input: "The provider could not use this image.",
+    activation_missing: "The provider is not activated for this environment.",
+  };
+  return (reasonCode && reasons[reasonCode]) ?? "The provider check did not complete.";
+}
+
+export function localEvidence(
+  local: LocalCheckReport,
+  capabilities: RemoteCapabilities | null = null,
+  remote: RemoteScanState | null = null,
+): LocalEvidence {
   const c2paFindings = local.c2pa?.findings ?? [];
   const metadata = local.metadata ? metadataFindings(local.metadata) : [];
+  if (local.metadata && (local.metadata.limitsHit.length > 0 || local.metadata.skippedReason)) {
+    metadata.push({
+      kind: "metadata",
+      technique: "metadata-coverage",
+      detection: "inconclusive",
+      validation: "incomplete",
+      scope: "unknown",
+      aiRelated: false,
+      issuer: null,
+      model: null,
+      generatedAt: null,
+      fieldPath: null,
+      summary: "Some embedded file details could not be read. Metadata coverage is incomplete.",
+    });
+  }
+  const availableChecker = capabilities?.checkers.find(
+    (checker) =>
+      checker.id === "openai-provenance" && checker.kind === "remote" && checker.available,
+  );
+  const provider = availableChecker
+    ? capabilities?.consent.providers.find((item) => item.id === availableChecker.id)
+    : undefined;
+  const remoteOutcome: CheckOutcome = availableChecker
+    ? {
+        checkerId: availableChecker.id,
+        label:
+          provider?.label ??
+          (availableChecker.id === "openai-provenance" ? "OpenAI" : availableChecker.id),
+        status:
+          remote?.status === "running"
+            ? "running"
+            : remote?.status === "completed"
+              ? "completed"
+              : remote?.status === "error"
+                ? "error"
+                : remote?.status === "cancelled"
+                  ? "cancelled"
+                  : "skipped",
+        reasonCode:
+          remote?.status === "error" || remote?.status === "cancelled"
+            ? remoteFailureReason(remote.reasonCode)
+            : null,
+        findings: remote?.status === "completed" ? remote.findings : [],
+      }
+    : {
+        checkerId: "remote-providers",
+        label: "Extra services",
+        status: "unavailable",
+        reasonCode: capabilities === null ? REMOTE_UNKNOWN_REASON : REMOTE_UNAVAILABLE_REASON,
+        findings: [],
+      };
 
   const outcomes: CheckOutcome[] = [
     {
       checkerId: "local-c2pa",
-      label: "Local C2PA",
-      status: local.c2paError ? "error" : "completed",
+      label: "Content Credentials",
+      status: local.c2paError ? "error" : local.c2pa ? "completed" : "running",
       reasonCode: local.c2paError,
       findings: c2paFindings,
     },
     {
       checkerId: "local-metadata",
-      label: "Local metadata",
-      status: local.metadataError ? "error" : "completed",
+      label: "File details",
+      status: local.metadataError ? "error" : local.metadata ? "completed" : "running",
       reasonCode: local.metadataError,
       findings: metadata,
     },
-    {
-      checkerId: "remote-providers",
-      label: "Provider checks",
-      status: "unavailable",
-      reasonCode: REMOTE_UNAVAILABLE_REASON,
-      findings: [],
-    },
+    remoteOutcome,
   ];
 
   return { outcomes, findings: outcomes.flatMap((outcome) => outcome.findings) };

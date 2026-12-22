@@ -35,6 +35,9 @@ describe("validateImageUrl", () => {
       "https://camera.local/photo.png",
       "https://intranet/photo.png",
       "https://images.internal/photo.png",
+      "https://localhost./photo.png",
+      "https://camera.local./photo.png",
+      "https://images.internal./photo.png",
     ]) {
       expect(validateImageUrl(host), host).toMatchObject({ ok: false });
     }

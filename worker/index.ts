@@ -1,103 +1,96 @@
+import {
+  REMOTE_CONSENT_POLICY_VERSION,
+  REMOTE_PROVIDERS,
+  type RemoteCapabilities,
+} from "../shared/remote";
+import { handleCheck } from "./check";
+import type { Env } from "./env";
+import { errorEnvelope, jsonResponse, SECURITY_HEADERS } from "./http";
+import { assessOpenAIActivation } from "./providers/activation";
+
 const SCHEMA_VERSION = 1;
 
 const DOCUMENTATION_REVIEWED_AT = "2026-09-14";
 
-type CheckerCapability = {
-  id: string;
-  kind: "local" | "remote";
-  available: boolean;
-  reasonCode: string | null;
-  techniques: string[];
-};
+type CheckerCapability = RemoteCapabilities["checkers"][number];
 
 /**
- * Capabilities are compiled in. Remote providers stay disabled until a dated
- * activation record exists; enablement additionally requires a credential
- * binding, a feature flag and a positive quota, none of which exist here.
+ * Capabilities are derived from the activation gates. Remote providers stay
+ * disabled until an approved dated activation record exists; enablement
+ * additionally requires a credential binding, a feature flag and a positive
+ * quota, none of which are configured outside local development.
  */
-const CHECKERS: CheckerCapability[] = [
-  {
-    id: "local-c2pa",
-    kind: "local",
-    available: true,
-    reasonCode: null,
-    techniques: ["c2pa"],
-  },
-  {
-    id: "local-metadata",
-    kind: "local",
-    available: true,
-    reasonCode: null,
-    techniques: ["exif", "xmp", "png-text"],
-  },
-  {
-    id: "openai-provenance",
-    kind: "remote",
-    available: false,
-    reasonCode: "activation_requirements_not_met",
-    techniques: [],
-  },
-  {
-    id: "microsoft-provenance",
-    kind: "remote",
-    available: false,
-    reasonCode: "activation_requirements_not_met",
-    techniques: [],
-  },
-  {
-    id: "aws-watermark-detector",
-    kind: "remote",
-    available: false,
-    reasonCode: "activation_requirements_not_met",
-    techniques: [],
-  },
-  {
-    id: "google-watermark-check",
-    kind: "remote",
-    available: false,
-    reasonCode: "provider_deferred",
-    techniques: [],
-  },
-  {
-    id: "meta-watermark-check",
-    kind: "remote",
-    available: false,
-    reasonCode: "provider_deferred",
-    techniques: [],
-  },
-];
-
-const SECURITY_HEADERS: Record<string, string> = {
-  "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
-  "x-content-type-options": "nosniff",
-  "referrer-policy": "no-referrer",
-  "cache-control": "no-store",
-};
-
-function jsonResponse(body: unknown, status: number): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8", ...SECURITY_HEADERS },
-  });
-}
-
-function errorEnvelope(code: string, message: string, status: number): Response {
-  return jsonResponse({ error: code, message }, status);
-}
-
-function capabilities(): Response {
-  return jsonResponse(
+function checkers(env: Env): CheckerCapability[] {
+  const openai = assessOpenAIActivation(env);
+  return [
     {
-      schemaVersion: SCHEMA_VERSION,
-      generatedAt: new Date().toISOString(),
-      documentationReviewedAt: DOCUMENTATION_REVIEWED_AT,
-      checkers: CHECKERS,
+      id: "local-c2pa",
+      kind: "local",
+      available: true,
+      reasonCode: null,
+      techniques: ["c2pa"],
     },
-    200,
-  );
+    {
+      id: "local-metadata",
+      kind: "local",
+      available: true,
+      reasonCode: null,
+      techniques: ["exif", "xmp", "png-text"],
+    },
+    {
+      id: "openai-provenance",
+      kind: "remote",
+      available: openai.available,
+      reasonCode: openai.reasonCode,
+      techniques: openai.available ? ["c2pa", "synthid"] : [],
+    },
+    {
+      id: "microsoft-provenance",
+      kind: "remote",
+      available: false,
+      reasonCode: "activation_requirements_not_met",
+      techniques: [],
+    },
+    {
+      id: "aws-watermark-detector",
+      kind: "remote",
+      available: false,
+      reasonCode: "activation_requirements_not_met",
+      techniques: [],
+    },
+    {
+      id: "google-watermark-check",
+      kind: "remote",
+      available: false,
+      reasonCode: "provider_deferred",
+      techniques: [],
+    },
+    {
+      id: "meta-watermark-check",
+      kind: "remote",
+      available: false,
+      reasonCode: "provider_deferred",
+      techniques: [],
+    },
+  ];
 }
 
-export function handleRequest(request: Request): Response {
+function capabilities(env: Env): RemoteCapabilities {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    generatedAt: new Date().toISOString(),
+    documentationReviewedAt: DOCUMENTATION_REVIEWED_AT,
+    checkers: checkers(env),
+    consent: {
+      policyVersion: REMOTE_CONSENT_POLICY_VERSION,
+      providers: REMOTE_PROVIDERS.map((provider) => ({ ...provider })),
+    },
+  };
+}
+
+export { ProviderQuota } from "./controls/quota";
+
+export function handleRequest(request: Request, env: Env): Response | Promise<Response> {
   const url = new URL(request.url);
 
   if (!url.pathname.startsWith("/api/")) {
@@ -108,29 +101,18 @@ export function handleRequest(request: Request): Response {
     if (request.method !== "GET") {
       return errorEnvelope("method_not_allowed", "Only GET is supported.", 405);
     }
-    return capabilities();
+    return jsonResponse(capabilities(env), 200);
   }
 
   if (url.pathname === "/api/check") {
-    if (request.method !== "POST") {
-      return errorEnvelope("method_not_allowed", "Only POST is supported.", 405);
-    }
-    const origin = request.headers.get("Origin");
-    if (origin !== url.origin) {
-      return errorEnvelope("forbidden_origin", "Request origin is not allowed.", 403);
-    }
-    // Remote checks fail closed: no provider has an approved activation record,
-    // credential binding or quota, so no image bytes are read at all.
-    return errorEnvelope(
-      "remote_checks_disabled",
-      "Remote provider checks are not enabled in this deployment.",
-      503,
-    );
+    return handleCheck(request, env);
   }
 
   return errorEnvelope("not_found", "Unknown API route.", 404);
 }
 
 export default {
-  fetch: handleRequest,
-} satisfies ExportedHandler;
+  fetch(request, env) {
+    return handleRequest(request, env);
+  },
+} satisfies ExportedHandler<Env>;

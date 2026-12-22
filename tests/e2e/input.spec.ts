@@ -214,10 +214,10 @@ test("malformed, spoofed, oversized and animated images are rejected", async ({ 
   await page.goto("/");
 
   const cases: { file: string; pattern: RegExp }[] = [
-    { file: "spoofed.png", pattern: /Only JPEG, PNG and WebP/ },
-    { file: "truncated.png", pattern: /truncated|malformed/i },
-    { file: "animated.png", pattern: /Animated images are not supported/ },
-    { file: "oversized.png", pattern: /larger than 10 MiB/ },
+    { file: "spoofed.png", pattern: /isn't supported\. Please use a JPEG, PNG or WebP/ },
+    { file: "truncated.png", pattern: /incomplete|damaged/i },
+    { file: "animated.png", pattern: /Animated images aren't supported/ },
+    { file: "oversized.png", pattern: /too big/ },
   ];
 
   for (const item of cases) {

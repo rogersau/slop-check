@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Visual AI clues · local experiment</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <main>
+      <p class="eyebrow">LOCAL EXPERIMENT · NOT PART OF THE PUBLIC CHECKER</p>
+      <h1>Visual AI clues</h1>
+      <p>Try a small model that looks for learned visual patterns. Your image stays in this browser.</p>
+      <aside><strong>This model is for evaluation only; our small pilot did not establish useful detection.</strong> Its output is an
+        experimental clue, not proof of AI generation or human authorship. It does not check signed
+        records or proprietary watermarks.</aside>
+      <form id="form">
+        <label for="image">Choose one image</label>
+        <input id="image" type="file" accept="image/jpeg,image/png,image/webp" required />
+        <p class="help">JPEG, PNG or WebP · up to 10 MB and 12 megapixels.</p>
+        <button id="run" type="submit">Run local visual check</button>
+        <button id="cancel" type="button" hidden>Cancel</button>
+      </form>
+      <p id="status" role="status" aria-live="polite">The model loads only when you run a check.</p>
+      <section id="result" hidden aria-labelledby="verdict">
+        <h2 id="verdict" tabindex="-1"></h2>
+        <p id="explanation"></p>
+        <p class="help">This result never changes the main site's provenance verdict.</p>
+        <details>
+          <summary>Experimental measurements</summary>
+          <p>The raw model score is not a probability that this image is AI-generated. The exploratory
+            cutoffs (0.1 and 0.9) have not been calibrated for public use.</p>
+          <pre id="measurements"></pre>
+        </details>
+      </section>
+      <footer>Model and runtime files: about 44 MB, plus JavaScript. Runs in a browser worker using one CPU
+        thread. No provider API, image upload, saved scans or analytics.</footer>
+    </main>
+    <script type="module" src="/main.ts"></script>
+  </body>
+</html>

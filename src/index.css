@@ -6,23 +6,23 @@
   --font-mono:
     ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
-  --bg: #f5f7f9;
+  --bg: #f7f9f8;
   --surface: #ffffff;
   --surface-raised: #ffffff;
-  --surface-2: #eef1f5;
-  --text: #14181d;
-  --text-muted: #5b6470;
-  --text-faint: #7a838f;
-  --border: #e0e4ea;
-  --border-strong: #c6ccd4;
+  --surface-2: #f6f8f7;
+  --text: #182d2a;
+  --text-muted: #566b65;
+  --text-faint: #63766f;
+  --border: #e0e7e3;
+  --border-strong: #bfcec7;
 
-  --accent: #0f6f8c;
-  --accent-hover: #0c5c75;
-  --accent-soft: #e7f3f8;
+  --accent: #176b53;
+  --accent-hover: #10513e;
+  --accent-soft: #eaf4ee;
   --accent-contrast: #ffffff;
 
   --shadow-sm: 0 1px 2px rgb(15 23 42 / 6%);
-  --shadow-md: 0 6px 24px -10px rgb(15 23 42 / 22%);
+  --shadow-md: 0 5px 24px -10px rgb(24 45 42 / 12%);
 
   --radius-sm: 8px;
   --radius-md: 12px;
@@ -73,10 +73,10 @@
     --border: #27303b;
     --border-strong: #3a4653;
 
-    --accent: #4cc2e0;
-    --accent-hover: #6fd0e9;
-    --accent-soft: #102b35;
-    --accent-contrast: #06222c;
+    --accent: #81d6b3;
+    --accent-hover: #a2e8ca;
+    --accent-soft: #142d26;
+    --accent-contrast: #0d2d21;
 
     --shadow-sm: 0 1px 2px rgb(0 0 0 / 40%);
     --shadow-md: 0 10px 30px -12px rgb(0 0 0 / 60%);
@@ -123,8 +123,7 @@ html {
 body {
   min-height: 100dvh;
   margin: 0;
-  background:
-    radial-gradient(1200px 600px at 50% -200px, var(--accent-soft), transparent 65%), var(--bg);
+  background: var(--bg);
   color: var(--text);
   font-family: var(--font-sans);
   line-height: 1.55;

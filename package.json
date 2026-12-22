@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vp dev",
-    "build": "tsc -b && vp build",
+    "build": "tsc -b && vp build && rm -f dist/image_provenance/.dev.vars",
     "preview": "vp preview",
     "deploy": "wrangler deploy",
     "lint": "vp lint",
@@ -13,7 +13,13 @@
     "test": "vp test run",
     "test:workers": "vp exec vitest run --config vitest.workers.config.ts",
     "test:e2e": "playwright test",
-    "test:preview": "vp build && playwright test --config playwright.preview.config.ts",
+    "test:compat": "playwright test --config playwright.compat.config.ts",
+    "test:preview": "pnpm build && playwright test --config playwright.preview.config.ts",
+    "visual:prepare": "node scripts/prepare-visual-model.mjs",
+    "visual:data": "node scripts/prepare-visual-data.mjs",
+    "visual:dev": "vp dev --config experiments/visual-clues/vite.config.ts",
+    "test:visual": "playwright test --config playwright.visual.config.ts --project=chromium --project=firefox",
+    "visual:benchmark": "node scripts/benchmark-visual-clues.mjs",
     "prepare": "vp config"
   },
   "dependencies": {
@@ -25,6 +31,7 @@
     "@cloudflare/vite-plugin": "^1.54.9",
     "@cloudflare/vitest-pool-workers": "^0.22.0",
     "@cloudflare/workers-types": "^5.20260914.1",
+    "@huggingface/transformers": "4.3.0",
     "@playwright/test": "^1.63.0",
     "@types/node": "^24.13.3",
     "@types/react": "^19.2.18",

@@ -1,5 +1,6 @@
-import { useMemo } from "react";
+import { useMemo, useRef, useState } from "react";
 import { TRUST_SNAPSHOT } from "../analysis/trust/snapshot";
+import type { RemoteCapabilities } from "../../shared/remote";
 import type { CredentialValidation, Detection, Finding, FindingScope } from "../domain/analysis";
 import {
   deriveHeadline,
@@ -7,15 +8,24 @@ import {
   summarizeCoverage,
   type HeadlineKind,
 } from "../domain/headline";
+import { deriveEvidenceGuide } from "../domain/evidenceGuide";
 import { localEvidence } from "../domain/localEvidence";
 import { buildSanitisedReport } from "../domain/report";
-import type { ScanState } from "../domain/scan";
+import { buildReadableReport, buildSummaryText } from "../domain/readableReport";
+import { hasRemoteConsent, type ScanState } from "../domain/scan";
+import { CredentialChecks } from "./CredentialChecks";
+import { ImagePreview } from "./ImagePreview";
+import { ImageFingerprint } from "./ImageFingerprint";
+import { RecordedHistory } from "./RecordedHistory";
+import { deriveRecordedHistory } from "../domain/recordedHistory";
+import { deriveCredentialChecks } from "../domain/credentialChecks";
+import { formatTechnicalDetails } from "../domain/technicalDetails";
 import {
   AlertIcon,
-  CheckIcon,
   DownloadIcon,
   FileIcon,
   InfoIcon,
+  LockIcon,
   QuestionIcon,
   RefreshIcon,
 } from "./icons";
@@ -23,34 +33,73 @@ import "./App.css";
 
 type ResultViewProps = {
   state: ScanState;
+  capabilities: RemoteCapabilities | null;
+  capabilitiesLoading: boolean;
+  onRefreshCapabilities: () => void;
   onReset: () => void;
+  onRetryLocal: () => void;
+  onRemoteConsent: (checkerId: string, policyVersion: string, consent: boolean) => void;
+  onRunRemote: (providerId: string) => void;
+  onCancelRemote: () => void;
 };
 
 const DETECTION_LABELS: Record<Detection, string> = {
-  detected: "Detected",
-  not_detected: "Not detected",
-  inconclusive: "Inconclusive",
+  detected: "Found",
+  not_detected: "Not found",
+  inconclusive: "Unclear",
 };
 
 const VALIDATION_LABELS: Record<CredentialValidation, string> = {
-  trusted: "Trusted",
-  valid_untrusted: "Valid · untrusted signer",
-  invalid: "Invalid",
-  not_present: "Not present",
-  incomplete: "Incomplete",
+  trusted: "Signature and signer verified",
+  valid_untrusted: "Valid signature; signer not trusted",
+  invalid: "Failed verification",
+  not_present: "No record found",
+  incomplete: "Couldn't complete",
   not_applicable: "Not applicable",
 };
 
+const TECHNIQUE_LABELS: Record<string, string> = {
+  c2pa: "Signed record",
+  "c2pa.actions": "Signed history",
+  "png-text": "Text stored in file",
+  exif: "Camera/app details",
+  xmp: "Editing details",
+  synthid: "Invisible watermark (SynthID)",
+  "metadata-coverage": "Metadata coverage",
+};
+
+function techniqueLabel(technique: string): string {
+  return TECHNIQUE_LABELS[technique] ?? technique;
+}
+
+function fileTypeLabel(mime: string): string {
+  if (mime === "image/png") return "PNG image";
+  if (mime === "image/jpeg") return "JPEG image";
+  if (mime === "image/webp") return "WebP image";
+  return mime;
+}
+
+const LIMIT_REASONS: Record<string, string> = {
+  "field exceeds 1 MiB": "a detail was too large to read",
+  "cumulative metadata exceeds 4 MiB": "the file's details were larger than we read",
+  "entry limit reached": "there were more details than we read",
+  "metadata chunk limit reached": "there were more file sections than we read",
+  "metadata segment limit reached": "there were more file sections than we read",
+  "XMP element limit reached": "the editing record contained too many entries",
+  "XMP depth limit reached": "the editing record was nested too deeply to read safely",
+  "XMP resource scope not established": "we couldn't confirm which image the editing record described",
+};
+
 const SCOPE_LABELS: Record<FindingScope, string> = {
-  generation: "Generation",
-  edit: "Edit",
-  ingredient: "Ingredient",
-  capture: "Capture",
-  unknown: "Unknown",
+  generation: "AI creation",
+  edit: "Editing",
+  ingredient: "Source image",
+  capture: "Camera photo",
+  unknown: "Unclear",
 };
 
 function HeadlineIcon({ kind }: { kind: HeadlineKind }) {
-  if (kind === "credentials") return <CheckIcon />;
+  if (kind === "credentials") return <FileIcon />;
   if (kind === "review") return <QuestionIcon />;
   if (kind === "no-signals" || kind === "incomplete") return <InfoIcon />;
   return <AlertIcon />;
@@ -58,8 +107,8 @@ function HeadlineIcon({ kind }: { kind: HeadlineKind }) {
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function formatDimensions(width: number, height: number): string {
@@ -67,23 +116,95 @@ function formatDimensions(width: number, height: number): string {
 }
 
 function sourceKindLabel(kind: string | undefined): string {
+  if (kind === "example") return "Sample image · synthetic";
   if (kind === "paste") return "Pasted image";
-  if (kind === "url") return "Downloaded link";
-  return "Selected file";
+  if (kind === "url") return "Downloaded from a link";
+  return "Your file";
 }
 
 function checkerLabel(finding: Finding): string {
-  if (finding.kind === "c2pa") return "Local C2PA";
-  if (finding.kind === "metadata") return "Local metadata";
+  if (finding.kind === "c2pa") return "Image history";
+  if (finding.kind === "metadata") return "File details";
+  if (finding.kind === "unknown") return "Unrecognised result";
+  if (finding.kind === "watermark") return "AI watermark";
   return finding.kind;
 }
 
-export function ResultView({ state, onReset }: ResultViewProps) {
+export function ResultView({
+  state,
+  capabilities,
+  capabilitiesLoading,
+  onRefreshCapabilities,
+  onReset,
+  onRetryLocal,
+  onRemoteConsent,
+  onRunRemote,
+  onCancelRemote,
+}: ResultViewProps) {
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "manual">("idle");
+  const [manualSummary, setManualSummary] = useState("");
+  const [findingPage, setFindingPage] = useState(0);
+  const evidenceHeading = useRef<HTMLHeadingElement>(null);
   const { info, localCheck } = state;
-  const local = localCheck?.status === "completed" ? localCheck.local : null;
-  const evidence = useMemo(() => (local ? localEvidence(local) : null), [local]);
+  const local =
+    (localCheck && "local" in localCheck ? localCheck.local : null) ?? state.localProgress;
+  const checking = state.status === "analyzing";
+  const technical = useMemo(
+    () =>
+      formatTechnicalDetails(
+        local ?? {
+          status: localCheck?.status,
+          code: localCheck && "code" in localCheck ? localCheck.code : null,
+          message: localCheck && "message" in localCheck ? localCheck.message : null,
+        },
+      ),
+    [local, localCheck],
+  );
+  const history = useMemo(() => (local?.c2pa ? deriveRecordedHistory(local.c2pa) : null), [local]);
+  const evidence = useMemo(
+    () =>
+      local
+        ? localEvidence(local, capabilities, state.remote)
+        : localCheck
+          ? {
+              outcomes: [
+                {
+                  checkerId: "local",
+                  label: "Local checks",
+                  status:
+                    localCheck.status === "cancelled" ? ("cancelled" as const) : ("error" as const),
+                  reasonCode: "The local checks could not complete.",
+                  findings: [],
+                },
+              ],
+              findings: [],
+            }
+          : null,
+    [capabilities, local, localCheck, state.remote],
+  );
+  const remoteChecker = capabilities?.checkers.find(
+    (checker) =>
+      checker.id === "openai-provenance" && checker.kind === "remote" && checker.available,
+  );
+  const findingCount = evidence?.findings.length ?? 0;
+  const pageCount = Math.max(1, Math.ceil(findingCount / 20));
+  const currentPage = Math.min(findingPage, pageCount - 1);
+  function changeFindingPage(page: number) {
+    setFindingPage(page);
+    evidenceHeading.current?.focus();
+  }
+  const remoteProvider = remoteChecker
+    ? capabilities?.consent.providers.find((provider) => provider.id === remoteChecker.id)
+    : undefined;
+  const remoteConsent =
+    remoteChecker !== undefined &&
+    hasRemoteConsent(state.remote, remoteChecker.id, capabilities?.consent.policyVersion ?? "");
 
   const headline = useMemo(() => (evidence ? deriveHeadline(evidence.outcomes) : null), [evidence]);
+  const guide = useMemo(
+    () => (evidence ? deriveEvidenceGuide(evidence.outcomes) : null),
+    [evidence],
+  );
   const coverage = useMemo(
     () => (evidence ? summarizeCoverage(evidence.outcomes) : null),
     [evidence],
@@ -92,23 +213,29 @@ export function ResultView({ state, onReset }: ResultViewProps) {
   const limitations = useMemo(() => {
     if (!local) return [];
     const list = [
-      ...(local.c2paError ? [`Local C2PA check failed: ${local.c2paError}`] : []),
+      ...(local.c2paError ? [`The image history check failed: ${local.c2paError}`] : []),
       ...(local.c2pa?.limitations ?? []),
-      ...(local.metadataError ? [`Metadata inspection failed: ${local.metadataError}`] : []),
-      ...(local.metadata?.limitsHit.map((reason) => `Metadata limit reached: ${reason}`) ?? []),
+      ...(local.metadataError ? [`The file details check failed: ${local.metadataError}`] : []),
+      ...(local.metadata?.limitsHit.map(
+        (reason) => `Some file details were skipped (${LIMIT_REASONS[reason] ?? reason}).`,
+      ) ?? []),
       ...(local.metadata?.skippedReason
-        ? [`Metadata inspection incomplete: ${local.metadata.skippedReason}`]
+        ? [`Some file details couldn't be read (${local.metadata.skippedReason}).`]
         : []),
+      ...state.remote.limitations,
+      ...(state.hashError ? [state.hashError] : []),
     ];
     return [...new Set(list)];
-  }, [local]);
+  }, [local, state.remote.limitations, state.hashError]);
 
-  function onDownloadReport() {
-    if (!evidence || !headline || !coverage) return;
-    const report = buildSanitisedReport({
+  function currentReport() {
+    if (!evidence || !headline || !coverage) return null;
+    return buildSanitisedReport({
       generatedAt: new Date(),
-      inputMethod:
-        state.source?.kind === "paste" ? "paste" : state.source?.kind === "url" ? "url" : "file",
+      scannedAt: state.startedAt,
+      evidence: guide,
+      checks: evidence.outcomes,
+      inputMethod: state.source?.kind ?? "file",
       image: info
         ? {
             format: info.format,
@@ -119,6 +246,8 @@ export function ResultView({ state, onReset }: ResultViewProps) {
           }
         : null,
       sha256: state.hashSha256,
+      credentialChecks: local?.c2pa?.manifestPresent ? deriveCredentialChecks(local.c2pa) : [],
+      history,
       headline,
       findings: evidence.findings,
       coverage,
@@ -128,15 +257,44 @@ export function ResultView({ state, onReset }: ResultViewProps) {
         sha256: TRUST_SNAPSHOT.sha256,
       },
     });
-    const blob = new Blob([`${JSON.stringify(report, null, 2)}\n`], {
-      type: "application/json",
-    });
+  }
+
+  function download(content: string, type: string, filename: string) {
+    const blob = new Blob([content], { type });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = "image-provenance-report.json";
+    anchor.download = filename;
     anchor.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  }
+
+  function onDownloadReport() {
+    const report = currentReport();
+    if (report)
+      download(
+        `${JSON.stringify(report, null, 2)}\n`,
+        "application/json",
+        "image-provenance-report.json",
+      );
+  }
+
+  function onReadableReport() {
+    const report = currentReport();
+    if (report) download(buildReadableReport(report), "text/html", "image-provenance-report.html");
+  }
+
+  async function onCopySummary() {
+    const report = currentReport();
+    if (!report) return;
+    const text = buildSummaryText(report);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyState("copied");
+    } catch {
+      setManualSummary(text);
+      setCopyState("manual");
+    }
   }
 
   return (
@@ -147,10 +305,12 @@ export function ResultView({ state, onReset }: ResultViewProps) {
     >
       <div className="result-head">
         <div className="preview-frame">
-          {state.previewUrl ? (
-            <img src={state.previewUrl} alt="Preview of the checked image" width="160" />
+          {state.previewUrl && info ? (
+            <ImagePreview src={state.previewUrl} width={info.width} height={info.height} />
           ) : (
-            <p className="preview-skipped">Preview skipped for this image size.</p>
+            <p className="preview-skipped">
+              Preview skipped: this image is too large to display, but the checks still ran.
+            </p>
           )}
         </div>
         <div className="result-meta">
@@ -160,23 +320,42 @@ export function ResultView({ state, onReset }: ResultViewProps) {
           </p>
           {info ? (
             <dl className="image-facts">
-              <dt>Format</dt>
-              <dd>{info.mime}</dd>
-              <dt>Dimensions</dt>
+              <dt>File type</dt>
+              <dd>{fileTypeLabel(info.mime)}</dd>
+              <dt>Size in pixels</dt>
               <dd>{formatDimensions(info.width, info.height)}</dd>
-              <dt>Size</dt>
+              <dt>File size</dt>
               <dd>{formatBytes(info.bytes)}</dd>
-              <dt>Local SHA-256</dt>
-              <dd>
-                <code>{state.hashSha256 ?? "hashing…"}</code>
-              </dd>
+              <div className="fingerprint">
+                <dt>Digital fingerprint</dt>
+                <dd>
+                  <ImageFingerprint
+                    hash={state.hashSha256}
+                    unavailable={state.hashError !== null}
+                  />
+                </dd>
+              </div>
             </dl>
           ) : null}
         </div>
+        <span className="scan-local-label">
+          <LockIcon />{" "}
+          {state.remote.status === "idle"
+            ? checking
+              ? "Checking on your device"
+              : "Checked on your device"
+            : "Includes external check status"}
+        </span>
       </div>
 
+      {state.source?.kind === "example" ? (
+        <p className="sample-notice">
+          <InfoIcon />
+          This is a synthetic sample. It demonstrates file evidence, not known-source AI authorship.
+        </p>
+      ) : null}
       {headline ? (
-        <div className={`headline headline-${headline.kind}`}>
+        <div className={`headline headline-${headline.kind}`} role="status">
           <span className="headline-icon" aria-hidden="true">
             <HeadlineIcon kind={headline.kind} />
           </span>
@@ -187,57 +366,128 @@ export function ResultView({ state, onReset }: ResultViewProps) {
         </div>
       ) : null}
 
+      {guide ? (
+        <section
+          className="evidence-guide"
+          aria-label="Understanding this result"
+          data-strength={guide.strength}
+        >
+          <div>
+            <h4>Evidence strength</h4>
+            <p className="evidence-strength">{guide.label}</p>
+            <p>{guide.explanation}</p>
+          </div>
+          <div className="evidence-next">
+            <h4>What to do next</h4>
+            <p>{guide.nextStep}</p>
+          </div>
+        </section>
+      ) : null}
+
       {evidence ? (
-        <table className="findings">
-          <caption className="visually-hidden">Evidence found by local checks</caption>
-          <thead>
-            <tr>
-              <th scope="col">Checker</th>
-              <th scope="col">Technique</th>
-              <th scope="col">Result</th>
-              <th scope="col">Validation</th>
-              <th scope="col">Scope</th>
-              <th scope="col">Summary</th>
-            </tr>
-          </thead>
-          <tbody>
-            {evidence.findings.map((finding, index) => (
-              <tr key={index}>
-                <td data-label="Checker">{checkerLabel(finding)}</td>
-                <td data-label="Technique">
-                  <code>{finding.technique}</code>
-                </td>
-                <td data-label="Result">
-                  <span className={`badge badge-${finding.detection}`}>
-                    {DETECTION_LABELS[finding.detection]}
-                  </span>
-                </td>
-                <td data-label="Validation">
-                  <span className={`badge badge-${finding.validation}`}>
-                    {VALIDATION_LABELS[finding.validation]}
-                  </span>
-                </td>
-                <td data-label="Scope">{SCOPE_LABELS[finding.scope]}</td>
-                <td data-label="Summary">{finding.summary}</td>
-              </tr>
-            ))}
+        <section className="evidence-section" aria-labelledby="evidence-heading">
+          <div className="section-heading">
+            <h4
+              id="evidence-heading"
+              ref={evidenceHeading}
+              tabIndex={-1}
+              aria-describedby={pageCount > 1 ? "evidence-page-status" : undefined}
+            >
+              The evidence behind this result
+            </h4>
+            <span>From the original bytes</span>
+          </div>
+          <div className="findings">
+            {evidence.findings
+              .slice(currentPage * 20, (currentPage + 1) * 20)
+              .map((finding, index) => (
+                <div className="finding-card" key={currentPage * 20 + index}>
+                  <div className="finding-top">
+                    <h5>
+                      {checkerLabel(finding)}
+                      <span className="finding-location">
+                        {state.remote.findings.includes(finding)
+                          ? `${remoteProvider?.label ?? "Provider"} · External`
+                          : "On your device"}
+                      </span>
+                    </h5>
+                    <span className={`badge badge-${finding.detection}`}>
+                      {DETECTION_LABELS[finding.detection]}
+                    </span>
+                  </div>
+                  <p>{finding.summary}</p>
+                  <details>
+                    <summary>How this was checked</summary>
+                    <dl className="finding-details">
+                      <dt>Method</dt>
+                      <dd>{techniqueLabel(finding.technique)}</dd>
+                      <dt>Verification</dt>
+                      <dd>{VALIDATION_LABELS[finding.validation]}</dd>
+                      <dt>Applies to</dt>
+                      <dd>{SCOPE_LABELS[finding.scope]}</dd>
+                      {finding.issuer ? (
+                        <>
+                          <dt>Named issuer</dt>
+                          <dd>{finding.issuer}</dd>
+                        </>
+                      ) : null}
+                      {finding.fieldPath ? (
+                        <>
+                          <dt>Evidence field</dt>
+                          <dd>
+                            <code>{finding.fieldPath}</code>
+                          </dd>
+                        </>
+                      ) : null}
+                    </dl>
+                  </details>
+                </div>
+              ))}
             {evidence.findings.length === 0 ? (
-              <tr>
-                <td colSpan={6}>No evidence rows were produced by the completed checks.</td>
-              </tr>
+              <p className="empty-findings">
+                No findings to show. Check the coverage below to see which checks completed.
+              </p>
             ) : null}
-          </tbody>
-        </table>
+          </div>
+          {pageCount > 1 ? (
+            <nav className="evidence-pagination" aria-label="Evidence pages">
+              <button
+                type="button"
+                disabled={currentPage === 0}
+                onClick={() => changeFindingPage(currentPage - 1)}
+              >
+                Previous findings
+              </button>
+              <span id="evidence-page-status" role="status">
+                Showing {currentPage * 20 + 1}–{Math.min((currentPage + 1) * 20, findingCount)} of{" "}
+                {findingCount} findings
+              </span>
+              <button
+                type="button"
+                disabled={currentPage + 1 === pageCount}
+                onClick={() => changeFindingPage(currentPage + 1)}
+              >
+                Next findings
+              </button>
+            </nav>
+          ) : null}
+        </section>
       ) : null}
 
       {coverage ? (
         <section className="coverage" aria-labelledby="coverage-heading">
-          <h4 id="coverage-heading">Coverage</h4>
+          <h4 id="coverage-heading">What we checked</h4>
           <ul>
+            {coverage.running?.map((label) => (
+              <li key={`running-${label}`} className="coverage-running">
+                <span className="spinner" aria-hidden="true" />
+                <span>{label}: checking…</span>
+              </li>
+            ))}
             {coverage.completed.map((label) => (
               <li key={`done-${label}`} className="coverage-completed">
                 <span className="coverage-dot" aria-hidden="true" />
-                <span>{label}: completed</span>
+                <span>{label}: checked</span>
               </li>
             ))}
             {coverage.failed.map((item) => (
@@ -252,7 +502,10 @@ export function ResultView({ state, onReset }: ResultViewProps) {
               <li key={`unavailable-${item.label}`} className="coverage-unavailable">
                 <span className="coverage-dot" aria-hidden="true" />
                 <span>
-                  {item.label}: unavailable ({item.reason})
+                  {item.label}:{" "}
+                  {item.label === "Extra services" && capabilitiesLoading
+                    ? "Checking availability…"
+                    : item.reason}
                 </span>
               </li>
             ))}
@@ -263,48 +516,178 @@ export function ResultView({ state, onReset }: ResultViewProps) {
               </li>
             ))}
           </ul>
+          {capabilities === null ? (
+            <div className="availability-recovery">
+              <button
+                type="button"
+                className="button-quiet"
+                disabled={capabilitiesLoading}
+                onClick={onRefreshCapabilities}
+              >
+                {capabilitiesLoading
+                  ? "Checking service availability…"
+                  : "Refresh service availability"}
+              </button>
+              <p>This only checks which services are available. It does not send your image.</p>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
+      {local?.c2pa?.manifestPresent ? <CredentialChecks report={local.c2pa} /> : null}
+      {history ? <RecordedHistory history={history} /> : null}
+
+      {local && !checking && remoteChecker && remoteProvider ? (
+        <section className="remote-check" aria-labelledby="remote-check-heading">
+          <h4 id="remote-check-heading">Run additional checks</h4>
+          <p>{remoteProvider.label} can check the original image for its own provenance signals.</p>
+          <label className="remote-consent">
+            <input
+              type="checkbox"
+              aria-describedby="remote-disclosure"
+              checked={remoteConsent}
+              disabled={state.remote.status === "running"}
+              onChange={(event) =>
+                onRemoteConsent(
+                  remoteChecker.id,
+                  capabilities?.consent.policyVersion ?? "",
+                  event.target.checked,
+                )
+              }
+            />
+            <span>Allow {remoteProvider.label} to check this image</span>
+          </label>
+          <p id="remote-disclosure" className="remote-disclosure">
+            {remoteProvider.disclosure}
+          </p>
+          {state.remote.status === "running" ? (
+            <div className="remote-status" role="status" aria-live="polite">
+              <span className="spinner" aria-hidden="true" />
+              <span>Checking with {remoteProvider.label}…</span>
+              <button type="button" className="button-quiet" onClick={onCancelRemote}>
+                Cancel
+              </button>
+            </div>
+          ) : null}
+          {state.remote.status === "error" ? (
+            <div className="remote-error" role="alert">
+              <span>{state.remote.message ?? "The additional check could not be completed."}</span>
+              <button
+                type="button"
+                disabled={!remoteConsent}
+                onClick={() => onRunRemote(remoteChecker.id)}
+              >
+                Try again
+              </button>
+            </div>
+          ) : null}
+          {state.remote.status === "cancelled" ? (
+            <p className="remote-status" role="status">The additional check was cancelled.</p>
+          ) : null}
+          {state.remote.status === "completed" ? (
+            <p className="remote-status" role="status">Additional check complete.</p>
+          ) : null}
+          {state.remote.status !== "running" &&
+          state.remote.status !== "completed" &&
+          state.remote.status !== "error" ? (
+            <button
+              type="button"
+              className="button-primary"
+              disabled={!remoteConsent}
+              onClick={() => onRunRemote(remoteChecker.id)}
+            >
+              Send to {remoteProvider.label} and check
+            </button>
+          ) : null}
         </section>
       ) : null}
 
       {local || localCheck?.status !== "completed" ? (
         <details className="technical-details">
-          <summary>Raw local verification report</summary>
-          <pre>
-            {JSON.stringify(
-              localCheck?.status === "completed"
-                ? localCheck.local
-                : {
-                    status: localCheck?.status,
-                    code: localCheck?.code,
-                    message: localCheck?.message,
-                  },
-              null,
-              2,
-            )}
-          </pre>
+          <summary>Technical details</summary>
+          {technical.truncated ? (
+            <p className="technical-truncated">
+              Some technical details are omitted to keep this view responsive. The evidence results
+              are unchanged.
+            </p>
+          ) : null}
+          <pre>{technical.text}</pre>
         </details>
       ) : null}
 
-      <ul className="limitations">
-        {limitations.map((limitation, index) => (
-          <li key={index}>{limitation}</li>
-        ))}
-      </ul>
+      {limitations.length > 0 ? (
+        <details className="technical-details">
+          <summary>Limits of these checks ({limitations.length})</summary>
+          <ul className="limitations">
+            {limitations.map((limitation, index) => (
+              <li key={index}>{limitation}</li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
 
       <p className="caveat">{NEGATIVE_CAVEAT}</p>
 
       <div className="actions">
+        {!checking &&
+        (state.failure || local?.c2paError || local?.metadataError || state.hashError) ? (
+          <button type="button" onClick={onRetryLocal}>
+            <RefreshIcon />
+            Retry local checks
+          </button>
+        ) : null}
         <button type="button" className="button-primary" onClick={onReset}>
           <RefreshIcon />
           Check another image
         </button>
-        {evidence && headline && coverage ? (
+        {!checking && evidence && headline && coverage ? (
+          <>
+            <button type="button" onClick={onCopySummary}>
+              Copy summary
+            </button>
+            <button type="button" onClick={onReadableReport}>
+              <DownloadIcon />
+              Save readable report
+            </button>
+          </>
+        ) : null}
+      </div>
+      {!checking && evidence && headline && coverage ? (
+        <details className="export-details">
+          <summary>Report options</summary>
+          <p>
+            The readable report opens in your browser and can be printed or saved as a PDF. It
+            includes no original image.
+          </p>
           <button type="button" onClick={onDownloadReport}>
             <DownloadIcon />
             Download report
           </button>
-        ) : null}
-      </div>
+          <span className="field-help"> JSON · for detailed inspection</span>
+        </details>
+      ) : null}
+      {copyState === "copied" ? (
+        <p className="copy-status" role="status">
+          Summary copied. It includes the result and its limitations, without the image or
+          fingerprint.
+        </p>
+      ) : null}
+      {copyState === "manual" ? (
+        <div className="copy-fallback">
+          <label htmlFor="manual-summary">Copy your result summary</label>
+          <p>Clipboard access isn’t available. Select and copy the text below.</p>
+          <textarea
+            id="manual-summary"
+            value={manualSummary}
+            readOnly
+            onFocus={(event) => event.target.select()}
+            rows={8}
+          />
+          <button type="button" onClick={() => setCopyState("idle")}>
+            Close summary
+          </button>
+        </div>
+      ) : null}
     </article>
   );
 }

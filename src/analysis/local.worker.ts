@@ -16,8 +16,6 @@ const workerScope = self as unknown as {
   addEventListener(type: "message", listener: (event: MessageEvent) => void): void;
 };
 
-const MAX_ERROR_LENGTH = 300;
-
 let sdk: C2paSdk | null = null;
 let sdkUsesTestAnchors: boolean | null = null;
 
@@ -67,14 +65,6 @@ async function ensureSdk(testTrustAnchorsPem: string | null): Promise<C2paSdk> {
   return sdk;
 }
 
-function clampError(message: string): string {
-  return message.length > MAX_ERROR_LENGTH ? `${message.slice(0, MAX_ERROR_LENGTH)}…` : message;
-}
-
-function errorMessage(error: unknown): string {
-  return clampError(error instanceof Error ? error.message : String(error));
-}
-
 function respond(payload: LocalWorkerResponse): void {
   workerScope.postMessage(payload);
 }
@@ -104,9 +94,12 @@ async function handleCheck(request: LocalCheckRequest): Promise<void> {
 
   try {
     local.metadata = await parseMetadata(await request.blob.arrayBuffer());
-  } catch (error) {
-    local.metadataError = errorMessage(error);
+  } catch {
+    // Parser and I/O exceptions can contain image metadata or embedded references.
+    local.metadataError = "The file details could not be read.";
   }
+
+  respond({ type: "progress", scanId: request.scanId, requestId: request.requestId, local });
 
   try {
     local.c2pa = await checkC2pa(request);
@@ -115,7 +108,7 @@ async function handleCheck(request: LocalCheckRequest): Promise<void> {
     if (/RemoteManifestUrl/i.test(message)) {
       local.c2pa = buildC2paReport(null, { remoteManifestReferenced: true });
     } else {
-      local.c2paError = errorMessage(error);
+      local.c2paError = "The signed record could not be checked.";
     }
   }
 

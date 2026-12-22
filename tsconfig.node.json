@@ -26,6 +26,9 @@
     "vite.config.ts",
     "vitest.workers.config.ts",
     "playwright.config.ts",
-    "playwright.preview.config.ts"
+    "playwright.preview.config.ts",
+    "playwright.compat.config.ts",
+    "playwright.visual.config.ts",
+    "experiments/visual-clues/vite.config.ts"
   ]
 }

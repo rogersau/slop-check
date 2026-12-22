@@ -29,7 +29,7 @@ function isIpLiteral(hostname: string): boolean {
 }
 
 function isPrivateOrLocalHost(hostname: string): boolean {
-  const host = hostname.toLowerCase();
+  const host = hostname.toLowerCase().replace(/\.+$/, "");
   if (host === "localhost" || host === "0.0.0.0" || host === "::1") return true;
   if (BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) return true;
   if (!host.includes(".")) return true;
@@ -39,7 +39,7 @@ function isPrivateOrLocalHost(hostname: string): boolean {
 export function validateImageUrl(raw: string): UrlValidation {
   const value = raw.trim();
   if (value.length === 0) {
-    return { ok: false, message: "Enter a direct image link." };
+    return { ok: false, message: "Paste a link to an image first." };
   }
   if (value.length > MAX_URL_LENGTH) {
     return { ok: false, message: "That link is too long." };
@@ -49,23 +49,32 @@ export function validateImageUrl(raw: string): UrlValidation {
   try {
     url = new URL(value);
   } catch {
-    return { ok: false, message: "That does not look like a valid link." };
+    return { ok: false, message: "That doesn't look like a web link." };
   }
 
   if (url.protocol !== "https:") {
-    return { ok: false, message: "Only direct HTTPS image links are supported." };
+    return {
+      ok: false,
+      message: "Please use a secure HTTPS link (one that starts with https://).",
+    };
   }
   if (url.username || url.password) {
-    return { ok: false, message: "Links containing credentials are not supported." };
+    return {
+      ok: false,
+      message: "That link contains a username or password, which isn't supported.",
+    };
   }
   if (url.port !== "") {
-    return { ok: false, message: "Links with a non-default port are not supported." };
+    return { ok: false, message: "That link uses a non-standard port, which isn't supported." };
   }
   if (isIpLiteral(url.hostname)) {
-    return { ok: false, message: "Links to bare addresses are not supported." };
+    return { ok: false, message: "That link points to a numeric address, which isn't supported." };
   }
   if (isPrivateOrLocalHost(url.hostname)) {
-    return { ok: false, message: "Links to local or private hosts are not supported." };
+    return {
+      ok: false,
+      message: "That link points to a local or private address, which isn't supported.",
+    };
   }
 
   return { ok: true, url };
@@ -96,6 +105,7 @@ export async function acquireImageFromUrl(
   signal.addEventListener("abort", onAbort, { once: true });
 
   let timedOut = false;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   const timeout = setTimeout(() => {
     timedOut = true;
     controller.abort(new DOMException("timeout", "TimeoutError"));
@@ -115,7 +125,16 @@ export async function acquireImageFromUrl(
       return { ok: false, code: "blocked", message: CORS_FALLBACK_MESSAGE };
     }
 
-    const reader = response.body.getReader();
+    const length = response.headers.get("content-length");
+    if (length && /^\d+$/.test(length) && Number(length) > MAX_BYTES) {
+      await response.body.cancel().catch(() => undefined);
+      return {
+        ok: false,
+        code: "too_large",
+        message: "That image is too big (over 10 MiB). Download a smaller original file instead.",
+      };
+    }
+    reader = response.body.getReader();
     const chunks: Uint8Array[] = [];
     let received = 0;
     for (;;) {
@@ -127,7 +146,7 @@ export async function acquireImageFromUrl(
         return {
           ok: false,
           code: "too_large",
-          message: "That image is larger than 10 MiB and was not downloaded.",
+          message: "That image is too big (over 10 MiB), so the download was stopped.",
         };
       }
       chunks.push(value);
@@ -153,6 +172,7 @@ export async function acquireImageFromUrl(
     }
     return { ok: false, code: "blocked", message: CORS_FALLBACK_MESSAGE };
   } finally {
+    reader?.releaseLock();
     clearTimeout(timeout);
     signal.removeEventListener("abort", onAbort);
   }

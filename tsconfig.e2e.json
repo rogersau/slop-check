@@ -21,5 +21,5 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["tests", "node_modules/@cloudflare/vitest-pool-workers/types/cloudflare-test.d.ts"]
+  "include": ["tests/e2e", "tests/preview", "tests/visual", "node_modules/@cloudflare/vitest-pool-workers/types/cloudflare-test.d.ts"]
 }

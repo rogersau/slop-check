@@ -29,6 +29,29 @@ describe("GET /api/capabilities", () => {
       expect(checker.available).toBe(false);
       expect(checker.reasonCode).not.toBeNull();
     }
+
+    const openai = body.checkers.find((checker) => checker.id === "openai-provenance");
+    expect(openai?.available).toBe(false);
+    expect(openai?.reasonCode).toBe("public_activation_not_approved");
+  });
+
+  it("reports OpenAI available in local development when every gate is set", async () => {
+    const { handleRequest } = await import("../../worker/index");
+    const response = await handleRequest(new Request("https://image-provenance.example/api/capabilities"), {
+      ENVIRONMENT: "development",
+      OPENAI_API_KEY: "test-key-not-real",
+      OPENAI_FEATURE_FLAG: "true",
+      OPENAI_DAILY_QUOTA: "20",
+    });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      checkers: { id: string; available: boolean; techniques: string[] }[];
+    };
+    const openai = body.checkers.find((checker) => checker.id === "openai-provenance");
+    expect(openai?.available).toBe(true);
+    expect(openai?.techniques).toEqual(["c2pa", "synthid"]);
+    const text = JSON.stringify(body);
+    expect(text).not.toContain("test-key-not-real");
   });
 
   it("does not expose credentials, private ids or provider URLs", async () => {

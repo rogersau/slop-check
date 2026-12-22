@@ -22,46 +22,52 @@ export const METADATA_RULES: MetadataRule[] = [
     id: "generator-tool",
     field: /^(Software|xmp:CreatorTool|Generator)$/i,
     value:
-      /dall[-·]?e|midjourney|stable diffusion|sdxl|comfyui|invokeai|automatic1111|novelai|firefly|imagen|gemini|grok|leonardo|ideogram/i,
+      /\b(?:dall[-·\s]?e|midjourney|stable[-_\s]+diffusion|sdxl|comfyui|invokeai|automatic1111|novelai|firefly|imagen|gemini|grok|leonardo|ideogram)\b/i,
     aiRelated: true,
     scope: "generation",
     summary:
-      "Unsigned metadata names an AI generation tool. Names are editable hints, not verified origin.",
+      "Hidden details in the file mention an AI image tool. These details are easy to edit, so this is only a hint.",
   },
   {
     id: "png-parameters",
     field: /^parameters$/i,
     aiRelated: true,
     scope: "generation",
-    summary: "A generation parameters field is present (unsigned hint; the value is not shown).",
+    summary:
+      "The file contains settings that AI image tools usually save. We don't show the contents.",
   },
   {
     id: "png-workflow",
     field: /^workflow$/i,
     aiRelated: true,
     scope: "generation",
-    summary: "AI workflow data is present (unsigned hint; the value is not shown).",
+    summary: "The file contains data from an AI image workflow. We don't show the contents.",
   },
   {
     id: "edit-tool",
-    field: /^(Software|xmp:CreatorTool)$/i,
-    value: /adobe|photoshop|lightroom|capture one|gimp|affinity|pixelmator|darktable|rawtherapee/i,
+    field: /^(Software|xmp:CreatorTool|Generator)$/i,
+    value:
+      /\b(?:adobe|photoshop|lightroom|capture[\s_-]+one|gimp|affinity|pixelmator|darktable|rawtherapee)\b/i,
     aiRelated: false,
     scope: "edit",
-    summary: "Unsigned metadata names an editing tool. Editing is not evidence of AI generation.",
+    summary:
+      "Hidden details in the file mention an editing app. Editing alone doesn't mean AI was used.",
   },
   {
     id: "unsigned-software",
-    field: /^(Software|xmp:CreatorTool)$/i,
+    field: /^(Software|xmp:CreatorTool|Generator)$/i,
     aiRelated: false,
     scope: "unknown",
-    summary: "An unsigned software tag is present. Names are editable hints, not verified origin.",
+    summary:
+      "Hidden details in the file mention a software name. These details are easy to edit, so this is only a hint.",
   },
 ];
 
 function techniqueFor(entry: MetadataEntry): string {
   if (entry.source === "png-text") return "png-text";
-  if (entry.source === "jpeg-exif") return "exif";
+  if (entry.source === "jpeg-exif" || entry.source === "png-exif" || entry.source === "webp-exif") {
+    return "exif";
+  }
   return "xmp";
 }
 

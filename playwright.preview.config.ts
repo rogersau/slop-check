@@ -2,6 +2,7 @@ import { defineConfig, devices } from "@playwright/test";
 
 export default defineConfig({
   testDir: "tests/preview",
+  outputDir: "test-results/preview",
   fullyParallel: false,
   workers: 1,
   reporter: [["list"]],

@@ -46,37 +46,37 @@ test("every headline path is reachable through real local checks", async ({ page
   await page.goto("/");
 
   const cases: { file: string; testAnchors: boolean; headline: string }[] = [
-    { file: "ai-claim-test-root.png", testAnchors: true, headline: "AI provenance found" },
+    { file: "ai-claim-test-root.png", testAnchors: true, headline: "Made with AI" },
     {
       file: "ai-claim-test-root.png",
       testAnchors: false,
-      headline: "AI-related information found",
+      headline: "Possible AI involvement",
     },
     {
       file: "capture-claim-test-root.png",
       testAnchors: true,
-      headline: "Content Credentials found",
+      headline: "Image history found",
     },
     {
       file: "corrupted-asset.png",
       testAnchors: true,
-      headline: "Credentials could not be verified",
+      headline: "Image history couldn't be verified",
     },
     {
       file: "no-manifest.png",
       testAnchors: false,
-      headline: "No supported provenance signals found",
+      headline: "No background information found",
     },
-    { file: "metadata-ai-tool.png", testAnchors: false, headline: "AI-related information found" },
+    { file: "metadata-ai-tool.png", testAnchors: false, headline: "Possible AI involvement" },
     {
       file: "metadata-edit-tool.png",
       testAnchors: false,
-      headline: "No supported provenance signals found",
+      headline: "No background information found",
     },
     {
       file: "contradictory-claim-test-root.png",
       testAnchors: true,
-      headline: "Findings need review",
+      headline: "Conflicting information found",
     },
   ];
 
@@ -89,10 +89,18 @@ test("every headline path is reachable through real local checks", async ({ page
 test("positive evidence stays visible with partial coverage", async ({ page }) => {
   await page.goto("/");
   await runFixture(page, "ai-claim-test-root.png", { testAnchors: true });
-  await expect(page.locator(".headline h3")).toHaveText("AI provenance found");
+  await expect(page.locator(".headline h3")).toHaveText("Made with AI");
   const coverage = page.locator(".coverage");
-  await expect(coverage).toContainText("Local C2PA: completed");
-  await expect(coverage).toContainText("Provider checks: unavailable");
+  await expect(coverage).toContainText("Content Credentials: checked");
+  const capabilities = (await (await page.request.get("/api/capabilities")).json()) as {
+    checkers: { id: string; available: boolean }[];
+  };
+  const openai = capabilities.checkers.find((checker) => checker.id === "openai-provenance");
+  if (openai?.available) {
+    await expect(coverage).toContainText("OpenAI: not run");
+  } else {
+    await expect(coverage).toContainText("Extra services: Not included in this version.");
+  }
   await expect(page.locator(".caveat")).toContainText("does not prove");
 });
 
@@ -123,17 +131,17 @@ test("the per-check deadline stops a hung check and the worker recovers", async 
     ).__IMAGE_PROVENANCE_CHECK_TIMEOUT_MS__ = 30_000;
   });
   await runFixture(page, "ai-claim-test-root.png", { testAnchors: true });
-  await expect(page.locator(".headline h3")).toHaveText("AI provenance found");
+  await expect(page.locator(".headline h3")).toHaveText("Made with AI");
 });
 
 test("large images keep byte-level checks without a preview", async ({ page }) => {
   await page.goto("/");
   await runFixture(page, "large-dimensions.png");
   await expect(page.locator(".preview-skipped")).toContainText("Preview skipped");
-  await expect(page.locator(".headline h3")).toHaveText("No supported provenance signals found");
+  await expect(page.locator(".headline h3")).toHaveText("No background information found");
   const facts = page.locator(".image-facts");
   await expect(facts).toContainText("6,000 × 3,000");
-  await expect(facts).toContainText("Local SHA-256");
+  await expect(facts).toContainText("Digital fingerprint");
 });
 
 test("hostile metadata strings are inert and redacted", async ({ page }) => {
@@ -163,6 +171,7 @@ test("downloaded report is sanitised", async ({ page }) => {
   await page.goto("/");
   await runFixture(page, "metadata-ai-tool.png", { testAnchors: true });
 
+  await page.getByText("Report options", { exact: true }).click();
   const downloadPromise = page.waitForEvent("download");
   await page.getByRole("button", { name: "Download report" }).click();
   const download = await downloadPromise;
