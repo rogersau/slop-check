@@ -40,35 +40,35 @@ export function InfoDialogButton({ id, label }: { id: "coverage" | "privacy"; la
   if (id === "coverage") {
     return (
       <Dialog label={label} title="What we check">
-        <p>This page looks at one image at a time and checks two things:</p>
-        <ul>
-          <li>
-            <strong>Signed image history.</strong> Some images carry a digital record — often called
-            Content Credentials — saying where they came from or how they were made. We check its
-            signature and image binding, and compare the signer with the local trust list (snapshot
-            from {TRUST_SNAPSHOT_DATE}).
-          </li>
-          <li>
-            <strong>File details.</strong> We look at hidden details saved inside the file, such as
-            the app that created it and common signs of AI tools. We never show private details like
-            your location or any text prompts.
-          </li>
-        </ul>
-        <p>What we don't do:</p>
-        <ul>
-          <li>Searching the web for the image, or guessing whether AI was used.</li>
-          <li>
-            AI watermark checks from Microsoft or Google — these aren't available in this version.
-          </li>
-        </ul>
         <p>
-          Where an extra check is offered, it is optional and off by default. It sends the original
-          image to that named provider and only runs after you approve it. Its result says what that
-          provider found — it is not a general AI detector.
+          This tool inspects JPEG, PNG, WebP and AVIF images on your device for two kinds of
+          evidence:
         </p>
+        <ul>
+          <li>
+            <strong>Signed image history (Content Credentials / C2PA).</strong> We check the
+            embedded cryptographic signature, image binding and declared history against the local
+            trust list (snapshot from {TRUST_SNAPSHOT_DATE}).
+          </li>
+          <li>
+            <strong>File details &amp; forensic context.</strong> We inspect IPTC{" "}
+            <code>DigitalSourceType</code> tags, AI generator signatures (ComfyUI, Automatic1111,
+            InvokeAI, Midjourney, FLUX, Firefly, Imagen and others), editing apps, camera hardware
+            EXIF, ICC colour profiles and screenshot/re-encode clues. Private prompt text and GPS
+            coordinates are never shown or exported.
+          </li>
+        </ul>
+        <p>What we don’t do:</p>
+        <ul>
+          <li>Searching the web for the image, or running probabilistic AI-percentage guesses.</li>
+          <li>
+            Invisible remote watermark checks (Google SynthID, Microsoft, AWS) unless an optional
+            provider check is explicitly enabled and approved by you.
+          </li>
+        </ul>
         <p>
-          Finding no information doesn't prove an image is human-made, and a valid signature doesn't
-          prove the image is genuine.
+          Finding no information doesn’t prove an image is human-made, and a valid signature doesn’t
+          prove the depicted scene is real.
         </p>
       </Dialog>
     );
@@ -76,36 +76,29 @@ export function InfoDialogButton({ id, label }: { id: "coverage" | "privacy"; la
   return (
     <Dialog label={label} title="Your privacy">
       <p>
-        Local checks run inside your browser. If you choose an optional extra check, the original
-        image — including any details saved inside it — is sent through this site's Cloudflare
-        Worker to the named provider you selected. Nothing is sent until you tick the provider
-        disclosure and press send.
+        Local checks run inside your browser in an isolated worker with external networking blocked.
+        Nothing leaves your device unless you explicitly enable and trigger an optional provider
+        check.
       </p>
       <ul>
         <li>
-          Copying and pasting an image can remove its original details. If you have the original
-          file, checking that instead may find more.
+          <strong>Session queue &amp; Compare</strong> stay strictly in memory for the current tab
+          and are wiped when you close the page or click Clear session.
         </li>
         <li>
-          If you paste a link, your browser contacts that website directly, which reveals your visit
-          to it. We never fetch links found inside image details or copied text.
+          <strong>GPS &amp; prompts stay hidden.</strong> If a photo embeds GPS coordinates, we
+          alert you that location tags exist without displaying or exporting the coordinates.
         </li>
         <li>
-          Text you copy onto the page is only placed in the link field. Nothing is requested until
-          you press Check.
+          If you paste a direct link, your browser contacts that host directly. We never fetch URLs
+          found inside metadata or copied text.
         </li>
         <li>
-          Extra checks are optional, off by default, and apply only to the image you approve them
-          for. Cancelling cannot recall bytes that were already sent. OpenAI's content provenance
-          checks are not eligible for Zero Data Retention.
+          Optional offline support caches only the static app shell — never your images, API
+          responses or scan results.
         </li>
       </ul>
-      <p>There are no accounts, no scan history and no images stored by this site.</p>
-      <p>
-        Reports and summaries are created on your device. They include the result and its limits,
-        without the image, filename, source link or prompt text. Saved reports include a local
-        fingerprint that can be used to match the same file; copied summaries leave it out.
-      </p>
+      <p>There are no accounts, no analytics and no saved scans.</p>
     </Dialog>
   );
 }

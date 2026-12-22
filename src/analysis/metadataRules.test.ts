@@ -63,7 +63,9 @@ describe("metadataFindings", () => {
   });
 
   it("does not treat a longer software name containing a tool name as an AI signal", () => {
-    const findings = metadataFindings(report([entry("Software", "Midjourneyish exporter", "png-text")]));
+    const findings = metadataFindings(
+      report([entry("Software", "Midjourneyish exporter", "png-text")]),
+    );
 
     expect(findings).toHaveLength(1);
     expect(findings[0]).toMatchObject({ aiRelated: false, scope: "unknown" });
@@ -86,5 +88,56 @@ describe("metadataFindings", () => {
       ]),
     );
     expect(findings).toHaveLength(0);
+  });
+
+  it("classifies IPTC DigitalSourceType declarations accurately", () => {
+    const aiGen = metadataFindings(
+      report([
+        entry(
+          "iptcExt:DigitalSourceType",
+          "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+          "jpeg-xmp",
+        ),
+      ]),
+    );
+    expect(aiGen[0]).toMatchObject({
+      technique: "xmp",
+      aiRelated: true,
+      scope: "generation",
+      fieldPath: "jpeg-xmp:iptcExt:DigitalSourceType",
+    });
+
+    const aiEdit = metadataFindings(
+      report([
+        entry(
+          "iptcExt:DigitalSourceType",
+          "http://cv.iptc.org/newscodes/digitalsourcetype/compositeWithTrainedAlgorithmicMedia",
+          "avif-xmp",
+        ),
+      ]),
+    );
+    expect(aiEdit[0]).toMatchObject({ technique: "xmp", aiRelated: true, scope: "edit" });
+
+    const capture = metadataFindings(
+      report([
+        entry(
+          "iptcExt:DigitalSourceType",
+          "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture",
+          "jpeg-xmp",
+        ),
+      ]),
+    );
+    expect(capture[0]).toMatchObject({ technique: "xmp", aiRelated: false, scope: "capture" });
+  });
+
+  it("recognizes modern AI tools and generator-specific chunks while redacting contents", () => {
+    const flux = metadataFindings(report([entry("Software", "FLUX.1 Dev", "png-text")]));
+    expect(flux[0]).toMatchObject({ aiRelated: true, scope: "generation" });
+
+    const invoke = metadataFindings(report([entry("invokeai_metadata", null, "png-text")]));
+    expect(invoke[0]).toMatchObject({ aiRelated: true, scope: "generation" });
+
+    const a1111 = metadataFindings(report([entry("UserComment:ai-parameters", null, "jpeg-exif")]));
+    expect(a1111[0]).toMatchObject({ technique: "exif", aiRelated: true, scope: "generation" });
   });
 });

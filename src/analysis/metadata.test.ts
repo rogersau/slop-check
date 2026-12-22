@@ -67,11 +67,7 @@ function jpeg(data: Uint8Array): Uint8Array {
   return join(Uint8Array.of(0xff, 0xd8), data, Uint8Array.of(0xff, 0xd9));
 }
 
-function makeTiff(
-  littleEndian: boolean,
-  tag = 0x0131,
-  text = "Fixture Tool\0",
-): Uint8Array {
+function makeTiff(littleEndian: boolean, tag = 0x0131, text = "Fixture Tool\0"): Uint8Array {
   const value = ascii(text);
   const result = new Uint8Array(8 + 2 + 12 + 4 + value.byteLength);
   const view = new DataView(result.buffer);
@@ -89,11 +85,7 @@ function makeTiff(
   return result;
 }
 
-function makeExif(
-  littleEndian: boolean,
-  tag = 0x0131,
-  text = "Fixture Tool\0",
-): Uint8Array {
+function makeExif(littleEndian: boolean, tag = 0x0131, text = "Fixture Tool\0"): Uint8Array {
   return join(ascii("Exif\0\0"), makeTiff(littleEndian, tag, text));
 }
 
@@ -144,9 +136,7 @@ describe("parseMetadata", () => {
     const packet = xmpPacket(
       "<xmp:CreatorTool>Midjourney</xmp:CreatorTool><xmp:Prompt>secret prompt</xmp:Prompt>",
     );
-    const result = await parseMetadata(
-      arrayBuffer(pngItxt("XML:com.adobe.xmp", packet)),
-    );
+    const result = await parseMetadata(arrayBuffer(pngItxt("XML:com.adobe.xmp", packet)));
 
     expect(result.entries).toContainEqual({
       source: "png-xmp",
@@ -159,9 +149,7 @@ describe("parseMetadata", () => {
 
   it("extracts PNG XMP CreatorTool from compact RDF attribute form", async () => {
     const packet = xmpPacket("", ' xmp:CreatorTool="Stable Diffusion"');
-    const result = await parseMetadata(
-      arrayBuffer(pngItxt("XML:com.adobe.xmp", packet)),
-    );
+    const result = await parseMetadata(arrayBuffer(pngItxt("XML:com.adobe.xmp", packet)));
 
     expect(result.entries).toContainEqual({
       source: "png-xmp",
@@ -175,9 +163,7 @@ describe("parseMetadata", () => {
     const compressed = await deflate(
       xmpPacket("<xmp:CreatorTool>Compressed Tool</xmp:CreatorTool>"),
     );
-    const result = await parseMetadata(
-      arrayBuffer(pngItxt("XML:com.adobe.xmp", compressed, 1)),
-    );
+    const result = await parseMetadata(arrayBuffer(pngItxt("XML:com.adobe.xmp", compressed, 1)));
 
     expect(result.entries).toContainEqual({
       source: "png-xmp",
@@ -189,9 +175,7 @@ describe("parseMetadata", () => {
 
   it("reports malformed PNG XMP CreatorTool markup instead of treating it as absent", async () => {
     const packet = xmpPacket("", ' xmp:CreatorTool="unfinished');
-    const result = await parseMetadata(
-      arrayBuffer(pngItxt("XML:com.adobe.xmp", packet)),
-    );
+    const result = await parseMetadata(arrayBuffer(pngItxt("XML:com.adobe.xmp", packet)));
 
     expect(result.entries).toEqual([]);
     expect(result.skippedReason).toMatch(/malformed XMP/i);
@@ -219,10 +203,7 @@ describe("parseMetadata", () => {
     expect(nestedResult.limitsHit).toContain("XMP resource scope not established");
 
     for (const identity of [' rdf:about="other"', ' rdf:nodeID="node-1"', ' rdf:ID="id-1"']) {
-      const otherImage = xmpPacket(
-        "<xmp:CreatorTool>Other resource</xmp:CreatorTool>",
-        identity,
-      );
+      const otherImage = xmpPacket("<xmp:CreatorTool>Other resource</xmp:CreatorTool>", identity);
       const otherResult = await parseMetadata(
         arrayBuffer(pngItxt("XML:com.adobe.xmp", otherImage)),
       );
@@ -243,17 +224,17 @@ describe("parseMetadata", () => {
     expect(result.limitsHit).toEqual([]);
   });
 
-  it.each([
-    "<9bad/>",
-    "<xmp::CreatorTool>fake</xmp::CreatorTool>",
-  ])("rejects malformed XMP names: %s", async (content) => {
-    const result = await parseMetadata(
-      arrayBuffer(pngItxt("XML:com.adobe.xmp", xmpPacket(content))),
-    );
+  it.each(["<9bad/>", "<xmp::CreatorTool>fake</xmp::CreatorTool>"])(
+    "rejects malformed XMP names: %s",
+    async (content) => {
+      const result = await parseMetadata(
+        arrayBuffer(pngItxt("XML:com.adobe.xmp", xmpPacket(content))),
+      );
 
-    expect(result.entries).toEqual([]);
-    expect(result.skippedReason).toMatch(/malformed XMP/i);
-  });
+      expect(result.entries).toEqual([]);
+      expect(result.skippedReason).toMatch(/malformed XMP/i);
+    },
+  );
 
   it("requires whitespace between XMP attributes", async () => {
     const packet = ascii(
@@ -286,9 +267,7 @@ describe("parseMetadata", () => {
       xmpPacket("<xmp:CreatorTool>first</xmp:CreatorTool>"),
       xmpPacket("<xmp:CreatorTool>second</xmp:CreatorTool>"),
     );
-    const twoRootResult = await parseMetadata(
-      arrayBuffer(pngItxt("XML:com.adobe.xmp", twoRoots)),
-    );
+    const twoRootResult = await parseMetadata(arrayBuffer(pngItxt("XML:com.adobe.xmp", twoRoots)));
     expect(twoRootResult.entries).toEqual([]);
     expect(twoRootResult.skippedReason).toMatch(/multiple roots/i);
   });
@@ -296,10 +275,10 @@ describe("parseMetadata", () => {
   it("stops on excessive XMP nesting without accepting a partial positive", async () => {
     const depth = 130;
     const opening = Array.from({ length: depth }, (_, index) => `<n${index}>`).join("");
-    const closing = Array.from({ length: depth }, (_, index) => `</n${depth - index - 1}>`).join("");
-    const packet = xmpPacket(
-      `${opening}<xmp:CreatorTool>Too deep</xmp:CreatorTool>${closing}`,
+    const closing = Array.from({ length: depth }, (_, index) => `</n${depth - index - 1}>`).join(
+      "",
     );
+    const packet = xmpPacket(`${opening}<xmp:CreatorTool>Too deep</xmp:CreatorTool>${closing}`);
     const result = await parseMetadata(arrayBuffer(pngItxt("XML:com.adobe.xmp", packet)));
 
     expect(result.entries).toEqual([]);
@@ -339,12 +318,7 @@ describe("parseMetadata", () => {
   it("reports nonstandard PNG XMP iTXt language fields", async () => {
     const result = await parseMetadata(
       arrayBuffer(
-        pngItxt(
-          "XML:com.adobe.xmp",
-          xmpPacket("<xmp:CreatorTool>Tool</xmp:CreatorTool>"),
-          0,
-          "en",
-        ),
+        pngItxt("XML:com.adobe.xmp", xmpPacket("<xmp:CreatorTool>Tool</xmp:CreatorTool>"), 0, "en"),
       ),
     );
 
@@ -522,9 +496,7 @@ describe("parseMetadata", () => {
 
   it("skips a PNG XMP packet larger than 1 MiB before decoding it", async () => {
     const packet = xmpPacket(`<xmp:CreatorTool>${"X".repeat(1024 * 1024)}</xmp:CreatorTool>`);
-    const result = await parseMetadata(
-      arrayBuffer(pngItxt("XML:com.adobe.xmp", packet)),
-    );
+    const result = await parseMetadata(arrayBuffer(pngItxt("XML:com.adobe.xmp", packet)));
 
     expect(result.entries).toEqual([]);
     expect(result.limitsHit).toContain("field exceeds 1 MiB");
@@ -558,12 +530,82 @@ describe("parseMetadata", () => {
   });
 
   it("stops after a bounded number of PNG chunks and reports partial metadata", async () => {
-    const chunks = Array.from({ length: 4097 }, () => pngChunk("tEXt", join(ascii("x"), Uint8Array.of(0))));
+    const chunks = Array.from({ length: 4097 }, () =>
+      pngChunk("tEXt", join(ascii("x"), Uint8Array.of(0))),
+    );
     const result = await parseMetadata(
       arrayBuffer(join(PNG_SIGNATURE, ...chunks, pngChunk("IEND", new Uint8Array()))),
     );
 
     expect(result.limitsHit).toContain("metadata chunk limit reached");
     expect(result.skippedReason).toBeNull();
+  });
+
+  it("extracts IPTC DigitalSourceType from XMP attribute and element forms", async () => {
+    const attrPacket = ascii(
+      '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:iptcExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/" iptcExt:DigitalSourceType="http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"/></rdf:RDF></x:xmpmeta>',
+    );
+    const attrRes = await parseMetadata(arrayBuffer(pngItxt("XML:com.adobe.xmp", attrPacket)));
+    expect(attrRes.entries).toContainEqual({
+      source: "png-xmp",
+      field: "iptcExt:DigitalSourceType",
+      value: "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+      bytes: 70,
+    });
+
+    const elPacket = ascii(
+      '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/"><Iptc4xmpExt:DigitalSourceType>http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture</Iptc4xmpExt:DigitalSourceType></rdf:Description></rdf:RDF></x:xmpmeta>',
+    );
+    const elRes = await parseMetadata(arrayBuffer(webp(webpChunk("XMP ", elPacket))));
+    expect(elRes.entries).toContainEqual({
+      source: "webp-xmp",
+      field: "iptcExt:DigitalSourceType",
+      value: "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture",
+      bytes: 61,
+    });
+  });
+
+  it("detects Automatic1111 parameters in EXIF UserComment without retaining the prompt text", async () => {
+    const comment = ascii(
+      "ASCII\0\0\0a secret private prompt\nSteps: 28, Sampler: Euler a, CFG scale: 7, Seed: 42",
+    );
+    const ifd0Start = 8;
+    const exifStart = 8 + 2 + 12 + 4;
+    const dataStart = exifStart + 2 + 12 + 4;
+    const tiff = new Uint8Array(dataStart + comment.byteLength);
+    const view = new DataView(tiff.buffer);
+    tiff.set(ascii("MM"), 0);
+    view.setUint16(2, 42, false);
+    view.setUint32(4, ifd0Start, false);
+    view.setUint16(ifd0Start, 1, false);
+    view.setUint16(ifd0Start + 2, 0x8769, false);
+    view.setUint16(ifd0Start + 4, 4, false);
+    view.setUint32(ifd0Start + 6, 1, false);
+    view.setUint32(ifd0Start + 10, exifStart, false);
+    view.setUint16(exifStart, 1, false);
+    view.setUint16(exifStart + 2, 0x9286, false);
+    view.setUint16(exifStart + 4, 7, false);
+    view.setUint32(exifStart + 6, comment.byteLength, false);
+    view.setUint32(exifStart + 10, dataStart, false);
+    tiff.set(comment, dataStart);
+
+    const exifSeg = join(ascii("Exif\0\0"), tiff);
+    const result = await parseMetadata(arrayBuffer(jpeg(jpegSegment(0xe1, exifSeg))));
+    expect(result.entries).toContainEqual({
+      source: "jpeg-exif",
+      field: "UserComment:ai-parameters",
+      value: null,
+      bytes: comment.byteLength,
+    });
+    expect(JSON.stringify(result)).not.toContain("secret private prompt");
+  });
+
+  it("records InvokeAI chunk presence without retaining prompt data", async () => {
+    const raw = ascii('{"prompt":"hidden invoke prompt"}');
+    const result = await parseMetadata(arrayBuffer(pngText("invokeai_metadata", raw)));
+    expect(result.entries).toEqual([
+      { source: "png-text", field: "invokeai_metadata", value: null, bytes: raw.byteLength },
+    ]);
+    expect(JSON.stringify(result)).not.toContain("hidden invoke prompt");
   });
 });

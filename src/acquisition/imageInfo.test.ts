@@ -97,8 +97,39 @@ function makeBytes(length: number, seed = 0): ArrayBuffer {
   return out.buffer;
 }
 
+function makeBmffBox(type: string, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(8 + payload.byteLength);
+  new DataView(out.buffer).setUint32(0, out.byteLength);
+  out.set(new TextEncoder().encode(type), 4);
+  out.set(payload, 8);
+  return out;
+}
+
+function makeAvif(
+  width: number,
+  height: number,
+  options: { animated?: boolean } = {},
+): ArrayBuffer {
+  const brand = options.animated ? "avis" : "avif";
+  const ftyp = makeBmffBox("ftyp", new TextEncoder().encode(`${brand}\0\0\0\0mif1${brand}`));
+  const ispePayload = new Uint8Array(12);
+  const ispeView = new DataView(ispePayload.buffer);
+  ispeView.setUint32(4, width);
+  ispeView.setUint32(8, height);
+  const ispe = makeBmffBox("ispe", ispePayload);
+  const ipco = makeBmffBox("ipco", ispe);
+  const iprp = makeBmffBox("iprp", ipco);
+  const metaPayload = new Uint8Array(4 + iprp.byteLength);
+  metaPayload.set(iprp, 4);
+  const meta = makeBmffBox("meta", metaPayload);
+  const out = new Uint8Array(ftyp.byteLength + meta.byteLength);
+  out.set(ftyp, 0);
+  out.set(meta, ftyp.byteLength);
+  return out.buffer;
+}
+
 describe("validateImageBytes", () => {
-  it("accepts PNG, JPEG and WebP containers with bounded dimensions", () => {
+  it("accepts PNG, JPEG, WebP and AVIF containers with bounded dimensions", () => {
     const png = validateImageBytes(makePng(640, 480));
     expect(png).toMatchObject({ ok: true, info: { format: "png", width: 640, height: 480 } });
 
@@ -107,6 +138,19 @@ describe("validateImageBytes", () => {
 
     const webp = validateImageBytes(makeWebp(800, 600, false), "image/webp");
     expect(webp).toMatchObject({ ok: true, info: { format: "webp", width: 800, height: 600 } });
+
+    const avif = validateImageBytes(makeAvif(1024, 768), "image/avif");
+    expect(avif).toMatchObject({
+      ok: true,
+      info: { format: "avif", mime: "image/avif", width: 1024, height: 768 },
+    });
+  });
+
+  it("rejects animated AVIF (avis)", () => {
+    expect(validateImageBytes(makeAvif(64, 64, { animated: true }))).toMatchObject({
+      ok: false,
+      error: { code: "animation" },
+    });
   });
 
   it("rejects empty files", () => {

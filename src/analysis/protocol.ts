@@ -1,4 +1,5 @@
 import type { C2paReport } from "./c2paReport";
+import type { ForensicContext } from "./forensicContext";
 import type { MetadataReport } from "./metadata";
 
 export type LocalCheckReport = {
@@ -6,6 +7,7 @@ export type LocalCheckReport = {
   c2paError: string | null;
   metadata: MetadataReport | null;
   metadataError: string | null;
+  forensics?: ForensicContext | null;
 };
 
 export type LocalCheckRequest = {
@@ -13,6 +15,8 @@ export type LocalCheckRequest = {
   scanId: string;
   requestId: number;
   format: string;
+  width?: number;
+  height?: number;
   blob: Blob;
   /** Local-development only trust override; ignored outside localhost. */
   testTrustAnchorsPem?: string;

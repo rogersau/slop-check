@@ -9,6 +9,8 @@ export type LocalCheckOutcome =
 export type CheckOptions = {
   scanId: string;
   format: string;
+  width?: number;
+  height?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
   onProgress?: (report: LocalCheckReport) => void;
@@ -195,6 +197,8 @@ export class LocalChecker {
         scanId: options.scanId,
         requestId,
         format: options.format,
+        ...(options.width !== undefined ? { width: options.width } : {}),
+        ...(options.height !== undefined ? { height: options.height } : {}),
         blob,
         ...(testTrustAnchorsPem ? { testTrustAnchorsPem } : {}),
       };

@@ -14,15 +14,42 @@ export type MetadataRule = {
 
 /**
  * Small, explicit, fixture-tested rule table. Matches field names and, for
- * tool-name fields only, curated tool names. Prompt-bearing values are never
- * retained and are never matched against provider names.
+ * tool-name or IPTC DigitalSourceType fields only, curated values.
+ * Prompt-bearing values are never retained and are never matched against provider names.
  */
 export const METADATA_RULES: MetadataRule[] = [
+  {
+    id: "iptc-ai-generation",
+    field: /^(?:iptcExt:)?DigitalSourceType$/i,
+    value: /\btrainedAlgorithmicMedia\b/i,
+    aiRelated: true,
+    scope: "generation",
+    summary:
+      "Unsigned IPTC metadata declares this image as AI-generated (trainedAlgorithmicMedia). Metadata can be edited, so treat this as a clue, not proof.",
+  },
+  {
+    id: "iptc-ai-edit",
+    field: /^(?:iptcExt:)?DigitalSourceType$/i,
+    value: /\b(?:compositeWithTrainedAlgorithmicMedia|algorithmicallyEnhanced)\b/i,
+    aiRelated: true,
+    scope: "edit",
+    summary:
+      "Unsigned IPTC metadata declares AI-assisted editing. Metadata can be edited, so treat this as a clue, not proof.",
+  },
+  {
+    id: "iptc-capture",
+    field: /^(?:iptcExt:)?DigitalSourceType$/i,
+    value: /\b(?:digitalCapture|computationalCapture|compositeCapture)\b/i,
+    aiRelated: false,
+    scope: "capture",
+    summary:
+      "Unsigned IPTC metadata declares camera or device capture. This is editable metadata, not cryptographic proof.",
+  },
   {
     id: "generator-tool",
     field: /^(Software|xmp:CreatorTool|Generator)$/i,
     value:
-      /\b(?:dall[-·\s]?e|midjourney|stable[-_\s]+diffusion|sdxl|comfyui|invokeai|automatic1111|novelai|firefly|imagen|gemini|grok|leonardo|ideogram)\b/i,
+      /\b(?:dall[-·\s]?e|midjourney|stable[-_\s]+diffusion|sdxl|comfyui|invokeai|automatic1111|novelai|firefly|imagen|gemini|grok|leonardo|ideogram|flux|black[\s_-]+forest[\s_-]+labs|gpt[-_\s]*image|openai|recraft|playground[\s_-]*ai|krea|bria|luma|runway|sora|dreamstudio|fooocus|swarmui|draw[\s_-]+things|civitai|seedream|qwen[-_\s]*image|nano[-_\s]+banana|bing[\s_-]+image[\s_-]+creator)\b/i,
     aiRelated: true,
     scope: "generation",
     summary:
@@ -44,10 +71,19 @@ export const METADATA_RULES: MetadataRule[] = [
     summary: "The file contains data from an AI image workflow. We don't show the contents.",
   },
   {
+    id: "ai-generator-chunk",
+    field:
+      /^(?:invokeai_metadata|invokeai_graph|sd-metadata|dream|sui_image_params|generation_data|novelai_metadata|comfyui|UserComment:ai-parameters)$/i,
+    aiRelated: true,
+    scope: "generation",
+    summary:
+      "The file contains metadata fields commonly written by AI image generators. We don't show the contents.",
+  },
+  {
     id: "edit-tool",
     field: /^(Software|xmp:CreatorTool|Generator)$/i,
     value:
-      /\b(?:adobe|photoshop|lightroom|capture[\s_-]+one|gimp|affinity|pixelmator|darktable|rawtherapee)\b/i,
+      /\b(?:adobe|photoshop|lightroom|capture[\s_-]+one|gimp|affinity|pixelmator|photomator|darktable|rawtherapee|canva|figma|snapseed|vsco|procreate)\b/i,
     aiRelated: false,
     scope: "edit",
     summary:
@@ -65,7 +101,12 @@ export const METADATA_RULES: MetadataRule[] = [
 
 function techniqueFor(entry: MetadataEntry): string {
   if (entry.source === "png-text") return "png-text";
-  if (entry.source === "jpeg-exif" || entry.source === "png-exif" || entry.source === "webp-exif") {
+  if (
+    entry.source === "jpeg-exif" ||
+    entry.source === "png-exif" ||
+    entry.source === "webp-exif" ||
+    entry.source === "avif-exif"
+  ) {
     return "exif";
   }
   return "xmp";

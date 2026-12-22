@@ -2,18 +2,16 @@ import { useMemo, useRef, useState } from "react";
 import { TRUST_SNAPSHOT } from "../analysis/trust/snapshot";
 import type { RemoteCapabilities } from "../../shared/remote";
 import type { CredentialValidation, Detection, Finding, FindingScope } from "../domain/analysis";
-import {
-  deriveHeadline,
-  NEGATIVE_CAVEAT,
-  summarizeCoverage,
-  type HeadlineKind,
-} from "../domain/headline";
-import { deriveEvidenceGuide } from "../domain/evidenceGuide";
+import { buildMarkdownSummary } from "../domain/compare";
+import { deriveHeadline, NEGATIVE_CAVEAT, summarizeCoverage } from "../domain/headline";
+import { deriveEvidenceGuide, type EvidenceStrength } from "../domain/evidenceGuide";
 import { localEvidence } from "../domain/localEvidence";
 import { buildSanitisedReport } from "../domain/report";
 import { buildReadableReport, buildSummaryText } from "../domain/readableReport";
 import { hasRemoteConsent, type ScanState } from "../domain/scan";
 import { CredentialChecks } from "./CredentialChecks";
+import { EmptyDiagnostic } from "./EmptyDiagnostic";
+import { ForensicLedger, toForensicSummaryView } from "./ForensicLedger";
 import { ImagePreview } from "./ImagePreview";
 import { ImageFingerprint } from "./ImageFingerprint";
 import { RecordedHistory } from "./RecordedHistory";
@@ -21,21 +19,15 @@ import { TurnstileWidget } from "./TurnstileWidget";
 import { deriveRecordedHistory } from "../domain/recordedHistory";
 import { deriveCredentialChecks } from "../domain/credentialChecks";
 import { formatTechnicalDetails } from "../domain/technicalDetails";
-import {
-  AlertIcon,
-  DownloadIcon,
-  FileIcon,
-  InfoIcon,
-  LockIcon,
-  QuestionIcon,
-  RefreshIcon,
-} from "./icons";
+import { DownloadIcon, FileIcon, InfoIcon, LockIcon, RefreshIcon } from "./icons";
 import "./App.css";
 
 type ResultViewProps = {
   state: ScanState;
   capabilities: RemoteCapabilities | null;
   capabilitiesLoading: boolean;
+  offline?: boolean;
+  queuePosition?: { index: number; total: number } | null;
   onRefreshCapabilities: () => void;
   onReset: () => void;
   onRetryLocal: () => void;
@@ -64,10 +56,43 @@ const TECHNIQUE_LABELS: Record<string, string> = {
   "c2pa.actions": "Signed history",
   "png-text": "Text stored in file",
   exif: "Camera/app details",
-  xmp: "Editing details",
+  xmp: "Editing / IPTC details",
   synthid: "Invisible watermark (SynthID)",
   "metadata-coverage": "Metadata coverage",
 };
+
+const STRENGTH_WORD: Record<EvidenceStrength, string> = {
+  strong: "Strong",
+  supporting: "Supporting",
+  limited: "Limited",
+  none: "None found",
+  incomplete: "Incomplete",
+  conflicting: "Conflicting",
+};
+
+const STRENGTH_PIPS: Record<EvidenceStrength, number> = {
+  strong: 4,
+  supporting: 3,
+  limited: 2,
+  conflicting: 2,
+  none: 0,
+  incomplete: 0,
+};
+
+function StrengthStamp({ strength, label }: { strength: EvidenceStrength; label: string }) {
+  return (
+    <div className="strength-stamp" data-strength={strength} aria-hidden="true">
+      <span className="stamp-kicker">Evidence</span>
+      <span className="stamp-word">{STRENGTH_WORD[strength]}</span>
+      <span className="stamp-pips">
+        {[0, 1, 2, 3].map((i) => (
+          <i key={i} data-on={i < STRENGTH_PIPS[strength] || undefined} />
+        ))}
+      </span>
+      <span className="stamp-label">{label}</span>
+    </div>
+  );
+}
 
 function techniqueLabel(technique: string): string {
   return TECHNIQUE_LABELS[technique] ?? technique;
@@ -77,6 +102,7 @@ function fileTypeLabel(mime: string): string {
   if (mime === "image/png") return "PNG image";
   if (mime === "image/jpeg") return "JPEG image";
   if (mime === "image/webp") return "WebP image";
+  if (mime === "image/avif") return "AVIF image";
   return mime;
 }
 
@@ -88,7 +114,8 @@ const LIMIT_REASONS: Record<string, string> = {
   "metadata segment limit reached": "there were more file sections than we read",
   "XMP element limit reached": "the editing record contained too many entries",
   "XMP depth limit reached": "the editing record was nested too deeply to read safely",
-  "XMP resource scope not established": "we couldn't confirm which image the editing record described",
+  "XMP resource scope not established":
+    "we couldn't confirm which image the editing record described",
 };
 
 const SCOPE_LABELS: Record<FindingScope, string> = {
@@ -98,13 +125,6 @@ const SCOPE_LABELS: Record<FindingScope, string> = {
   capture: "Camera photo",
   unknown: "Unclear",
 };
-
-function HeadlineIcon({ kind }: { kind: HeadlineKind }) {
-  if (kind === "credentials") return <FileIcon />;
-  if (kind === "review") return <QuestionIcon />;
-  if (kind === "no-signals" || kind === "incomplete") return <InfoIcon />;
-  return <AlertIcon />;
-}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -135,6 +155,8 @@ export function ResultView({
   state,
   capabilities,
   capabilitiesLoading,
+  offline = false,
+  queuePosition = null,
   onRefreshCapabilities,
   onReset,
   onRetryLocal,
@@ -142,7 +164,7 @@ export function ResultView({
   onRunRemote,
   onCancelRemote,
 }: ResultViewProps) {
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "manual">("idle");
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "copied-md" | "manual">("idle");
   const [manualSummary, setManualSummary] = useState("");
   const [findingPage, setFindingPage] = useState(0);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
@@ -164,6 +186,7 @@ export function ResultView({
     [local, localCheck],
   );
   const history = useMemo(() => (local?.c2pa ? deriveRecordedHistory(local.c2pa) : null), [local]);
+  const forensicView = useMemo(() => toForensicSummaryView(local?.forensics), [local?.forensics]);
   const evidence = useMemo(
     () =>
       local
@@ -204,8 +227,12 @@ export function ResultView({
     hasRemoteConsent(state.remote, remoteChecker.id, capabilities?.consent.policyVersion ?? "");
   const turnstileRequired = capabilities?.turnstile?.required ?? false;
   const turnstileSiteKey = capabilities?.turnstile?.siteKey ?? null;
+  const supportsRemoteFormat = info?.mime !== "image/avif";
   const canSendRemote =
-    remoteConsent && (!turnstileRequired || (turnstileSiteKey !== null && turnstileToken !== null));
+    !offline &&
+    supportsRemoteFormat &&
+    remoteConsent &&
+    (!turnstileRequired || (turnstileSiteKey !== null && turnstileToken !== null));
 
   function handleRunRemote(providerId: string) {
     if (!canSendRemote) return;
@@ -312,12 +339,47 @@ export function ResultView({
     }
   }
 
+  async function onCopyMarkdown() {
+    const report = currentReport();
+    if (!report) return;
+    const text = buildMarkdownSummary(report, local?.forensics ?? null);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyState("copied-md");
+    } catch {
+      setManualSummary(text);
+      setCopyState("manual");
+    }
+  }
+
+  const deliveryClues =
+    headline?.kind === "no-signals" && local?.forensics?.deliveryClues
+      ? local.forensics.deliveryClues
+      : [];
+
   return (
     <article
       className="result"
       data-scan-id={state.scanId ?? undefined}
       data-outcome={state.status}
     >
+      <div className="result-folio">
+        <span>
+          Dossier
+          {queuePosition
+            ? ` · File ${String(queuePosition.index).padStart(2, "0")} of ${String(queuePosition.total).padStart(2, "0")}`
+            : ""}
+        </span>
+        <span className="scan-local-label">
+          <LockIcon />{" "}
+          {state.remote.status === "idle"
+            ? checking
+              ? "Checking on your device"
+              : "Checked on your device"
+            : "Includes external check status"}
+        </span>
+      </div>
+
       <div className="result-head">
         <div className="preview-frame">
           {state.previewUrl && info ? (
@@ -333,14 +395,21 @@ export function ResultView({
             <FileIcon />
             {sourceKindLabel(state.source?.kind)}
           </p>
+          <p className="specimen-name">{state.source?.label ?? "Selected image"}</p>
           {info ? (
             <dl className="image-facts">
-              <dt>File type</dt>
-              <dd>{fileTypeLabel(info.mime)}</dd>
-              <dt>Size in pixels</dt>
-              <dd>{formatDimensions(info.width, info.height)}</dd>
-              <dt>File size</dt>
-              <dd>{formatBytes(info.bytes)}</dd>
+              <div>
+                <dt>File type</dt>
+                <dd>{fileTypeLabel(info.mime)}</dd>
+              </div>
+              <div>
+                <dt>Size in pixels</dt>
+                <dd>{formatDimensions(info.width, info.height)}</dd>
+              </div>
+              <div>
+                <dt>File size</dt>
+                <dd>{formatBytes(info.bytes)}</dd>
+              </div>
               <div className="fingerprint">
                 <dt>Digital fingerprint</dt>
                 <dd>
@@ -353,14 +422,6 @@ export function ResultView({
             </dl>
           ) : null}
         </div>
-        <span className="scan-local-label">
-          <LockIcon />{" "}
-          {state.remote.status === "idle"
-            ? checking
-              ? "Checking on your device"
-              : "Checked on your device"
-            : "Includes external check status"}
-        </span>
       </div>
 
       {state.source?.kind === "example" ? (
@@ -369,15 +430,17 @@ export function ResultView({
           This is a synthetic sample. It demonstrates file evidence, not known-source AI authorship.
         </p>
       ) : null}
+
       {headline ? (
         <div className={`headline headline-${headline.kind}`} role="status">
-          <span className="headline-icon" aria-hidden="true">
-            <HeadlineIcon kind={headline.kind} />
-          </span>
-          <div>
+          <div className="headline-copy">
+            <p className="headline-kicker" aria-hidden="true">
+              Finding
+            </p>
             <h3>{headline.title}</h3>
             <p>{headline.detail}</p>
           </div>
+          {guide ? <StrengthStamp strength={guide.strength} label={guide.label} /> : null}
         </div>
       ) : null}
 
@@ -399,9 +462,15 @@ export function ResultView({
         </section>
       ) : null}
 
+      {deliveryClues.length > 0 ? <EmptyDiagnostic clues={deliveryClues} /> : null}
+      {forensicView ? <ForensicLedger summary={forensicView} /> : null}
+
       {evidence ? (
         <section className="evidence-section" aria-labelledby="evidence-heading">
           <div className="section-heading">
+            <span className="section-index" aria-hidden="true">
+              § 04
+            </span>
             <h4
               id="evidence-heading"
               ref={evidenceHeading}
@@ -491,7 +560,12 @@ export function ResultView({
 
       {coverage ? (
         <section className="coverage" aria-labelledby="coverage-heading">
-          <h4 id="coverage-heading">What we checked</h4>
+          <div className="section-heading">
+            <span className="section-index" aria-hidden="true">
+              § 05
+            </span>
+            <h4 id="coverage-heading">What we checked</h4>
+          </div>
           <ul>
             {coverage.running?.map((label) => (
               <li key={`running-${label}`} className="coverage-running">
@@ -536,12 +610,14 @@ export function ResultView({
               <button
                 type="button"
                 className="button-quiet"
-                disabled={capabilitiesLoading}
+                disabled={capabilitiesLoading || offline}
                 onClick={onRefreshCapabilities}
               >
                 {capabilitiesLoading
                   ? "Checking service availability…"
-                  : "Refresh service availability"}
+                  : offline
+                    ? "Unavailable offline"
+                    : "Refresh service availability"}
               </button>
               <p>This only checks which services are available. It does not send your image.</p>
             </div>
@@ -549,114 +625,137 @@ export function ResultView({
         </section>
       ) : null}
 
-      {local?.c2pa?.manifestPresent ? <CredentialChecks report={local.c2pa} /> : null}
-      {history ? <RecordedHistory history={history} /> : null}
+      <div className="dossier-folders">
+        {local?.c2pa?.manifestPresent ? <CredentialChecks report={local.c2pa} /> : null}
+        {history ? <RecordedHistory history={history} /> : null}
 
-      {local && !checking && remoteChecker && remoteProvider ? (
-        <section className="remote-check" aria-labelledby="remote-check-heading">
-          <h4 id="remote-check-heading">Run additional checks</h4>
-          <p>{remoteProvider.label} can check the original image for its own provenance signals.</p>
-          <label className="remote-consent">
-            <input
-              type="checkbox"
-              aria-describedby="remote-disclosure"
-              checked={remoteConsent}
-              disabled={state.remote.status === "running"}
-              onChange={(event) =>
-                onRemoteConsent(
-                  remoteChecker.id,
-                  capabilities?.consent.policyVersion ?? "",
-                  event.target.checked,
-                )
-              }
-            />
-            <span>Allow {remoteProvider.label} to check this image</span>
-          </label>
-          <p id="remote-disclosure" className="remote-disclosure">
-            {remoteProvider.disclosure}
-          </p>
-          {turnstileRequired &&
-          remoteConsent &&
-          state.remote.status !== "running" &&
-          state.remote.status !== "completed" ? (
-            turnstileSiteKey ? (
-              <TurnstileWidget
-                siteKey={turnstileSiteKey}
-                resetNonce={turnstileResetNonce}
-                onToken={setTurnstileToken}
-              />
-            ) : (
-              <p className="turnstile-note" role="alert">
-                Human verification is not configured for this deployment. Additional checks are
-                unavailable.
-              </p>
-            )
-          ) : null}
-          {state.remote.status === "running" ? (
-            <div className="remote-status" role="status" aria-live="polite">
-              <span className="spinner" aria-hidden="true" />
-              <span>Checking with {remoteProvider.label}…</span>
-              <button type="button" className="button-quiet" onClick={onCancelRemote}>
-                Cancel
-              </button>
-            </div>
-          ) : null}
-          {state.remote.status === "error" ? (
-            <div className="remote-error" role="alert">
-              <span>{state.remote.message ?? "The additional check could not be completed."}</span>
-              <button
-                type="button"
-                disabled={!canSendRemote}
-                onClick={() => handleRunRemote(remoteChecker.id)}
-              >
-                Try again
-              </button>
-            </div>
-          ) : null}
-          {state.remote.status === "cancelled" ? (
-            <p className="remote-status" role="status">The additional check was cancelled.</p>
-          ) : null}
-          {state.remote.status === "completed" ? (
-            <p className="remote-status" role="status">Additional check complete.</p>
-          ) : null}
-          {state.remote.status !== "running" &&
-          state.remote.status !== "completed" &&
-          state.remote.status !== "error" ? (
-            <button
-              type="button"
-              className="button-primary"
-              disabled={!canSendRemote}
-              onClick={() => handleRunRemote(remoteChecker.id)}
-            >
-              Send to {remoteProvider.label} and check
-            </button>
-          ) : null}
-        </section>
-      ) : null}
-
-      {local || localCheck?.status !== "completed" ? (
-        <details className="technical-details">
-          <summary>Technical details</summary>
-          {technical.truncated ? (
-            <p className="technical-truncated">
-              Some technical details are omitted to keep this view responsive. The evidence results
-              are unchanged.
+        {local && !checking && remoteChecker && remoteProvider ? (
+          <section className="remote-check" aria-labelledby="remote-check-heading">
+            <h4 id="remote-check-heading">Run additional checks</h4>
+            <p>
+              {remoteProvider.label} can check the original image for its own provenance signals.
             </p>
-          ) : null}
-          <pre>{technical.text}</pre>
-        </details>
-      ) : null}
+            {offline ? (
+              <p className="turnstile-note" role="status">
+                Unavailable offline. Local checks continue to work on your device.
+              </p>
+            ) : !supportsRemoteFormat ? (
+              <p className="turnstile-note" role="status">
+                {remoteProvider.label} currently supports JPEG, PNG and WebP only. Local checks
+                still ran on this AVIF file.
+              </p>
+            ) : (
+              <>
+                <label className="remote-consent">
+                  <input
+                    type="checkbox"
+                    aria-describedby="remote-disclosure"
+                    checked={remoteConsent}
+                    disabled={state.remote.status === "running"}
+                    onChange={(event) =>
+                      onRemoteConsent(
+                        remoteChecker.id,
+                        capabilities?.consent.policyVersion ?? "",
+                        event.target.checked,
+                      )
+                    }
+                  />
+                  <span>Allow {remoteProvider.label} to check this image</span>
+                </label>
+                <p id="remote-disclosure" className="remote-disclosure">
+                  {remoteProvider.disclosure}
+                </p>
+                {turnstileRequired &&
+                remoteConsent &&
+                state.remote.status !== "running" &&
+                state.remote.status !== "completed" ? (
+                  turnstileSiteKey ? (
+                    <TurnstileWidget
+                      siteKey={turnstileSiteKey}
+                      resetNonce={turnstileResetNonce}
+                      onToken={setTurnstileToken}
+                    />
+                  ) : (
+                    <p className="turnstile-note" role="alert">
+                      Human verification is not configured for this deployment. Additional checks
+                      are unavailable.
+                    </p>
+                  )
+                ) : null}
+                {state.remote.status === "running" ? (
+                  <div className="remote-status" role="status" aria-live="polite">
+                    <span className="spinner" aria-hidden="true" />
+                    <span>Checking with {remoteProvider.label}…</span>
+                    <button type="button" className="button-quiet" onClick={onCancelRemote}>
+                      Cancel
+                    </button>
+                  </div>
+                ) : null}
+                {state.remote.status === "error" ? (
+                  <div className="remote-error" role="alert">
+                    <span>
+                      {state.remote.message ?? "The additional check could not be completed."}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!canSendRemote}
+                      onClick={() => handleRunRemote(remoteChecker.id)}
+                    >
+                      Try again
+                    </button>
+                  </div>
+                ) : null}
+                {state.remote.status === "cancelled" ? (
+                  <p className="remote-status" role="status">
+                    The additional check was cancelled.
+                  </p>
+                ) : null}
+                {state.remote.status === "completed" ? (
+                  <p className="remote-status" role="status">
+                    Additional check complete.
+                  </p>
+                ) : null}
+                {state.remote.status !== "running" &&
+                state.remote.status !== "completed" &&
+                state.remote.status !== "error" ? (
+                  <button
+                    type="button"
+                    className="button-primary"
+                    disabled={!canSendRemote}
+                    onClick={() => handleRunRemote(remoteChecker.id)}
+                  >
+                    Send to {remoteProvider.label} and check
+                  </button>
+                ) : null}
+              </>
+            )}
+          </section>
+        ) : null}
 
-      {limitations.length > 0 ? (
-        <details className="technical-details">
-          <summary>Limits of these checks ({limitations.length})</summary>
-          <ul className="limitations">
-            {limitations.map((limitation, index) => (
-              <li key={index}>{limitation}</li>
-            ))}
-          </ul>
-        </details>
-      ) : null}
+        {local || localCheck?.status !== "completed" ? (
+          <details className="technical-details">
+            <summary>Technical details</summary>
+            {technical.truncated ? (
+              <p className="technical-truncated">
+                Some technical details are omitted to keep this view responsive. The evidence
+                results are unchanged.
+              </p>
+            ) : null}
+            <pre>{technical.text}</pre>
+          </details>
+        ) : null}
+
+        {limitations.length > 0 ? (
+          <details className="technical-details">
+            <summary>Limits of these checks ({limitations.length})</summary>
+            <ul className="limitations">
+              {limitations.map((limitation, index) => (
+                <li key={index}>{limitation}</li>
+              ))}
+            </ul>
+          </details>
+        ) : null}
+      </div>
 
       <p className="caveat">{NEGATIVE_CAVEAT}</p>
 
@@ -689,19 +788,31 @@ export function ResultView({
           <summary>Report options</summary>
           <p>
             The readable report opens in your browser and can be printed or saved as a PDF. It
-            includes no original image.
+            includes no original image, filename, GPS coordinates or prompt text.
           </p>
-          <button type="button" onClick={onDownloadReport}>
-            <DownloadIcon />
-            Download report
-          </button>
-          <span className="field-help"> JSON · for detailed inspection</span>
+          <div className="export-actions">
+            <button type="button" onClick={onDownloadReport}>
+              <DownloadIcon />
+              Download report
+            </button>
+            <button type="button" onClick={onCopyMarkdown}>
+              Copy Markdown card
+            </button>
+          </div>
+          <span className="field-help">
+            JSON &amp; Markdown · for detailed inspection or sharing
+          </span>
         </details>
       ) : null}
       {copyState === "copied" ? (
         <p className="copy-status" role="status">
           Summary copied. It includes the result and its limitations, without the image or
           fingerprint.
+        </p>
+      ) : null}
+      {copyState === "copied-md" ? (
+        <p className="copy-status" role="status">
+          Markdown card copied without the image, filename or GPS coordinates.
         </p>
       ) : null}
       {copyState === "manual" ? (

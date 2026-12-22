@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
-import { ImageIcon, UploadIcon } from "./icons";
+import { UploadIcon } from "./icons";
 
 type DropZoneProps = {
   onFiles: (files: File[]) => void;
@@ -71,8 +71,6 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
       onFiles(files);
     }
 
-    // Capture prevents a file drop on an image, result, or empty page area from
-    // navigating away before the target receives it.
     document.addEventListener("dragover", onDragOver, true);
     document.addEventListener("drop", onDrop, true);
     document.addEventListener("dragenter", onDragEnter, true);
@@ -142,25 +140,27 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
       data-testid="drop-zone"
     >
       {compact ? null : (
-        <div className="drop-zone-icon" aria-hidden="true">
-          <ImageIcon />
-        </div>
+        <p className="drop-plate" aria-hidden="true">
+          {dragging ? "Release to check" : "Plate 01 · Awaiting specimen"}
+        </p>
       )}
-      <p className="drop-instruction">
-        {compact ? "Drop another image here" : "Drop an image here"}
-      </p>
-      {compact ? null : <p className="drop-hint">Or choose a file to start your check</p>}
       <button type="button" className="button-primary" onClick={() => inputRef.current?.click()}>
         <UploadIcon />
         Choose image
       </button>
+      <p className="drop-instruction">
+        {compact ? "Drop another image here" : "Drop an image here"}
+      </p>
       {compact ? null : (
         <>
+          <p className="drop-hint">
+            Add one or several. Each is checked on this device and kept for this session only.
+          </p>
           <p className="paste-shortcut">
-            You can also paste an image with <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>V</kbd>
+            Or paste with <kbd>Ctrl</kbd>+<kbd>V</kbd> / <kbd>⌘</kbd>+<kbd>V</kbd>
           </p>
           <p className="file-formats">
-            JPEG, PNG or WebP <span aria-hidden="true">·</span> Up to 10 MiB
+            JPEG · PNG · WebP · AVIF <span aria-hidden="true">—</span> up to 10 MiB each
           </p>
         </>
       )}
@@ -171,7 +171,8 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
         aria-label="Choose image"
         tabIndex={-1}
         type="file"
-        accept="image/jpeg,image/png,image/webp"
+        multiple
+        accept="image/jpeg,image/png,image/webp,image/avif"
         onChange={onChange}
       />
     </div>

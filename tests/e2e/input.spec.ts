@@ -155,7 +155,7 @@ test("paste inside the link field is not hijacked", async ({ page }) => {
   expect(await currentScanId(page)).toBeNull();
 });
 
-test("multiple files are rejected with an inline message", async ({ page }) => {
+test("multiple pasted files are queued in the session tray for comparison", async ({ page }) => {
   await page.goto("/");
   await page.evaluate(
     ({ first, second }) => {
@@ -179,11 +179,15 @@ test("multiple files are rejected with an inline message", async ({ page }) => {
     },
     {
       first: NO_MANIFEST.toString("base64"),
-      second: readFileSync(join(FIXTURES, "no-manifest.png")).toString("base64"),
+      second: readFileSync(join(FIXTURES, "metadata-ai-tool.png")).toString("base64"),
     },
   );
-  await expect(page.getByTestId("input-error")).toContainText("one image at a time");
-  expect(await currentScanId(page)).toBeNull();
+  await expect(page.locator(".queue-count")).toHaveText("2 images", { timeout: 60_000 });
+  await expect(page.locator("article[data-scan-id]")).toHaveAttribute("data-outcome", "completed", {
+    timeout: 60_000,
+  });
+  await page.getByRole("button", { name: /Compare/ }).click();
+  await expect(page.locator(".compare-table")).toBeVisible();
 });
 
 test("drag and drop accepts one image and never navigates", async ({ page }) => {
@@ -214,7 +218,7 @@ test("malformed, spoofed, oversized and animated images are rejected", async ({ 
   await page.goto("/");
 
   const cases: { file: string; pattern: RegExp }[] = [
-    { file: "spoofed.png", pattern: /isn't supported\. Please use a JPEG, PNG or WebP/ },
+    { file: "spoofed.png", pattern: /isn't supported\. Please use a JPEG, PNG, WebP or AVIF/ },
     { file: "truncated.png", pattern: /incomplete|damaged/i },
     { file: "animated.png", pattern: /Animated images aren't supported/ },
     { file: "oversized.png", pattern: /too big/ },

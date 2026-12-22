@@ -2,16 +2,18 @@ export type MetadataSource =
   | "jpeg-exif"
   | "png-exif"
   | "webp-exif"
+  | "avif-exif"
   | "jpeg-xmp"
   | "png-text"
   | "png-xmp"
-  | "webp-xmp";
+  | "webp-xmp"
+  | "avif-xmp";
 
 export type MetadataEntry = {
   source: MetadataSource;
   /** The exact container field name, e.g. "Software", "xmp:CreatorTool", "parameters". */
   field: string;
-  /** Bounded value for tool-name fields; always null for prompt-bearing fields. */
+  /** Bounded value for tool-name/IPTC fields; always null for prompt-bearing fields. */
   value: string | null;
   /** Decompressed byte size of the field. */
   bytes: number;
@@ -34,6 +36,7 @@ const PNG_XMP_KEYWORD = "XML:com.adobe.xmp";
 const XMP_NAMESPACE = "http://ns.adobe.com/xap/1.0/";
 const RDF_NAMESPACE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const XMP_META_NAMESPACE = "adobe:ns:meta/";
+const IPTC_EXT_NAMESPACE = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/";
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
 
@@ -45,6 +48,23 @@ type ParseState = {
 };
 
 type FieldKind = "tool" | "redacted" | null;
+
+const REDACTED_FIELDS = new Set([
+  "parameters",
+  "workflow",
+  "prompt",
+  "comment",
+  "description",
+  "datetime",
+  "invokeai_metadata",
+  "invokeai_graph",
+  "sd-metadata",
+  "dream",
+  "sui_image_params",
+  "generation_data",
+  "novelai_metadata",
+  "comfyui",
+]);
 
 function createState(): ParseState {
   return { entries: [], limitsHit: [], skippedReason: null, cumulativeBytes: 0 };
@@ -72,17 +92,15 @@ function skip(state: ParseState, reason: string): void {
 
 function fieldKind(field: string): FieldKind {
   const localName = field.slice(field.lastIndexOf(":") + 1).toLowerCase();
-  if (localName === "software" || localName === "creatortool" || localName === "generator") {
+  if (
+    localName === "software" ||
+    localName === "creatortool" ||
+    localName === "generator" ||
+    localName === "digitalsourcetype"
+  ) {
     return "tool";
   }
-  if (
-    localName === "parameters" ||
-    localName === "workflow" ||
-    localName === "prompt" ||
-    localName === "comment" ||
-    localName === "description" ||
-    localName === "datetime"
-  ) {
+  if (REDACTED_FIELDS.has(localName)) {
     return "redacted";
   }
   return null;
@@ -114,6 +132,28 @@ function addField(
   const value = kind === "tool" ? truncate(textDecoder.decode(valueBytes)) : null;
   state.entries.push({ source, field, value, bytes: valueBytes.byteLength });
   state.cumulativeBytes += valueBytes.byteLength;
+}
+
+function addRedactedPresence(
+  state: ParseState,
+  source: MetadataSource,
+  field: string,
+  byteLength: number,
+): void {
+  if (state.entries.length >= ENTRY_LIMIT) {
+    addLimit(state, "entry limit reached");
+    return;
+  }
+  if (byteLength > FIELD_LIMIT) {
+    addLimit(state, "field exceeds 1 MiB");
+    return;
+  }
+  if (state.cumulativeBytes + byteLength > TOTAL_LIMIT) {
+    addLimit(state, "cumulative metadata exceeds 4 MiB");
+    return;
+  }
+  state.entries.push({ source, field, value: null, bytes: byteLength });
+  state.cumulativeBytes += byteLength;
 }
 
 function accountMetadataPacket(state: ParseState, byteLength: number): boolean {
@@ -174,6 +214,17 @@ function readU32(data: Uint8Array, offset: number, littleEndian: boolean): numbe
     data[offset + 2]! * 0x100 +
     data[offset + 3]!
   );
+}
+
+function readUintBE(data: Uint8Array, offset: number, size: number): number | null {
+  if (size === 0) return 0;
+  if (!canRead(data, offset, size)) return null;
+  let value = 0;
+  for (let i = 0; i < size; i += 1) {
+    value = value * 256 + data[offset + i]!;
+    if (!Number.isSafeInteger(value)) return null;
+  }
+  return value;
 }
 
 function findByte(data: Uint8Array, value: number, start: number): number {
@@ -291,7 +342,7 @@ async function addCompressedXmp(state: ParseState, compressed: Uint8Array): Prom
     skip(state, "invalid compressed metadata");
     return;
   }
-  extractXmpCreatorTool(state, "png-xmp", result.data);
+  extractXmpMetadata(state, "png-xmp", result.data);
 }
 
 function isPng(data: Uint8Array): boolean {
@@ -309,6 +360,21 @@ function isWebp(data: Uint8Array): boolean {
     textDecoder.decode(data.subarray(0, 4)) === "RIFF" &&
     textDecoder.decode(data.subarray(8, 12)) === "WEBP"
   );
+}
+
+function isAvif(data: Uint8Array): boolean {
+  if (data.byteLength < 16 || textDecoder.decode(data.subarray(4, 8)) !== "ftyp") {
+    return false;
+  }
+  const size = readU32(data, 0, false);
+  if (size === null || size < 16 || size > data.byteLength) return false;
+  const major = textDecoder.decode(data.subarray(8, 12));
+  if (major === "avif" || major === "avis") return true;
+  for (let offset = 16; offset + 4 <= size; offset += 4) {
+    const brand = textDecoder.decode(data.subarray(offset, offset + 4));
+    if (brand === "avif" || brand === "avis") return true;
+  }
+  return false;
 }
 
 function startsWith(data: Uint8Array, prefix: number[]): boolean {
@@ -392,7 +458,7 @@ async function parseItxt(state: ParseState, data: Uint8Array): Promise<void> {
   }
   if (isXmp) {
     if (compressionFlag === 0) {
-      extractXmpCreatorTool(state, "png-xmp", data.subarray(cursor));
+      extractXmpMetadata(state, "png-xmp", data.subarray(cursor));
     } else {
       await addCompressedXmp(state, data.subarray(cursor));
     }
@@ -456,6 +522,77 @@ function trimAscii(data: Uint8Array): Uint8Array | null {
   return data.subarray(0, end);
 }
 
+function decodeUserCommentSnippet(raw: Uint8Array, littleEndian: boolean): string {
+  const sample = raw.subarray(0, Math.min(raw.byteLength, 16 * 1024));
+  if (sample.byteLength >= 8) {
+    const header = textDecoder.decode(sample.subarray(0, 8));
+    if (header.startsWith("ASCII")) {
+      return textDecoder.decode(sample.subarray(8));
+    }
+    if (header.startsWith("UNICODE")) {
+      const payload = sample.subarray(8);
+      // Detect UTF-16 byte order via zero-byte distribution if BOM absent.
+      let evenZeros = 0;
+      let oddZeros = 0;
+      const pairs = Math.min(Math.floor(payload.byteLength / 2), 64);
+      for (let i = 0; i < pairs; i += 1) {
+        if (payload[i * 2] === 0) evenZeros += 1;
+        if (payload[i * 2 + 1] === 0) oddZeros += 1;
+      }
+      const utf16Be = evenZeros > oddZeros || (!littleEndian && evenZeros === oddZeros);
+      try {
+        return new TextDecoder(utf16Be ? "utf-16be" : "utf-16le").decode(payload);
+      } catch {
+        return textDecoder.decode(payload);
+      }
+    }
+  }
+  return textDecoder.decode(sample);
+}
+
+function looksLikeAiUserComment(raw: Uint8Array, littleEndian: boolean): boolean {
+  const text = decodeUserCommentSnippet(raw, littleEndian);
+  const a1111 =
+    /\bSteps:\s*\d+/i.test(text) &&
+    /\b(?:Sampler|CFG scale|Schedule type|Seed|Model hash):/i.test(text);
+  const comfy = /"class_type"\s*:/.test(text) && /"inputs"\s*:/.test(text);
+  return a1111 || comfy;
+}
+
+function inspectExifSubIfd(
+  state: ParseState,
+  source: MetadataSource,
+  tiff: Uint8Array,
+  exifIfdOffset: number,
+  littleEndian: boolean,
+): void {
+  if (!canRead(tiff, exifIfdOffset, 2)) return;
+  const count = readU16(tiff, exifIfdOffset, littleEndian);
+  if (count === null) return;
+  const entriesStart = exifIfdOffset + 2;
+  const available = Math.floor((tiff.byteLength - entriesStart) / 12);
+  const toRead = Math.min(count, Math.max(0, available), 256);
+
+  for (let index = 0; index < toRead; index += 1) {
+    const entryOffset = entriesStart + index * 12;
+    const tag = readU16(tiff, entryOffset, littleEndian);
+    if (tag !== 0x9286) continue; // UserComment
+    const type = readU16(tiff, entryOffset + 2, littleEndian);
+    const byteCount = readU32(tiff, entryOffset + 4, littleEndian);
+    if ((type !== 7 && type !== 2) || byteCount === null || byteCount < 16) continue;
+    if (byteCount > FIELD_LIMIT) {
+      addOversizedField(state);
+      continue;
+    }
+    const valueOffset = readU32(tiff, entryOffset + 8, littleEndian);
+    if (valueOffset === null || !canRead(tiff, valueOffset, byteCount)) continue;
+    const raw = tiff.subarray(valueOffset, valueOffset + byteCount);
+    if (looksLikeAiUserComment(raw, littleEndian)) {
+      addRedactedPresence(state, source, "UserComment:ai-parameters", byteCount);
+    }
+  }
+}
+
 function parseTiff(state: ParseState, source: MetadataSource, tiff: Uint8Array): void {
   if (tiff.byteLength < 8) {
     skip(state, "malformed Exif header");
@@ -481,9 +618,22 @@ function parseTiff(state: ParseState, source: MetadataSource, tiff: Uint8Array):
   const entriesStart = ifdOffset + 2;
   const availableEntries = Math.floor((tiff.byteLength - entriesStart) / 12);
   const entriesToRead = Math.min(entryCount, Math.max(0, availableEntries));
+  let exifSubIfdOffset: number | null = null;
+
   for (let index = 0; index < entriesToRead; index += 1) {
     const entryOffset = entriesStart + index * 12;
     const tag = readU16(tiff, entryOffset, littleEndian);
+    if (tag === 0x8769) {
+      const ptrType = readU16(tiff, entryOffset + 2, littleEndian);
+      const ptrCount = readU32(tiff, entryOffset + 4, littleEndian);
+      if (ptrType === 4 && ptrCount === 1) {
+        const ptr = readU32(tiff, entryOffset + 8, littleEndian);
+        if (ptr !== null && ptr !== ifdOffset && ptr > 0 && ptr < tiff.byteLength) {
+          exifSubIfdOffset = ptr;
+        }
+      }
+      continue;
+    }
     if (tag !== 0x0131 && tag !== 0x0132) {
       continue;
     }
@@ -494,14 +644,7 @@ function parseTiff(state: ParseState, source: MetadataSource, tiff: Uint8Array):
     }
 
     let valueBytes: Uint8Array | null = null;
-    let field: "Software" | "DateTime";
-    if (tag === 0x0131) {
-      field = "Software";
-    } else if (tag === 0x0132) {
-      field = "DateTime";
-    } else {
-      continue;
-    }
+    const field: "Software" | "DateTime" = tag === 0x0131 ? "Software" : "DateTime";
     if (count <= 4) {
       valueBytes = tiff.subarray(entryOffset + 8, entryOffset + 8 + count);
     } else {
@@ -524,6 +667,9 @@ function parseTiff(state: ParseState, source: MetadataSource, tiff: Uint8Array):
     if (trimmed !== null) {
       addField(state, source, field, trimmed);
     }
+  }
+  if (exifSubIfdOffset !== null) {
+    inspectExifSubIfd(state, source, tiff, exifSubIfdOffset, littleEndian);
   }
   if (entryCount > availableEntries) {
     skip(state, "truncated Exif IFD");
@@ -549,20 +695,22 @@ type XmpScope = {
   name: string;
   xmpNamespace: boolean;
   rdfNamespace: boolean;
+  iptcExtPrefixes: Set<string>;
   isRdfRoot: boolean;
   isXmpMetaRoot: boolean;
   isMainDescription: boolean;
 };
 
-type XmpScanResult = { value?: string; error?: string; limit?: string };
+type XmpExtractedField = {
+  field: "xmp:CreatorTool" | "iptcExt:DigitalSourceType";
+  value: string;
+};
+
+type XmpScanResult = { fields?: XmpExtractedField[]; error?: string; limit?: string };
 
 function isXmpNameStartCharacter(value: string): boolean {
   const code = value.charCodeAt(0);
-  return (
-    value === "_" ||
-    (code >= 0x41 && code <= 0x5a) ||
-    (code >= 0x61 && code <= 0x7a)
-  );
+  return value === "_" || (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
 }
 
 function isXmpNameCharacter(value: string): boolean {
@@ -694,14 +842,40 @@ function scopedNamespace(
     : (parent?.rdfNamespace ?? false);
 }
 
-function scanXmpCreatorTool(packet: string): XmpScanResult {
+function scopedIptcExtPrefixes(
+  parent: XmpScope | undefined,
+  attributes: Map<string, string>,
+): Set<string> {
+  const prefixes = new Set(parent?.iptcExtPrefixes ?? []);
+  for (const [attr, uri] of attributes.entries()) {
+    if (!attr.startsWith("xmlns:")) continue;
+    const prefix = attr.slice(6);
+    if (uri === IPTC_EXT_NAMESPACE) {
+      prefixes.add(prefix);
+    } else {
+      prefixes.delete(prefix);
+    }
+  }
+  return prefixes;
+}
+
+function isIptcDigitalSourceTypeName(name: string, prefixes: Set<string>): boolean {
+  const colon = name.indexOf(":");
+  if (colon <= 0) return false;
+  const prefix = name.slice(0, colon);
+  const local = name.slice(colon + 1);
+  return local === "DigitalSourceType" && prefixes.has(prefix);
+}
+
+function scanXmpMetadata(packet: string): XmpScanResult {
   const scopes: XmpScope[] = [];
   let cursor = 0;
   let elementCount = 0;
   let rootSeen = false;
   let rootClosed = false;
-  let found = false;
-  let value = "";
+  let foundCreatorTool = false;
+  let foundDigitalSourceType = false;
+  const fields: XmpExtractedField[] = [];
   let partialReason: string | undefined;
 
   while (cursor < packet.length) {
@@ -777,34 +951,54 @@ function scanXmpCreatorTool(packet: string): XmpScanResult {
       (about !== undefined && about !== "") ||
       startTag.attributes.has("rdf:nodeID") ||
       startTag.attributes.has("rdf:ID");
+    const iptcExtPrefixes = scopedIptcExtPrefixes(parent, startTag.attributes);
     const scope: XmpScope = {
       name: startTag.name,
       xmpNamespace: scopedNamespace(parent, startTag.attributes, "xmlns:xmp", XMP_NAMESPACE),
       rdfNamespace: scopedNamespace(parent, startTag.attributes, "xmlns:rdf", RDF_NAMESPACE),
+      iptcExtPrefixes,
       isRdfRoot,
       isXmpMetaRoot,
-      isMainDescription:
-        isDescription &&
-        parent?.isRdfRoot === true &&
-        !hasResourceIdentity,
+      isMainDescription: isDescription && parent?.isRdfRoot === true && !hasResourceIdentity,
     };
 
     if (isDescription && hasResourceIdentity) {
       partialReason ??= "XMP resource scope not established";
     }
 
-    if (scope.isMainDescription && scope.xmpNamespace && startTag.attributes.has("xmp:CreatorTool")) {
+    if (
+      scope.isMainDescription &&
+      scope.xmpNamespace &&
+      startTag.attributes.has("xmp:CreatorTool")
+    ) {
       const attributeValue = startTag.attributes.get("xmp:CreatorTool")!;
       if (attributeValue.includes("&")) {
         return { error: "unsupported XMP entity reference" };
       }
-      if (!found) {
-        found = true;
-        value = attributeValue;
+      if (!foundCreatorTool) {
+        foundCreatorTool = true;
+        fields.push({ field: "xmp:CreatorTool", value: attributeValue });
       }
     }
 
-    if (scope.name === "xmp:CreatorTool" && scope.xmpNamespace && parent?.isMainDescription === true) {
+    if (scope.isMainDescription && scope.iptcExtPrefixes.size > 0) {
+      for (const [attrName, attrValue] of startTag.attributes.entries()) {
+        if (!isIptcDigitalSourceTypeName(attrName, scope.iptcExtPrefixes)) continue;
+        if (attrValue.includes("&")) {
+          return { error: "unsupported XMP entity reference" };
+        }
+        if (!foundDigitalSourceType && attrValue.trim().length > 0) {
+          foundDigitalSourceType = true;
+          fields.push({ field: "iptcExt:DigitalSourceType", value: attrValue.trim() });
+        }
+      }
+    }
+
+    if (
+      scope.name === "xmp:CreatorTool" &&
+      scope.xmpNamespace &&
+      parent?.isMainDescription === true
+    ) {
       const unsupportedAttribute = [...startTag.attributes.keys()].some(
         (name) => name !== "xmlns:xmp" && name !== "xml:lang",
       );
@@ -820,9 +1014,39 @@ function scanXmpCreatorTool(packet: string): XmpScanResult {
       }
       const content = packet.slice(contentStart, contentEnd);
       if (content.includes("&")) return { error: "unsupported XMP entity reference" };
-      if (!found) {
-        found = true;
-        value = content;
+      if (!foundCreatorTool) {
+        foundCreatorTool = true;
+        fields.push({ field: "xmp:CreatorTool", value: content });
+      }
+      cursor = endTag.end;
+      continue;
+    }
+
+    if (
+      parent?.isMainDescription === true &&
+      isIptcDigitalSourceTypeName(scope.name, scope.iptcExtPrefixes)
+    ) {
+      if (startTag.selfClosing) {
+        const resource = startTag.attributes.get("rdf:resource");
+        if (resource && !resource.includes("&") && !foundDigitalSourceType) {
+          foundDigitalSourceType = true;
+          fields.push({ field: "iptcExt:DigitalSourceType", value: resource.trim() });
+        }
+        cursor = startTag.end;
+        continue;
+      }
+      const contentStart = startTag.end;
+      const contentEnd = packet.indexOf("<", contentStart);
+      if (contentEnd < 0) return { error: "malformed XMP DigitalSourceType field" };
+      const endTag = parseXmpEndTag(packet, contentEnd);
+      if (!endTag || endTag.name !== scope.name) {
+        return { error: "malformed XMP DigitalSourceType field" };
+      }
+      const content = packet.slice(contentStart, contentEnd).trim();
+      if (content.includes("&")) return { error: "unsupported XMP entity reference" };
+      if (!foundDigitalSourceType && content.length > 0) {
+        foundDigitalSourceType = true;
+        fields.push({ field: "iptcExt:DigitalSourceType", value: content });
       }
       cursor = endTag.end;
       continue;
@@ -840,30 +1064,36 @@ function scanXmpCreatorTool(packet: string): XmpScanResult {
 
   if (scopes.length > 0) return { error: "malformed XMP element" };
   if (!rootSeen) return { error: "malformed XMP root" };
-  return found ? { value, limit: partialReason } : partialReason ? { limit: partialReason } : {};
+  return fields.length > 0
+    ? { fields, limit: partialReason }
+    : partialReason
+      ? { limit: partialReason }
+      : {};
 }
 
-function extractXmpCreatorTool(
+function extractXmpMetadata(
   state: ParseState,
-  source: "jpeg-xmp" | "png-xmp" | "webp-xmp",
+  source: "jpeg-xmp" | "png-xmp" | "webp-xmp" | "avif-xmp",
   packet: Uint8Array,
 ): void {
   if (!accountMetadataPacket(state, packet.byteLength)) {
     return;
   }
-  const result = scanXmpCreatorTool(textDecoder.decode(packet));
-  if (result.value !== undefined) {
-    if (state.entries.length >= ENTRY_LIMIT) {
-      addLimit(state, "entry limit reached");
-      return;
+  const result = scanXmpMetadata(textDecoder.decode(packet));
+  if (result.fields && result.fields.length > 0) {
+    for (const extracted of result.fields) {
+      if (state.entries.length >= ENTRY_LIMIT) {
+        addLimit(state, "entry limit reached");
+        break;
+      }
+      const valueBytes = textEncoder.encode(extracted.value);
+      state.entries.push({
+        source,
+        field: extracted.field,
+        value: truncate(textDecoder.decode(valueBytes)),
+        bytes: valueBytes.byteLength,
+      });
     }
-    const valueBytes = textEncoder.encode(result.value);
-    state.entries.push({
-      source,
-      field: "xmp:CreatorTool",
-      value: truncate(textDecoder.decode(valueBytes)),
-      bytes: valueBytes.byteLength,
-    });
   } else if (result.error) {
     skip(state, result.error);
   }
@@ -928,7 +1158,7 @@ function parseJpeg(data: Uint8Array, state: ParseState): MetadataReport {
           ],
         )
       ) {
-        extractXmpCreatorTool(state, "jpeg-xmp", segment.subarray(29));
+        extractXmpMetadata(state, "jpeg-xmp", segment.subarray(29));
       }
     }
     offset += segmentLength;
@@ -966,7 +1196,7 @@ async function parseWebp(data: Uint8Array, state: ParseState): Promise<MetadataR
     if (chunkType === "EXIF") {
       parseTiff(state, "webp-exif", data.subarray(offset + 8, chunkEnd));
     } else if (chunkType === "XMP ") {
-      extractXmpCreatorTool(state, "webp-xmp", data.subarray(offset + 8, chunkEnd));
+      extractXmpMetadata(state, "webp-xmp", data.subarray(offset + 8, chunkEnd));
     }
     const nextOffset = chunkEnd + (chunkLength % 2);
     if (nextOffset > riffEnd) {
@@ -975,6 +1205,163 @@ async function parseWebp(data: Uint8Array, state: ParseState): Promise<MetadataR
     }
     offset = nextOffset;
   }
+  return report(state);
+}
+
+function readBmffBoxBounds(
+  data: Uint8Array,
+  offset: number,
+  limit: number,
+): { type: string; dataStart: number; end: number } | null {
+  if (!canRead(data, offset, 8)) return null;
+  const size32 = readU32(data, offset, false);
+  if (size32 === null) return null;
+  const type = textDecoder.decode(data.subarray(offset + 4, offset + 8));
+  if (size32 === 0) return { type, dataStart: offset + 8, end: limit };
+  if (size32 === 1) {
+    if (!canRead(data, offset, 16)) return null;
+    const size64 = readUintBE(data, offset + 8, 8);
+    if (size64 === null || size64 < 16 || offset + size64 > limit) return null;
+    return { type, dataStart: offset + 16, end: offset + size64 };
+  }
+  if (size32 < 8 || offset + size32 > limit) return null;
+  return { type, dataStart: offset + 8, end: offset + size32 };
+}
+
+function parseAvif(data: Uint8Array, state: ParseState): MetadataReport {
+  const itemKinds = new Map<number, "exif" | "xmp">();
+  const itemLocations = new Map<number, { offset: number; length: number }>();
+
+  let cursor = 0;
+  let boxes = 0;
+  while (cursor < data.byteLength && boxes < 512) {
+    const box = readBmffBoxBounds(data, cursor, data.byteLength);
+    if (!box) break;
+    boxes += 1;
+    if (box.type === "meta" && box.dataStart + 4 <= box.end) {
+      let inner = box.dataStart + 4;
+      let innerBoxes = 0;
+      while (inner < box.end && innerBoxes < 256) {
+        const child = readBmffBoxBounds(data, inner, box.end);
+        if (!child) break;
+        innerBoxes += 1;
+
+        if (child.type === "iinf" && child.dataStart + 6 <= child.end) {
+          const version = data[child.dataStart]!;
+          const countOffset = child.dataStart + 4;
+          const entryCount =
+            version === 0 ? readU16(data, countOffset, false) : readU32(data, countOffset, false);
+          let infeCursor = countOffset + (version === 0 ? 2 : 4);
+          const maxEntries = Math.min(entryCount ?? 0, 256);
+          for (let i = 0; i < maxEntries && infeCursor < child.end; i += 1) {
+            const infe = readBmffBoxBounds(data, infeCursor, child.end);
+            if (!infe) break;
+            infeCursor = infe.end;
+            if (infe.type !== "infe" || infe.dataStart + 8 > infe.end) continue;
+            const infeVersion = data[infe.dataStart]!;
+            if (infeVersion !== 2 && infeVersion !== 3) continue;
+            const idSize = infeVersion === 2 ? 2 : 4;
+            const itemId = readUintBE(data, infe.dataStart + 4, idSize);
+            const typeOffset = infe.dataStart + 4 + idSize + 2;
+            if (itemId === null || typeOffset + 4 > infe.end) continue;
+            const itemType = textDecoder.decode(data.subarray(typeOffset, typeOffset + 4));
+            if (itemType === "Exif") {
+              itemKinds.set(itemId, "exif");
+            } else if (itemType === "mime") {
+              const nameEnd = findByte(data, 0, typeOffset + 4);
+              if (nameEnd >= 0 && nameEnd + 1 < infe.end) {
+                const mimeEnd = findByte(data, 0, nameEnd + 1);
+                const mimeSlice = data.subarray(
+                  nameEnd + 1,
+                  mimeEnd >= 0 && mimeEnd < infe.end ? mimeEnd : infe.end,
+                );
+                const mime = textDecoder.decode(mimeSlice).toLowerCase();
+                if (mime === "application/rdf+xml") {
+                  itemKinds.set(itemId, "xmp");
+                }
+              }
+            }
+          }
+        } else if (child.type === "iloc" && child.dataStart + 8 <= child.end) {
+          const version = data[child.dataStart]!;
+          if (version <= 2) {
+            const sizes0 = data[child.dataStart + 4]!;
+            const sizes1 = data[child.dataStart + 5]!;
+            const offsetSize = (sizes0 >> 4) & 0x0f;
+            const lengthSize = sizes0 & 0x0f;
+            const baseOffsetSize = (sizes1 >> 4) & 0x0f;
+            const indexSize = version === 1 || version === 2 ? sizes1 & 0x0f : 0;
+            const countOffset = child.dataStart + 6;
+            const itemCount =
+              version < 2 ? readU16(data, countOffset, false) : readU32(data, countOffset, false);
+            let pos = countOffset + (version < 2 ? 2 : 4);
+            const maxItems = Math.min(itemCount ?? 0, 256);
+            for (let i = 0; i < maxItems && pos < child.end; i += 1) {
+              const idSize = version < 2 ? 2 : 4;
+              const itemId = readUintBE(data, pos, idSize);
+              if (itemId === null) break;
+              pos += idSize;
+              let constructionMethod = 0;
+              if (version === 1 || version === 2) {
+                if (pos + 2 > child.end) break;
+                constructionMethod = data[pos + 1]! & 0x0f;
+                pos += 2;
+              }
+              if (pos + 2 > child.end) break;
+              pos += 2; // data_reference_index
+              const baseOffset = readUintBE(data, pos, baseOffsetSize);
+              if (baseOffset === null) break;
+              pos += baseOffsetSize;
+              const extentCount = readU16(data, pos, false);
+              if (extentCount === null) break;
+              pos += 2;
+              let singleStart: number | null = null;
+              let singleLength: number | null = null;
+              for (let e = 0; e < extentCount; e += 1) {
+                if (indexSize > 0) pos += indexSize;
+                const extOffset = readUintBE(data, pos, offsetSize);
+                if (extOffset === null) {
+                  pos = child.end;
+                  break;
+                }
+                pos += offsetSize;
+                const extLength = readUintBE(data, pos, lengthSize);
+                if (extLength === null) {
+                  pos = child.end;
+                  break;
+                }
+                pos += lengthSize;
+                if (e === 0 && extentCount === 1 && constructionMethod === 0) {
+                  singleStart = baseOffset + extOffset;
+                  singleLength = extLength;
+                }
+              }
+              if (singleStart !== null && singleLength !== null && singleLength > 0) {
+                itemLocations.set(itemId, { offset: singleStart, length: singleLength });
+              }
+            }
+          }
+        }
+        inner = child.end;
+      }
+    }
+    cursor = box.end;
+  }
+
+  for (const [itemId, kind] of itemKinds.entries()) {
+    const loc = itemLocations.get(itemId);
+    if (!loc || loc.length > FIELD_LIMIT || !canRead(data, loc.offset, loc.length)) continue;
+    const slice = data.subarray(loc.offset, loc.offset + loc.length);
+    if (kind === "exif" && slice.byteLength >= 12) {
+      const tiffOffset = readU32(slice, 0, false);
+      if (tiffOffset !== null && 4 + tiffOffset < slice.byteLength) {
+        parseTiff(state, "avif-exif", slice.subarray(4 + tiffOffset));
+      }
+    } else if (kind === "xmp") {
+      extractXmpMetadata(state, "avif-xmp", slice);
+    }
+  }
+
   return report(state);
 }
 
@@ -990,6 +1377,9 @@ export async function parseMetadata(bytes: ArrayBuffer): Promise<MetadataReport>
     }
     if (isWebp(data)) {
       return await parseWebp(data, state);
+    }
+    if (isAvif(data)) {
+      return parseAvif(data, state);
     }
     return { entries: [], limitsHit: [], skippedReason: "unsupported container" };
   } catch {

@@ -55,6 +55,7 @@ export function ImagePreview({ src, width, height }: ImagePreviewProps) {
         ref={triggerRef}
         type="button"
         className="image-preview-trigger"
+        data-small={width < 256 || undefined}
         aria-label="Enlarge image preview"
         onClick={openDialog}
       >

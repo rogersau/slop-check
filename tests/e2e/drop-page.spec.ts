@@ -139,7 +139,9 @@ test("a page drop replaces an existing result", async ({ page }) => {
   await expect(page.locator(".headline h3")).toHaveText("No background information found");
 });
 
-test("ignores dropped URLs and rejects multiple dropped files", async ({ page }) => {
+test("ignores dropped URLs and queues multiple dropped files in the session tray", async ({
+  page,
+}) => {
   const requests: string[] = [];
   page.on("request", (request) => requests.push(request.url()));
   await page.goto("/");
@@ -153,6 +155,9 @@ test("ignores dropped URLs and rejects multiple dropped files", async ({ page })
     dropFile(AI_IMAGE, "one.png"),
     dropFile(NO_MANIFEST, "two.png"),
   ]);
-  await expect(page.getByTestId("input-error")).toContainText("one image at a time");
-  expect(await page.locator("article[data-scan-id]").count()).toBe(0);
+  await expect(page.locator(".queue-count")).toHaveText("2 images", { timeout: 60_000 });
+  await expect(page.locator("article[data-scan-id]")).toHaveAttribute("data-outcome", "completed", {
+    timeout: 60_000,
+  });
+  await expect(page.getByRole("button", { name: /Compare/ })).toBeEnabled();
 });

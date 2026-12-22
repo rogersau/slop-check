@@ -1,8 +1,8 @@
-export type ImageFormat = "jpeg" | "png" | "webp";
+export type ImageFormat = "jpeg" | "png" | "webp" | "avif";
 
 export type ImageInfo = {
   format: ImageFormat;
-  mime: "image/jpeg" | "image/png" | "image/webp";
+  mime: "image/jpeg" | "image/png" | "image/webp" | "image/avif";
   width: number;
   height: number;
   animated: boolean;
@@ -31,7 +31,7 @@ export const MAX_SIDE = 16_384;
 export const PREVIEW_PIXEL_LIMIT = 16_000_000;
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-const WEBP_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const KNOWN_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/avif"]);
 
 function hasBytes(view: DataView, signature: number[], offset = 0): boolean {
   if (view.byteLength < offset + signature.length) return false;
@@ -228,6 +228,104 @@ function parseJpeg(view: DataView): JpegResult {
   };
 }
 
+type BmffBox = {
+  type: string;
+  dataStart: number;
+  end: number;
+};
+
+function readBmffBox(view: DataView, offset: number, limit: number): BmffBox | null {
+  if (offset + 8 > limit) return null;
+  const size32 = view.getUint32(offset);
+  const type = ascii(view, offset + 4, 4);
+  if (size32 === 0) {
+    return { type, dataStart: offset + 8, end: limit };
+  }
+  if (size32 === 1) {
+    if (offset + 16 > limit) return null;
+    const high = view.getUint32(offset + 8);
+    const low = view.getUint32(offset + 12);
+    const size64 = high * 0x1_0000_0000 + low;
+    if (!Number.isSafeInteger(size64) || size64 < 16 || offset + size64 > limit) return null;
+    return { type, dataStart: offset + 16, end: offset + size64 };
+  }
+  if (size32 < 8 || offset + size32 > limit) return null;
+  return { type, dataStart: offset + 8, end: offset + size32 };
+}
+
+function isAvifFtyp(view: DataView): { match: boolean; animated: boolean } {
+  if (view.byteLength < 16 || ascii(view, 4, 4) !== "ftyp") {
+    return { match: false, animated: false };
+  }
+  const ftyp = readBmffBox(view, 0, view.byteLength);
+  if (!ftyp || ftyp.end - ftyp.dataStart < 8) {
+    return { match: false, animated: false };
+  }
+  const major = ascii(view, ftyp.dataStart, 4);
+  let hasAvif = major === "avif";
+  let hasAvis = major === "avis";
+  for (let cursor = ftyp.dataStart + 8; cursor + 4 <= ftyp.end; cursor += 4) {
+    const brand = ascii(view, cursor, 4);
+    if (brand === "avif") hasAvif = true;
+    if (brand === "avis") hasAvis = true;
+  }
+  return { match: hasAvif || hasAvis, animated: hasAvis };
+}
+
+type AvifResult = { width: number; height: number; animated: boolean } | ImageRejection;
+
+function parseAvif(view: DataView, animatedFromBrand: boolean): AvifResult {
+  let width = 0;
+  let height = 0;
+  let rotated90 = false;
+  let animated = animatedFromBrand;
+  let boxesSeen = 0;
+
+  function scanBoxes(start: number, end: number, depth: number): boolean {
+    if (depth > 8) return true;
+    let cursor = start;
+    while (cursor < end && boxesSeen < 512) {
+      const box = readBmffBox(view, cursor, end);
+      if (!box) return false;
+      boxesSeen += 1;
+
+      if (box.type === "moov") {
+        animated = true;
+      } else if (box.type === "meta") {
+        if (box.dataStart + 4 > box.end) return false;
+        if (!scanBoxes(box.dataStart + 4, box.end, depth + 1)) return false;
+      } else if (box.type === "iprp" || box.type === "ipco") {
+        if (!scanBoxes(box.dataStart, box.end, depth + 1)) return false;
+      } else if (box.type === "ispe") {
+        if (box.dataStart + 12 > box.end) return false;
+        const w = view.getUint32(box.dataStart + 4);
+        const h = view.getUint32(box.dataStart + 8);
+        if (w * h > width * height) {
+          width = w;
+          height = h;
+        }
+      } else if (box.type === "irot" && box.dataStart + 1 <= box.end) {
+        const angle = view.getUint8(box.dataStart) & 0x03;
+        if (angle === 1 || angle === 3) rotated90 = true;
+      }
+
+      cursor = box.end;
+    }
+    return true;
+  }
+
+  if (!scanBoxes(0, view.byteLength, 0)) {
+    return { code: "malformed", message: "That image file looks damaged." };
+  }
+  if (width === 0 || height === 0) {
+    return {
+      code: "malformed",
+      message: "We couldn't read that image's size. The file may be damaged.",
+    };
+  }
+  return rotated90 ? { width: height, height: width, animated } : { width, height, animated };
+}
+
 export function validateImageBytes(bytes: ArrayBuffer, declaredType?: string): ImageValidation {
   if (bytes.byteLength === 0) {
     return { ok: false, error: { code: "empty", message: "That file is empty." } };
@@ -241,7 +339,7 @@ export function validateImageBytes(bytes: ArrayBuffer, declaredType?: string): I
       },
     };
   }
-  if (declaredType && !WEBP_TYPES.has(declaredType) && declaredType !== "") {
+  if (declaredType && !KNOWN_TYPES.has(declaredType) && declaredType !== "") {
     // Declared types are hints only; the container signature below is authoritative.
   }
 
@@ -267,13 +365,20 @@ export function validateImageBytes(bytes: ArrayBuffer, declaredType?: string): I
     if ("code" in webp) return { ok: false, error: webp };
     parsed = { ...webp, format: "webp", mime: "image/webp" };
   } else {
-    return {
-      ok: false,
-      error: {
-        code: "unsupported",
-        message: "That file type isn't supported. Please use a JPEG, PNG or WebP image.",
-      },
-    };
+    const avifCheck = isAvifFtyp(view);
+    if (avifCheck.match) {
+      const avif = parseAvif(view, avifCheck.animated);
+      if ("code" in avif) return { ok: false, error: avif };
+      parsed = { ...avif, format: "avif", mime: "image/avif" };
+    } else {
+      return {
+        ok: false,
+        error: {
+          code: "unsupported",
+          message: "That file type isn't supported. Please use a JPEG, PNG, WebP or AVIF image.",
+        },
+      };
+    }
   }
 
   if (parsed.animated) {

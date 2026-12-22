@@ -5,7 +5,7 @@ const FIXTURES = join(import.meta.dirname, "..", "fixtures", "images");
 const NO_PROVENANCE_FIXTURE = join(FIXTURES, "no-manifest.png");
 const AI_METADATA_FIXTURE = join(FIXTURES, "metadata-ai-tool.png");
 
-test("sample picker runs both bundled examples through local detectors", async ({ page }) => {
+test("sample picker runs all bundled examples through local detectors", async ({ page }) => {
   let providerRequests = 0;
   await page.route("**/api/check", async (route) => {
     providerRequests += 1;
@@ -18,6 +18,7 @@ test("sample picker runs both bundled examples through local detectors", async (
   ).toBeVisible();
 
   const cases = [
+    { button: "Signed credentials example", headline: "Image history found" },
     { button: "AI metadata example", headline: "Possible AI involvement" },
     { button: "No provenance example", headline: "No background information found" },
   ];

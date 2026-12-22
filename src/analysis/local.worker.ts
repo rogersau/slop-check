@@ -2,6 +2,7 @@ import { createC2pa, type C2paSdk, type Settings } from "@contentauth/c2pa-web";
 import c2paWasmUrl from "@contentauth/c2pa-web/resources/c2pa.wasm?url";
 import c2paWorkerUrl from "@contentauth/c2pa-web/c2pa_worker?url";
 import { buildC2paReport } from "./c2paReport";
+import { inspectForensicContext } from "./forensicContext";
 import { parseMetadata } from "./metadata";
 import type {
   LocalCheckReport,
@@ -90,13 +91,30 @@ async function handleCheck(request: LocalCheckRequest): Promise<void> {
     c2paError: null,
     metadata: null,
     metadataError: null,
+    forensics: null,
   };
 
+  let buffer: ArrayBuffer | null = null;
   try {
-    local.metadata = await parseMetadata(await request.blob.arrayBuffer());
+    buffer = await request.blob.arrayBuffer();
+    local.metadata = await parseMetadata(buffer);
   } catch {
     // Parser and I/O exceptions can contain image metadata or embedded references.
     local.metadataError = "The file details could not be read.";
+  }
+
+  if (buffer) {
+    try {
+      local.forensics = inspectForensicContext(buffer, {
+        format: request.format,
+        width: request.width,
+        height: request.height,
+        metadata: local.metadata,
+        c2pa: null,
+      });
+    } catch {
+      local.forensics = null;
+    }
   }
 
   respond({ type: "progress", scanId: request.scanId, requestId: request.requestId, local });
@@ -109,6 +127,20 @@ async function handleCheck(request: LocalCheckRequest): Promise<void> {
       local.c2pa = buildC2paReport(null, { remoteManifestReferenced: true });
     } else {
       local.c2paError = "The signed record could not be checked.";
+    }
+  }
+
+  if (buffer) {
+    try {
+      local.forensics = inspectForensicContext(buffer, {
+        format: request.format,
+        width: request.width,
+        height: request.height,
+        metadata: local.metadata,
+        c2pa: local.c2pa,
+      });
+    } catch {
+      // Keep any earlier forensic context rather than failing the scan.
     }
   }
 
