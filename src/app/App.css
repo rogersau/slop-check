@@ -884,7 +884,7 @@ input::placeholder {
   --frame: 72px;
   list-style: none;
   margin: 0;
-  padding: 20px 16px 24px;
+  padding: 20px 16px 32px;
   display: flex;
   gap: 14px;
   overflow-x: auto;
@@ -959,7 +959,7 @@ input::placeholder {
 .frame-no {
   position: absolute;
   left: 2px;
-  bottom: -17px;
+  bottom: -15px;
   font: 500 9.5px / 1 var(--font-mono);
   letter-spacing: 0.1em;
   color: var(--film-edge);
@@ -1126,6 +1126,7 @@ input::placeholder {
 .image-preview-trigger img {
   display: block;
   width: 100%;
+  height: auto;
   max-height: 220px;
   object-fit: contain;
 }
@@ -1133,6 +1134,7 @@ input::placeholder {
 .image-preview-trigger[data-small] img {
   image-rendering: pixelated;
   aspect-ratio: 1;
+  object-fit: cover;
 }
 
 .image-preview-dialog {
@@ -2324,14 +2326,7 @@ input::placeholder {
   border-radius: var(--r-sm);
 }
 
-@media (min-width: 64rem) {
-  .actions {
-    position: sticky;
-    bottom: 0;
-    z-index: 3;
-    backdrop-filter: blur(8px);
-  }
-}
+/* Keep action bar cleanly anchored above Report options without covering ledger rows */
 
 /* Status & Alerts */
 .status-bar {
@@ -2912,7 +2907,7 @@ dialog::backdrop {
   }
   .session-queue[data-count="many"] .queue-strip {
     --frame: 52px;
-    padding: 14px 4px 20px;
+    padding: 16px 4px 28px;
   }
   .app:has(.session-queue[data-count="many"]) main {
     padding-bottom: 150px;
