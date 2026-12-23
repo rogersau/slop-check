@@ -1,16 +1,11 @@
 // Static-shell-only Service Worker for offline local provenance checks.
 // Privacy guarantee: NEVER caches /api/* requests, Turnstile, POST requests, user images, or scan results.
-const CACHE_NAME = "image-provenance-shell-v2";
+const CACHE_NAME = "image-provenance-shell-v3";
 const PRECACHE_URLS = [
   "/",
   "/theme-boot.js",
   "/manifest.webmanifest",
   "/favicon.svg",
-  "/fonts/instrument-serif-latin-400-normal.woff2",
-  "/fonts/instrument-serif-latin-400-italic.woff2",
-  "/fonts/inter-tight-latin-wght-normal.woff2",
-  "/fonts/ibm-plex-mono-latin-400-normal.woff2",
-  "/fonts/ibm-plex-mono-latin-500-normal.woff2",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
   "/icons/maskable-512.png",
@@ -50,7 +45,6 @@ self.addEventListener("fetch", (event) => {
 
   const isStaticAsset =
     url.pathname.startsWith("/assets/") ||
-    url.pathname.startsWith("/fonts/") ||
     url.pathname.startsWith("/icons/") ||
     url.pathname.startsWith("/examples/") ||
     url.pathname === "/favicon.svg" ||

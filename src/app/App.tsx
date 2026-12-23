@@ -32,7 +32,7 @@ import { SamplePicker, type ExampleImage } from "./SamplePicker";
 import { SessionQueue, type QueueItem } from "./SessionQueue";
 import { ThemeToggle } from "./ThemeToggle";
 import { UrlField } from "./UrlField";
-import { AlertIcon, BrandMark, FileIcon, InfoIcon, LockIcon } from "./icons";
+import { AlertIcon, BrandMark, InfoIcon, LockIcon } from "./icons";
 import "./App.css";
 
 const MAX_SESSION_ITEMS = 12;
@@ -253,7 +253,7 @@ export default function App() {
     };
   }, [abortRemote, revokeAllPreviews, refreshCapabilities]);
 
-  // Revoke any preview object URLs that were evicted or cleared from the session.
+  // Revoke any preview object URLs evicted or cleared from memory.
   useEffect(() => {
     const activeUrls = new Set<string>();
     if (state.previewUrl) activeUrls.add(state.previewUrl);
@@ -500,7 +500,6 @@ export default function App() {
     return () => document.removeEventListener("paste", onPaste);
   }, [onFiles]);
 
-  // Active dossier state: either the live reducer state or a selected earlier session scan.
   const activeScanState = useMemo(() => {
     if (!activeId || activeId === state.scanId) return state;
     const found = sessionScans.find((item) => item.id === activeId);
@@ -656,13 +655,6 @@ export default function App() {
 
   const hasActiveSurface = showResult || (viewMode === "compare" && resolvedComparePair !== null);
 
-  const queuePosition = useMemo(() => {
-    if (sessionScans.length === 0 || !activeScanState.scanId) return null;
-    const idx = sessionScans.findIndex((item) => item.id === activeScanState.scanId);
-    if (idx < 0) return null;
-    return { index: idx + 1, total: sessionScans.length };
-  }, [activeScanState.scanId, sessionScans]);
-
   useEffect(() => {
     if (showResult) resultRef.current?.focus({ preventScroll: false });
   }, [showResult, activeScanState.scanId]);
@@ -672,9 +664,7 @@ export default function App() {
       <header className="site-header">
         <div className="brand">
           <BrandMark className="brand-mark" />
-          <p className="product-name">
-            Image <em>Provenance</em>
-          </p>
+          <p className="product-name">Image Provenance</p>
         </div>
         <nav className="header-actions" aria-label="About this tool">
           <InfoDialogButton id="coverage" label="What we check" />
@@ -682,152 +672,52 @@ export default function App() {
         </nav>
         {offline ? (
           <span className="offline-chip" role="status">
-            Offline · local checks still work
+            Offline · local checks work
           </span>
         ) : null}
         <ThemeToggle />
       </header>
 
       <main>
-        <section className="hero" aria-labelledby="hero-title">
-          <p className="eyebrow">
-            <span>No. 01</span> Provenance check
-          </p>
-          <h1 id="hero-title">
-            Where did this image <em>come from?</em>
-          </h1>
-          <div className="hero-aside">
-            <p className="supporting">
-              Read an image’s Content Credentials, IPTC source tags, AI metadata and editing history
-              — and see how strong that evidence actually is.
+        <section
+          className={`intake${hasActiveSurface ? " intake-compact" : ""}`}
+          aria-labelledby={hasActiveSurface ? "input-heading" : "hero-title"}
+        >
+          {hasActiveSurface ? (
+            <h1 id="input-heading" className="visually-hidden">
+              Image Provenance — Check another image
+            </h1>
+          ) : null}
+          <DropZone
+            onFiles={(files) => onFiles(files, "file")}
+            onNotice={setInputError}
+            compact={hasActiveSurface}
+          />
+          {activeScanState.source?.kind === "paste" ? (
+            <p className="clipboard-warning">
+              <InfoIcon />
+              <span>{CLIPBOARD_WARNING}</span>
             </p>
-            <p className="local-promise">
-              <LockIcon /> Local checks run in your browser. Provider checks are optional.
+          ) : null}
+          <UrlField
+            inputRef={urlInputRef}
+            checkRef={urlCheckRef}
+            value={urlValue}
+            onChange={setUrlValue}
+            onSubmit={runUrl}
+          />
+          {!hasActiveSurface ? (
+            <SamplePicker onSelect={(example) => void runExample(example)} />
+          ) : null}
+          {inputError ? (
+            <p className="inline-error" role="alert" data-testid="input-error">
+              <AlertIcon />
+              <span>{inputError}</span>
             </p>
-          </div>
+          ) : null}
         </section>
 
-        <div className={`workspace${hasActiveSurface ? " workspace-compact" : ""}`}>
-          <section className="input-card" aria-labelledby="input-heading">
-            {!hasActiveSurface ? (
-              <div className="card-heading">
-                <span>Start with an image</span>
-                <span className="local-tag">
-                  <LockIcon /> Private by default
-                </span>
-              </div>
-            ) : null}
-            <h2 id="input-heading" className="visually-hidden">
-              Choose an image
-            </h2>
-            <DropZone
-              onFiles={(files) => onFiles(files, "file")}
-              onNotice={setInputError}
-              compact={hasActiveSurface}
-            />
-            {activeScanState.source?.kind === "paste" ? (
-              <p className="clipboard-warning">
-                <InfoIcon />
-                <span>{CLIPBOARD_WARNING}</span>
-              </p>
-            ) : null}
-            <UrlField
-              inputRef={urlInputRef}
-              checkRef={urlCheckRef}
-              value={urlValue}
-              onChange={setUrlValue}
-              onSubmit={runUrl}
-            />
-            {!hasActiveSurface ? (
-              <SamplePicker onSelect={(example) => void runExample(example)} />
-            ) : null}
-            {inputError ? (
-              <p className="inline-error" role="alert" data-testid="input-error">
-                <AlertIcon />
-                <span>{inputError}</span>
-              </p>
-            ) : null}
-          </section>
-
-          {!hasActiveSurface ? (
-            <aside className="reading-guide" aria-labelledby="reading-guide-heading">
-              <p className="eyebrow">Evidence, explained</p>
-              <h2 id="reading-guide-heading">How much can a file tell us?</h2>
-              <p className="guide-intro">
-                Every result shows what supports it, and what we still don’t know.
-              </p>
-              <ol className="signal-guide">
-                <li>
-                  <span className="signal-number">01</span>
-                  <div>
-                    <h3>Signed Content Credentials</h3>
-                    <p>
-                      We verify the C2PA record, its signature, image binding and whether the signer
-                      is on the local trust list.
-                    </p>
-                    <span className="guide-label">
-                      <span className="mini-pips" data-n="4" aria-hidden="true">
-                        <i />
-                        <i />
-                        <i />
-                        <i />
-                      </span>
-                      Verifiable when present
-                    </span>
-                  </div>
-                </li>
-                <li>
-                  <span className="signal-number">02</span>
-                  <div>
-                    <h3>IPTC, AI &amp; camera details</h3>
-                    <p>
-                      File details can declare IPTC source types, AI tools, editing apps or camera
-                      hardware. Editable — never proof.
-                    </p>
-                    <span className="guide-label">
-                      <span className="mini-pips" data-n="2" aria-hidden="true">
-                        <i />
-                        <i />
-                        <i />
-                        <i />
-                      </span>
-                      Useful clues, unverified
-                    </span>
-                  </div>
-                </li>
-                <li>
-                  <span className="signal-number">03</span>
-                  <div>
-                    <h3>A clear view of the limits</h3>
-                    <p>
-                      No clues? The origin is still unknown. A missing signal never proves a human
-                      made it.
-                    </p>
-                    <span className="guide-label">
-                      <span className="mini-pips" data-n="0" aria-hidden="true">
-                        <i />
-                        <i />
-                        <i />
-                        <i />
-                      </span>
-                      Evidence strength, clearly shown
-                    </span>
-                  </div>
-                </li>
-              </ol>
-              <div className="original-tip">
-                <FileIcon />
-                <p>
-                  <strong>Have the original?</strong> Use it for the most complete check.
-                  Screenshots and shared copies can lose their history — drop both to compare what
-                  survived.
-                </p>
-              </div>
-            </aside>
-          ) : null}
-        </div>
-
-        {sessionScans.length > 0 && hasActiveSurface ? (
+        {hasActiveSurface ? (
           <SessionQueue
             items={queueItems}
             activeId={activeId}
@@ -875,7 +765,7 @@ export default function App() {
                 <p>
                   {activeScanState.status === "acquiring"
                     ? "Opening the original bytes and checking the file format."
-                    : "Inspecting Content Credentials, IPTC tags and file details in your browser."}
+                    : "Checking for AI labels and camera history right on your device."}
                 </p>
               </div>
               <button type="button" className="button-quiet" onClick={onCancel}>
@@ -918,7 +808,6 @@ export default function App() {
               capabilities={capabilities}
               capabilitiesLoading={capabilitiesLoading}
               offline={offline}
-              queuePosition={queuePosition}
               onRefreshCapabilities={() => {
                 setCapabilitiesLoading(true);
                 refreshCapabilities();
@@ -955,12 +844,11 @@ export default function App() {
       </main>
 
       <footer className="page-footer">
-        <span>
-          <LockIcon /> Your file stays on your device during local checks.
+        <span className="privacy-line">
+          <LockIcon /> Checked on your device — never uploaded
         </span>
-        <span>No account. No saved scans.</span>
         <a className="colophon" href="https://maybalco.com">
-          A Maybal <em>Co.</em> tool
+          A Maybal Co. tool
         </a>
       </footer>
     </div>

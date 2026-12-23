@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
-import { UploadIcon } from "./icons";
+import { CoralUnderline, PictureIcon, SunnyMascot } from "./icons";
 
 type DropZoneProps = {
   onFiles: (files: File[]) => void;
@@ -131,7 +131,7 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
     <div
       ref={zoneRef}
       className={`drop-zone${dragging ? " drop-zone-active" : ""}${
-        compact ? " drop-zone-compact" : ""
+        compact ? " drop-zone-compact" : " sunny-hero"
       }`}
       onDragOver={onDragOver}
       onDragEnter={onDragEnter}
@@ -139,29 +139,49 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
       onDrop={onDrop}
       data-testid="drop-zone"
     >
-      {compact ? null : (
-        <p className="drop-plate" aria-hidden="true">
-          {dragging ? "Release to check" : "Plate 01 · Awaiting specimen"}
-        </p>
-      )}
-      <button type="button" className="button-primary" onClick={() => inputRef.current?.click()}>
-        <UploadIcon />
-        Choose image
-      </button>
-      <p className="drop-instruction">
-        {compact ? "Drop another image here" : "Drop an image here"}
-      </p>
-      {compact ? null : (
+      {compact ? (
         <>
-          <p className="drop-hint">
-            Add one or several. Each is checked on this device and kept for this session only.
-          </p>
-          <p className="paste-shortcut">
-            Or paste with <kbd>Ctrl</kbd>+<kbd>V</kbd> / <kbd>⌘</kbd>+<kbd>V</kbd>
-          </p>
-          <p className="file-formats">
-            JPEG · PNG · WebP · AVIF <span aria-hidden="true">—</span> up to 10 MiB each
-          </p>
+          <button
+            type="button"
+            className="button-primary"
+            onClick={() => inputRef.current?.click()}
+          >
+            <PictureIcon />
+            Choose image
+          </button>
+          <p className="drop-compact-note">Drop or paste another picture anywhere</p>
+        </>
+      ) : (
+        <>
+          <div className="sunny-copy">
+            <h1 id="hero-title">
+              Was AI
+              <br />
+              <span className="sunny-underline">
+                involved?
+                <CoralUnderline className="sunny-swoosh" />
+              </span>
+            </h1>
+            <div className="sunny-cta-row">
+              <button
+                type="button"
+                className="button-primary"
+                onClick={() => inputRef.current?.click()}
+              >
+                <PictureIcon />
+                Choose image
+              </button>
+              <span className="sunny-paste-hint">
+                or paste with <kbd>⌘V</kbd> / <kbd>Ctrl+V</kbd>
+              </span>
+            </div>
+            <p className="sunny-drop-hint">
+              {dragging
+                ? "Release to check your picture!"
+                : "Or drop a picture anywhere. Drop two to compare them."}
+            </p>
+          </div>
+          <SunnyMascot className="sunny-mascot" />
         </>
       )}
       <input

@@ -1,12 +1,12 @@
 {
   "name": "Image Provenance",
   "short_name": "Provenance",
-  "description": "Inspect images on your device for Content Credentials (C2PA), IPTC source tags, AI metadata clues, and camera details.",
+  "description": "Check if an image has AI labels or verified camera history — privately on your device.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#f3eee3",
-  "theme_color": "#f3eee3",
+  "background_color": "#fff9eb",
+  "theme_color": "#fff9eb",
   "icons": [
     {
       "src": "/icons/icon-192.png",

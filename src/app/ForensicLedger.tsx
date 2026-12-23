@@ -1,4 +1,3 @@
-import type { ReactNode } from "react";
 import type { ForensicContext } from "../analysis/forensicContext";
 import { METADATA_RULES } from "../analysis/metadataRules";
 import { PinIcon } from "./icons";
@@ -7,7 +6,6 @@ export type ForensicSummaryView = {
   digitalSourceType?: { code: string; label: string; ai: boolean };
   aiTool?: string;
   editingApp?: string;
-  otherSoftware?: string;
   camera?: {
     make?: string;
     model?: string;
@@ -24,7 +22,7 @@ export type ForensicSummaryView = {
 const AI_TOOL_RE = METADATA_RULES.find((r) => r.id === "generator-tool")?.value;
 const EDIT_TOOL_RE = METADATA_RULES.find((r) => r.id === "edit-tool")?.value;
 
-// eslint-disable-next-line react-refresh/only-export-components -- pure projection helper paired with ForensicLedger
+// eslint-disable-next-line react/only-export-components -- pure projection helper paired with ForensicLedger
 export function toForensicSummaryView(
   ctx: ForensicContext | null | undefined,
 ): ForensicSummaryView | null {
@@ -71,96 +69,65 @@ export function toForensicSummaryView(
   };
 }
 
-function Missing({ text = "Not recorded" }: { text?: string }) {
-  return <span className="missing">{text}</span>;
-}
-
-function Redacted({ label }: { label: string }) {
-  return (
-    <span className="redacted">
-      <span className="redaction-bar" aria-hidden="true" />
-      <span>{label}</span>
-    </span>
-  );
-}
-
-function Row({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
-  return (
-    <div className="ledger-row">
-      <dt>
-        {label}
-        {hint ? <small>{hint}</small> : null}
-      </dt>
-      <dd>{children}</dd>
-    </div>
-  );
-}
-
 export function ForensicLedger({ summary: s }: { summary: ForensicSummaryView }) {
   const camera = [s.camera?.make, s.camera?.model].filter(Boolean).join(" ").trim();
+  const lensExposure = [s.camera?.lens, s.camera?.exposure].filter(Boolean).join(" · ");
   const profileLabel = [s.colorProfile, s.dpi ? `${s.dpi} DPI` : null].filter(Boolean).join(" · ");
 
+  const pills: { label: string; value: string; tone?: "ai" | "warn" }[] = [];
+
+  if (s.digitalSourceType) {
+    pills.push({
+      label: "Source label",
+      value: s.digitalSourceType.label,
+      tone: s.digitalSourceType.ai ? "ai" : undefined,
+    });
+  }
+  if (s.aiTool) {
+    pills.push({ label: "AI tool named", value: s.aiTool, tone: "ai" });
+  }
+  if (s.editingApp) {
+    pills.push({ label: "App / software", value: s.editingApp });
+  }
+  if (camera) {
+    pills.push({ label: "Camera", value: camera });
+  }
+  if (lensExposure) {
+    pills.push({ label: "Lens & shot", value: lensExposure });
+  }
+  if (s.camera?.capturedAt) {
+    pills.push({ label: "Taken", value: s.camera.capturedAt });
+  }
+  if (s.promptPresent) {
+    pills.push({ label: "Prompt / notes", value: "Present (hidden for privacy)", tone: "ai" });
+  }
+  if (profileLabel) {
+    pills.push({ label: "Colour", value: profileLabel });
+  }
+
+  if (pills.length === 0 && !s.gpsPresent) return null;
+
   return (
-    <section className="forensic-ledger" aria-labelledby="ledger-heading">
-      <div className="section-heading">
-        <span className="section-index" aria-hidden="true">
-          § 03
-        </span>
-        <h4 id="ledger-heading">Forensic summary</h4>
-        <span>Read from file metadata · editable unless signed</span>
-        {s.gpsPresent ? (
-          <span className="privacy-pill">
-            <PinIcon /> GPS location embedded
-          </span>
-        ) : null}
-      </div>
-      <dl className="ledger">
-        <Row label="Source type" hint="IPTC DigitalSourceType">
-          {s.digitalSourceType ? (
-            <>
-              <span className="dst-badge" data-ai={s.digitalSourceType.ai || undefined}>
-                {s.digitalSourceType.label}
-              </span>
-              <code>{s.digitalSourceType.code}</code>
-            </>
-          ) : (
-            <Missing />
-          )}
-        </Row>
-        <Row label="AI tool named">{s.aiTool ?? <Missing text="None found" />}</Row>
-        <Row label="Software / app">{s.editingApp ?? <Missing />}</Row>
-        <Row label="Camera">{camera || <Missing />}</Row>
-        <Row label="Lens / exposure">
-          {[s.camera?.lens, s.camera?.exposure].filter(Boolean).join(" · ") || <Missing />}
-        </Row>
-        <Row label="Captured">
-          {s.camera?.capturedAt ? (
-            <time dateTime={s.camera.capturedAt}>{s.camera.capturedAt}</time>
-          ) : (
-            <Missing />
-          )}
-        </Row>
-        <Row label="Prompt / notes">
-          {s.promptPresent ? <Redacted label="Present, withheld" /> : <Missing text="None found" />}
-        </Row>
-        <Row label="Location">
-          {s.gpsPresent ? (
-            <Redacted label="Coordinates present, withheld" />
-          ) : (
-            <Missing text="None found" />
-          )}
-        </Row>
-        <Row label="Colour profile">{profileLabel || <Missing />}</Row>
-      </dl>
+    <div className="sunny-clues" aria-label="Detected file details">
+      {pills.length > 0 ? (
+        <ul className="clue-pills" role="list">
+          {pills.map((item) => (
+            <li key={item.label} className="clue-pill" data-tone={item.tone}>
+              <span>{item.label}:</span> <strong>{item.value}</strong>
+            </li>
+          ))}
+        </ul>
+      ) : null}
       {s.gpsPresent ? (
         <p className="privacy-note" role="status">
           <PinIcon />
           <span>
-            Coordinates are hidden here and never included in reports, but anyone with this file can
-            read them. Remove location data before sharing.
+            <strong>Heads up — GPS location is inside this file.</strong> We never show or export
+            your coordinates, but anyone with this image can read them. Strip location data before
+            sharing.
           </span>
         </p>
       ) : null}
-    </section>
+    </div>
   );
 }

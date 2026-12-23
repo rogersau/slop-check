@@ -4,7 +4,7 @@ import type { RemoteCapabilities } from "../../shared/remote";
 import type { CredentialValidation, Detection, Finding, FindingScope } from "../domain/analysis";
 import { buildMarkdownSummary } from "../domain/compare";
 import { deriveHeadline, NEGATIVE_CAVEAT, summarizeCoverage } from "../domain/headline";
-import { deriveEvidenceGuide, type EvidenceStrength } from "../domain/evidenceGuide";
+import { deriveEvidenceGuide } from "../domain/evidenceGuide";
 import { localEvidence } from "../domain/localEvidence";
 import { buildSanitisedReport } from "../domain/report";
 import { buildReadableReport, buildSummaryText } from "../domain/readableReport";
@@ -19,7 +19,7 @@ import { TurnstileWidget } from "./TurnstileWidget";
 import { deriveRecordedHistory } from "../domain/recordedHistory";
 import { deriveCredentialChecks } from "../domain/credentialChecks";
 import { formatTechnicalDetails } from "../domain/technicalDetails";
-import { DownloadIcon, FileIcon, InfoIcon, LockIcon, RefreshIcon } from "./icons";
+import { DownloadIcon, InfoIcon, RefreshIcon, SunnyMascot } from "./icons";
 import "./App.css";
 
 type ResultViewProps = {
@@ -27,7 +27,6 @@ type ResultViewProps = {
   capabilities: RemoteCapabilities | null;
   capabilitiesLoading: boolean;
   offline?: boolean;
-  queuePosition?: { index: number; total: number } | null;
   onRefreshCapabilities: () => void;
   onReset: () => void;
   onRetryLocal: () => void;
@@ -60,39 +59,6 @@ const TECHNIQUE_LABELS: Record<string, string> = {
   synthid: "Invisible watermark (SynthID)",
   "metadata-coverage": "Metadata coverage",
 };
-
-const STRENGTH_WORD: Record<EvidenceStrength, string> = {
-  strong: "Strong",
-  supporting: "Supporting",
-  limited: "Limited",
-  none: "None found",
-  incomplete: "Incomplete",
-  conflicting: "Conflicting",
-};
-
-const STRENGTH_PIPS: Record<EvidenceStrength, number> = {
-  strong: 4,
-  supporting: 3,
-  limited: 2,
-  conflicting: 2,
-  none: 0,
-  incomplete: 0,
-};
-
-function StrengthStamp({ strength, label }: { strength: EvidenceStrength; label: string }) {
-  return (
-    <div className="strength-stamp" data-strength={strength} aria-hidden="true">
-      <span className="stamp-kicker">Evidence</span>
-      <span className="stamp-word">{STRENGTH_WORD[strength]}</span>
-      <span className="stamp-pips">
-        {[0, 1, 2, 3].map((i) => (
-          <i key={i} data-on={i < STRENGTH_PIPS[strength] || undefined} />
-        ))}
-      </span>
-      <span className="stamp-label">{label}</span>
-    </div>
-  );
-}
 
 function techniqueLabel(technique: string): string {
   return TECHNIQUE_LABELS[technique] ?? technique;
@@ -156,7 +122,6 @@ export function ResultView({
   capabilities,
   capabilitiesLoading,
   offline = false,
-  queuePosition = null,
   onRefreshCapabilities,
   onReset,
   onRetryLocal,
@@ -363,40 +328,273 @@ export function ResultView({
       data-scan-id={state.scanId ?? undefined}
       data-outcome={state.status}
     >
-      <div className="result-folio">
-        <span>
-          Dossier
-          {queuePosition
-            ? ` · File ${String(queuePosition.index).padStart(2, "0")} of ${String(queuePosition.total).padStart(2, "0")}`
-            : ""}
-        </span>
-        <span className="scan-local-label">
-          <LockIcon />{" "}
-          {state.remote.status === "idle"
-            ? checking
-              ? "Checking on your device"
-              : "Checked on your device"
-            : "Includes external check status"}
-        </span>
+      {/* Sunny Conversational Verdict Stage */}
+      <div className="sunny-reply">
+        <div className="sunny-friend">
+          <div className="sunny-polaroid">
+            {state.previewUrl && info ? (
+              <ImagePreview src={state.previewUrl} width={info.width} height={info.height} />
+            ) : (
+              <p className="preview-skipped">
+                Preview skipped: this image is too large to display, but the checks still ran.
+              </p>
+            )}
+          </div>
+          <SunnyMascot className="sunny-friend-mascot" />
+        </div>
+
+        {headline ? (
+          <div className={`sunny-speech headline headline-${headline.kind}`} role="status">
+            <div className="speech-meta">
+              <span className="source-label">{sourceKindLabel(state.source?.kind)}</span>
+              {guide ? (
+                <span className="verdict-pill" data-kind={headline.kind}>
+                  {guide.label}
+                </span>
+              ) : null}
+            </div>
+            <h3>{headline.title}</h3>
+            <p className="speech-answer">{headline.detail}</p>
+            {forensicView ? <ForensicLedger summary={forensicView} /> : null}
+            {deliveryClues.length > 0 ? <EmptyDiagnostic clues={deliveryClues} /> : null}
+          </div>
+        ) : null}
       </div>
 
-      <div className="result-head">
-        <div className="preview-frame">
-          {state.previewUrl && info ? (
-            <ImagePreview src={state.previewUrl} width={info.width} height={info.height} />
-          ) : (
-            <p className="preview-skipped">
-              Preview skipped: this image is too large to display, but the checks still ran.
-            </p>
-          )}
+      {state.source?.kind === "example" ? (
+        <p className="sample-notice">
+          <InfoIcon />
+          This is a synthetic sample. It demonstrates file evidence, not known-source AI authorship.
+        </p>
+      ) : null}
+
+      {/* Primary Action Bar */}
+      <div className="actions">
+        {!checking &&
+        (state.failure || local?.c2paError || local?.metadataError || state.hashError) ? (
+          <button type="button" className="button" onClick={onRetryLocal}>
+            <RefreshIcon />
+            Retry local checks
+          </button>
+        ) : null}
+        <button type="button" className="button-primary" onClick={onReset}>
+          <RefreshIcon />
+          Check another image
+        </button>
+        {!checking && evidence && headline && coverage ? (
+          <>
+            <button type="button" className="button" onClick={onCopySummary}>
+              Copy summary
+            </button>
+            <button type="button" className="button" onClick={onReadableReport}>
+              <DownloadIcon />
+              Save readable report
+            </button>
+          </>
+        ) : null}
+      </div>
+
+      {copyState === "copied" ? (
+        <p className="copy-status" role="status">
+          Summary copied. It includes the result and its limitations, without the image or
+          fingerprint.
+        </p>
+      ) : null}
+      {copyState === "copied-md" ? (
+        <p className="copy-status" role="status">
+          Markdown card copied without the image, filename or GPS coordinates.
+        </p>
+      ) : null}
+      {copyState === "manual" ? (
+        <div className="copy-fallback">
+          <label htmlFor="manual-summary">Copy your result summary</label>
+          <p>Clipboard access isn’t available. Select and copy the text below.</p>
+          <textarea
+            id="manual-summary"
+            value={manualSummary}
+            readOnly
+            onFocus={(event) => event.target.select()}
+            rows={8}
+          />
+          <button type="button" className="button" onClick={() => setCopyState("idle")}>
+            Close summary
+          </button>
         </div>
-        <div className="result-meta">
-          <p className="source-label">
-            <FileIcon />
-            {sourceKindLabel(state.source?.kind)}
-          </p>
-          <p className="specimen-name">{state.source?.label ?? "Selected image"}</p>
-          {info ? (
+      ) : null}
+
+      {/* Calm Plain-English Guidance & Details */}
+      <div className="sunny-details-stack">
+        {guide ? (
+          <section
+            className="evidence-guide"
+            aria-label="Understanding this result"
+            data-strength={guide.strength}
+          >
+            <div>
+              <h4>How strong is this clue?</h4>
+              <p className="evidence-strength">{guide.label}</p>
+              <p>{guide.explanation}</p>
+            </div>
+            <div className="evidence-next">
+              <h4>What to do next</h4>
+              <p>{guide.nextStep}</p>
+            </div>
+          </section>
+        ) : null}
+
+        {evidence ? (
+          <section className="evidence-section" aria-labelledby="evidence-heading">
+            <h4
+              id="evidence-heading"
+              ref={evidenceHeading}
+              tabIndex={-1}
+              aria-describedby={pageCount > 1 ? "evidence-page-status" : undefined}
+            >
+              The evidence behind this result
+            </h4>
+            <div className="findings">
+              {evidence.findings
+                .slice(currentPage * 20, (currentPage + 1) * 20)
+                .map((finding, index) => (
+                  <div className="finding-card" key={currentPage * 20 + index}>
+                    <div className="finding-top">
+                      <h5>
+                        {checkerLabel(finding)}
+                        <span className="finding-location">
+                          {state.remote.findings.includes(finding)
+                            ? `${remoteProvider?.label ?? "Provider"} · External`
+                            : "On your device"}
+                        </span>
+                      </h5>
+                      <span className={`badge badge-${finding.detection}`}>
+                        {DETECTION_LABELS[finding.detection]}
+                      </span>
+                    </div>
+                    <p>{finding.summary}</p>
+                    <details>
+                      <summary>How this was checked</summary>
+                      <dl className="finding-details">
+                        <dt>Method</dt>
+                        <dd>{techniqueLabel(finding.technique)}</dd>
+                        <dt>Verification</dt>
+                        <dd>{VALIDATION_LABELS[finding.validation]}</dd>
+                        <dt>Applies to</dt>
+                        <dd>{SCOPE_LABELS[finding.scope]}</dd>
+                        {finding.issuer ? (
+                          <>
+                            <dt>Named issuer</dt>
+                            <dd>{finding.issuer}</dd>
+                          </>
+                        ) : null}
+                        {finding.fieldPath ? (
+                          <>
+                            <dt>Evidence field</dt>
+                            <dd>
+                              <code>{finding.fieldPath}</code>
+                            </dd>
+                          </>
+                        ) : null}
+                      </dl>
+                    </details>
+                  </div>
+                ))}
+              {evidence.findings.length === 0 ? (
+                <p className="empty-findings">
+                  No findings to show. Check the list below to see which checks ran.
+                </p>
+              ) : null}
+            </div>
+            {pageCount > 1 ? (
+              <nav className="evidence-pagination" aria-label="Evidence pages">
+                <button
+                  type="button"
+                  className="button"
+                  disabled={currentPage === 0}
+                  onClick={() => changeFindingPage(currentPage - 1)}
+                >
+                  Previous findings
+                </button>
+                <span id="evidence-page-status" role="status">
+                  Showing {currentPage * 20 + 1}–{Math.min((currentPage + 1) * 20, findingCount)} of{" "}
+                  {findingCount} findings
+                </span>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={currentPage + 1 === pageCount}
+                  onClick={() => changeFindingPage(currentPage + 1)}
+                >
+                  Next findings
+                </button>
+              </nav>
+            ) : null}
+          </section>
+        ) : null}
+
+        {coverage ? (
+          <section className="coverage" aria-labelledby="coverage-heading">
+            <h4 id="coverage-heading">What we checked</h4>
+            <ul>
+              {coverage.running?.map((label) => (
+                <li key={`running-${label}`} className="coverage-running">
+                  <span className="spinner" aria-hidden="true" />
+                  <span>{label}: checking…</span>
+                </li>
+              ))}
+              {coverage.completed.map((label) => (
+                <li key={`done-${label}`} className="coverage-completed">
+                  <span className="coverage-dot" aria-hidden="true" />
+                  <span>{label}: checked</span>
+                </li>
+              ))}
+              {coverage.failed.map((item) => (
+                <li key={`fail-${item.label}`} className="coverage-failed">
+                  <span className="coverage-dot" aria-hidden="true" />
+                  <span>
+                    {item.label}: failed ({item.reason})
+                  </span>
+                </li>
+              ))}
+              {coverage.unavailable.map((item) => (
+                <li key={`unavailable-${item.label}`} className="coverage-unavailable">
+                  <span className="coverage-dot" aria-hidden="true" />
+                  <span>
+                    {item.label}:{" "}
+                    {item.label === "Extra services" && capabilitiesLoading
+                      ? "Checking availability…"
+                      : item.reason}
+                  </span>
+                </li>
+              ))}
+              {coverage.notRun.map((label) => (
+                <li key={`notrun-${label}`} className="coverage-notRun">
+                  <span className="coverage-dot" aria-hidden="true" />
+                  <span>{label}: not run</span>
+                </li>
+              ))}
+            </ul>
+            {capabilities === null ? (
+              <div className="availability-recovery">
+                <button
+                  type="button"
+                  className="button-quiet"
+                  disabled={capabilitiesLoading || offline}
+                  onClick={onRefreshCapabilities}
+                >
+                  {capabilitiesLoading
+                    ? "Checking service availability…"
+                    : offline
+                      ? "Unavailable offline"
+                      : "Refresh service availability"}
+                </button>
+                <p>This only checks which services are available. It does not send your image.</p>
+              </div>
+            ) : null}
+          </section>
+        ) : null}
+
+        {info ? (
+          <section className="file-card" aria-label="About this file">
             <dl className="image-facts">
               <div>
                 <dt>File type</dt>
@@ -420,214 +618,8 @@ export function ResultView({
                 </dd>
               </div>
             </dl>
-          ) : null}
-        </div>
-      </div>
-
-      {state.source?.kind === "example" ? (
-        <p className="sample-notice">
-          <InfoIcon />
-          This is a synthetic sample. It demonstrates file evidence, not known-source AI authorship.
-        </p>
-      ) : null}
-
-      {headline ? (
-        <div className={`headline headline-${headline.kind}`} role="status">
-          <div className="headline-copy">
-            <p className="headline-kicker" aria-hidden="true">
-              Finding
-            </p>
-            <h3>{headline.title}</h3>
-            <p>{headline.detail}</p>
-          </div>
-          {guide ? <StrengthStamp strength={guide.strength} label={guide.label} /> : null}
-        </div>
-      ) : null}
-
-      {guide ? (
-        <section
-          className="evidence-guide"
-          aria-label="Understanding this result"
-          data-strength={guide.strength}
-        >
-          <div>
-            <h4>Evidence strength</h4>
-            <p className="evidence-strength">{guide.label}</p>
-            <p>{guide.explanation}</p>
-          </div>
-          <div className="evidence-next">
-            <h4>What to do next</h4>
-            <p>{guide.nextStep}</p>
-          </div>
-        </section>
-      ) : null}
-
-      {deliveryClues.length > 0 ? <EmptyDiagnostic clues={deliveryClues} /> : null}
-      {forensicView ? <ForensicLedger summary={forensicView} /> : null}
-
-      {evidence ? (
-        <section className="evidence-section" aria-labelledby="evidence-heading">
-          <div className="section-heading">
-            <span className="section-index" aria-hidden="true">
-              § 04
-            </span>
-            <h4
-              id="evidence-heading"
-              ref={evidenceHeading}
-              tabIndex={-1}
-              aria-describedby={pageCount > 1 ? "evidence-page-status" : undefined}
-            >
-              The evidence behind this result
-            </h4>
-            <span>From the original bytes</span>
-          </div>
-          <div className="findings">
-            {evidence.findings
-              .slice(currentPage * 20, (currentPage + 1) * 20)
-              .map((finding, index) => (
-                <div className="finding-card" key={currentPage * 20 + index}>
-                  <div className="finding-top">
-                    <h5>
-                      {checkerLabel(finding)}
-                      <span className="finding-location">
-                        {state.remote.findings.includes(finding)
-                          ? `${remoteProvider?.label ?? "Provider"} · External`
-                          : "On your device"}
-                      </span>
-                    </h5>
-                    <span className={`badge badge-${finding.detection}`}>
-                      {DETECTION_LABELS[finding.detection]}
-                    </span>
-                  </div>
-                  <p>{finding.summary}</p>
-                  <details>
-                    <summary>How this was checked</summary>
-                    <dl className="finding-details">
-                      <dt>Method</dt>
-                      <dd>{techniqueLabel(finding.technique)}</dd>
-                      <dt>Verification</dt>
-                      <dd>{VALIDATION_LABELS[finding.validation]}</dd>
-                      <dt>Applies to</dt>
-                      <dd>{SCOPE_LABELS[finding.scope]}</dd>
-                      {finding.issuer ? (
-                        <>
-                          <dt>Named issuer</dt>
-                          <dd>{finding.issuer}</dd>
-                        </>
-                      ) : null}
-                      {finding.fieldPath ? (
-                        <>
-                          <dt>Evidence field</dt>
-                          <dd>
-                            <code>{finding.fieldPath}</code>
-                          </dd>
-                        </>
-                      ) : null}
-                    </dl>
-                  </details>
-                </div>
-              ))}
-            {evidence.findings.length === 0 ? (
-              <p className="empty-findings">
-                No findings to show. Check the coverage below to see which checks completed.
-              </p>
-            ) : null}
-          </div>
-          {pageCount > 1 ? (
-            <nav className="evidence-pagination" aria-label="Evidence pages">
-              <button
-                type="button"
-                disabled={currentPage === 0}
-                onClick={() => changeFindingPage(currentPage - 1)}
-              >
-                Previous findings
-              </button>
-              <span id="evidence-page-status" role="status">
-                Showing {currentPage * 20 + 1}–{Math.min((currentPage + 1) * 20, findingCount)} of{" "}
-                {findingCount} findings
-              </span>
-              <button
-                type="button"
-                disabled={currentPage + 1 === pageCount}
-                onClick={() => changeFindingPage(currentPage + 1)}
-              >
-                Next findings
-              </button>
-            </nav>
-          ) : null}
-        </section>
-      ) : null}
-
-      {coverage ? (
-        <section className="coverage" aria-labelledby="coverage-heading">
-          <div className="section-heading">
-            <span className="section-index" aria-hidden="true">
-              § 05
-            </span>
-            <h4 id="coverage-heading">What we checked</h4>
-          </div>
-          <ul>
-            {coverage.running?.map((label) => (
-              <li key={`running-${label}`} className="coverage-running">
-                <span className="spinner" aria-hidden="true" />
-                <span>{label}: checking…</span>
-              </li>
-            ))}
-            {coverage.completed.map((label) => (
-              <li key={`done-${label}`} className="coverage-completed">
-                <span className="coverage-dot" aria-hidden="true" />
-                <span>{label}: checked</span>
-              </li>
-            ))}
-            {coverage.failed.map((item) => (
-              <li key={`fail-${item.label}`} className="coverage-failed">
-                <span className="coverage-dot" aria-hidden="true" />
-                <span>
-                  {item.label}: failed ({item.reason})
-                </span>
-              </li>
-            ))}
-            {coverage.unavailable.map((item) => (
-              <li key={`unavailable-${item.label}`} className="coverage-unavailable">
-                <span className="coverage-dot" aria-hidden="true" />
-                <span>
-                  {item.label}:{" "}
-                  {item.label === "Extra services" && capabilitiesLoading
-                    ? "Checking availability…"
-                    : item.reason}
-                </span>
-              </li>
-            ))}
-            {coverage.notRun.map((label) => (
-              <li key={`notrun-${label}`} className="coverage-notRun">
-                <span className="coverage-dot" aria-hidden="true" />
-                <span>{label}: not run</span>
-              </li>
-            ))}
-          </ul>
-          {capabilities === null ? (
-            <div className="availability-recovery">
-              <button
-                type="button"
-                className="button-quiet"
-                disabled={capabilitiesLoading || offline}
-                onClick={onRefreshCapabilities}
-              >
-                {capabilitiesLoading
-                  ? "Checking service availability…"
-                  : offline
-                    ? "Unavailable offline"
-                    : "Refresh service availability"}
-              </button>
-              <p>This only checks which services are available. It does not send your image.</p>
-            </div>
-          ) : null}
-        </section>
-      ) : null}
-
-      <div className="dossier-folders">
-        {local?.c2pa?.manifestPresent ? <CredentialChecks report={local.c2pa} /> : null}
-        {history ? <RecordedHistory history={history} /> : null}
+          </section>
+        ) : null}
 
         {local && !checking && remoteChecker && remoteProvider ? (
           <section className="remote-check" aria-labelledby="remote-check-heading">
@@ -698,6 +690,7 @@ export function ResultView({
                     </span>
                     <button
                       type="button"
+                      className="button"
                       disabled={!canSendRemote}
                       onClick={() => handleRunRemote(remoteChecker.id)}
                     >
@@ -732,105 +725,56 @@ export function ResultView({
           </section>
         ) : null}
 
-        {local || localCheck?.status !== "completed" ? (
-          <details className="technical-details">
-            <summary>Technical details</summary>
-            {technical.truncated ? (
-              <p className="technical-truncated">
-                Some technical details are omitted to keep this view responsive. The evidence
-                results are unchanged.
+        <div className="sunny-accordions">
+          {local?.c2pa?.manifestPresent ? <CredentialChecks report={local.c2pa} /> : null}
+          {history ? <RecordedHistory history={history} /> : null}
+          {local || localCheck?.status !== "completed" ? (
+            <details className="technical-details">
+              <summary>Technical details</summary>
+              {technical.truncated ? (
+                <p className="technical-truncated">
+                  Some technical details are omitted to keep this view responsive. The evidence
+                  results are unchanged.
+                </p>
+              ) : null}
+              <pre>{technical.text}</pre>
+            </details>
+          ) : null}
+          {limitations.length > 0 ? (
+            <details className="technical-details">
+              <summary>Limits of these checks ({limitations.length})</summary>
+              <ul className="limitations">
+                {limitations.map((limitation, index) => (
+                  <li key={index}>{limitation}</li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
+          {!checking && evidence && headline && coverage ? (
+            <details className="export-details">
+              <summary>Report options</summary>
+              <p>
+                The readable report opens in your browser and can be printed or saved as a PDF. It
+                includes no original image, filename, GPS coordinates or prompt text.
               </p>
-            ) : null}
-            <pre>{technical.text}</pre>
-          </details>
-        ) : null}
-
-        {limitations.length > 0 ? (
-          <details className="technical-details">
-            <summary>Limits of these checks ({limitations.length})</summary>
-            <ul className="limitations">
-              {limitations.map((limitation, index) => (
-                <li key={index}>{limitation}</li>
-              ))}
-            </ul>
-          </details>
-        ) : null}
-      </div>
-
-      <p className="caveat">{NEGATIVE_CAVEAT}</p>
-
-      <div className="actions">
-        {!checking &&
-        (state.failure || local?.c2paError || local?.metadataError || state.hashError) ? (
-          <button type="button" onClick={onRetryLocal}>
-            <RefreshIcon />
-            Retry local checks
-          </button>
-        ) : null}
-        <button type="button" className="button-primary" onClick={onReset}>
-          <RefreshIcon />
-          Check another image
-        </button>
-        {!checking && evidence && headline && coverage ? (
-          <>
-            <button type="button" onClick={onCopySummary}>
-              Copy summary
-            </button>
-            <button type="button" onClick={onReadableReport}>
-              <DownloadIcon />
-              Save readable report
-            </button>
-          </>
-        ) : null}
-      </div>
-      {!checking && evidence && headline && coverage ? (
-        <details className="export-details">
-          <summary>Report options</summary>
-          <p>
-            The readable report opens in your browser and can be printed or saved as a PDF. It
-            includes no original image, filename, GPS coordinates or prompt text.
-          </p>
-          <div className="export-actions">
-            <button type="button" onClick={onDownloadReport}>
-              <DownloadIcon />
-              Download report
-            </button>
-            <button type="button" onClick={onCopyMarkdown}>
-              Copy Markdown card
-            </button>
-          </div>
-          <span className="field-help">
-            JSON &amp; Markdown · for detailed inspection or sharing
-          </span>
-        </details>
-      ) : null}
-      {copyState === "copied" ? (
-        <p className="copy-status" role="status">
-          Summary copied. It includes the result and its limitations, without the image or
-          fingerprint.
-        </p>
-      ) : null}
-      {copyState === "copied-md" ? (
-        <p className="copy-status" role="status">
-          Markdown card copied without the image, filename or GPS coordinates.
-        </p>
-      ) : null}
-      {copyState === "manual" ? (
-        <div className="copy-fallback">
-          <label htmlFor="manual-summary">Copy your result summary</label>
-          <p>Clipboard access isn’t available. Select and copy the text below.</p>
-          <textarea
-            id="manual-summary"
-            value={manualSummary}
-            readOnly
-            onFocus={(event) => event.target.select()}
-            rows={8}
-          />
-          <button type="button" onClick={() => setCopyState("idle")}>
-            Close summary
-          </button>
+              <div className="export-actions">
+                <button type="button" className="button" onClick={onDownloadReport}>
+                  <DownloadIcon />
+                  Download report
+                </button>
+                <button type="button" className="button" onClick={onCopyMarkdown}>
+                  Copy Markdown card
+                </button>
+              </div>
+              <span className="field-help">
+                JSON &amp; Markdown · for detailed inspection or sharing
+              </span>
+            </details>
+          ) : null}
         </div>
-      ) : null}
+
+        <p className="caveat">{NEGATIVE_CAVEAT}</p>
+      </div>
     </article>
   );
 }

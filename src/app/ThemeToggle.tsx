@@ -23,7 +23,7 @@ function applyTheme(pref: Pref) {
   root.dataset.themePref = pref;
   document
     .querySelector('meta[name="theme-color"]')
-    ?.setAttribute("content", dark ? "#12110f" : "#f3eee3");
+    ?.setAttribute("content", dark ? "#281f1b" : "#fff9eb");
 }
 
 export function ThemeToggle() {

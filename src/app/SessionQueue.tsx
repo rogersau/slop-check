@@ -29,23 +29,15 @@ export function SessionQueue({
   onAdd,
   onClear,
 }: SessionQueueProps) {
-  if (items.length === 0) return null;
+  if (items.length < 2) return null;
   const done = items.filter((item) => item.status === "done").length;
 
   return (
-    <section
-      className="session-queue"
-      data-count={items.length > 1 ? "many" : "one"}
-      aria-labelledby="queue-heading"
-    >
+    <section className="session-queue" aria-labelledby="queue-heading">
       <div className="queue-head">
         <h2 id="queue-heading" className="queue-title">
-          Session{" "}
-          <span className="queue-count">
-            {items.length} {items.length === 1 ? "image" : "images"}
-          </span>
+          Comparing <span className="queue-count">{items.length} images</span>
         </h2>
-        <p className="queue-note">Kept in memory only, cleared when you close this tab.</p>
         <div className="queue-actions">
           <div className="view-switch" role="group" aria-label="View">
             <button
@@ -53,7 +45,7 @@ export function SessionQueue({
               aria-pressed={view === "dossier"}
               onClick={() => onView("dossier")}
             >
-              Dossier
+              Result
             </button>
             <button
               type="button"
@@ -65,7 +57,7 @@ export function SessionQueue({
             </button>
           </div>
           <button type="button" className="button-quiet" onClick={onClear}>
-            Clear session
+            Clear
           </button>
         </div>
       </div>
@@ -88,7 +80,7 @@ export function SessionQueue({
               {item.thumbUrl ? (
                 <img src={item.thumbUrl} alt="" />
               ) : (
-                <span className="queue-thumb-empty" />
+                <span className="queue-thumb-empty">{index + 1}</span>
               )}
               <span
                 className="verdict-dot"
@@ -96,9 +88,6 @@ export function SessionQueue({
                 aria-hidden="true"
               />
             </button>
-            <span className="frame-no" aria-hidden="true">
-              {String(index + 1).padStart(2, "0")} ▸
-            </span>
           </li>
         ))}
         <li className="queue-frame queue-add">
