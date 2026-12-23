@@ -1,0 +1,343 @@
+import type { SVGProps } from "react";
+import type {
+  FusionLayerId,
+  FusionLayerStatus,
+  FusionLayerSummary,
+  SignalFusionSummary,
+  SignalFusionTier,
+} from "../domain/signalFusion";
+import "./SignalBreakdown.css";
+
+export type SignalBreakdownProps = {
+  summary: SignalFusionSummary;
+  onRunPixelForensics?: () => void;
+  onRunVisualModel?: () => void;
+  onInspectLayer?: (layerId: FusionLayerId) => void;
+  pixelRunning?: boolean;
+  visualRunning?: boolean;
+};
+
+type IconProps = SVGProps<SVGSVGElement>;
+
+function SvgIcon({ children, ...props }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      {...props}
+    >
+      {children}
+    </svg>
+  );
+}
+
+function LayerIcon({ layerId }: { layerId: FusionLayerId }) {
+  switch (layerId) {
+    case "provenance-watermarks":
+      return (
+        <SvgIcon className="signal-layer-icon">
+          <path d="M12 3 5 6v6c0 4.6 3 7.8 7 9 4-1.2 7-4.4 7-9V6l-7-3Z" />
+          <path d="m9.2 12.2 1.9 1.9 3.8-4" />
+        </SvgIcon>
+      );
+    case "metadata-container":
+      return (
+        <SvgIcon className="signal-layer-icon">
+          <path d="M14 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5L14 3.5Z" />
+          <path d="M14 3.5V8.5h5" />
+          <path d="M9 13h6M9 16.5h4" />
+        </SvgIcon>
+      );
+    case "pixel-forensics":
+      return (
+        <SvgIcon className="signal-layer-icon">
+          <rect x="3.5" y="4" width="17" height="16" rx="2.5" />
+          <path d="M3.5 12h17M12 4v16" />
+          <circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none" />
+          <circle cx="16" cy="16" r="1.1" fill="currentColor" stroke="none" />
+        </SvgIcon>
+      );
+    case "visual-model":
+      return (
+        <SvgIcon className="signal-layer-icon">
+          <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z" />
+          <circle cx="12" cy="12" r="2.8" />
+        </SvgIcon>
+      );
+  }
+}
+
+function StatusIcon({ status }: { status: FusionLayerStatus }) {
+  switch (status) {
+    case "ai-verified":
+      return (
+        <SvgIcon className="signal-badge-icon">
+          <path d="M12 3 5 6v6c0 4.4 2.9 7.6 7 8.8 4.1-1.2 7-4.4 7-8.8V6l-7-3Z" />
+          <path d="m9.2 12.2 1.9 1.9 3.8-4" />
+        </SvgIcon>
+      );
+    case "ai-clue":
+      return (
+        <SvgIcon className="signal-badge-icon">
+          <path d="M12 3.5 21 19a1.4 1.4 0 0 1-1.2 2.1H4.2A1.4 1.4 0 0 1 3 19L12 3.5Z" />
+          <path d="M12 9.5v4.5" />
+          <circle cx="12" cy="17" r="0.7" fill="currentColor" stroke="none" />
+        </SvgIcon>
+      );
+    case "authentic-signal":
+      return (
+        <SvgIcon className="signal-badge-icon">
+          <circle cx="12" cy="12" r="9" />
+          <path d="m8.5 12.2 2.3 2.3 4.7-4.8" />
+        </SvgIcon>
+      );
+    case "anomaly":
+      return (
+        <SvgIcon className="signal-badge-icon">
+          <path d="M12 3.5 21 19a1.4 1.4 0 0 1-1.2 2.1H4.2A1.4 1.4 0 0 1 3 19L12 3.5Z" />
+          <path d="M12 9.5v4.5" />
+          <circle cx="12" cy="17" r="0.7" fill="currentColor" stroke="none" />
+        </SvgIcon>
+      );
+    case "clean":
+      return (
+        <SvgIcon className="signal-badge-icon">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M8.5 12h7" />
+        </SvgIcon>
+      );
+    case "inconclusive":
+      return (
+        <SvgIcon className="signal-badge-icon">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M9.6 9.5a2.5 2.5 0 0 1 4.6 1.2c0 1.6-2.2 2-2.2 3.3" />
+          <circle cx="12" cy="17" r="0.7" fill="currentColor" stroke="none" />
+        </SvgIcon>
+      );
+    case "not-run":
+      return (
+        <SvgIcon className="signal-badge-icon">
+          <circle cx="12" cy="12" r="8.5" strokeDasharray="3.2 2.8" />
+        </SvgIcon>
+      );
+    case "error":
+      return (
+        <SvgIcon className="signal-badge-icon">
+          <circle cx="12" cy="12" r="9" />
+          <path d="m9 9 6 6m0-6-6 6" />
+        </SvgIcon>
+      );
+  }
+}
+
+function TierIcon({ tier }: { tier: SignalFusionTier }) {
+  switch (tier) {
+    case "verified-ai":
+      return <StatusIcon status="ai-verified" />;
+    case "strong-ai-signals":
+    case "possible-ai-signals":
+      return <StatusIcon status="ai-clue" />;
+    case "verified-camera":
+      return <StatusIcon status="authentic-signal" />;
+    case "conflicting":
+      return <StatusIcon status="anomaly" />;
+    case "incomplete":
+      return <StatusIcon status="inconclusive" />;
+    case "no-signals":
+      return <StatusIcon status="clean" />;
+  }
+}
+
+const LAYER_STEP_LABELS: Record<FusionLayerId, string> = {
+  "provenance-watermarks": "Layer 1",
+  "metadata-container": "Layer 2",
+  "pixel-forensics": "Layer 3",
+  "visual-model": "Layer 4",
+};
+
+function renderLayerAction(layer: FusionLayerSummary, props: SignalBreakdownProps) {
+  const { onRunPixelForensics, onRunVisualModel, onInspectLayer, pixelRunning, visualRunning } =
+    props;
+
+  if (layer.id === "pixel-forensics") {
+    if (pixelRunning) {
+      return (
+        <div className="signal-layer-action">
+          <span className="signal-layer-running" role="status">
+            <span className="signal-mini-spinner" aria-hidden="true" />
+            Running Pixel Forensics…
+          </span>
+        </div>
+      );
+    }
+    if (layer.status === "not-run" && (onRunPixelForensics || onInspectLayer)) {
+      return (
+        <div className="signal-layer-action">
+          <button
+            type="button"
+            className="signal-action-btn"
+            onClick={onRunPixelForensics ?? (() => onInspectLayer?.("pixel-forensics"))}
+          >
+            Inspect Pixel Forensics
+          </button>
+        </div>
+      );
+    }
+    if (layer.status !== "not-run" && onInspectLayer) {
+      return (
+        <div className="signal-layer-action">
+          <button
+            type="button"
+            className="signal-action-link"
+            onClick={() => onInspectLayer("pixel-forensics")}
+          >
+            Open Forensic Lab
+          </button>
+        </div>
+      );
+    }
+  }
+
+  if (layer.id === "visual-model") {
+    if (visualRunning) {
+      return (
+        <div className="signal-layer-action">
+          <span className="signal-layer-running" role="status">
+            <span className="signal-mini-spinner" aria-hidden="true" />
+            Running Deep Visual AI Scan…
+          </span>
+        </div>
+      );
+    }
+    if (layer.status === "not-run" && (onRunVisualModel || onInspectLayer)) {
+      return (
+        <div className="signal-layer-action">
+          <button
+            type="button"
+            className="signal-action-btn signal-action-btn-primary"
+            onClick={onRunVisualModel ?? (() => onInspectLayer?.("visual-model"))}
+          >
+            Run Deep Visual AI Scan
+          </button>
+        </div>
+      );
+    }
+    if (layer.status !== "not-run" && onInspectLayer) {
+      return (
+        <div className="signal-layer-action">
+          <button
+            type="button"
+            className="signal-action-link"
+            onClick={() => onInspectLayer("visual-model")}
+          >
+            Inspect Visual AI Details
+          </button>
+        </div>
+      );
+    }
+  }
+
+  if (
+    (layer.id === "provenance-watermarks" || layer.id === "metadata-container") &&
+    layer.status !== "not-run" &&
+    onInspectLayer
+  ) {
+    return (
+      <div className="signal-layer-action">
+        <button
+          type="button"
+          className="signal-action-link"
+          onClick={() => onInspectLayer(layer.id)}
+        >
+          Jump to evidence
+        </button>
+      </div>
+    );
+  }
+
+  return null;
+}
+
+export function SignalBreakdown(props: SignalBreakdownProps) {
+  const { summary } = props;
+
+  return (
+    <section
+      className="signal-breakdown"
+      aria-labelledby="signal-breakdown-heading"
+      data-tier={summary.tier}
+    >
+      <div className="signal-fusion-banner" data-tier={summary.tier}>
+        <div className="signal-fusion-banner-top">
+          <span className="signal-tier-pill" data-tier={summary.tier}>
+            <TierIcon tier={summary.tier} />
+            <span>{summary.strengthLabel}</span>
+          </span>
+          <ol className="signal-layer-strip" aria-label="4-layer signal status overview">
+            {summary.layers.map((layer) => (
+              <li
+                key={layer.id}
+                className="signal-strip-pip"
+                data-status={layer.status}
+                title={`${layer.title}: ${layer.badge}`}
+              >
+                <StatusIcon status={layer.status} />
+                <span className="signal-strip-label">{LAYER_STEP_LABELS[layer.id]}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
+        <h4 id="signal-breakdown-heading" className="signal-fusion-title">
+          {summary.title}
+        </h4>
+        <p className="signal-fusion-subtitle">{summary.subtitle}</p>
+      </div>
+
+      <ul className="signal-layer-grid" role="list">
+        {summary.layers.map((layer) => (
+          <li
+            key={layer.id}
+            className="signal-layer-card"
+            data-layer={layer.id}
+            data-status={layer.status}
+          >
+            <div className="signal-layer-head">
+              <div className="signal-layer-id-row">
+                <LayerIcon layerId={layer.id} />
+                <span className="signal-layer-kicker">{LAYER_STEP_LABELS[layer.id]}</span>
+              </div>
+              <span className="signal-status-badge" data-status={layer.status}>
+                <StatusIcon status={layer.status} />
+                <span>{layer.badge}</span>
+              </span>
+            </div>
+
+            <h5 className="signal-layer-title">{layer.title}</h5>
+            <p className="signal-layer-summary">{layer.summary}</p>
+
+            {renderLayerAction(layer, props)}
+
+            <details className="signal-layer-notes">
+              <summary>Technical notes &amp; limits ({layer.details.length})</summary>
+              <div className="signal-layer-notes-body">
+                <ul className="signal-detail-list">
+                  {layer.details.map((detail, idx) => (
+                    <li key={idx}>{detail}</li>
+                  ))}
+                </ul>
+                <p className="signal-layer-caveat">{layer.caveat}</p>
+              </div>
+            </details>
+          </li>
+        ))}
+      </ul>
+
+      <p className="signal-fusion-caveat">{summary.caveat}</p>
+    </section>
+  );
+}

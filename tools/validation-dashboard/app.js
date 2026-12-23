@@ -9,6 +9,7 @@
     logs: [],
     selectedSuite: null,
     selectedTransformCell: null,
+    selectedBenchmarkModelId: null,
     expandedCoverageIds: new Set(),
     showAllCerts: false,
     filters: {
@@ -57,10 +58,13 @@
 
   function statusPillClass(status) {
     const s = String(status || "").toLowerCase();
-    if (s === "passed" || s === "pass" || s === "verified" || s === "active") return "pill-pass";
-    if (s === "synthetic" || s === "partial_pass" || s === "local_dev_only") return "pill-info";
-    if (s === "optional_cached" || s === "warn" || s === "running") return "pill-warn";
-    if (s === "failed" || s === "fail") return "pill-fail";
+    if (s === "passed" || s === "pass" || s === "verified" || s === "active" || s === "recommended")
+      return "pill-pass";
+    if (s === "synthetic" || s === "partial_pass" || s === "local_dev_only" || s === "baseline")
+      return "pill-info";
+    if (s === "optional_cached" || s === "warn" || s === "running" || s === "experimental")
+      return "pill-warn";
+    if (s === "failed" || s === "fail" || s === "rejected") return "pill-fail";
     if (s === "blocked_deferred" || s === "disabled" || s === "deferred") return "pill-violet";
     return "pill-muted";
   }
@@ -1348,6 +1352,365 @@
     }
   }
 
+  function fmtPct(val) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return "—";
+    return `${Number(val).toFixed(1)}%`;
+  }
+
+  function fmtAuc(val) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return "—";
+    return Number(val).toFixed(3);
+  }
+
+  function renderHorizontalBarChartSvg({
+    title,
+    subtitle,
+    items,
+    valueKey,
+    countFn,
+    barToneFn,
+    thresholdPct,
+    thresholdLabel,
+    emptyText,
+  }) {
+    if (!Array.isArray(items) || items.length === 0) {
+      return `
+        <div class="chart-card">
+          <div class="chart-head">
+            <span class="chart-title">${esc(title)}</span>
+          </div>
+          <p class="benchmark-chart-empty">${esc(emptyText)}</p>
+        </div>
+      `;
+    }
+
+    const rowH = 32;
+    const padL = 156;
+    const padR = 98;
+    const padT = 18;
+    const padB = 26;
+    const W = 560;
+    const plotW = W - padL - padR;
+    const H = padT + items.length * rowH + padB;
+
+    const gridTicks = [0, 25, 50, 75, 100];
+    const gridSvg = gridTicks
+      .map((pct) => {
+        const x = padL + (pct / 100) * plotW;
+        return `
+          <line x1="${x.toFixed(1)}" y1="${padT - 4}" x2="${x.toFixed(1)}" y2="${H - padB + 4}" stroke="var(--border)" stroke-dasharray="3 3" />
+          <text x="${x.toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--text-dim)" font-size="10" class="mono">${pct}%</text>
+        `;
+      })
+      .join("");
+
+    const thresholdSvg =
+      typeof thresholdPct === "number" && Number.isFinite(thresholdPct)
+        ? (() => {
+            const tx = padL + (Math.max(0, Math.min(100, thresholdPct)) / 100) * plotW;
+            return `
+              <line x1="${tx.toFixed(1)}" y1="${padT - 6}" x2="${tx.toFixed(1)}" y2="${H - padB + 4}" stroke="var(--warn)" stroke-width="1.6" stroke-dasharray="4 2" />
+              <text x="${(tx + 4).toFixed(1)}" y="${padT - 6}" fill="var(--warn)" font-size="9.5" class="mono">${esc(thresholdLabel || `${thresholdPct}% target`)}</text>
+            `;
+          })()
+        : "";
+
+    const barsSvg = items
+      .map((item, idx) => {
+        const val = Math.max(0, Math.min(100, Number(item[valueKey] ?? 0)));
+        const y = padT + idx * rowH;
+        const barW = (val / 100) * plotW;
+        const color = barToneFn(val, item);
+        const countLabel = countFn(item);
+        const label = String(item.label || item.key || "");
+        const clippedLabel = label.length > 20 ? `${label.slice(0, 19)}…` : label;
+
+        return `
+          <g>
+            <text x="${padL - 8}" y="${(y + 16).toFixed(1)}" text-anchor="end" fill="var(--text)" font-size="11.5" font-weight="600">${esc(clippedLabel)}</text>
+            <rect x="${padL}" y="${y + 4}" width="${plotW}" height="16" rx="4" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="0.8" />
+            <rect x="${padL}" y="${y + 4}" width="${Math.max(val > 0 ? 3 : 0, barW).toFixed(1)}" height="16" rx="4" fill="${color}">
+              <title>${esc(label)}: ${esc(val.toFixed(1))}%${countLabel ? ` (${esc(countLabel)})` : ""}</title>
+            </rect>
+            <text x="${(padL + plotW + 8).toFixed(1)}" y="${(y + 16).toFixed(1)}" fill="var(--text-muted)" font-size="10.5" class="mono">${esc(val.toFixed(1))}%${countLabel ? ` · ${esc(countLabel)}` : ""}</text>
+          </g>
+        `;
+      })
+      .join("");
+
+    return `
+      <div class="chart-card">
+        <div class="chart-head">
+          <span class="chart-title">${esc(title)}</span>
+          ${subtitle ? `<span class="detail-meta-sm">${esc(subtitle)}</span>` : ""}
+        </div>
+        <svg class="benchmark-bar-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(title)} bar chart">
+          ${gridSvg}
+          ${thresholdSvg}
+          ${barsSvg}
+        </svg>
+      </div>
+    `;
+  }
+
+  // Render Panel 7: Real-World AI Detection Leaderboard & Generator Breakdown
+  function renderAiBenchmark(bench) {
+    const metaEl = document.getElementById("ai-benchmark-meta");
+    const pendingEl = document.getElementById("ai-benchmark-pending");
+    const contentEl = document.getElementById("ai-benchmark-content");
+    const tableWrap = document.getElementById("ai-benchmark-table-wrap");
+    const chartsEl = document.getElementById("ai-benchmark-charts");
+    const localEl = document.getElementById("ai-benchmark-local");
+    const limitsEl = document.getElementById("ai-benchmark-limitations");
+
+    if (!pendingEl || !contentEl) return;
+
+    if (!bench || !bench.available) {
+      if (metaEl) {
+        metaEl.innerHTML = `<span class="pill pill-muted">Awaiting Benchmark JSON</span>`;
+      }
+      pendingEl.hidden = false;
+      contentEl.hidden = true;
+      const limits = Array.isArray(bench?.limitations)
+        ? bench.limitations
+        : [
+            "No real-world AI detection benchmark JSON found yet at `.cache/validation-results/ai-detection-benchmark.json` or `experiments/visual-clues/results/latest-benchmark.json`.",
+          ];
+      pendingEl.innerHTML = `
+        <div class="benchmark-pending-head">
+          <div>
+            <h3>Real-World AI Detection Benchmark Not Generated Yet</h3>
+            <p class="detail-note">
+              Panel 07 automatically lights up once multi-model evaluation results land in
+              <code>.cache/validation-results/ai-detection-benchmark.json</code> (or committed fallback
+              <code>experiments/visual-clues/results/latest-benchmark.json</code>). No placeholder numbers are invented.
+            </p>
+          </div>
+          <span class="pill pill-info">Ready for Ingestion</span>
+        </div>
+        <div class="benchmark-pending-slots">
+          <div class="mini-stat">
+            <span class="mini-stat-label">Tracked AI Generator Families</span>
+            <span class="benchmark-slot-list">FLUX · Midjourney · SD 3.5 · SDXL · OpenAI · Firefly</span>
+          </div>
+          <div class="mini-stat">
+            <span class="mini-stat-label">Tracked Non-AI False-Positive Categories</span>
+            <span class="benchmark-slot-list">Photos · Artwork · Screenshots · Recompressed JPEG-65</span>
+          </div>
+          <div class="mini-stat">
+            <span class="mini-stat-label">Tracked Model Leaderboard Metrics</span>
+            <span class="benchmark-slot-list">Size · Backend · AI Recall · Non-AI FPR · TPR @ ≤5% FPR · ROC-AUC · Inference ms</span>
+          </div>
+        </div>
+        <ul class="check-list benchmark-pending-notes">
+          ${limits.map((lim) => `<li><span class="check-icon pending">○</span><span>${esc(lim)}</span></li>`).join("")}
+        </ul>
+      `;
+      return;
+    }
+
+    pendingEl.hidden = true;
+    contentEl.hidden = false;
+
+    const models = Array.isArray(bench.models) ? bench.models : [];
+    const activeModel =
+      models.find((m) => m.id === state.selectedBenchmarkModelId) ??
+      models.find((m) => m.id === bench.recommendedModelId) ??
+      models.find((m) => m.status === "recommended") ??
+      models[0] ??
+      null;
+
+    if (metaEl) {
+      const corpusLabel =
+        bench.corpus?.total > 0
+          ? `Corpus: ${bench.corpus.total} (${bench.corpus.aiCount} AI / ${bench.corpus.nonAiCount} Non-AI)`
+          : `${models.length} model${models.length === 1 ? "" : "s"}`;
+      metaEl.innerHTML = `
+        <span class="pill pill-pass">${esc(corpusLabel)}</span>
+        <span class="pill mono">${esc(bench.source)}</span>
+        ${bench.generatedAt ? `<span class="pill">${esc(fmtTime(bench.generatedAt))}</span>` : ""}
+      `;
+    }
+
+    if (tableWrap) {
+      if (models.length === 0) {
+        tableWrap.innerHTML = `<p class="table-empty">No model entries present in benchmark snapshot.</p>`;
+      } else {
+        const rowsHtml = models
+          .map((m) => {
+            const isSelected = activeModel && activeModel.id === m.id;
+            const sizeText = m.sizeLabel || (m.sizeBytes ? fmtBytes(m.sizeBytes) : "—");
+            const fprClass =
+              m.nonAiFprPct === null
+                ? ""
+                : m.nonAiFprPct <= 5
+                  ? "text-pass"
+                  : m.nonAiFprPct <= 15
+                    ? "text-warn"
+                    : "text-fail";
+            const recallClass =
+              m.overallAiRecallPct === null
+                ? ""
+                : m.overallAiRecallPct >= 75
+                  ? "text-pass"
+                  : m.overallAiRecallPct >= 50
+                    ? "text-warn"
+                    : "text-fail";
+            const subMeta = [m.dtype, m.preprocessing, m.license].filter(Boolean).join(" · ");
+            return `
+              <tr
+                class="matrix-row ${isSelected ? "benchmark-row-active" : ""}"
+                data-model-id="${esc(m.id)}"
+                tabindex="0"
+                aria-selected="${isSelected ? "true" : "false"}"
+              >
+                <td>
+                  <strong>${esc(m.label)}</strong>
+                  ${subMeta ? `<div class="hm-row-sub">${esc(subMeta)}</div>` : ""}
+                </td>
+                <td class="mono">${esc(sizeText)}</td>
+                <td><span class="pill mono">${esc(m.backend)}</span></td>
+                <td class="mono ${recallClass}"><strong>${esc(fmtPct(m.overallAiRecallPct))}</strong></td>
+                <td class="mono ${fprClass}"><strong>${esc(fmtPct(m.nonAiFprPct))}</strong></td>
+                <td class="mono">${esc(fmtPct(m.tprAt5FprPct))}</td>
+                <td class="mono">${esc(fmtAuc(m.rocAuc))}</td>
+                <td class="mono">${esc(fmtMs(m.medianInferenceMs))}</td>
+                <td><span class="pill ${statusPillClass(m.status)}">${esc(m.statusLabel)}</span></td>
+              </tr>
+            `;
+          })
+          .join("");
+
+        tableWrap.innerHTML = `
+          <table class="data-table" id="ai-benchmark-table">
+            <thead>
+              <tr>
+                <th scope="col">Model</th>
+                <th scope="col">Size</th>
+                <th scope="col">Backend</th>
+                <th scope="col">Overall AI Recall</th>
+                <th scope="col">Non-AI FPR</th>
+                <th scope="col">TPR @ ≤5% FPR</th>
+                <th scope="col">ROC-AUC</th>
+                <th scope="col">Median Inference</th>
+                <th scope="col">Status</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        `;
+
+        tableWrap.querySelectorAll("tr[data-model-id]").forEach((tr) => {
+          const select = () => {
+            const id = tr.getAttribute("data-model-id");
+            if (!id) return;
+            state.selectedBenchmarkModelId = id;
+            renderAiBenchmark(bench);
+          };
+          tr.addEventListener("click", select);
+          tr.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              select();
+            }
+          });
+        });
+      }
+    }
+
+    if (chartsEl) {
+      const genItems =
+        activeModel && activeModel.perGenerator.length > 0
+          ? activeModel.perGenerator
+          : bench.perGenerator || [];
+      const negItems =
+        activeModel && activeModel.negativeCategories.length > 0
+          ? activeModel.negativeCategories
+          : bench.negativeCategories || [];
+      const activeLabel = activeModel ? `Model: ${activeModel.label}` : "";
+
+      const genChart = renderHorizontalBarChartSvg({
+        title: "Per-Generator AI Detection Rate (TPR %)",
+        subtitle: activeLabel,
+        items: genItems,
+        valueKey: "ratePct",
+        countFn: (item) =>
+          item.detected !== null && item.total !== null ? `${item.detected}/${item.total}` : "",
+        barToneFn: (val) =>
+          val >= 75
+            ? "var(--pass)"
+            : val >= 50
+              ? "var(--info)"
+              : val >= 25
+                ? "var(--warn)"
+                : "var(--fail)",
+        thresholdPct: null,
+        thresholdLabel: null,
+        emptyText: "No per-generator TPR breakdown recorded for this model yet.",
+      });
+
+      const negChart = renderHorizontalBarChartSvg({
+        title: "Non-AI False-Positive Rate (FPR %)",
+        subtitle: activeLabel,
+        items: negItems,
+        valueKey: "fprPct",
+        countFn: (item) =>
+          item.falsePositives !== null && item.total !== null
+            ? `${item.falsePositives}/${item.total}`
+            : "",
+        barToneFn: (val) => (val <= 5 ? "var(--pass)" : val <= 15 ? "var(--warn)" : "var(--fail)"),
+        thresholdPct: 5,
+        thresholdLabel: "≤5% FPR target",
+        emptyText: "No per-category non-AI false-positive breakdown recorded for this model yet.",
+      });
+
+      chartsEl.innerHTML = `${genChart}${negChart}`;
+    }
+
+    if (localEl) {
+      const localDetectors = Array.isArray(bench.localDetectors) ? bench.localDetectors : [];
+      if (localDetectors.length === 0) {
+        localEl.hidden = true;
+        localEl.innerHTML = "";
+      } else {
+        localEl.hidden = false;
+        localEl.innerHTML = `
+          <span class="filter-label benchmark-sub-label">Deterministic Local Watermark &amp; Pixel-Forensic Benchmark Rates</span>
+          <div class="benchmark-local-grid">
+            ${localDetectors
+              .map(
+                (det) => `
+                <div class="mini-stat">
+                  <div class="provider-card-head">
+                    <strong>${esc(det.label)}</strong>
+                    <span class="pill">${esc(det.layer)}</span>
+                  </div>
+                  <div class="benchmark-local-metrics mono">
+                    <span>Recall: <strong>${esc(fmtPct(det.recallPct))}</strong></span>
+                    <span>FPR: <strong class="${det.fprPct !== null && det.fprPct <= 1 ? "text-pass" : "text-warn"}">${esc(fmtPct(det.fprPct))}</strong></span>
+                    ${det.medianMs !== null ? `<span>Median: <strong>${esc(fmtMs(det.medianMs))}</strong></span>` : ""}
+                  </div>
+                  ${det.summary ? `<p class="detail-note">${esc(det.summary)}</p>` : ""}
+                </div>
+              `,
+              )
+              .join("")}
+          </div>
+        `;
+      }
+    }
+
+    if (limitsEl) {
+      const limits = Array.isArray(bench.limitations) ? bench.limitations : [];
+      limitsEl.innerHTML = `
+        <span class="filter-label benchmark-sub-label">Measured Benchmark Limitations &amp; Calibration Boundary</span>
+        <ul class="check-list">
+          ${limits.map((lim) => `<li><span class="check-icon pending">!</span><span>${esc(lim)}</span></li>`).join("")}
+        </ul>
+      `;
+    }
+  }
+
   function renderAll() {
     updateRunControls();
     renderLogs();
@@ -1374,6 +1737,7 @@
     renderTransformMatrix(snap.transformMatrix);
     renderGuardrails(snap.guardrails);
     renderTrustAndProviders(snap);
+    renderAiBenchmark(snap.aiDetectionBenchmark);
 
     const footerRt = document.getElementById("footer-runtime");
     if (footerRt) {

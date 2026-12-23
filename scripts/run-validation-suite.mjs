@@ -848,11 +848,11 @@ async function loadVisualCluesPilot() {
   const reports = [];
   if (existsSync(VISUAL_CLUES_RESULTS_DIR)) {
     const entries = (await readdir(VISUAL_CLUES_RESULTS_DIR))
-      .filter((name) => name.endsWith(".json"))
+      .filter((name) => name.endsWith(".json") && name !== "latest-benchmark.json")
       .sort();
     for (const file of entries) {
       const data = await readJsonSafe(join(VISUAL_CLUES_RESULTS_DIR, file));
-      if (!data) continue;
+      if (!data || Array.isArray(data.models)) continue;
       const firstLoadMs =
         Array.isArray(data.rows) && data.rows.length > 0
           ? Number(data.rows.find((r) => Number(r.loadMs) > 0)?.loadMs ?? 0)
@@ -891,6 +891,477 @@ async function loadVisualCluesPilot() {
     headline:
       "Browser pipeline works locally with zero uploads, but candidate missed 6/6 generated originals at 0.5 cutoff, flagged a Van Gogh painting (0.613), and scored 48/48 inconclusive in preselected bands.",
     reports,
+  };
+}
+
+function normalizeRatePct(value, alreadyPercent = false) {
+  if (value === null || value === undefined) return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const pct = !alreadyPercent && n >= 0 && n <= 1 ? n * 100 : n;
+  return Math.round(Math.max(0, Math.min(100, pct)) * 10) / 10;
+}
+
+function normalizeRocAuc(value) {
+  if (value === null || value === undefined) return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const auc = n > 1 && n <= 100 ? n / 100 : n;
+  return Math.round(Math.max(0, Math.min(1, auc)) * 1000) / 1000;
+}
+
+function normalizeModelStatus(rawStatus, isRecommended) {
+  const s = String(rawStatus || "").toLowerCase();
+  if (isRecommended || s === "recommended" || s === "selected" || s === "winner") {
+    return { status: "recommended", statusLabel: "Recommended" };
+  }
+  if (s === "rejected" || s === "failed" || s === "disqualified") {
+    return { status: "rejected", statusLabel: "Rejected" };
+  }
+  if (s === "baseline") {
+    return { status: "baseline", statusLabel: "Baseline" };
+  }
+  return { status: "experimental", statusLabel: "Experimental" };
+}
+
+function formatCategoryLabel(key) {
+  const k = String(key || "").trim();
+  const map = {
+    photo: "Photos",
+    photos: "Photos",
+    artwork: "Artwork",
+    art: "Artwork",
+    screenshot: "Screenshots",
+    screenshots: "Screenshots",
+    "jpeg-65": "Recompressed JPEG-65",
+    jpeg65: "Recompressed JPEG-65",
+    recompressed: "Recompressed JPEG-65",
+  };
+  return map[k.toLowerCase()] ?? k;
+}
+
+function normalizeGeneratorBreakdown(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw
+      .map((entry) => {
+        if (!entry || typeof entry !== "object") return null;
+        const key = String(entry.key ?? entry.generator ?? entry.family ?? entry.name ?? "").trim();
+        if (!key) return null;
+        const ratePct =
+          normalizeRatePct(entry.ratePct ?? entry.tprPct, true) ??
+          normalizeRatePct(entry.tpr ?? entry.recall ?? entry.rate ?? entry.detectionRate, false);
+        if (ratePct === null) return null;
+        const detected = Number.isFinite(Number(entry.detected ?? entry.tp ?? entry.passed))
+          ? Number(entry.detected ?? entry.tp ?? entry.passed)
+          : null;
+        const total = Number.isFinite(Number(entry.total ?? entry.count ?? entry.samples))
+          ? Number(entry.total ?? entry.count ?? entry.samples)
+          : null;
+        return {
+          key,
+          label: String(entry.label ?? key),
+          ratePct,
+          detected,
+          total,
+        };
+      })
+      .filter(Boolean);
+  }
+  if (typeof raw === "object") {
+    return Object.entries(raw)
+      .map(([key, val]) => {
+        if (typeof val === "number") {
+          const ratePct = normalizeRatePct(val, false);
+          return ratePct === null
+            ? null
+            : { key, label: key, ratePct, detected: null, total: null };
+        }
+        if (!val || typeof val !== "object") return null;
+        const ratePct =
+          normalizeRatePct(val.ratePct ?? val.tprPct, true) ??
+          normalizeRatePct(val.tpr ?? val.recall ?? val.rate ?? val.detectionRate, false);
+        if (ratePct === null) return null;
+        const detected = Number.isFinite(Number(val.detected ?? val.tp ?? val.passed))
+          ? Number(val.detected ?? val.tp ?? val.passed)
+          : null;
+        const total = Number.isFinite(Number(val.total ?? val.count ?? val.samples))
+          ? Number(val.total ?? val.count ?? val.samples)
+          : null;
+        return {
+          key,
+          label: String(val.label ?? key),
+          ratePct,
+          detected,
+          total,
+        };
+      })
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function normalizeNegativeBreakdown(raw, variants) {
+  const items = [];
+  const seen = new Set();
+
+  const pushItem = (key, label, fprPct, falsePositives, total) => {
+    const normKey = String(key || "")
+      .trim()
+      .toLowerCase();
+    if (!normKey || seen.has(normKey) || fprPct === null) return;
+    seen.add(normKey);
+    items.push({
+      key: String(key),
+      label: label || formatCategoryLabel(key),
+      fprPct,
+      falsePositives,
+      total,
+    });
+  };
+
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (!entry || typeof entry !== "object") continue;
+      const key = String(entry.key ?? entry.category ?? entry.name ?? "").trim();
+      if (!key) continue;
+      const fprPct =
+        normalizeRatePct(entry.fprPct, true) ??
+        normalizeRatePct(entry.fpr ?? entry.rate ?? entry.falsePositiveRate, false);
+      const fp = Number.isFinite(Number(entry.falsePositives ?? entry.fp))
+        ? Number(entry.falsePositives ?? entry.fp)
+        : null;
+      const total = Number.isFinite(Number(entry.total ?? entry.count ?? entry.samples))
+        ? Number(entry.total ?? entry.count ?? entry.samples)
+        : null;
+      pushItem(
+        key,
+        entry.label ? String(entry.label) : formatCategoryLabel(key),
+        fprPct,
+        fp,
+        total,
+      );
+    }
+  } else if (raw && typeof raw === "object") {
+    for (const [key, val] of Object.entries(raw)) {
+      if (typeof val === "number") {
+        pushItem(key, formatCategoryLabel(key), normalizeRatePct(val, false), null, null);
+      } else if (val && typeof val === "object") {
+        const fprPct =
+          normalizeRatePct(val.fprPct, true) ??
+          normalizeRatePct(val.fpr ?? val.rate ?? val.falsePositiveRate, false);
+        const fp = Number.isFinite(Number(val.falsePositives ?? val.fp))
+          ? Number(val.falsePositives ?? val.fp)
+          : null;
+        const total = Number.isFinite(Number(val.total ?? val.count ?? val.samples))
+          ? Number(val.total ?? val.count ?? val.samples)
+          : null;
+        pushItem(key, val.label ? String(val.label) : formatCategoryLabel(key), fprPct, fp, total);
+      }
+    }
+  }
+
+  // Automatically surface Recompressed JPEG-65 non-AI FPR from variants if not already present.
+  const jpeg65 = variants?.["jpeg-65"] ?? variants?.jpeg65;
+  if (jpeg65 && typeof jpeg65 === "object" && !seen.has("jpeg-65") && !seen.has("recompressed")) {
+    const fprPct =
+      normalizeRatePct(jpeg65.nonAiFprPct ?? jpeg65.fprPct, true) ??
+      normalizeRatePct(jpeg65.nonAiFpr ?? jpeg65.fpr, false);
+    if (fprPct !== null) {
+      const fp = Number.isFinite(Number(jpeg65.falsePositives ?? jpeg65.fp))
+        ? Number(jpeg65.falsePositives ?? jpeg65.fp)
+        : null;
+      const total = Number.isFinite(
+        Number(jpeg65.nonGenerated ?? jpeg65.nonAiCount ?? jpeg65.total),
+      )
+        ? Number(jpeg65.nonGenerated ?? jpeg65.nonAiCount ?? jpeg65.total)
+        : null;
+      pushItem("jpeg-65", "Recompressed JPEG-65", fprPct, fp, total);
+    }
+  }
+
+  return items;
+}
+
+function normalizeLocalDetectors(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => {
+        if (!item || typeof item !== "object") return null;
+        const id = String(item.id ?? item.name ?? "").trim();
+        if (!id) return null;
+        return {
+          id,
+          label: String(item.label ?? item.name ?? id),
+          layer: String(item.layer ?? "Local Detector"),
+          recallPct:
+            normalizeRatePct(item.recallPct ?? item.tprPct, true) ??
+            normalizeRatePct(item.recall ?? item.tpr ?? item.detectionRate, false),
+          fprPct:
+            normalizeRatePct(item.fprPct, true) ??
+            normalizeRatePct(item.fpr ?? item.falsePositiveRate, false),
+          medianMs: Number.isFinite(Number(item.medianMs ?? item.medianInferenceMs))
+            ? Math.round(Number(item.medianMs ?? item.medianInferenceMs))
+            : null,
+          summary: String(item.summary ?? item.detail ?? ""),
+        };
+      })
+      .filter(Boolean);
+  }
+  if (typeof raw === "object") {
+    return Object.entries(raw)
+      .map(([id, item]) => {
+        if (!item || typeof item !== "object") return null;
+        return {
+          id,
+          label: String(item.label ?? id),
+          layer: String(item.layer ?? "Local Detector"),
+          recallPct:
+            normalizeRatePct(item.recallPct ?? item.tprPct, true) ??
+            normalizeRatePct(item.recall ?? item.tpr, false),
+          fprPct:
+            normalizeRatePct(item.fprPct, true) ??
+            normalizeRatePct(item.fpr ?? item.falsePositiveRate, false),
+          medianMs: Number.isFinite(Number(item.medianMs ?? item.medianInferenceMs))
+            ? Math.round(Number(item.medianMs ?? item.medianInferenceMs))
+            : null,
+          summary: String(item.summary ?? item.detail ?? ""),
+        };
+      })
+      .filter(Boolean);
+  }
+  return [];
+}
+
+async function loadAiDetectionBenchmark() {
+  const candidates = [
+    {
+      path: join(RESULTS_DIR, "ai-detection-benchmark.json"),
+      rel: ".cache/validation-results/ai-detection-benchmark.json",
+    },
+    {
+      path: join(VISUAL_CLUES_RESULTS_DIR, "latest-benchmark.json"),
+      rel: "experiments/visual-clues/results/latest-benchmark.json",
+    },
+  ];
+
+  let raw = null;
+  let source = "pending";
+  for (const cand of candidates) {
+    const parsed = await readJsonSafe(cand.path);
+    if (parsed && typeof parsed === "object") {
+      raw = parsed;
+      source = cand.rel;
+      break;
+    }
+  }
+
+  if (!raw) {
+    return {
+      available: false,
+      source: "pending",
+      generatedAt: null,
+      corpus: {
+        total: 0,
+        aiCount: 0,
+        nonAiCount: 0,
+        variants: [],
+        note: null,
+      },
+      recommendedModelId: null,
+      models: [],
+      perGenerator: [],
+      negativeCategories: [],
+      localDetectors: [],
+      limitations: [
+        "No real-world multi-model benchmark snapshot found yet at `.cache/validation-results/ai-detection-benchmark.json` or `experiments/visual-clues/results/latest-benchmark.json`.",
+        "Run `pnpm visual:benchmark` (or `node scripts/benchmark-visual-clues.mjs`) to populate measured per-generator recall, non-AI false-positive rates, ROC-AUC, and inference speed.",
+      ],
+    };
+  }
+
+  const rawModels = Array.isArray(raw.models)
+    ? raw.models
+    : Array.isArray(raw.candidates)
+      ? raw.candidates
+      : [];
+  const recommendedModelId =
+    typeof raw.recommendedModelId === "string" && raw.recommendedModelId.trim().length > 0
+      ? raw.recommendedModelId.trim()
+      : null;
+
+  const models = rawModels
+    .map((m) => {
+      if (!m || typeof m !== "object") return null;
+      const id = String(m.id ?? m.modelId ?? m.repoId ?? "").trim();
+      if (!id) return null;
+      const overall = m.overall && typeof m.overall === "object" ? m.overall : (m.metrics ?? m);
+      const variants = m.variants && typeof m.variants === "object" ? m.variants : {};
+      const orig =
+        variants.original && typeof variants.original === "object" ? variants.original : {};
+      const isRec = Boolean(
+        m.recommended === true ||
+        (recommendedModelId && id === recommendedModelId) ||
+        String(m.status || "").toLowerCase() === "recommended",
+      );
+      const { status, statusLabel } = normalizeModelStatus(m.status, isRec);
+
+      const sizeBytes = Number.isFinite(Number(m.sizeBytes ?? m.weightsBytes ?? m.modelSizeBytes))
+        ? Number(m.sizeBytes ?? m.weightsBytes ?? m.modelSizeBytes)
+        : Number.isFinite(Number(m.sizeMB ?? m.sizeMb))
+          ? Math.round(Number(m.sizeMB ?? m.sizeMb) * 1024 * 1024)
+          : null;
+
+      const overallAiRecallPct =
+        normalizeRatePct(overall.aiRecallPct ?? overall.overallAiRecallPct, true) ??
+        normalizeRatePct(
+          overall.aiRecall ?? overall.overallAiRecall ?? overall.tpr ?? orig.aiRecall ?? orig.tpr,
+          false,
+        );
+      const nonAiFprPct =
+        normalizeRatePct(overall.nonAiFprPct ?? overall.fprPct, true) ??
+        normalizeRatePct(
+          overall.nonAiFpr ?? overall.overallFpr ?? overall.fpr ?? orig.nonAiFpr ?? orig.fpr,
+          false,
+        );
+      const worstSubgroupFprPct =
+        normalizeRatePct(overall.worstSubgroupFprPct, true) ??
+        normalizeRatePct(overall.worstSubgroupFpr, false);
+      const tprAt5FprPct =
+        normalizeRatePct(overall.tprAt5FprPct, true) ??
+        normalizeRatePct(
+          overall.tprAt5Fpr ?? overall.tprAtFpr5 ?? overall.tprAt5PctFpr ?? orig.tprAt5Fpr,
+          false,
+        );
+      const rocAuc = normalizeRocAuc(
+        overall.rocAuc ?? overall.auc ?? overall.roc_auc ?? orig.rocAuc,
+      );
+
+      const medianInferenceMs = Number.isFinite(
+        Number(
+          overall.medianInferenceMs ??
+            overall.inferenceMs ??
+            m.medianInferenceMs ??
+            orig.medianInferenceMs,
+        ),
+      )
+        ? Math.round(
+            Number(
+              overall.medianInferenceMs ??
+                overall.inferenceMs ??
+                m.medianInferenceMs ??
+                orig.medianInferenceMs,
+            ),
+          )
+        : null;
+
+      const coldLoadMs = Number.isFinite(Number(overall.loadMs ?? m.loadMs ?? overall.coldLoadMs))
+        ? Math.round(Number(overall.loadMs ?? m.loadMs ?? overall.coldLoadMs))
+        : null;
+
+      const calibratedThreshold = Number.isFinite(
+        Number(overall.threshold ?? overall.calibratedThreshold),
+      )
+        ? Number(overall.threshold ?? overall.calibratedThreshold)
+        : null;
+
+      const abstentionBand =
+        Array.isArray(overall.abstentionBand) && overall.abstentionBand.length === 2
+          ? [Number(overall.abstentionBand[0]), Number(overall.abstentionBand[1])]
+          : null;
+
+      const perGenerator = normalizeGeneratorBreakdown(
+        m.byGenerator ?? m.perGenerator ?? m.generatorTpr ?? m.generatorBreakdown,
+      );
+      const negativeCategories = normalizeNegativeBreakdown(
+        m.byNegativeCategory ?? m.negativeCategories ?? m.perCategoryFpr ?? m.subgroups,
+        variants,
+      );
+
+      return {
+        id,
+        label: String(m.label ?? m.name ?? id),
+        repoId: m.repoId ? String(m.repoId) : null,
+        revision: m.revision ? String(m.revision) : null,
+        license: m.license ? String(m.license) : null,
+        sizeBytes,
+        sizeLabel: m.sizeLabel ? String(m.sizeLabel) : null,
+        backend: String(m.backend ?? m.runtime ?? m.device ?? "wasm"),
+        dtype: m.dtype ? String(m.dtype) : null,
+        preprocessing: m.preprocessing ? String(m.preprocessing) : null,
+        overallAiRecallPct,
+        nonAiFprPct,
+        worstSubgroupFprPct,
+        tprAt5FprPct,
+        rocAuc,
+        medianInferenceMs,
+        coldLoadMs,
+        calibratedThreshold,
+        abstentionBand,
+        status,
+        statusLabel,
+        perGenerator,
+        negativeCategories,
+        notes: m.notes ? String(m.notes) : null,
+      };
+    })
+    .filter(Boolean);
+
+  const primaryModel =
+    models.find((m) => recommendedModelId && m.id === recommendedModelId) ??
+    models.find((m) => m.status === "recommended") ??
+    models[0] ??
+    null;
+
+  const topPerGenerator = normalizeGeneratorBreakdown(
+    raw.byGenerator ?? raw.perGenerator ?? raw.generatorBreakdown,
+  );
+  const topNegativeCategories = normalizeNegativeBreakdown(
+    raw.byNegativeCategory ?? raw.negativeCategories ?? raw.perCategoryFpr,
+    raw.variants,
+  );
+
+  const perGenerator =
+    topPerGenerator.length > 0 ? topPerGenerator : (primaryModel?.perGenerator ?? []);
+  const negativeCategories =
+    topNegativeCategories.length > 0
+      ? topNegativeCategories
+      : (primaryModel?.negativeCategories ?? []);
+
+  const corpusRaw = raw.corpus && typeof raw.corpus === "object" ? raw.corpus : {};
+  const aiCount = Number(corpusRaw.generated ?? corpusRaw.aiCount ?? 0);
+  const nonAiCount = Number(corpusRaw.nonGenerated ?? corpusRaw.nonAiCount ?? 0);
+  const total = Number(corpusRaw.total ?? aiCount + nonAiCount);
+
+  const localDetectors = normalizeLocalDetectors(
+    raw.localDetectors ?? raw.localBenchmarks ?? raw.deterministicBenchmarks,
+  );
+
+  const limitations = Array.isArray(raw.limitations)
+    ? raw.limitations.map((x) => String(x))
+    : [
+        "Measured rates reflect the documented local evaluation corpus, not universal real-world accuracy.",
+        "Raw neural classifier outputs are statistical clues with nonzero false positives — never calibrated authorship probabilities.",
+      ];
+
+  return {
+    available: models.length > 0 || perGenerator.length > 0 || localDetectors.length > 0,
+    source,
+    generatedAt: String(raw.evaluatedAt ?? raw.generatedAt ?? "") || null,
+    corpus: {
+      total,
+      aiCount,
+      nonAiCount,
+      variants: Array.isArray(corpusRaw.variants) ? corpusRaw.variants.map(String) : [],
+      note: corpusRaw.note ? String(corpusRaw.note) : null,
+    },
+    recommendedModelId: recommendedModelId ?? primaryModel?.id ?? null,
+    models,
+    perGenerator,
+    negativeCategories,
+    localDetectors,
+    limitations,
   };
 }
 
@@ -1758,9 +2229,10 @@ async function main() {
   });
 
   // Read optional cached artifacts (NEVER triggers live provider API calls).
-  const [openaiLive, visualCluesPilot, git] = await Promise.all([
+  const [openaiLive, visualCluesPilot, aiDetectionBenchmark, git] = await Promise.all([
     readJsonSafe(join(RESULTS_DIR, "openai-live.json")),
     loadVisualCluesPilot(),
+    loadAiDetectionBenchmark(),
     gitInfoPromise,
   ]);
 
@@ -1941,6 +2413,7 @@ async function main() {
       data: openaiLive,
     },
     visualCluesPilot,
+    aiDetectionBenchmark,
     caveats: CAVEATS,
   };
 

@@ -1,0 +1,513 @@
+/* ==========================================================================
+   4-Layer AI Signal Breakdown — Matches Slop Check "Sunny" Light & Dark Tokens
+   ========================================================================== */
+
+.signal-breakdown {
+  display: grid;
+  gap: 14px;
+}
+
+/* ---------- Top Fusion Summary Banner ---------- */
+.signal-fusion-banner {
+  padding: 18px 20px;
+  border-radius: var(--radius-md);
+  background: var(--bubble);
+  border: 1.5px solid var(--line-strong);
+  box-shadow: var(--shadow-soft);
+  display: grid;
+  gap: 8px;
+}
+
+.signal-fusion-banner[data-tier="verified-ai"] {
+  border-color: var(--v-ai-bd);
+  background: color-mix(in srgb, var(--bubble) 86%, var(--v-ai-bg));
+}
+
+.signal-fusion-banner[data-tier="strong-ai-signals"],
+.signal-fusion-banner[data-tier="possible-ai-signals"] {
+  border-color: var(--v-ai-bd);
+}
+
+.signal-fusion-banner[data-tier="verified-camera"] {
+  border-color: var(--v-ok-bd);
+  background: color-mix(in srgb, var(--bubble) 88%, var(--v-ok-bg));
+}
+
+.signal-fusion-banner[data-tier="conflicting"] {
+  border-color: var(--v-warn-bd);
+  background: color-mix(in srgb, var(--bubble) 86%, var(--v-warn-bg));
+}
+
+.signal-fusion-banner[data-tier="incomplete"] {
+  border-color: var(--v-caution-bd);
+}
+
+.signal-fusion-banner-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.signal-tier-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: var(--radius-pill);
+  font-size: 0.78rem;
+  font-weight: 700;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.signal-tier-pill[data-tier="verified-ai"],
+.signal-tier-pill[data-tier="strong-ai-signals"],
+.signal-tier-pill[data-tier="possible-ai-signals"] {
+  background: var(--v-ai-bg);
+  color: var(--v-ai-fg);
+  border-color: var(--v-ai-bd);
+}
+
+.signal-tier-pill[data-tier="verified-camera"] {
+  background: var(--v-ok-bg);
+  color: var(--v-ok-fg);
+  border-color: var(--v-ok-bd);
+}
+
+.signal-tier-pill[data-tier="conflicting"] {
+  background: var(--v-warn-bg);
+  color: var(--v-warn-fg);
+  border-color: var(--v-warn-bd);
+}
+
+.signal-tier-pill[data-tier="incomplete"] {
+  background: var(--v-caution-bg);
+  color: var(--v-caution-fg);
+  border-color: var(--v-caution-bd);
+}
+
+.signal-tier-pill[data-tier="no-signals"] {
+  background: var(--v-unk-bg);
+  color: var(--v-unk-fg);
+  border-color: var(--v-unk-bd);
+}
+
+.signal-layer-strip {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.signal-strip-pip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 0.72rem;
+  font-weight: 700;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.signal-strip-pip[data-status="ai-verified"],
+.signal-strip-pip[data-status="ai-clue"] {
+  background: var(--v-ai-bg);
+  color: var(--v-ai-fg);
+  border-color: var(--v-ai-bd);
+}
+
+.signal-strip-pip[data-status="authentic-signal"] {
+  background: var(--v-ok-bg);
+  color: var(--v-ok-fg);
+  border-color: var(--v-ok-bd);
+}
+
+.signal-strip-pip[data-status="anomaly"],
+.signal-strip-pip[data-status="error"] {
+  background: var(--v-warn-bg);
+  color: var(--v-warn-fg);
+  border-color: var(--v-warn-bd);
+}
+
+.signal-strip-pip[data-status="inconclusive"] {
+  background: var(--v-caution-bg);
+  color: var(--v-caution-fg);
+  border-color: var(--v-caution-bd);
+}
+
+.signal-strip-pip[data-status="not-run"] {
+  background: var(--v-unk-bg);
+  color: var(--v-unk-fg);
+  border-color: var(--v-unk-bd);
+}
+
+.signal-strip-pip .signal-badge-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.signal-fusion-title {
+  font-family: var(--font-serif);
+  font-size: clamp(1.22rem, 2.4vw, 1.5rem);
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+  color: var(--ink);
+}
+
+.signal-fusion-subtitle {
+  font-size: 0.9rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+/* ---------- 4-Layer Responsive Grid ---------- */
+.signal-layer-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.signal-layer-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 15px 16px;
+  border-radius: var(--radius-md);
+  background: var(--bubble);
+  border: 1.5px solid var(--line);
+  transition: border-color 0.15s ease;
+}
+
+.signal-layer-card[data-status="ai-verified"] {
+  border-color: var(--v-ai-bd);
+  box-shadow: inset 3px 0 0 var(--v-ai-fg);
+}
+
+.signal-layer-card[data-status="ai-clue"] {
+  border-color: var(--v-ai-bd);
+  border-style: dashed;
+}
+
+.signal-layer-card[data-status="authentic-signal"] {
+  border-color: var(--v-ok-bd);
+  box-shadow: inset 3px 0 0 var(--v-ok-fg);
+}
+
+.signal-layer-card[data-status="anomaly"],
+.signal-layer-card[data-status="error"] {
+  border-color: var(--v-warn-bd);
+  box-shadow: inset 3px 0 0 var(--v-warn-fg);
+}
+
+.signal-layer-card[data-status="inconclusive"] {
+  border-color: var(--v-caution-bd);
+}
+
+.signal-layer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.signal-layer-id-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.signal-layer-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.signal-layer-kicker {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.signal-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 0.74rem;
+  font-weight: 700;
+  line-height: 1.2;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  max-width: 100%;
+}
+
+.signal-badge-icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+.signal-status-badge[data-status="ai-verified"] {
+  background: var(--v-ai-bg);
+  color: var(--v-ai-fg);
+  border-color: var(--v-ai-bd);
+}
+
+.signal-status-badge[data-status="ai-clue"] {
+  background: var(--v-ai-bg);
+  color: var(--v-ai-fg);
+  border-color: var(--v-ai-bd);
+  border-style: dashed;
+}
+
+.signal-status-badge[data-status="authentic-signal"] {
+  background: var(--v-ok-bg);
+  color: var(--v-ok-fg);
+  border-color: var(--v-ok-bd);
+}
+
+.signal-status-badge[data-status="anomaly"],
+.signal-status-badge[data-status="error"] {
+  background: var(--v-warn-bg);
+  color: var(--v-warn-fg);
+  border-color: var(--v-warn-bd);
+}
+
+.signal-status-badge[data-status="inconclusive"] {
+  background: var(--v-caution-bg);
+  color: var(--v-caution-fg);
+  border-color: var(--v-caution-bd);
+}
+
+.signal-status-badge[data-status="not-run"] {
+  background: var(--v-unk-bg);
+  color: var(--v-unk-fg);
+  border-color: var(--v-unk-bd);
+}
+
+.signal-status-badge[data-status="clean"] {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--line-strong);
+}
+
+.signal-layer-title {
+  font-family: var(--font-serif);
+  font-size: 1.02rem;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+.signal-layer-summary {
+  font-size: 0.875rem;
+  line-height: 1.48;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Action Cues for Unrun / Inspectable Layers ---------- */
+.signal-layer-action {
+  margin-top: 2px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.signal-action-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 13px;
+  border-radius: 10px;
+  cursor: pointer;
+  font: 700 0.82rem / 1.1 var(--font-sans);
+  color: var(--ink);
+  background: var(--surface);
+  border: 1.5px solid var(--line-strong);
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    transform 0.14s ease;
+}
+
+.signal-action-btn:hover {
+  border-color: var(--ink);
+  background: var(--paper);
+}
+
+.signal-action-btn-primary {
+  background: var(--accent);
+  color: var(--on);
+  border-color: var(--accent);
+}
+
+.signal-action-btn-primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: var(--on);
+}
+
+.signal-action-link {
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 4px 2px;
+  min-height: 32px;
+  cursor: pointer;
+  font: 700 0.82rem / 1.1 var(--font-sans);
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.signal-action-link:hover {
+  color: var(--coral);
+}
+
+.signal-layer-running {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.signal-mini-spinner {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid var(--line-strong);
+  border-top-color: var(--coral);
+  animation: signal-spin 0.9s linear infinite;
+}
+
+@keyframes signal-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+
+/* ---------- Expandable Technical Notes ---------- */
+.signal-layer-notes {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.signal-layer-notes > summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--muted);
+  padding: 4px 0;
+}
+
+.signal-layer-notes > summary::-webkit-details-marker {
+  display: none;
+}
+
+.signal-layer-notes > summary::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-top: -1px;
+  border-right: 1.7px solid currentColor;
+  border-bottom: 1.7px solid currentColor;
+  rotate: -45deg;
+  transition: rotate 0.15s ease;
+}
+
+.signal-layer-notes[open] > summary::before {
+  rotate: 45deg;
+}
+
+.signal-layer-notes > summary:hover {
+  color: var(--ink);
+}
+
+.signal-layer-notes-body {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+}
+
+.signal-detail-list {
+  margin: 0;
+  padding-left: 1.15rem;
+  display: grid;
+  gap: 4px;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.signal-layer-caveat {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 0.77rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* ---------- Footer Honesty Caveat ---------- */
+.signal-fusion-caveat {
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--muted);
+  text-align: center;
+  max-width: 64ch;
+  margin: 0 auto;
+}
+
+/* ---------- Responsive (mobile -> desktop) ---------- */
+@media (max-width: 44rem) {
+  .signal-layer-grid {
+    grid-template-columns: 1fr;
+  }
+  .signal-fusion-banner {
+    padding: 15px 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .signal-mini-spinner,
+  .signal-layer-card,
+  .signal-action-btn,
+  .signal-layer-notes > summary::before {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
