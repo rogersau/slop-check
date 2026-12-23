@@ -170,17 +170,23 @@ export function deriveHeadline(outcomes: CheckOutcome[]): Headline {
       finding.validation !== "incomplete",
   );
   const trustedAi = aiEvidence.filter((finding) => finding.validation === "trusted");
-  const providerWatermark = findings.some(
+  const providerWatermarks = findings.filter(
     (finding) =>
       finding.kind === "watermark" &&
       finding.detection === "detected" &&
       finding.aiRelated &&
       finding.validation === "not_applicable",
   );
+  const providerWatermark = providerWatermarks.length > 0;
   const trustedCapture = findings.some(
-    (finding) => finding.scope === "capture" && finding.validation === "trusted",
+    (finding) =>
+      finding.detection === "detected" &&
+      finding.scope === "capture" &&
+      finding.validation === "trusted",
   );
-  const trustedGeneration = trustedAi.some((finding) => finding.scope === "generation");
+  const trustedGeneration =
+    trustedAi.some((finding) => finding.scope === "generation") ||
+    providerWatermarks.some((finding) => finding.scope === "generation");
 
   const provenanceAi = trustedAi.length > 0 || providerWatermark;
 

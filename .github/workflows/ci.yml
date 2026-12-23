@@ -11,6 +11,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -38,7 +39,21 @@ jobs:
       - name: Worker runtime tests
         run: pnpm test:workers
 
+      - name: Trust-list health check (offline)
+        run: node scripts/check-trust-list.mjs
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Chromium E2E tests
+        run: pnpm test:e2e
+
       - name: Build and verify fail-closed output
         run: |
           pnpm build
+          test ! -e dist/image_provenance/.dev.vars
+
+      - name: Production preview smoke tests
+        run: |
+          pnpm test:preview
           test ! -e dist/image_provenance/.dev.vars
