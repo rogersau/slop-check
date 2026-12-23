@@ -1023,6 +1023,116 @@ input::placeholder {
   border: 1px solid var(--line);
 }
 
+.evidence-guide-inline {
+  margin-top: 12px;
+  display: block;
+  padding: 10px 13px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.evidence-guide-inline .evidence-next {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: var(--ink) !important;
+}
+
+.evidence-guide-inline strong {
+  color: var(--ink);
+}
+
+/* One-click Visual AI Scan prompt inside Sunny's bubble */
+.sunny-ai-cta {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--surface) 72%, var(--bubble));
+  border: 1.5px dashed var(--line-strong);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.sunny-ai-cta-copy {
+  flex: 1 1 13rem;
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.sunny-ai-cta-btn {
+  min-height: 38px;
+  padding: 7px 14px;
+  font-size: 0.84rem;
+}
+
+.sunny-ai-progress {
+  width: 100%;
+  display: grid;
+  gap: 7px;
+}
+
+.sunny-ai-progress-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.sunny-ai-cancel {
+  justify-self: end;
+  min-height: 28px;
+  padding: 2px 8px;
+  font-size: 0.78rem;
+}
+
+/* Simple / Technical detail level header bar */
+.detail-mode-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.detail-mode-heading {
+  font-family: var(--font-serif);
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: var(--ink);
+  margin: 0;
+}
+
+.technical-switch-cta {
+  appearance: none;
+  width: 100%;
+  padding: 13px 16px;
+  border-radius: var(--radius-md);
+  border: 1.5px dashed var(--line-strong);
+  background: var(--bubble);
+  color: var(--ink);
+  font: 700 0.88rem / 1.25 var(--font-sans);
+  text-align: center;
+  cursor: pointer;
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease;
+}
+
+.technical-switch-cta:hover {
+  border-color: var(--ink);
+  background: var(--surface);
+}
+
 .evidence-guide h4 {
   font-size: 0.78rem;
   font-weight: 700;

@@ -343,6 +343,7 @@ async function uploadAndWaitCompleted(
       { timeout: 60_000 },
     )
     .toBe("completed");
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
 }
 
 async function consentAndSendOpenAI(page: Page): Promise<void> {

@@ -95,6 +95,7 @@ test("real metadata and signed C2PA checks work without provider requests", asyn
 
   scanId = await scanFixture(page, "ai-claim-test-root.png", scanId);
   await expect(page.locator(".headline h3")).toHaveText("Made with AI");
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   await expect(page.locator(".coverage")).toContainText("Content Credentials: checked");
   await expect(page.locator(".coverage")).toContainText("File details: checked");
   assertLocalOnly(network);
@@ -111,6 +112,7 @@ test("keyboard file selection and image preview work at 320px", async ({ page, c
   await (await chooser).setFiles(join(FIXTURES, "metadata-ai-tool.png"));
   await waitForScan(page);
 
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   await page.getByText("Digital fingerprint · SHA-256", { exact: true }).click();
   const hash = (await page.locator(".fingerprint code").textContent())!;
   const compareField = page.getByRole("textbox", { name: "Compare with a report fingerprint" });
@@ -144,6 +146,7 @@ test("local result exports remain browser-only", async ({ page, context }) => {
   await page.getByRole("button", { name: "Save readable report" }).click();
   expect((await readableDownload).suggestedFilename()).toBe("slop-check-report.html");
 
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   await page.getByText("Report options", { exact: true }).click();
   const jsonDownload = page.waitForEvent("download");
   await page.getByRole("button", { name: "Download report" }).click();

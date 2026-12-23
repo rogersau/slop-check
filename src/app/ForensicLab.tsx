@@ -14,6 +14,7 @@ import {
   type PixelForensicsResult,
 } from "../analysis/forensicsClient";
 import type { PixelSignalIndicator, PixelSignalStatus } from "../analysis/pixelForensics";
+import type { PixelForensicsController, PixelLabPhase } from "./useDetectionLayers";
 import { AlertIcon, CompareIcon, InfoIcon, RefreshIcon } from "./icons";
 import "./ForensicLab.css";
 
@@ -22,30 +23,31 @@ export type ForensicLabProps = {
   blob: Blob;
   info: ImageInfo;
   scanId: string;
+  controller?: PixelForensicsController;
+  hideCaveat?: boolean;
   onResult?: (metrics: PixelForensicsMetrics | null) => void;
 };
 
 type ViewMode = "original" | "ela" | "noise" | "fft";
-type LabPhase = "deferred" | "running" | "ready" | "error";
 
 const MODE_OPTIONS: readonly {
   id: ViewMode;
   label: string;
-  shortLabel: string;
+  tech: string | null;
   indicatorIds: readonly PixelSignalIndicator["id"][];
 }[] = [
-  { id: "original", label: "Original", shortLabel: "Original", indicatorIds: [] },
-  { id: "ela", label: "ELA", shortLabel: "ELA", indicatorIds: ["ela-splice"] },
+  { id: "original", label: "Original", tech: null, indicatorIds: [] },
+  { id: "ela", label: "Compression", tech: "ELA", indicatorIds: ["ela-splice"] },
   {
     id: "noise",
-    label: "Noise",
-    shortLabel: "Noise",
+    label: "Grain",
+    tech: "Noise",
     indicatorIds: ["noise-inconsistency"],
   },
   {
     id: "fft",
-    label: "2D FFT",
-    shortLabel: "2D FFT",
+    label: "Grid",
+    tech: "2D FFT",
     indicatorIds: ["fft-periodic", "fft-rolloff"],
   },
 ];
@@ -55,37 +57,37 @@ const VIEW_GUIDANCE: Record<
   { title: string; normal: string; suspicious: string; legendLow?: string; legendHigh?: string }
 > = {
   original: {
-    title: "Original view",
+    title: "How to use this view",
     normal: "Unaltered reference image.",
-    suspicious: "Switch to ELA, Noise, or 2D FFT to inspect pixel signals.",
+    suspicious: "Switch to Compression, Grain, or Grid to inspect hidden pixel patterns.",
   },
   ela: {
-    title: "Reading ELA",
-    normal: "Even dark tones across similar textures (sharp edges glow slightly).",
-    suspicious: "Bright localized patches can indicate edits, splices, or inpainting.",
-    legendLow: "Low delta",
-    legendHigh: "High delta",
+    title: "How to read Compression (ELA)",
+    normal: "Even dark tones across similar textures (sharp outlines glow slightly).",
+    suspicious: "Bright isolated patches can point to edits, splices, or pasted objects.",
+    legendLow: "Low change",
+    legendHigh: "High change",
   },
   noise: {
-    title: "Reading Noise Residual",
-    normal: "Broadly uniform grain across mid-tones.",
-    suspicious: "Smooth islands or noisy cutouts can indicate cloning or inpainting.",
+    title: "How to read Grain (Noise)",
+    normal: "Broadly even texture across smooth and mid-tone areas.",
+    suspicious: "Overly smooth patches next to grainy areas can point to AI fill or retouching.",
     legendLow: "Smooth",
-    legendHigh: "Strong grain",
+    legendHigh: "Grainy",
   },
   fft: {
-    title: "Reading 2D FFT",
-    normal: "Bright center (DC) fading smoothly outward.",
-    suspicious: "Sharp symmetric off-center dots suggest periodic upsampling grids.",
+    title: "How to read Grid (2D FFT)",
+    normal: "Bright center fading smoothly outward with no sharp dots.",
+    suspicious: "Symmetric off-center dots suggest repeating upscaling or AI grid patterns.",
     legendLow: "Low energy",
     legendHigh: "High energy",
   },
 };
 
 const STATUS_LABELS: Record<PixelSignalStatus, string> = {
-  elevated: "Elevated",
-  typical: "Typical",
-  inconclusive: "Inconclusive",
+  elevated: "Flagged",
+  typical: "Normal",
+  inconclusive: "Unclear",
 };
 
 const OVERALL_META: Record<
@@ -93,27 +95,130 @@ const OVERALL_META: Record<
   { label: string; tone: "ok" | "caution" | "warn" }
 > = {
   none: { label: "Typical", tone: "ok" },
-  mild: { label: "Mild anomalies", tone: "caution" },
+  mild: { label: "Mild variations", tone: "caution" },
   notable: { label: "Notable anomalies", tone: "warn" },
 };
 
-function indicatorMetricReadout(
+function pickInitialMode(result: PixelForensicsResult): ViewMode {
+  const byId = new Map(result.metrics.indicators.map((ind) => [ind.id, ind.status]));
+  if (byId.get("ela-splice") === "elevated" && result.maps.elaUrl) return "ela";
+  if (byId.get("noise-inconsistency") === "elevated" && result.maps.noiseUrl) return "noise";
+  if (
+    (byId.get("fft-periodic") === "elevated" || byId.get("fft-rolloff") === "elevated") &&
+    result.maps.fftUrl
+  ) {
+    return "fft";
+  }
+  return result.maps.elaUrl ? "ela" : "noise";
+}
+
+function buildDynamicViewCue(
+  mode: ViewMode,
+  metrics: PixelForensicsMetrics,
+): { tone: "flagged" | "ok" | "info"; title: string; text: string } {
+  const byId = new Map(metrics.indicators.map((ind) => [ind.id, ind]));
+
+  if (mode === "original") {
+    return {
+      tone: "info",
+      title: "Reference photo",
+      text: "Tap Compression, Grain, or Grid above to inspect hidden pixel patterns.",
+    };
+  }
+
+  if (mode === "ela") {
+    const ind = byId.get("ela-splice");
+    if (ind?.status === "elevated") {
+      return {
+        tone: "flagged",
+        title: "What stands out here",
+        text: `Some regions react ${metrics.ela.regionVarianceRatio.toFixed(1)}× stronger to re-saving than the rest (normal is under 3.2×). Drag the slider to check bright patches.`,
+      };
+    }
+    if (ind?.status === "inconclusive") {
+      return {
+        tone: "info",
+        title: "Limited signal",
+        text: ind.summary,
+      };
+    }
+    return {
+      tone: "ok",
+      title: "Looks consistent",
+      text: `Even compression shading across the image (${metrics.ela.regionVarianceRatio.toFixed(1)}× ratio; normal is under 3.2×). Sharp edges naturally glow a little.`,
+    };
+  }
+
+  if (mode === "noise") {
+    const ind = byId.get("noise-inconsistency");
+    if (ind?.status === "elevated") {
+      return {
+        tone: "flagged",
+        title: "What stands out here",
+        text: `Grain differs by ${metrics.noise.varianceRatio.toFixed(1)}× across regions (normal is under 4.2×). Drag the slider to compare overly smooth patches against grainy areas.`,
+      };
+    }
+    if (ind?.status === "inconclusive") {
+      return {
+        tone: "info",
+        title: "Limited signal",
+        text: ind.summary,
+      };
+    }
+    return {
+      tone: "ok",
+      title: "Looks consistent",
+      text: `Grain looks fairly even across this image (${metrics.noise.varianceRatio.toFixed(1)}× spread; normal is under 4.2×).`,
+    };
+  }
+
+  const periodic = byId.get("fft-periodic");
+  const rolloff = byId.get("fft-rolloff");
+  if (periodic?.status === "elevated") {
+    return {
+      tone: "flagged",
+      title: "What stands out here",
+      text: `Repeating off-center dots detected (${metrics.fft.periodicSpikeRatio.toFixed(1)}× above background; normal is under 9.0×) — often from AI upscaling or resampling.`,
+    };
+  }
+  if (rolloff?.status === "elevated") {
+    return {
+      tone: "flagged",
+      title: "What stands out here",
+      text: `Fine detail drops off unusually (slope ${metrics.fft.highFreqSlope.toFixed(2)}; typical is -4.2 to -0.9) — common in soft AI renders or heavy compression.`,
+    };
+  }
+  if (periodic?.status === "inconclusive" && rolloff?.status === "inconclusive") {
+    return {
+      tone: "info",
+      title: "Limited signal",
+      text: periodic.summary,
+    };
+  }
+  return {
+    tone: "ok",
+    title: "Looks typical",
+    text: `Smooth outward fade with no repeating grid dots (${metrics.fft.periodicSpikeRatio.toFixed(1)}× peak; normal is under 9.0×).`,
+  };
+}
+
+function indicatorPlainBaseline(
   indicator: PixelSignalIndicator,
   metrics: PixelForensicsMetrics,
 ): string {
   switch (indicator.id) {
     case "ela-splice":
-      return `Ratio ${metrics.ela.regionVarianceRatio.toFixed(1)}× · p95 ${metrics.ela.p95Diff.toFixed(1)} · ${(metrics.ela.hotspotFraction * 100).toFixed(1)}% hotspot`;
+      return `Measured ${metrics.ela.regionVarianceRatio.toFixed(1)}× difference · Normal: under 3.2×`;
     case "noise-inconsistency":
-      return `p90/p10 ${metrics.noise.varianceRatio.toFixed(1)}× · σ ${metrics.noise.globalStd.toFixed(2)} · C/L ${metrics.noise.chromaLumaRatio.toFixed(2)}`;
+      return `Measured ${metrics.noise.varianceRatio.toFixed(1)}× grain spread · Normal: under 4.2×`;
     case "fft-periodic":
-      return `Peak ${metrics.fft.periodicSpikeRatio.toFixed(1)}× local bg`;
+      return `Measured ${metrics.fft.periodicSpikeRatio.toFixed(1)}× peak · Normal: under 9.0×`;
     case "fft-rolloff":
-      return `Slope ${metrics.fft.highFreqSlope.toFixed(2)} · H/M ${metrics.fft.midHighEnergyRatio.toFixed(2)}`;
+      return `Detail slope ${metrics.fft.highFreqSlope.toFixed(2)} · Typical: -4.2 to -0.9`;
     case "cfa-demosaic":
       return metrics.cfa.applicable
-        ? `Bayer score ${metrics.cfa.bayerScore.toFixed(2)}`
-        : "Not applicable";
+        ? `Sensor score ${metrics.cfa.bayerScore.toFixed(2)} · Camera pattern: 0.20+`
+        : "Not checked on this image";
   }
 }
 
@@ -121,20 +226,37 @@ export function ForensicLab(props: ForensicLabProps) {
   return <ForensicLabSession key={props.scanId} {...props} />;
 }
 
-function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: ForensicLabProps) {
+function ForensicLabSession({
+  originalUrl,
+  blob,
+  info,
+  scanId,
+  controller: externalController,
+  hideCaveat = false,
+  onResult,
+}: ForensicLabProps) {
   const headingId = useId();
   const sliderId = useId();
   const isLargeImage = info.width * info.height > PREVIEW_PIXEL_LIMIT;
   const megapixels = ((info.width * info.height) / 1_000_000).toFixed(1);
 
-  const [phase, setPhase] = useState<LabPhase>(isLargeImage ? "deferred" : "running");
-  const [result, setResult] = useState<PixelForensicsResult | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [activeMode, setActiveMode] = useState<ViewMode>(isLargeImage ? "original" : "ela");
+  const [localPhase, setLocalPhase] = useState<PixelLabPhase>(
+    isLargeImage ? "deferred" : "running",
+  );
+  const [localResult, setLocalResult] = useState<PixelForensicsResult | null>(null);
+  const [localErrorMessage, setLocalErrorMessage] = useState<string | null>(null);
+  const [localRunNonce, setLocalRunNonce] = useState<number>(
+    externalController ? 0 : isLargeImage ? 0 : 1,
+  );
+
+  const phase = externalController ? externalController.phase : localPhase;
+  const result = externalController ? externalController.result : localResult;
+  const errorMessage = externalController ? externalController.errorMessage : localErrorMessage;
+
+  const [userMode, setUserMode] = useState<ViewMode | null>(null);
   const [split, setSplit] = useState<number>(50);
   const [fftCompareOriginal, setFftCompareOriginal] = useState<boolean>(false);
   const [dragging, setDragging] = useState<boolean>(false);
-  const [runNonce, setRunNonce] = useState<number>(isLargeImage ? 0 : 1);
 
   const onResultRef = useRef(onResult);
   useEffect(() => {
@@ -144,14 +266,19 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
   const stageRef = useRef<HTMLDivElement | null>(null);
 
   const triggerForensics = useCallback(() => {
-    setPhase("running");
-    setErrorMessage(null);
-    setResult(null);
-    setRunNonce((n) => n + 1);
-  }, []);
+    if (externalController) {
+      externalController.trigger();
+      return;
+    }
+    setLocalPhase("running");
+    setLocalErrorMessage(null);
+    setLocalResult(null);
+    setLocalRunNonce((n) => n + 1);
+  }, [externalController]);
 
   useEffect(() => {
-    if (runNonce === 0) {
+    if (externalController) return;
+    if (localRunNonce === 0) {
       onResultRef.current?.(null);
       return;
     }
@@ -167,9 +294,8 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
           return;
         }
         ownedResult = forensicResult;
-        setResult(forensicResult);
-        setPhase("ready");
-        setActiveMode(forensicResult.maps.elaUrl ? "ela" : "noise");
+        setLocalResult(forensicResult);
+        setLocalPhase("ready");
         onResultRef.current?.(forensicResult.metrics);
       })
       .catch((error: unknown) => {
@@ -180,8 +306,8 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
           error instanceof Error && error.message
             ? error.message
             : "Local pixel forensics could not complete on this image.";
-        setErrorMessage(message);
-        setPhase("error");
+        setLocalErrorMessage(message);
+        setLocalPhase("error");
         onResultRef.current?.(null);
       });
 
@@ -194,7 +320,10 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
       }
       onResultRef.current?.(null);
     };
-  }, [runNonce, blob]);
+  }, [externalController, localRunNonce, blob]);
+
+  const activeMode: ViewMode =
+    userMode ?? (result ? pickInitialMode(result) : isLargeImage ? "original" : "ela");
 
   const activeMapUrl = useMemo(() => {
     if (!result) return null;
@@ -248,7 +377,13 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
 
   const guidance = VIEW_GUIDANCE[activeMode];
   const overall = result ? OVERALL_META[result.metrics.overallAnomalyLevel] : null;
-  const activeModeLabel = MODE_OPTIONS.find((m) => m.id === activeMode)?.label ?? "Original";
+  const activeModeOption = MODE_OPTIONS.find((m) => m.id === activeMode);
+  const activeModeLabel = activeModeOption
+    ? activeModeOption.tech
+      ? `${activeModeOption.label} (${activeModeOption.tech})`
+      : activeModeOption.label
+    : "Original";
+  const dynamicCue = result ? buildDynamicViewCue(activeMode, result.metrics) : null;
 
   const elevatedIds = useMemo(() => {
     const set = new Set<PixelSignalIndicator["id"]>();
@@ -281,7 +416,7 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
         <div className="forensic-lab-title-group">
           <div className="forensic-lab-eyebrow">
             <CompareIcon />
-            <span>Local</span>
+            <span>On-device heatmap</span>
             {result ? (
               <span className="forensic-lab-meta">
                 {result.metrics.width}×{result.metrics.height} · {result.metrics.durationMs} ms
@@ -305,7 +440,7 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
         <div className="forensic-lab-callout" role="status">
           <div className="forensic-lab-callout-copy">
             <strong>Large image ({megapixels} MP) — paused</strong>
-            <p>Click to run ELA, noise, and 2D FFT checks locally.</p>
+            <p>Click to run Compression, Grain, and Grid checks locally.</p>
           </div>
           <button type="button" className="button-primary" onClick={triggerForensics}>
             Run Pixel Forensics
@@ -316,7 +451,7 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
       {phase === "running" ? (
         <div className="forensic-lab-status" role="status" aria-live="polite">
           <span className="spinner" aria-hidden="true" />
-          <span>Running ELA, noise, FFT, and Bayer checks…</span>
+          <span>Running compression, grain, grid, and sensor checks…</span>
         </div>
       ) : null}
 
@@ -333,7 +468,7 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
 
       {phase === "ready" && result ? (
         <>
-          {/* 4-mode view selector */}
+          {/* 4-mode view selector with plain-English primary label + tech tag */}
           <div className="forensic-mode-bar" role="group" aria-label="Forensic view mode">
             {MODE_OPTIONS.map((option) => {
               const hasElevated = option.indicatorIds.some((id) => elevatedIds.has(id));
@@ -344,14 +479,17 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
                   type="button"
                   className="forensic-mode-btn"
                   aria-pressed={isSelected}
-                  onClick={() => setActiveMode(option.id)}
+                  onClick={() => setUserMode(option.id)}
                 >
-                  <span>{option.label}</span>
+                  <span className="forensic-mode-label">
+                    <span>{option.label}</span>
+                    {option.tech ? <span className="forensic-mode-tech">{option.tech}</span> : null}
+                  </span>
                   {hasElevated ? (
                     <span
                       className="forensic-mode-alert"
-                      aria-label="Elevated anomaly signal"
-                      title="Elevated signal in this view"
+                      aria-label="Flagged anomaly signal"
+                      title="Flagged signal in this view"
                     >
                       !
                     </span>
@@ -360,6 +498,13 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
               );
             })}
           </div>
+
+          {/* Dynamic plain-English callout tied to THIS image & active heatmap */}
+          {dynamicCue ? (
+            <div className="forensic-dynamic-cue" data-tone={dynamicCue.tone} role="status">
+              <strong>{dynamicCue.title}:</strong> <span>{dynamicCue.text}</span>
+            </div>
+          ) : null}
 
           {/* Visual inspection stage */}
           <div className="forensic-stage-wrap">
@@ -375,8 +520,8 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
                 </div>
               ) : (
                 <p className="forensic-stage-fallback">
-                  Preview skipped for this large image. Forensic maps are available in the ELA,
-                  Noise, and 2D FFT tabs.
+                  Preview skipped for this large image. Heatmaps are available in Compression,
+                  Grain, and Grid tabs.
                 </p>
               )
             ) : activeMapUrl ? (
@@ -415,17 +560,17 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
                     </div>
                     <span className="forensic-corner-tag forensic-corner-left">Original</span>
                     <span className="forensic-corner-tag forensic-corner-right">
-                      {activeModeLabel}
+                      {activeModeOption?.label ?? activeModeLabel}
                     </span>
                   </>
                 ) : (
                   <>
                     <span className="forensic-corner-tag forensic-corner-left">
-                      {activeModeLabel}
+                      {activeModeOption?.label ?? activeModeLabel}
                     </span>
                     {activeMode === "fft" ? (
                       <span className="forensic-corner-tag forensic-corner-right">
-                        DC centered · 256×256
+                        Frequency map
                       </span>
                     ) : null}
                   </>
@@ -433,7 +578,7 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
               </div>
             ) : (
               <p className="forensic-stage-fallback">
-                Map unavailable in this browser. Try Noise or 2D FFT.
+                Map unavailable in this browser. Try Grain or Grid.
               </p>
             )}
 
@@ -516,7 +661,7 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
             </summary>
             <div className="forensic-guide-cols">
               <p>
-                <strong>Typical:</strong> {guidance.normal}
+                <strong>Normal:</strong> {guidance.normal}
               </p>
               <p>
                 <strong>Look for:</strong> {guidance.suspicious}
@@ -524,7 +669,7 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
             </div>
           </details>
 
-          {/* Diagnostic indicator pills (elevated checks surfaced first) */}
+          {/* Diagnostic indicator cards with visual bars + plain baselines (flagged first) */}
           <div className="forensic-indicators" aria-label="Pixel and frequency diagnostic signals">
             {[...result.metrics.indicators]
               .sort((a, b) => {
@@ -532,36 +677,48 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
                   s === "elevated" ? 0 : s === "typical" ? 1 : 2;
                 return rank(a.status) - rank(b.status);
               })
-              .map((indicator) => (
-                <div
-                  key={indicator.id}
-                  className="forensic-indicator-card"
-                  data-status={indicator.status}
-                >
-                  <div className="forensic-indicator-top">
-                    <span className="forensic-indicator-name">{indicator.label}</span>
-                    <span className="forensic-indicator-pill" data-status={indicator.status}>
-                      <span className="forensic-status-symbol" aria-hidden="true">
-                        {indicator.status === "elevated"
-                          ? "!"
-                          : indicator.status === "typical"
-                            ? "✓"
-                            : "–"}
+              .map((indicator) => {
+                const pct = Math.max(4, Math.min(100, Math.round(indicator.score * 100)));
+                return (
+                  <div
+                    key={indicator.id}
+                    className="forensic-indicator-card"
+                    data-status={indicator.status}
+                  >
+                    <div className="forensic-indicator-top">
+                      <span className="forensic-indicator-name">{indicator.label}</span>
+                      <span className="forensic-indicator-pill" data-status={indicator.status}>
+                        <span className="forensic-status-symbol" aria-hidden="true">
+                          {indicator.status === "elevated"
+                            ? "!"
+                            : indicator.status === "typical"
+                              ? "✓"
+                              : "–"}
+                        </span>
+                        {STATUS_LABELS[indicator.status]}
                       </span>
-                      {STATUS_LABELS[indicator.status]}
-                    </span>
+                    </div>
+                    <p className="forensic-indicator-summary">{indicator.summary}</p>
+                    {indicator.status !== "inconclusive" ? (
+                      <div className="forensic-indicator-bar-track" aria-hidden="true">
+                        <span
+                          className="forensic-indicator-bar-fill"
+                          data-status={indicator.status}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    ) : null}
+                    <p className="forensic-indicator-metric">
+                      {indicatorPlainBaseline(indicator, result.metrics)}
+                    </p>
                   </div>
-                  <p className="forensic-indicator-summary">{indicator.summary}</p>
-                  <p className="forensic-indicator-metric">
-                    {indicatorMetricReadout(indicator, result.metrics)}
-                  </p>
-                </div>
-              ))}
+                );
+              })}
           </div>
 
           {/* Collapsible numerical measurements & limitations */}
           <details className="forensic-limits-details">
-            <summary>Measurements &amp; limits ({result.metrics.limitations.length})</summary>
+            <summary>Raw measurements &amp; limits ({result.metrics.limitations.length})</summary>
             <dl className="forensic-metrics-dl">
               <div>
                 <dt>ELA mean / p95 diff</dt>
@@ -614,10 +771,12 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
             </ul>
           </details>
 
-          <p className="forensic-honest-caveat">
-            <strong>Inspection aid only:</strong> Re-saving, sharpening, and phone processing also
-            alter pixel statistics.
-          </p>
+          {!hideCaveat ? (
+            <p className="forensic-honest-caveat">
+              <strong>Inspection aid only:</strong> Re-saving, sharpening, and phone processing also
+              alter pixel statistics.
+            </p>
+          ) : null}
         </>
       ) : null}
     </section>

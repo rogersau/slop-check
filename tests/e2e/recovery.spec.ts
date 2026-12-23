@@ -16,7 +16,9 @@ test.beforeEach(async ({ page }) => {
   await page.route("**/api/check**", (route) => route.abort());
 });
 
-test("SDK failures do not echo embedded private text into results or technical output", async ({ page }) => {
+test("SDK failures do not echo embedded private text into results or technical output", async ({
+  page,
+}) => {
   const privateText = "private-file.jpg https://private.example.test/personal-record";
   await page.route(/\/src\/analysis\/local\.worker\.ts\?/, async (route) => {
     const response = await route.fetch();
@@ -32,6 +34,7 @@ test("SDK failures do not echo embedded private text into results or technical o
   await page.setInputFiles("#image-input", AI_FIXTURE);
   await expect(page.locator("article[data-scan-id]")).toHaveAttribute("data-outcome", "completed");
   await expect(page.locator(".headline h3")).toHaveText("Possible AI involvement");
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   await expect(page.locator(".coverage")).toContainText("The signed record could not be checked.");
   await page.getByText("Technical details", { exact: true }).click();
   const technical = page.locator(".technical-details pre");
@@ -68,6 +71,7 @@ test("keeps metadata evidence visible through a C2PA timeout and retries the sam
 
   const article = page.locator("article[data-scan-id]");
   await expect(page.locator(".headline h3")).toHaveText("Possible AI involvement");
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   await expect(page.locator(".coverage")).toContainText(/Content Credentials: checking/);
   await expect
     .poll(() => wasmRequests, { timeout: 10_000, message: "expected the C2PA WASM request" })
@@ -151,6 +155,7 @@ test("keeps local evidence when fingerprinting fails", async ({ page }) => {
     timeout: 90_000,
   });
   await expect(page.locator(".headline h3")).toHaveText("Possible AI involvement");
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   await expect(page.locator(".fingerprint code")).toHaveText("Unavailable");
   await expect(page.getByTestId("scan-error")).toHaveCount(0);
   await expect(page.locator(".limitations")).toContainText(/fingerprint couldn't be calculated/i);

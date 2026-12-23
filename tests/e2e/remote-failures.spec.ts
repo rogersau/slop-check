@@ -220,6 +220,7 @@ test("cancelling and retrying an optional check preserves the pending fingerprin
   await page.setInputFiles("#image-input", join(FIXTURES, "metadata-ai-tool.png"));
   const article = page.locator("article[data-scan-id]");
   await expect(article).toHaveAttribute("data-outcome", "completed");
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   await expect(page.locator(".fingerprint code")).toHaveText("calculating…");
   const scanId = await article.getAttribute("data-scan-id");
   const section = page.locator(".remote-check");

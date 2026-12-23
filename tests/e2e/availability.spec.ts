@@ -44,6 +44,7 @@ test("service availability can recover without replacing local evidence or uploa
   const article = page.locator("article[data-scan-id]");
   await expect(article).toHaveAttribute("data-outcome", "completed");
   await expect(page.locator(".headline h3")).toHaveText("Possible AI involvement");
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   await expect(page.locator(".coverage")).toContainText("Availability could not be checked");
   const scanId = await article.getAttribute("data-scan-id");
   const requestsBeforeRetry = requests;

@@ -160,9 +160,18 @@ test.describe("4-layer AI detection integration", () => {
     const article = page.locator("article[data-scan-id]");
     await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
 
-    // 1. 4-layer SignalBreakdown scorecard
+    // 1. Default Simple view: clean 4-row checklist, trust ladder, and one-click AI prompt (zero external requests)
+    await expect(article).toHaveAttribute("data-detail-mode", "simple");
     const breakdown = page.locator(".signal-breakdown");
     await expect(breakdown).toBeVisible();
+    await expect(breakdown).toHaveAttribute("data-mode", "simple");
+    await expect(breakdown.locator(".signal-simple-row")).toHaveCount(4);
+    await expect(breakdown.locator(".signal-trust-ladder")).toBeVisible();
+    await expect(page.locator(".sunny-ai-cta-btn")).toBeEnabled();
+
+    // Switch to Technical view for 4-layer cards, ForensicLab heatmaps, and full VisualModelPanel
+    await page.getByRole("button", { name: "Technical", exact: true }).click();
+    await expect(article).toHaveAttribute("data-detail-mode", "technical");
     await expect(breakdown.locator(".signal-layer-card")).toHaveCount(4);
     await expect(
       breakdown.locator('.signal-layer-card[data-layer="metadata-container"]'),
@@ -171,11 +180,18 @@ test.describe("4-layer AI detection integration", () => {
       breakdown.locator('.signal-layer-card[data-layer="visual-model"]'),
     ).toHaveAttribute("data-status", "not-run");
 
-    // 2. Interactive ForensicLab completes locally and switches all 4 view modes + split slider
+    // 2. Interactive ForensicLab completes locally, auto-opens the flagged view, and switches all 4 view modes + split slider
     const lab = page.locator(".forensic-lab");
     await expect(lab).toHaveAttribute("data-phase", "ready", { timeout: 30_000 });
-    await expect(lab).toHaveAttribute("data-mode", "ela");
+    await expect(lab).toHaveAttribute("data-mode", /^(ela|noise|fft)$/);
+    await expect(lab.locator(".forensic-dynamic-cue")).toBeVisible();
     await expect(lab.locator(".forensic-stage-img").first()).toHaveJSProperty("complete", true);
+
+    await lab
+      .locator(".forensic-mode-bar")
+      .getByRole("button", { name: /Compression/i })
+      .click();
+    await expect(lab).toHaveAttribute("data-mode", "ela");
 
     const slider = lab.locator(".forensic-range-input");
     await expect(slider).toBeVisible();
@@ -186,15 +202,12 @@ test.describe("4-layer AI detection integration", () => {
     await lab.getByRole("button", { name: "50 / 50", exact: true }).click();
     await expect(slider).toHaveValue("50");
 
-    // Switch through Noise, 2D FFT, and Original modes
-    await lab.locator(".forensic-mode-bar").getByRole("button", { name: /Noise/i }).click();
+    // Switch through Grain (Noise), Grid (2D FFT), and Original modes
+    await lab.locator(".forensic-mode-bar").getByRole("button", { name: /Grain/i }).click();
     await expect(lab).toHaveAttribute("data-mode", "noise");
     await expect(lab.locator(".forensic-stage-img").first()).toBeVisible();
 
-    await lab
-      .locator(".forensic-mode-bar")
-      .getByRole("button", { name: /2D FFT/i })
-      .click();
+    await lab.locator(".forensic-mode-bar").getByRole("button", { name: /Grid/i }).click();
     await expect(lab).toHaveAttribute("data-mode", "fft");
     await expect(lab.locator(".forensic-stage-img").first()).toBeVisible();
     const fftToggle = lab.getByRole("checkbox", { name: /Overlay Original vs 2D FFT/i });
@@ -210,15 +223,12 @@ test.describe("4-layer AI detection integration", () => {
       breakdown.locator('.signal-layer-card[data-layer="pixel-forensics"]'),
     ).not.toHaveAttribute("data-status", "not-run");
 
-    // 3. Opt-in Visual AI Scan panel renders without loading model weights or worker
+    // 3. Opt-in Visual AI Scan panel renders without loading model weights or worker before user clicks
     const visualPanel = page.locator("#visual-model-panel");
     await expect(visualPanel).toBeVisible();
     await expect(visualPanel).toContainText("Visual AI Scan");
     await expect(visualPanel.getByRole("button", { name: "Run Visual AI Scan" })).toBeEnabled();
-
-    // Clicking the scorecard Layer 4 action focuses the opt-in button without starting external fetch
-    await breakdown.getByRole("button", { name: "Run Visual AI Scan" }).click();
-    await expect(visualPanel.getByRole("button", { name: "Run Visual AI Scan" })).toBeFocused();
+    await expect(breakdown.getByRole("button", { name: "Run Visual AI Scan" })).toBeEnabled();
 
     expect(localRequests.some((url) => url.includes("visualModel.worker"))).toBe(false);
     expect(externalRequests).toEqual([]);
@@ -252,6 +262,7 @@ test.describe("4-layer AI detection integration", () => {
     // 4-layer scorecard elevates to strong-ai-signals via Layer 1 open watermark without double-counting Layer 2
     const breakdown = page.locator(".signal-breakdown");
     await expect(breakdown).toHaveAttribute("data-tier", "strong-ai-signals");
+    await page.getByRole("button", { name: "Technical", exact: true }).click();
     const layer1 = breakdown.locator('.signal-layer-card[data-layer="provenance-watermarks"]');
     const layer2 = breakdown.locator('.signal-layer-card[data-layer="metadata-container"]');
     await expect(layer1).toHaveAttribute("data-status", "ai-clue");
@@ -274,7 +285,7 @@ test.describe("4-layer AI detection integration", () => {
   }) => {
     const { consoleErrors, externalRequests } = await setupLocalOnlyPage(page, context);
 
-    // 1. Verify JPEG DQT fingerprint pill in ForensicLedger
+    // 1. Verify plain-English JPEG fingerprint pill in ForensicLedger (with technical spec tooltip)
     await page.setInputFiles("#image-input", {
       name: "annex-k-q85.jpg",
       mimeType: "image/jpeg",
@@ -282,20 +293,34 @@ test.describe("4-layer AI detection integration", () => {
     });
     const article = page.locator("article[data-scan-id]");
     await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
-    await expect(page.locator(".sunny-clues")).toContainText("JPEG:");
+    await expect(page.locator(".sunny-clues")).toContainText("Saved as:");
+    await expect(page.locator(".sunny-clues")).toContainText("Standard JPEG");
     await expect(page.locator(".sunny-clues")).toContainText("~Q85");
-    await expect(page.locator(".sunny-clues")).toContainText("Standard Annex-K");
+    await expect(page.locator(".sunny-clues .clue-pill").first()).toHaveAttribute(
+      "title",
+      /Standard Annex-K/,
+    );
 
-    // 2. Verify zero horizontal overflow at 320px in both light & dark modes with all 4 layers rendered
+    // 2. Verify zero horizontal overflow at 320px in both light & dark modes (Simple + Technical views)
     for (const colorScheme of ["light", "dark"] as const) {
       await page.setViewportSize({ width: 320, height: 900 });
       await page.emulateMedia({ colorScheme });
       await page.setInputFiles("#image-input", join(FIXTURES, "metadata-ai-tool.png"));
       await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
+      await expect(page.locator(".signal-breakdown")).toBeVisible();
+
+      const simpleOverflow = await page.evaluate(() => ({
+        viewport: window.innerWidth,
+        docScroll: document.documentElement.scrollWidth,
+        bodyScroll: document.body.scrollWidth,
+      }));
+      expect(simpleOverflow.docScroll).toBeLessThanOrEqual(simpleOverflow.viewport);
+      expect(simpleOverflow.bodyScroll).toBeLessThanOrEqual(simpleOverflow.viewport);
+
+      await page.getByRole("button", { name: "Technical", exact: true }).click();
       await expect(page.locator(".forensic-lab")).toHaveAttribute("data-phase", "ready", {
         timeout: 30_000,
       });
-      await expect(page.locator(".signal-breakdown")).toBeVisible();
       await expect(page.locator("#visual-model-panel")).toBeVisible();
 
       const overflow = await page.evaluate(() => ({

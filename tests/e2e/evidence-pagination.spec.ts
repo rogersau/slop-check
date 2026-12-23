@@ -33,6 +33,7 @@ test("pages long evidence lists without changing the full export and resets for 
   await page.goto("/");
   await page.setInputFiles("#image-input", input);
   await expect(page.locator("article[data-outcome=completed]")).toBeVisible();
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   await expect(page.locator(".finding-card")).toHaveCount(20);
   const pages = page.getByRole("navigation", { name: "Evidence pages" });
   await expect(pages.getByRole("button", { name: "Previous findings" })).toBeDisabled();
@@ -64,6 +65,7 @@ test("pages long evidence lists without changing the full export and resets for 
   await page.setInputFiles("#image-input", input);
   await expect(page.locator("article[data-scan-id]")).not.toHaveAttribute("data-scan-id", scanId!);
   await expect(page.locator("article[data-outcome=completed]")).toBeVisible();
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   await expect(page.locator(".finding-card")).toHaveCount(20);
   await expect(pages.getByRole("status")).toHaveText("Showing 1–20 of 31 findings");
 });

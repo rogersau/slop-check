@@ -13,6 +13,14 @@
   box-shadow: var(--shadow-soft);
 }
 
+.visual-model-panel-compact {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  gap: 10px;
+}
+
 .visual-model-head {
   display: flex;
   flex-wrap: wrap;

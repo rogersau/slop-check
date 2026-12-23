@@ -63,6 +63,7 @@ test("keyboard file selection, evidence details, result focus and reset remain u
   });
   await expect(page.locator(".result-region")).toBeFocused();
 
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   const details = page.locator(".finding-card details").first();
   const summary = details.locator("summary");
   await summary.focus();

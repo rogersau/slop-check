@@ -128,8 +128,8 @@ export type SignalFusionSummary = {
 };
 
 const LAYER_TITLES: Record<FusionLayerId, string> = {
-  "provenance-watermarks": "Provenance & Watermarks",
-  "metadata-container": "Metadata & Container",
+  "provenance-watermarks": "Digital Signature & Watermarks",
+  "metadata-container": "File Info & Metadata",
   "pixel-forensics": "Pixel Forensics",
   "visual-model": "Visual AI Model",
 };
@@ -627,7 +627,7 @@ function buildProvenanceLayer(input: SignalFusionInput, s: ExtractedSignals): Fu
   }
   if (detailRows.length === 0) {
     detailRows.push({
-      label: "Provenance & watermarks",
+      label: "Digital signature & watermarks",
       status: status === "not-run" ? "Pending" : "None",
       tone: "muted",
       note: summary,

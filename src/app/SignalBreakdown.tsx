@@ -1,4 +1,5 @@
-import type { SVGProps } from "react";
+import type { ReactNode, SVGProps } from "react";
+import { NEGATIVE_CAVEAT } from "../domain/headline";
 import type {
   FusionLayerId,
   FusionLayerStatus,
@@ -10,6 +11,10 @@ import "./SignalBreakdown.css";
 
 export type SignalBreakdownProps = {
   summary: SignalFusionSummary;
+  mode?: "simple" | "technical";
+  hideBanner?: boolean;
+  showTrustLadder?: boolean;
+  afterList?: ReactNode;
   onRunPixelForensics?: () => void;
   onRunVisualModel?: () => void;
   onInspectLayer?: (layerId: FusionLayerId) => void;
@@ -160,7 +165,33 @@ const LAYER_STEP_LABELS: Record<FusionLayerId, string> = {
   "visual-model": "Layer 4",
 };
 
-function renderLayerAction(layer: FusionLayerSummary, props: SignalBreakdownProps) {
+const SIMPLE_LAYER_META: Record<
+  FusionLayerId,
+  { title: string; trustLabel: string; trustKind: "proof" | "clue" }
+> = {
+  "provenance-watermarks": {
+    title: "Digital signature & watermarks",
+    trustLabel: "Proof",
+    trustKind: "proof",
+  },
+  "metadata-container": {
+    title: "File info & software tags",
+    trustLabel: "Clue",
+    trustKind: "clue",
+  },
+  "pixel-forensics": {
+    title: "Pixel check",
+    trustLabel: "Clue",
+    trustKind: "clue",
+  },
+  "visual-model": {
+    title: "Visual AI scan",
+    trustLabel: "Clue",
+    trustKind: "clue",
+  },
+};
+
+function renderLayerAction(layer: FusionLayerSummary, props: SignalBreakdownProps, simple = false) {
   const { onRunPixelForensics, onRunVisualModel, onInspectLayer, pixelRunning, visualRunning } =
     props;
 
@@ -196,7 +227,7 @@ function renderLayerAction(layer: FusionLayerSummary, props: SignalBreakdownProp
             className="signal-action-link"
             onClick={() => onInspectLayer("pixel-forensics")}
           >
-            Open lab
+            {simple ? "View heatmap" : "Open lab"}
           </button>
         </div>
       );
@@ -245,7 +276,8 @@ function renderLayerAction(layer: FusionLayerSummary, props: SignalBreakdownProp
   if (
     (layer.id === "provenance-watermarks" || layer.id === "metadata-container") &&
     layer.status !== "not-run" &&
-    onInspectLayer
+    onInspectLayer &&
+    !simple
   ) {
     return (
       <div className="signal-layer-action">
@@ -263,92 +295,161 @@ function renderLayerAction(layer: FusionLayerSummary, props: SignalBreakdownProp
   return null;
 }
 
+function TrustLadder() {
+  return (
+    <aside className="signal-trust-ladder" aria-label="How much to trust each check">
+      <div className="trust-ladder-grid">
+        <div className="trust-ladder-item" data-level="proof">
+          <span className="trust-ladder-tag">Proof</span>
+          <p>Verified digital signatures &amp; official provider watermarks.</p>
+        </div>
+        <div className="trust-ladder-item" data-level="clue">
+          <span className="trust-ladder-tag">Clues</span>
+          <p>File tags, pixel heatmaps &amp; AI scans — helpful leads, not 100% certain.</p>
+        </div>
+        <div className="trust-ladder-item" data-level="limit">
+          <span className="trust-ladder-tag">Important</span>
+          <p className="caveat">Screenshots &amp; social apps strip history. {NEGATIVE_CAVEAT}</p>
+        </div>
+      </div>
+    </aside>
+  );
+}
+
 export function SignalBreakdown(props: SignalBreakdownProps) {
-  const { summary } = props;
+  const {
+    summary,
+    mode = "technical",
+    hideBanner = false,
+    showTrustLadder = false,
+    afterList,
+  } = props;
 
   return (
     <section
       className="signal-breakdown"
-      aria-labelledby="signal-breakdown-heading"
+      aria-labelledby={hideBanner ? undefined : "signal-breakdown-heading"}
+      aria-label={hideBanner ? "4-layer check overview" : undefined}
       data-tier={summary.tier}
+      data-mode={mode}
     >
-      <div className="signal-fusion-banner" data-tier={summary.tier}>
-        <div className="signal-fusion-banner-top">
-          <span className="signal-tier-pill" data-tier={summary.tier}>
-            <TierIcon tier={summary.tier} />
-            <span>{summary.strengthLabel}</span>
-          </span>
-          <ol className="signal-layer-strip" aria-label="4-layer signal status overview">
-            {summary.layers.map((layer) => (
+      {!hideBanner ? (
+        <div className="signal-fusion-banner" data-tier={summary.tier}>
+          <div className="signal-fusion-banner-top">
+            <span className="signal-tier-pill" data-tier={summary.tier}>
+              <TierIcon tier={summary.tier} />
+              <span>{summary.strengthLabel}</span>
+            </span>
+            <ol className="signal-layer-strip" aria-label="4-layer signal status overview">
+              {summary.layers.map((layer) => (
+                <li
+                  key={layer.id}
+                  className="signal-strip-pip"
+                  data-status={layer.status}
+                  title={`${layer.title}: ${layer.badge}`}
+                >
+                  <StatusIcon status={layer.status} />
+                  <span className="signal-strip-label">{LAYER_STEP_LABELS[layer.id]}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+          <h4 id="signal-breakdown-heading" className="signal-fusion-title">
+            {summary.title}
+          </h4>
+          <p className="signal-fusion-subtitle">{summary.subtitle}</p>
+        </div>
+      ) : null}
+
+      {mode === "simple" ? (
+        <ul className="signal-simple-list" role="list">
+          {summary.layers.map((layer) => {
+            const meta = SIMPLE_LAYER_META[layer.id];
+            return (
               <li
                 key={layer.id}
-                className="signal-strip-pip"
+                className="signal-simple-row"
+                data-layer={layer.id}
                 data-status={layer.status}
-                title={`${layer.title}: ${layer.badge}`}
               >
-                <StatusIcon status={layer.status} />
-                <span className="signal-strip-label">{LAYER_STEP_LABELS[layer.id]}</span>
+                <div className="signal-simple-top">
+                  <div className="signal-simple-title-group">
+                    <LayerIcon layerId={layer.id} />
+                    <span className="signal-simple-title">{meta.title}</span>
+                    <span className="signal-trust-chip" data-kind={meta.trustKind}>
+                      {meta.trustLabel}
+                    </span>
+                  </div>
+                  <span className="signal-status-badge" data-status={layer.status}>
+                    <StatusIcon status={layer.status} />
+                    <span>{layer.badge}</span>
+                  </span>
+                </div>
+                <div className="signal-simple-bottom">
+                  <p className="signal-layer-summary">{layer.summary}</p>
+                  {renderLayerAction(layer, props, true)}
+                </div>
               </li>
-            ))}
-          </ol>
-        </div>
-        <h4 id="signal-breakdown-heading" className="signal-fusion-title">
-          {summary.title}
-        </h4>
-        <p className="signal-fusion-subtitle">{summary.subtitle}</p>
-      </div>
-
-      <ul className="signal-layer-grid" role="list">
-        {summary.layers.map((layer) => (
-          <li
-            key={layer.id}
-            className="signal-layer-card"
-            data-layer={layer.id}
-            data-status={layer.status}
-          >
-            <div className="signal-layer-head">
-              <div className="signal-layer-id-row">
-                <LayerIcon layerId={layer.id} />
-                <span className="signal-layer-kicker">{LAYER_STEP_LABELS[layer.id]}</span>
+            );
+          })}
+        </ul>
+      ) : (
+        <ul className="signal-layer-grid" role="list">
+          {summary.layers.map((layer) => (
+            <li
+              key={layer.id}
+              className="signal-layer-card"
+              data-layer={layer.id}
+              data-status={layer.status}
+            >
+              <div className="signal-layer-head">
+                <div className="signal-layer-id-row">
+                  <LayerIcon layerId={layer.id} />
+                  <span className="signal-layer-kicker">{LAYER_STEP_LABELS[layer.id]}</span>
+                </div>
+                <span className="signal-status-badge" data-status={layer.status}>
+                  <StatusIcon status={layer.status} />
+                  <span>{layer.badge}</span>
+                </span>
               </div>
-              <span className="signal-status-badge" data-status={layer.status}>
-                <StatusIcon status={layer.status} />
-                <span>{layer.badge}</span>
-              </span>
-            </div>
 
-            <h5 className="signal-layer-title">{layer.title}</h5>
-            <p className="signal-layer-summary">{layer.summary}</p>
+              <h5 className="signal-layer-title">{layer.title}</h5>
+              <p className="signal-layer-summary">{layer.summary}</p>
 
-            {renderLayerAction(layer, props)}
+              {renderLayerAction(layer, props, false)}
 
-            <details className="signal-layer-notes">
-              <summary>Details ({layer.detailRows.length})</summary>
-              <div className="signal-layer-notes-body">
-                <ul className="signal-detail-rows" role="list">
-                  {layer.detailRows.map((row, idx) => (
-                    <li key={idx} className="signal-detail-row" data-tone={row.tone}>
-                      <div className="signal-detail-row-top">
-                        <span className="signal-detail-label">
-                          {row.label}
-                          {row.tech ? <span className="signal-detail-tech">{row.tech}</span> : null}
-                        </span>
-                        <span className="signal-detail-status" data-tone={row.tone}>
-                          {row.status}
-                        </span>
-                      </div>
-                      <p className="signal-detail-note">{row.note}</p>
-                    </li>
-                  ))}
-                </ul>
-                <p className="signal-layer-caveat">{layer.caveat}</p>
-              </div>
-            </details>
-          </li>
-        ))}
-      </ul>
+              <details className="signal-layer-notes">
+                <summary>Details ({layer.detailRows.length})</summary>
+                <div className="signal-layer-notes-body">
+                  <ul className="signal-detail-rows" role="list">
+                    {layer.detailRows.map((row, idx) => (
+                      <li key={idx} className="signal-detail-row" data-tone={row.tone}>
+                        <div className="signal-detail-row-top">
+                          <span className="signal-detail-label">
+                            {row.label}
+                            {row.tech ? (
+                              <span className="signal-detail-tech">{row.tech}</span>
+                            ) : null}
+                          </span>
+                          <span className="signal-detail-status" data-tone={row.tone}>
+                            {row.status}
+                          </span>
+                        </div>
+                        <p className="signal-detail-note">{row.note}</p>
+                      </li>
+                    ))}
+                  </ul>
+                  {!showTrustLadder ? <p className="signal-layer-caveat">{layer.caveat}</p> : null}
+                </div>
+              </details>
+            </li>
+          ))}
+        </ul>
+      )}
 
-      <p className="signal-fusion-caveat">{summary.caveat}</p>
+      {afterList}
+
+      {showTrustLadder ? <TrustLadder /> : <p className="signal-fusion-caveat">{summary.caveat}</p>}
     </section>
   );
 }

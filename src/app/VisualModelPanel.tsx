@@ -8,21 +8,22 @@ import {
   type VisualVerdict,
 } from "../analysis/visualModel";
 import { runVisualModelScan, VisualModelCancelledError } from "../analysis/visualModelClient";
+import type { VisualScanController, VisualScanStatus } from "./useDetectionLayers";
 import "./VisualModelPanel.css";
 
 export type VisualModelPanelProps = {
   blob: Blob | null;
   scanId?: string | null;
   disabled?: boolean;
+  compact?: boolean;
+  controller?: VisualScanController;
   result?: VisualModelResult | null;
   onResult?: (result: VisualModelResult | null) => void;
 };
 
-type PanelStatus = "idle" | "running" | "completed" | "cancelled" | "error";
-
 type LocalPanelState = {
   targetKey: string | Blob | null;
-  status: PanelStatus;
+  status: VisualScanStatus;
   result: VisualModelResult | null;
   progress: VisualScanProgress | null;
   errorMessage: string | null;
@@ -36,9 +37,9 @@ const VERDICT_TONE: Record<VisualVerdict, "ai" | "caution" | "neutral" | "clean"
 };
 
 const PHASE_LABELS: Record<VisualScanProgress["phase"], string> = {
-  downloading: "Downloading verified model weights (cached locally)",
-  initializing: "Starting local ONNX runtime",
-  inferring: "Scanning pixels on your device",
+  downloading: "Downloading AI model (cached for next time)",
+  initializing: "Preparing on-device scan",
+  inferring: "Scanning image pixels on your device",
 };
 
 function formatPercent(ratio: number): string {
@@ -49,6 +50,8 @@ export function VisualModelPanel({
   blob,
   scanId,
   disabled = false,
+  compact = false,
+  controller: externalController,
   result: controlledResult,
   onResult,
 }: VisualModelPanelProps) {
@@ -71,17 +74,36 @@ export function VisualModelPanel({
   }, [blob, scanId]);
 
   const matchesCurrent = panelState.targetKey === targetKey;
-  const activeResult =
-    controlledResult !== undefined ? controlledResult : matchesCurrent ? panelState.result : null;
-  const status: PanelStatus = matchesCurrent
-    ? panelState.status
-    : activeResult
-      ? "completed"
-      : "idle";
-  const progress = matchesCurrent ? panelState.progress : null;
-  const errorMessage = matchesCurrent ? panelState.errorMessage : null;
+  const activeResult = externalController
+    ? externalController.result
+    : controlledResult !== undefined
+      ? controlledResult
+      : matchesCurrent
+        ? panelState.result
+        : null;
+  const status: VisualScanStatus = externalController
+    ? externalController.status
+    : matchesCurrent
+      ? panelState.status
+      : activeResult
+        ? "completed"
+        : "idle";
+  const progress = externalController
+    ? externalController.progress
+    : matchesCurrent
+      ? panelState.progress
+      : null;
+  const errorMessage = externalController
+    ? externalController.errorMessage
+    : matchesCurrent
+      ? panelState.errorMessage
+      : null;
 
   async function handleRun() {
+    if (externalController) {
+      if (!disabled) externalController.run();
+      return;
+    }
     if (!blob || disabled || status === "running") return;
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -96,7 +118,7 @@ export function VisualModelPanel({
         percent: 0,
         bytesLoaded: 0,
         bytesTotal: ACTIVE_VISUAL_PROFILE.totalSizeBytes,
-        detail: "Checking browser cache for pinned model weights…",
+        detail: "Checking device cache for AI model…",
       },
       errorMessage: null,
     });
@@ -150,6 +172,10 @@ export function VisualModelPanel({
   }
 
   function handleCancel() {
+    if (externalController) {
+      externalController.cancel();
+      return;
+    }
     abortRef.current?.abort();
     abortRef.current = null;
     setPanelState((prev) => ({
@@ -169,29 +195,35 @@ export function VisualModelPanel({
 
   return (
     <section
-      id="visual-model-panel"
-      className="visual-model-panel"
-      aria-labelledby="visual-model-heading"
+      id={compact ? undefined : "visual-model-panel"}
+      className={`visual-model-panel${compact ? " visual-model-panel-compact" : ""}`}
+      aria-labelledby={compact ? undefined : "visual-model-heading"}
+      aria-label={compact ? "Visual AI scan result" : undefined}
     >
-      <div className="visual-model-head">
-        <div>
-          <span className="visual-model-eyebrow">Layer 4 · On-Device</span>
-          <h4 id="visual-model-heading">Visual AI Scan</h4>
-        </div>
-        <div className="visual-model-chips">
-          <span className="visual-chip" title="Model weight download size (cached after first use)">
-            {formatModelSize(profile.totalSizeBytes)}
-          </span>
-          <span className="visual-chip visual-chip-runtime">
-            {activeResult ? activeResult.backend.toUpperCase() : "WebGPU / WASM"}
-          </span>
-        </div>
-      </div>
+      {!compact ? (
+        <>
+          <div className="visual-model-head">
+            <div>
+              <span className="visual-model-eyebrow">Layer 4 · On-Device</span>
+              <h4 id="visual-model-heading">Visual AI Scan</h4>
+            </div>
+            <div className="visual-model-chips">
+              <span
+                className="visual-chip"
+                title="One-time model download size, cached privately on your device"
+              >
+                {formatModelSize(profile.totalSizeBytes)} (once)
+              </span>
+              <span className="visual-chip visual-chip-runtime">On-device</span>
+            </div>
+          </div>
 
-      <p className="visual-model-desc">
-        Scans pixels locally with <strong>{profile.label}</strong>. Downloads once, SHA-256
-        verified, cached on device.
-      </p>
+          <p className="visual-model-desc">
+            Looks for visual patterns common in AI-generated images. Runs privately on your device —
+            your image is never uploaded.
+          </p>
+        </>
+      ) : null}
 
       {status === "running" && progress ? (
         <div className="visual-progress-box" role="status" aria-live="polite">
@@ -249,12 +281,14 @@ export function VisualModelPanel({
             <span className="visual-verdict-badge" data-tone={VERDICT_TONE[activeResult.verdict]}>
               {activeResult.verdictLabel}
             </span>
-            <span className="visual-timing-meta">
-              {activeResult.backend.toUpperCase()} · {Math.round(activeResult.inferenceMs)} ms
-              {activeResult.loadMs > 0
-                ? ` (+${(activeResult.loadMs / 1000).toFixed(1)}s load)`
-                : " · cached"}
-            </span>
+            {!compact ? (
+              <span className="visual-timing-meta">
+                {activeResult.backend.toUpperCase()} · {Math.round(activeResult.inferenceMs)} ms
+                {activeResult.loadMs > 0
+                  ? ` (+${(activeResult.loadMs / 1000).toFixed(1)}s load)`
+                  : " · cached"}
+              </span>
+            ) : null}
           </div>
 
           <p className="visual-result-summary">{activeResult.summary}</p>
@@ -297,12 +331,12 @@ export function VisualModelPanel({
               />
             </div>
             <p className="visual-meter-caption">
-              Model index: <code>{activeResult.aiScore.toFixed(3)}</code> (not a calibrated
-              probability)
+              Pattern index: <code>{activeResult.aiScore.toFixed(3)}</code> (higher = more AI-like
+              visual patterns; not a calibrated probability)
             </p>
           </div>
 
-          {activeResult.perModel && activeResult.perModel.length > 1 ? (
+          {!compact && activeResult.perModel && activeResult.perModel.length > 1 ? (
             <div className="visual-ensemble-breakdown">
               <h5>Per-model ensemble breakdown</h5>
               <ul>
@@ -320,56 +354,63 @@ export function VisualModelPanel({
             </div>
           ) : null}
 
-          <details className="visual-details">
-            <summary>Model &amp; benchmark details</summary>
-            <dl className="visual-meta-grid">
-              <div>
-                <dt>Model</dt>
-                <dd>{activeResult.modelLabel}</dd>
-              </div>
-              <div>
-                <dt>Pinned revision</dt>
-                <dd>
-                  <code>{activeResult.revision.slice(0, 12)}</code>
-                </dd>
-              </div>
-              <div>
-                <dt>Preprocessing</dt>
-                <dd>{activeResult.preprocessingParity}</dd>
-              </div>
-              <div>
-                <dt>Measured corpus ({activeResult.benchmarkSummary.corpusSize} public images)</dt>
-                <dd>
-                  AI recall {formatPercent(activeResult.benchmarkSummary.aiRecall)} · Non-AI false
-                  positive rate {formatPercent(activeResult.benchmarkSummary.nonAiFpr)}
-                  {activeResult.benchmarkSummary.rocAuc !== undefined
-                    ? ` · ROC-AUC ${activeResult.benchmarkSummary.rocAuc.toFixed(3)}`
-                    : ""}
-                </dd>
-              </div>
-            </dl>
-            <ul className="visual-limitations">
-              {activeResult.limitations.map((item, idx) => (
-                <li key={idx}>{item}</li>
-              ))}
-            </ul>
-          </details>
+          {!compact ? (
+            <details className="visual-details">
+              <summary>Model &amp; benchmark details</summary>
+              <dl className="visual-meta-grid">
+                <div>
+                  <dt>Model</dt>
+                  <dd>{activeResult.modelLabel}</dd>
+                </div>
+                <div>
+                  <dt>Runtime &amp; pinned revision</dt>
+                  <dd>
+                    {activeResult.backend.toUpperCase()} ·{" "}
+                    <code>{activeResult.revision.slice(0, 12)}</code> (SHA-256 verified)
+                  </dd>
+                </div>
+                <div>
+                  <dt>Preprocessing</dt>
+                  <dd>{activeResult.preprocessingParity}</dd>
+                </div>
+                <div>
+                  <dt>
+                    Measured corpus ({activeResult.benchmarkSummary.corpusSize} public images)
+                  </dt>
+                  <dd>
+                    AI recall {formatPercent(activeResult.benchmarkSummary.aiRecall)} · Non-AI false
+                    positive rate {formatPercent(activeResult.benchmarkSummary.nonAiFpr)}
+                    {activeResult.benchmarkSummary.rocAuc !== undefined
+                      ? ` · ROC-AUC ${activeResult.benchmarkSummary.rocAuc.toFixed(3)}`
+                      : ""}
+                  </dd>
+                </div>
+              </dl>
+              <ul className="visual-limitations">
+                {activeResult.limitations.map((item, idx) => (
+                  <li key={idx}>{item}</li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
         </div>
       ) : null}
 
-      <div className="visual-model-actions">
-        {status !== "running" ? (
-          <button
-            type="button"
-            className="button-primary"
-            disabled={!blob || disabled}
-            onClick={() => void handleRun()}
-          >
-            {activeResult ? "Re-run Visual AI Scan" : "Run Visual AI Scan"}
-          </button>
-        ) : null}
-        <span className="visual-privacy-hint">Runs locally · never uploads your image</span>
-      </div>
+      {!compact ? (
+        <div className="visual-model-actions">
+          {status !== "running" ? (
+            <button
+              type="button"
+              className="button-primary"
+              disabled={!blob || disabled}
+              onClick={() => void handleRun()}
+            >
+              {activeResult ? "Re-run Visual AI Scan" : "Run Visual AI Scan"}
+            </button>
+          ) : null}
+          <span className="visual-privacy-hint">Runs locally · never uploads your image</span>
+        </div>
+      ) : null}
     </section>
   );
 }

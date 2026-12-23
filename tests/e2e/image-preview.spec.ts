@@ -97,6 +97,7 @@ test("previews the verified format while preserving a file with an incorrect dec
   });
   const originalHash = createHash("sha256").update(bytes).digest("hex");
   expect(displayed).toEqual({ type: "image/png", hash: originalHash });
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   await expect(page.locator(".fingerprint code")).toHaveText(originalHash);
   await expect(page.locator(".headline h3")).toHaveText("Possible AI involvement");
   assertLocalOnly(requests);
@@ -109,6 +110,7 @@ test("a failed preview keeps the evidence and fingerprint and recovers for the n
   const requests = await preparePage(page, context);
   await page.setInputFiles("#image-input", AI_FIXTURE);
   const scanId = await waitForCompleted(page);
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   const fingerprint = await page.locator(".fingerprint code").textContent();
   const evidence = await page.locator(".findings").textContent();
   await page.getByRole("button", { name: "Enlarge image preview" }).click();

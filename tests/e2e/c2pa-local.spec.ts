@@ -42,6 +42,7 @@ async function checkFixture(page: Page, file: string): Promise<Report> {
     .not.toBe("waiting");
 
   await expect(article).toHaveAttribute("data-outcome", "completed");
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   const text = await page.evaluate(
     () => document.querySelector("article[data-scan-id] pre")?.textContent ?? "",
   );

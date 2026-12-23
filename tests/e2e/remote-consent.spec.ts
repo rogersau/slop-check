@@ -5,7 +5,10 @@ import { REMOTE_CONSENT_POLICY_VERSION, REMOTE_PROVIDERS } from "../../shared/re
 
 const FIXTURES = join(import.meta.dirname, "..", "fixtures", "images");
 
-test("mocked remote transport requires consent for the displayed provider and resets for a new image", async ({ page, browserName }) => {
+test("mocked remote transport requires consent for the displayed provider and resets for a new image", async ({
+  page,
+  browserName,
+}) => {
   const uploads: Buffer[] = [];
   const headers: Record<string, string>[] = [];
   await page.addInitScript(() => {
@@ -39,25 +42,41 @@ test("mocked remote transport requires consent for the displayed provider and re
     };
     await route.fulfill({
       contentType: "application/x-ndjson",
-      body: [
-        { type: "started", version: 1, sequence: 1, scanId },
-        { type: "check_result", version: 1, sequence: 2, scanId, result },
-        { type: "complete", version: 1, sequence: 3, scanId },
-      ].map((event) => JSON.stringify(event)).join("\n") + "\n",
+      body:
+        [
+          { type: "started", version: 1, sequence: 1, scanId },
+          { type: "check_result", version: 1, sequence: 2, scanId, result },
+          { type: "complete", version: 1, sequence: 3, scanId },
+        ]
+          .map((event) => JSON.stringify(event))
+          .join("\n") + "\n",
     });
   });
-  await page.route("**/api/capabilities", (route) => route.fulfill({
-    json: {
-      schemaVersion: 1,
-      generatedAt: "2026-09-17T00:00:00Z",
-      documentationReviewedAt: "2026-09-14",
-      checkers: [{ id: "openai-provenance", kind: "remote", available: true, reasonCode: null, techniques: ["c2pa", "synthid"] }],
-      consent: {
-        policyVersion: REMOTE_CONSENT_POLICY_VERSION,
-        providers: [{ id: "other-provider", label: "Other", disclosure: "Not selected." }, ...REMOTE_PROVIDERS],
+  await page.route("**/api/capabilities", (route) =>
+    route.fulfill({
+      json: {
+        schemaVersion: 1,
+        generatedAt: "2026-09-17T00:00:00Z",
+        documentationReviewedAt: "2026-09-14",
+        checkers: [
+          {
+            id: "openai-provenance",
+            kind: "remote",
+            available: true,
+            reasonCode: null,
+            techniques: ["c2pa", "synthid"],
+          },
+        ],
+        consent: {
+          policyVersion: REMOTE_CONSENT_POLICY_VERSION,
+          providers: [
+            { id: "other-provider", label: "Other", disclosure: "Not selected." },
+            ...REMOTE_PROVIDERS,
+          ],
+        },
       },
-    },
-  }));
+    }),
+  );
   await page.goto("/");
   const file = join(FIXTURES, "no-manifest.png");
   await page.setInputFiles("#image-input", file);
@@ -80,8 +99,9 @@ test("mocked remote transport requires consent for the displayed provider and re
   await expect(section).toContainText("Additional check complete.");
   expect(uploads).toHaveLength(1);
   const uploadBytes = await page.evaluate(
-    () => (window as typeof window & { __IMAGE_PROVENANCE_UPLOAD_BYTES__?: number[] })
-      .__IMAGE_PROVENANCE_UPLOAD_BYTES__,
+    () =>
+      (window as typeof window & { __IMAGE_PROVENANCE_UPLOAD_BYTES__?: number[] })
+        .__IMAGE_PROVENANCE_UPLOAD_BYTES__,
   );
   expect(Buffer.from(uploadBytes ?? [])).toEqual(await readFile(file));
   // This WPE WebKit build omits File bodies from intercepted request metadata.

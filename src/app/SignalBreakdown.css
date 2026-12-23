@@ -565,6 +565,166 @@
   color: var(--muted);
 }
 
+/* ---------- Simple Mode 4-Row Checklist ---------- */
+.signal-simple-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.signal-simple-row {
+  display: grid;
+  gap: 6px;
+  padding: 13px 15px;
+  border-radius: var(--radius-md);
+  background: var(--bubble);
+  border: 1.5px solid var(--line);
+}
+
+.signal-simple-row[data-status="ai-verified"] {
+  border-color: var(--v-ai-bd);
+  box-shadow: inset 3px 0 0 var(--v-ai-fg);
+}
+
+.signal-simple-row[data-status="ai-clue"] {
+  border-color: var(--v-ai-bd);
+  border-style: dashed;
+}
+
+.signal-simple-row[data-status="authentic-signal"] {
+  border-color: var(--v-ok-bd);
+  box-shadow: inset 3px 0 0 var(--v-ok-fg);
+}
+
+.signal-simple-row[data-status="anomaly"],
+.signal-simple-row[data-status="error"] {
+  border-color: var(--v-warn-bd);
+  box-shadow: inset 3px 0 0 var(--v-warn-fg);
+}
+
+.signal-simple-row[data-status="inconclusive"] {
+  border-color: var(--v-caution-bd);
+}
+
+.signal-simple-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.signal-simple-title-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink);
+  min-width: 0;
+}
+
+.signal-simple-title-group .signal-layer-icon {
+  color: var(--muted);
+}
+
+.signal-simple-title {
+  font-weight: 700;
+  font-size: 0.94rem;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+.signal-trust-chip {
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--muted);
+}
+
+.signal-trust-chip[data-kind="proof"] {
+  background: var(--v-ok-bg);
+  color: var(--v-ok-fg);
+  border-color: var(--v-ok-bd);
+}
+
+.signal-simple-bottom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
+.signal-simple-bottom .signal-layer-summary {
+  flex: 1 1 16rem;
+}
+
+.signal-simple-bottom .signal-layer-action {
+  margin-top: 0;
+}
+
+/* ---------- Unified Trust Ladder (replaces repeated caveat boxes) ---------- */
+.signal-trust-ladder {
+  padding: 13px 15px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.trust-ladder-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 16px;
+}
+
+.trust-ladder-item {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+}
+
+.trust-ladder-item p,
+.trust-ladder-item .caveat {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.42;
+  color: var(--muted);
+  text-align: left;
+  max-width: none;
+}
+
+.trust-ladder-tag {
+  justify-self: start;
+  font-size: 0.68rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bubble);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+}
+
+.trust-ladder-item[data-level="proof"] .trust-ladder-tag {
+  background: var(--v-ok-bg);
+  color: var(--v-ok-fg);
+  border-color: var(--v-ok-bd);
+}
+
+.trust-ladder-item[data-level="clue"] .trust-ladder-tag {
+  background: var(--v-caution-bg);
+  color: var(--v-caution-fg);
+  border-color: var(--v-caution-bd);
+}
+
 /* ---------- Footer Honesty Caveat ---------- */
 .signal-fusion-caveat {
   font-size: 0.82rem;
@@ -577,7 +737,8 @@
 
 /* ---------- Responsive (mobile -> desktop) ---------- */
 @media (max-width: 44rem) {
-  .signal-layer-grid {
+  .signal-layer-grid,
+  .trust-ladder-grid {
     grid-template-columns: 1fr;
   }
   .signal-fusion-banner {

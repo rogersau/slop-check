@@ -281,7 +281,7 @@ describe("VisualModelClient worker lifecycle", () => {
 });
 
 describe("VisualModelPanel markup", () => {
-  it("renders opt-in scan controls with model size, WebGPU/WASM badge, and privacy note", () => {
+  it("renders opt-in scan controls with model size, on-device badge, and privacy note", () => {
     const html = renderToStaticMarkup(
       createElement(VisualModelPanel, {
         blob: new Blob([new Uint8Array([1, 2, 3])]),
@@ -290,7 +290,7 @@ describe("VisualModelPanel markup", () => {
     );
     expect(html).toContain("Run Visual AI Scan");
     expect(html).toContain(formatModelSize(ACTIVE_VISUAL_PROFILE.totalSizeBytes));
-    expect(html).toContain("WebGPU / WASM");
+    expect(html).toContain("On-device");
     expect(html).toContain("never uploads your image");
     expect(html).not.toContain("100% authentic");
   });

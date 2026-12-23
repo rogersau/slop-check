@@ -1,0 +1,235 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { PREVIEW_PIXEL_LIMIT, type ImageInfo } from "../../shared/imageInfo";
+import { runPixelForensics, type PixelForensicsResult } from "../analysis/forensicsClient";
+import {
+  ACTIVE_VISUAL_PROFILE,
+  type VisualModelResult,
+  type VisualScanProgress,
+} from "../analysis/visualModel";
+import { runVisualModelScan, VisualModelCancelledError } from "../analysis/visualModelClient";
+
+export type PixelLabPhase = "deferred" | "running" | "ready" | "error";
+
+export type PixelForensicsController = {
+  phase: PixelLabPhase;
+  result: PixelForensicsResult | null;
+  errorMessage: string | null;
+  trigger: () => void;
+};
+
+export function usePixelForensicsController(
+  blob: Blob | null,
+  info: ImageInfo | null,
+  scanId: string | null,
+  offline: boolean,
+): PixelForensicsController {
+  const isLargeImage = info ? info.width * info.height > PREVIEW_PIXEL_LIMIT : false;
+  const shouldDefer = !blob || !info || !scanId || isLargeImage || offline;
+
+  const [state, setState] = useState<{
+    key: string | null;
+    phase: PixelLabPhase;
+    result: PixelForensicsResult | null;
+    errorMessage: string | null;
+    runNonce: number;
+  }>(() => ({
+    key: scanId,
+    phase: shouldDefer ? "deferred" : "running",
+    result: null,
+    errorMessage: null,
+    runNonce: shouldDefer ? 0 : 1,
+  }));
+
+  const matchesScan = state.key === scanId;
+  const phase: PixelLabPhase = matchesScan ? state.phase : shouldDefer ? "deferred" : "running";
+  const result = matchesScan ? state.result : null;
+  const errorMessage = matchesScan ? state.errorMessage : null;
+  const runNonce = matchesScan ? state.runNonce : shouldDefer ? 0 : 1;
+
+  const trigger = useCallback(() => {
+    if (!blob || !scanId) return;
+    setState((prev) => ({
+      key: scanId,
+      phase: "running",
+      result: null,
+      errorMessage: null,
+      runNonce: (prev.key === scanId ? prev.runNonce : 0) + 1,
+    }));
+  }, [blob, scanId]);
+
+  useEffect(() => {
+    if (!blob || !scanId || runNonce === 0) return;
+
+    const controller = new AbortController();
+    let ownedResult: PixelForensicsResult | null = null;
+    let active = true;
+
+    void runPixelForensics(blob, { signal: controller.signal })
+      .then((forensicResult) => {
+        if (!active || controller.signal.aborted) {
+          forensicResult.dispose();
+          return;
+        }
+        ownedResult = forensicResult;
+        setState((prev) => ({
+          key: scanId,
+          phase: "ready",
+          result: forensicResult,
+          errorMessage: null,
+          runNonce: prev.key === scanId ? prev.runNonce : runNonce,
+        }));
+      })
+      .catch((error: unknown) => {
+        if (!active || controller.signal.aborted) return;
+        const message =
+          error instanceof Error && error.message
+            ? error.message
+            : "Local pixel checks could not complete on this image.";
+        setState((prev) => ({
+          key: scanId,
+          phase: "error",
+          result: null,
+          errorMessage: message,
+          runNonce: prev.key === scanId ? prev.runNonce : runNonce,
+        }));
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+      if (ownedResult) {
+        ownedResult.dispose();
+        ownedResult = null;
+      }
+    };
+  }, [blob, scanId, runNonce]);
+
+  return { phase, result, errorMessage, trigger };
+}
+
+export type VisualScanStatus = "idle" | "running" | "completed" | "cancelled" | "error";
+
+export type VisualScanController = {
+  status: VisualScanStatus;
+  result: VisualModelResult | null;
+  progress: VisualScanProgress | null;
+  errorMessage: string | null;
+  run: () => void;
+  cancel: () => void;
+};
+
+export function useVisualScanController(
+  blob: Blob | null,
+  scanId: string | null,
+): VisualScanController {
+  const targetKey: string | Blob | null = scanId ?? blob;
+  const [state, setState] = useState<{
+    targetKey: string | Blob | null;
+    status: VisualScanStatus;
+    result: VisualModelResult | null;
+    progress: VisualScanProgress | null;
+    errorMessage: string | null;
+  }>({
+    targetKey,
+    status: "idle",
+    result: null,
+    progress: null,
+    errorMessage: null,
+  });
+
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [blob, scanId]);
+
+  const matches = state.targetKey === targetKey;
+  const status: VisualScanStatus = matches ? state.status : "idle";
+  const result = matches ? state.result : null;
+  const progress = matches ? state.progress : null;
+  const errorMessage = matches ? state.errorMessage : null;
+
+  const run = useCallback(() => {
+    if (!blob || status === "running") return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setState({
+      targetKey,
+      status: "running",
+      result,
+      progress: {
+        phase: "downloading",
+        percent: 0,
+        bytesLoaded: 0,
+        bytesTotal: ACTIVE_VISUAL_PROFILE.totalSizeBytes,
+        detail: "Checking device cache for AI model…",
+      },
+      errorMessage: null,
+    });
+
+    void runVisualModelScan(blob, {
+      signal: controller.signal,
+      onProgress: (next) => {
+        if (!controller.signal.aborted) {
+          setState((prev) => (prev.targetKey === targetKey ? { ...prev, progress: next } : prev));
+        }
+      },
+    })
+      .then((scanResult) => {
+        if (controller.signal.aborted) return;
+        setState({
+          targetKey,
+          status: "completed",
+          result: scanResult,
+          progress: null,
+          errorMessage: null,
+        });
+      })
+      .catch((error: unknown) => {
+        if (error instanceof VisualModelCancelledError || controller.signal.aborted) {
+          setState((prev) => ({
+            targetKey,
+            status: "cancelled",
+            result: prev.targetKey === targetKey ? prev.result : null,
+            progress: null,
+            errorMessage: null,
+          }));
+          return;
+        }
+        setState((prev) => ({
+          targetKey,
+          status: "error",
+          result: prev.targetKey === targetKey ? prev.result : null,
+          progress: null,
+          errorMessage:
+            error instanceof Error
+              ? error.message
+              : "The on-device visual AI scan could not complete. Try again.",
+        }));
+      })
+      .finally(() => {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+      });
+  }, [blob, result, status, targetKey]);
+
+  const cancel = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setState((prev) => ({
+      targetKey,
+      status: "cancelled",
+      result: prev.targetKey === targetKey ? prev.result : null,
+      progress: null,
+      errorMessage: null,
+    }));
+  }, [targetKey]);
+
+  return { status, result, progress, errorMessage, run, cancel };
+}

@@ -40,6 +40,7 @@ async function scanFixture(page: Page, file: string): Promise<void> {
   await page.setInputFiles("#image-input", join(FIXTURES, file));
   const article = page.locator("article[data-scan-id]");
   await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 90_000 });
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
 }
 
 function assertLocalOnly(requests: string[]): void {

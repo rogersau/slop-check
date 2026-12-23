@@ -900,6 +900,28 @@ describe("SignalBreakdown component", () => {
     expect(html).not.toMatch(FAKE_PROBABILITY_RE);
   });
 
+  it("renders simple mode checklist and unified trust ladder without duplicate banner", () => {
+    const summary = fuseDetectionSignals({ outcomes: cleanOutcomes });
+    const html = renderToStaticMarkup(
+      createElement(SignalBreakdown, {
+        summary,
+        mode: "simple",
+        hideBanner: true,
+        showTrustLadder: true,
+        onRunVisualModel: () => {},
+        onInspectLayer: () => {},
+      }),
+    );
+
+    expect(html).toContain('data-mode="simple"');
+    expect(html).not.toContain("signal-fusion-banner");
+    expect(html).toContain("signal-simple-list");
+    expect(html).toContain("Digital signature &amp; watermarks");
+    expect(html).toContain("signal-trust-ladder");
+    expect(html).toContain(NEGATIVE_CAVEAT);
+    expect(html).not.toMatch(FAKE_PROBABILITY_RE);
+  });
+
   it("renders running states cleanly and escapes hostile strings in findings", () => {
     const hostileMetadata = makeFinding({
       kind: "metadata",

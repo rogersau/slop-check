@@ -15,27 +15,39 @@ export type ForensicSummaryView = {
   };
   colorProfile?: string;
   dpi?: number;
-  jpegFingerprint?: { label: string; warn: boolean };
+  jpegFingerprint?: { label: string; techTitle: string; warn: boolean };
   promptPresent: boolean;
   gpsPresent: boolean;
 };
 
 function formatJpegFingerprintPill(
   fp: ForensicContext["jpegFingerprint"],
-): { label: string; warn: boolean } | undefined {
+): { label: string; techTitle: string; warn: boolean } | undefined {
   if (!fp) return undefined;
   if (fp.estimatedQuality === null && fp.dqtTableCount === 0) return undefined;
 
-  const parts: string[] = [];
-  if (fp.estimatedQuality !== null) parts.push(`~Q${fp.estimatedQuality}`);
-  if (fp.subsampling !== "unknown") parts.push(fp.subsampling);
-  if (fp.matchesStandardAnnexK) parts.push("Standard Annex-K");
-  else if (fp.dqtTableCount > 0) parts.push("Custom tables");
-  if (fp.progressive) parts.push("Progressive");
-  if (fp.doubleCompressionSuspected) parts.push("Re-encoded");
+  const techParts: string[] = [];
+  if (fp.estimatedQuality !== null) techParts.push(`~Q${fp.estimatedQuality}`);
+  if (fp.subsampling !== "unknown") techParts.push(fp.subsampling);
+  if (fp.matchesStandardAnnexK) techParts.push("Standard Annex-K");
+  else if (fp.dqtTableCount > 0) techParts.push("Custom tables");
+  if (fp.progressive) techParts.push("Progressive");
+  if (fp.doubleCompressionSuspected) techParts.push("Re-encoded");
 
-  if (parts.length === 0) return undefined;
-  return { label: parts.join(" · "), warn: fp.doubleCompressionSuspected };
+  if (techParts.length === 0) return undefined;
+
+  const qNote = fp.estimatedQuality !== null ? ` (~Q${fp.estimatedQuality})` : "";
+  const label = fp.doubleCompressionSuspected
+    ? `Re-saved JPEG${qNote}`
+    : fp.matchesStandardAnnexK
+      ? `Standard JPEG${qNote}`
+      : `Custom JPEG${qNote}`;
+
+  return {
+    label,
+    techTitle: techParts.join(" · "),
+    warn: fp.doubleCompressionSuspected,
+  };
 }
 
 const AI_TOOL_RE = METADATA_RULES.find((r) => r.id === "generator-tool")?.value;
@@ -94,7 +106,7 @@ export function ForensicLedger({ summary: s }: { summary: ForensicSummaryView })
   const lensExposure = [s.camera?.lens, s.camera?.exposure].filter(Boolean).join(" · ");
   const profileLabel = [s.colorProfile, s.dpi ? `${s.dpi} DPI` : null].filter(Boolean).join(" · ");
 
-  const pills: { label: string; value: string; tone?: "ai" | "warn" }[] = [];
+  const pills: { label: string; value: string; tone?: "ai" | "warn"; title?: string }[] = [];
 
   if (s.digitalSourceType) {
     pills.push({
@@ -126,8 +138,9 @@ export function ForensicLedger({ summary: s }: { summary: ForensicSummaryView })
   }
   if (s.jpegFingerprint) {
     pills.push({
-      label: "JPEG",
+      label: "Saved as",
       value: s.jpegFingerprint.label,
+      title: s.jpegFingerprint.techTitle,
       tone: s.jpegFingerprint.warn ? "warn" : undefined,
     });
   }
@@ -139,7 +152,7 @@ export function ForensicLedger({ summary: s }: { summary: ForensicSummaryView })
       {pills.length > 0 ? (
         <ul className="clue-pills" role="list">
           {pills.map((item) => (
-            <li key={item.label} className="clue-pill" data-tone={item.tone}>
+            <li key={item.label} className="clue-pill" data-tone={item.tone} title={item.title}>
               <span>{item.label}:</span> <strong>{item.value}</strong>
             </li>
           ))}

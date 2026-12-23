@@ -90,6 +90,7 @@ test("positive evidence stays visible with partial coverage", async ({ page }) =
   await page.goto("/");
   await runFixture(page, "ai-claim-test-root.png", { testAnchors: true });
   await expect(page.locator(".headline h3")).toHaveText("Made with AI");
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   const coverage = page.locator(".coverage");
   await expect(coverage).toContainText("Content Credentials: checked");
   const capabilities = (await (await page.request.get("/api/capabilities")).json()) as {
@@ -139,6 +140,7 @@ test("large images keep byte-level checks without a preview", async ({ page }) =
   await runFixture(page, "large-dimensions.png");
   await expect(page.locator(".preview-skipped")).toContainText("Preview skipped");
   await expect(page.locator(".headline h3")).toHaveText("No background information found");
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   const facts = page.locator(".image-facts");
   await expect(facts).toContainText("6,000 × 3,000");
   await expect(facts).toContainText("Digital fingerprint");
@@ -149,6 +151,7 @@ test("hostile metadata strings are inert and redacted", async ({ page }) => {
 
   await runFixture(page, "metadata-unsigned-software.png");
   await runFixture(page, "metadata-params.png");
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
 
   const injected = await page.evaluate(() => {
     const scope = window as unknown as { __pwned?: unknown };
@@ -171,6 +174,7 @@ test("downloaded report is sanitised", async ({ page }) => {
   await page.goto("/");
   await runFixture(page, "metadata-ai-tool.png", { testAnchors: true });
 
+  await page.getByRole("button", { name: "Technical", exact: true }).click();
   await page.getByText("Report options", { exact: true }).click();
   const downloadPromise = page.waitForEvent("download");
   await page.getByRole("button", { name: "Download report" }).click();
