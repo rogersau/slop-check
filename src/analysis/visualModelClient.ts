@@ -1,0 +1,202 @@
+import type { VisualModelResult, VisualScanProgress } from "./visualModel";
+import type { VisualWorkerRequest, VisualWorkerResponse } from "./visualModel.worker";
+
+export type VisualModelScanOptions = {
+  onProgress?: (progress: VisualScanProgress) => void;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+};
+
+type WorkerLike = {
+  postMessage: (message: VisualWorkerRequest) => void;
+  addEventListener: (type: "message" | "error" | "messageerror", listener: EventListener) => void;
+  removeEventListener: (
+    type: "message" | "error" | "messageerror",
+    listener: EventListener,
+  ) => void;
+  terminate: () => void;
+};
+
+type PendingScan = {
+  requestId: number;
+  onProgress?: (progress: VisualScanProgress) => void;
+  resolve: (result: VisualModelResult) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+};
+
+const DEFAULT_TIMEOUT_MS = 180_000;
+
+export class VisualModelCancelledError extends Error {
+  readonly code = "cancelled";
+  constructor(message = "Deep visual AI scan cancelled.") {
+    super(message);
+    this.name = "VisualModelCancelledError";
+  }
+}
+
+export class VisualModelClient {
+  #worker: WorkerLike | null = null;
+  #pending: PendingScan | null = null;
+  #nextRequestId = 1;
+  readonly #createWorker: () => WorkerLike;
+
+  constructor(createWorker?: () => WorkerLike) {
+    this.#createWorker =
+      createWorker ??
+      (() =>
+        new Worker(new URL("./visualModel.worker.ts", import.meta.url), {
+          type: "module",
+          name: "visual-ai-model",
+        }));
+  }
+
+  #getWorker(): WorkerLike {
+    if (this.#worker) return this.#worker;
+    const worker = this.#createWorker();
+    const onMessage: EventListener = (event) => {
+      if (worker !== this.#worker) return;
+      this.#handleMessage((event as MessageEvent<VisualWorkerResponse>).data);
+    };
+    const onFailure: EventListener = () => {
+      if (worker !== this.#worker) return;
+      this.#rejectPending(
+        new Error("The local visual AI worker stopped unexpectedly. Retry to reload the model."),
+      );
+      this.#resetWorker();
+    };
+    worker.addEventListener("message", onMessage);
+    worker.addEventListener("error", onFailure);
+    worker.addEventListener("messageerror", onFailure);
+    this.#worker = worker;
+    return worker;
+  }
+
+  #clearPending(): PendingScan | null {
+    const pending = this.#pending;
+    if (!pending) return null;
+    this.#pending = null;
+    clearTimeout(pending.timer);
+    if (pending.signal && pending.onAbort) {
+      pending.signal.removeEventListener("abort", pending.onAbort);
+    }
+    return pending;
+  }
+
+  #rejectPending(error: Error): void {
+    const pending = this.#clearPending();
+    pending?.reject(error);
+  }
+
+  #resetWorker(): void {
+    this.#worker?.terminate();
+    this.#worker = null;
+  }
+
+  #handleMessage(message: VisualWorkerResponse): void {
+    const pending = this.#pending;
+    if (!pending || message.type === "disposed" || message.requestId !== pending.requestId) return;
+
+    if (message.type === "progress") {
+      try {
+        pending.onProgress?.(message.progress);
+      } catch {
+        // Ignore progress callback failures so inference completes cleanly.
+      }
+      return;
+    }
+
+    this.#clearPending();
+    if (message.type === "result") {
+      pending.resolve(message.result);
+    } else {
+      pending.reject(new Error(message.message));
+    }
+  }
+
+  scan(blob: Blob, options: VisualModelScanOptions = {}): Promise<VisualModelResult> {
+    if (options.signal?.aborted) {
+      return Promise.reject(new VisualModelCancelledError());
+    }
+    if (this.#pending) {
+      this.cancel();
+    }
+
+    let worker: WorkerLike;
+    try {
+      worker = this.#getWorker();
+    } catch {
+      return Promise.reject(new Error("Your browser could not start the local visual AI worker."));
+    }
+
+    const requestId = this.#nextRequestId++;
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+    return new Promise<VisualModelResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.#pending?.requestId !== requestId) return;
+        this.#rejectPending(
+          new Error("The local visual AI scan timed out. Try again or use a smaller image."),
+        );
+        this.#resetWorker();
+      }, timeoutMs);
+
+      const onAbort = () => {
+        if (this.#pending?.requestId !== requestId) return;
+        this.cancel();
+      };
+
+      this.#pending = {
+        requestId,
+        onProgress: options.onProgress,
+        resolve,
+        reject,
+        timer,
+        signal: options.signal,
+        onAbort,
+      };
+
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+
+      try {
+        worker.postMessage({ type: "scan", requestId, blob });
+      } catch {
+        this.#rejectPending(
+          new Error("Could not transfer the image to the local visual AI worker."),
+        );
+        this.#resetWorker();
+      }
+    });
+  }
+
+  cancel(): void {
+    this.#rejectPending(new VisualModelCancelledError());
+    this.#resetWorker();
+  }
+
+  dispose(): void {
+    this.cancel();
+  }
+}
+
+let sharedClient: VisualModelClient | null = null;
+
+/**
+ * Runs an opt-in, local in-browser neural visual AI scan on the exact untouched
+ * image Blob, reusing the warm worker across scans while supporting instant
+ * cancellation via AbortSignal.
+ */
+export function runVisualModelScan(
+  blob: Blob,
+  options: VisualModelScanOptions = {},
+): Promise<VisualModelResult> {
+  sharedClient ??= new VisualModelClient();
+  return sharedClient.scan(blob, options);
+}
+
+export function disposeVisualModelWorker(): void {
+  sharedClient?.dispose();
+  sharedClient = null;
+}

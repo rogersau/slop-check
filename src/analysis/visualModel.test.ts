@@ -1,0 +1,336 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { VisualModelPanel } from "../app/VisualModelPanel";
+import {
+  ACTIVE_VISUAL_PROFILE,
+  buildModelUrls,
+  combineEnsembleScores,
+  formatModelSize,
+  interpretVisualScore,
+  scoreFromLogits,
+  sigmoid,
+  softmax,
+  verdictMeterPercent,
+  type VisualModelResult,
+  type VisualScanProgress,
+} from "./visualModel";
+import { VisualModelCancelledError, VisualModelClient } from "./visualModelClient";
+import type { VisualWorkerRequest, VisualWorkerResponse } from "./visualModel.worker";
+
+class FakeVisualWorker {
+  readonly sent: VisualWorkerRequest[] = [];
+  terminated = false;
+  #listeners = new Map<string, Set<EventListener>>();
+
+  addEventListener(type: "message" | "error" | "messageerror", listener: EventListener): void {
+    let set = this.#listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.#listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+
+  removeEventListener(type: "message" | "error" | "messageerror", listener: EventListener): void {
+    this.#listeners.get(type)?.delete(listener);
+  }
+
+  postMessage(message: VisualWorkerRequest): void {
+    this.sent.push(message);
+  }
+
+  emitMessage(data: VisualWorkerResponse): void {
+    const event = { data } as MessageEvent<VisualWorkerResponse>;
+    for (const listener of this.#listeners.get("message") ?? []) {
+      listener(event);
+    }
+  }
+
+  emitError(): void {
+    const event = new Event("error");
+    for (const listener of this.#listeners.get("error") ?? []) {
+      listener(event);
+    }
+  }
+
+  terminate(): void {
+    this.terminated = true;
+  }
+}
+
+const SAMPLE_RESULT: VisualModelResult = {
+  modelId: ACTIVE_VISUAL_PROFILE.id,
+  modelLabel: ACTIVE_VISUAL_PROFILE.label,
+  revision: ACTIVE_VISUAL_PROFILE.revision,
+  backend: "wasm",
+  aiScore: 0.912,
+  verdict: "strong-ai-visual",
+  verdictLabel: "Strong visual AI pattern",
+  summary:
+    "Learned visual features strongly resemble AI-generated images from the benchmarked generator families.",
+  inferenceMs: 1420,
+  loadMs: 1550,
+  preprocessingParity: ACTIVE_VISUAL_PROFILE.preprocessingParity,
+  benchmarkSummary: { ...ACTIVE_VISUAL_PROFILE.benchmarkSummary },
+  limitations: [...ACTIVE_VISUAL_PROFILE.limitations],
+};
+
+describe("visualModel math & calibration", () => {
+  it("computes numerically stable sigmoid and rejects non-finite logits", () => {
+    expect(sigmoid(0)).toBeCloseTo(0.5, 6);
+    expect(sigmoid(100)).toBe(1);
+    expect(sigmoid(-100)).toBeCloseTo(0, 12);
+    expect(sigmoid(2) + sigmoid(-2)).toBeCloseTo(1, 6);
+    expect(() => sigmoid(Number.NaN)).toThrow(RangeError);
+    expect(() => sigmoid(Number.POSITIVE_INFINITY)).toThrow(RangeError);
+  });
+
+  it("computes shift-invariant softmax and rejects invalid vectors", () => {
+    const p1 = softmax([1, 2, 3]);
+    const p2 = softmax([1001, 1002, 1003]);
+    expect(p1.reduce((a, b) => a + b, 0)).toBeCloseTo(1, 6);
+    expect(p1[0]).toBeCloseTo(p2[0]!, 6);
+    expect(p1[2]).toBeCloseTo(p2[2]!, 6);
+    expect(() => softmax([])).toThrow(RangeError);
+    expect(() => softmax([1, Number.NaN])).toThrow(RangeError);
+  });
+
+  it("maps single-logit sigmoid, 2-class softmax, and 3-class softmax accurately", () => {
+    const sig = scoreFromLogits([2.0], { kind: "sigmoid", slope: 0.5, intercept: -0.5 });
+    expect(sig.rawLogit).toBe(2.0);
+    expect(sig.score).toBeCloseTo(sigmoid(0.5), 6);
+
+    const bin = scoreFromLogits([3.0, 1.0], { kind: "softmax", aiIndices: [0], numClasses: 2 });
+    expect(bin.rawLogit).toBeCloseTo(2.0, 6);
+    expect(bin.score).toBeCloseTo(sigmoid(2.0), 6);
+
+    const tri = scoreFromLogits([2.0, 1.0, 0.0], {
+      kind: "softmax",
+      aiIndices: [0, 1],
+      numClasses: 3,
+    });
+    const probs = softmax([2.0, 1.0, 0.0]);
+    expect(tri.score).toBeCloseTo((probs[0] ?? 0) + (probs[1] ?? 0), 6);
+    expect(tri.rawLogit).toBeNull();
+
+    expect(() => scoreFromLogits([], { kind: "sigmoid", slope: 1, intercept: 0 })).toThrow();
+    expect(() =>
+      scoreFromLogits([1.0], { kind: "softmax", aiIndices: [0], numClasses: 2 }),
+    ).toThrow();
+    expect(() =>
+      scoreFromLogits([Number.NaN], { kind: "sigmoid", slope: 1, intercept: 0 }),
+    ).toThrow();
+  });
+
+  it("combines weighted ensembles accurately and fails closed on bad inputs", () => {
+    expect(
+      combineEnsembleScores([
+        { score: 0.9, weight: 0.65 },
+        { score: 0.3, weight: 0.35 },
+      ]),
+    ).toBeCloseTo(0.69, 6);
+    expect(() => combineEnsembleScores([])).toThrow(RangeError);
+    expect(() => combineEnsembleScores([{ score: 1.5, weight: 1 }])).toThrow(RangeError);
+    expect(() => combineEnsembleScores([{ score: 0.5, weight: 0 }])).toThrow(RangeError);
+  });
+
+  it("interprets all 4 calibrated verdict tiers honestly with abstention band", () => {
+    const thresholds = { noStrongMax: 0.3, moderateMin: 0.6, strongMin: 0.85 };
+    const clean = interpretVisualScore(0.15, thresholds);
+    expect(clean.verdict).toBe("no-strong-ai-visual");
+    expect(clean.summary.toLowerCase()).toContain("does not prove");
+    expect(clean.verdictLabel.toLowerCase()).not.toContain("authentic");
+    expect(clean.verdictLabel.toLowerCase()).not.toContain("100%");
+
+    const abstained = interpretVisualScore(0.45, thresholds);
+    expect(abstained.verdict).toBe("inconclusive");
+    expect(abstained.summary.toLowerCase()).toContain("abstention");
+
+    const moderate = interpretVisualScore(0.72, thresholds);
+    expect(moderate.verdict).toBe("moderate-ai-visual");
+
+    const strong = interpretVisualScore(0.92, thresholds);
+    expect(strong.verdict).toBe("strong-ai-visual");
+    expect(strong.summary.toLowerCase()).not.toContain("100%");
+
+    expect(() => interpretVisualScore(-0.01, thresholds)).toThrow(RangeError);
+    expect(() => interpretVisualScore(1.01, thresholds)).toThrow(RangeError);
+    expect(() =>
+      interpretVisualScore(0.5, { noStrongMax: 0.7, moderateMin: 0.5, strongMin: 0.8 }),
+    ).toThrow(RangeError);
+  });
+
+  it("validates ACTIVE_VISUAL_PROFILE pinning invariants and URL builders", () => {
+    expect(ACTIVE_VISUAL_PROFILE.models.length).toBeGreaterThanOrEqual(1);
+    for (const spec of ACTIVE_VISUAL_PROFILE.models) {
+      expect(spec.revision).toMatch(/^[a-f0-9]{40}$/);
+      expect(spec.sha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(spec.sizeBytes).toBeGreaterThan(1_000_000);
+      const urls = buildModelUrls(spec, "https://slopcheck.example");
+      expect(urls.localUrl).toBe(
+        `https://slopcheck.example/models/${spec.localSlug}/${spec.onnxPath}`,
+      );
+      expect(urls.hubUrl).toBe(
+        `https://huggingface.co/${spec.repoId}/resolve/${spec.revision}/${spec.onnxPath}`,
+      );
+    }
+    expect(formatModelSize(43_778_110)).toBe("41.8 MB");
+    expect(formatModelSize(512_000)).toBe("500 KB");
+    expect(verdictMeterPercent(0.846)).toBe(85);
+  });
+});
+
+describe("VisualModelClient worker lifecycle", () => {
+  it("streams progress, returns result, and reuses the warm worker on subsequent scans", async () => {
+    const workers: FakeVisualWorker[] = [];
+    const client = new VisualModelClient(() => {
+      const w = new FakeVisualWorker();
+      workers.push(w);
+      return w;
+    });
+
+    const progressEvents: VisualScanProgress[] = [];
+    const scan1 = client.scan(new Blob([new Uint8Array([1, 2, 3])]), {
+      onProgress: (p) => progressEvents.push(p),
+    });
+
+    expect(workers).toHaveLength(1);
+    const w = workers[0]!;
+    expect(w.sent).toHaveLength(1);
+    const req1 = w.sent[0]!;
+    if (req1.type !== "scan") throw new Error("Expected scan request");
+
+    w.emitMessage({
+      type: "progress",
+      requestId: req1.requestId,
+      progress: {
+        phase: "downloading",
+        percent: 50,
+        bytesLoaded: 21_000_000,
+        bytesTotal: 42_000_000,
+      },
+    });
+    w.emitMessage({
+      type: "result",
+      requestId: req1.requestId,
+      result: SAMPLE_RESULT,
+    });
+
+    const res1 = await scan1;
+    expect(res1.verdict).toBe("strong-ai-visual");
+    expect(progressEvents).toHaveLength(1);
+    expect(progressEvents[0]?.percent).toBe(50);
+
+    // Second scan reuses the exact same warm worker instance.
+    const scan2 = client.scan(new Blob([new Uint8Array([4, 5, 6])]));
+    expect(workers).toHaveLength(1);
+    const req2 = w.sent[1]!;
+    if (req2.type !== "scan") throw new Error("Expected scan request");
+    w.emitMessage({
+      type: "result",
+      requestId: req2.requestId,
+      result: { ...SAMPLE_RESULT, loadMs: 0 },
+    });
+    const res2 = await scan2;
+    expect(res2.loadMs).toBe(0);
+    client.dispose();
+    expect(w.terminated).toBe(true);
+  });
+
+  it("cancels cleanly via AbortSignal and terminates the worker", async () => {
+    const workers: FakeVisualWorker[] = [];
+    const client = new VisualModelClient(() => {
+      const w = new FakeVisualWorker();
+      workers.push(w);
+      return w;
+    });
+
+    const controller = new AbortController();
+    const promise = client.scan(new Blob([new Uint8Array([1, 2])]), {
+      signal: controller.signal,
+    });
+    controller.abort();
+    await expect(promise).rejects.toBeInstanceOf(VisualModelCancelledError);
+    expect(workers[0]?.terminated).toBe(true);
+  });
+
+  it("rejects on worker crash and timeout, then recovers cleanly", async () => {
+    vi.useFakeTimers();
+    try {
+      const workers: FakeVisualWorker[] = [];
+      const client = new VisualModelClient(() => {
+        const w = new FakeVisualWorker();
+        workers.push(w);
+        return w;
+      });
+
+      const p1 = client.scan(new Blob([new Uint8Array([1])]), { timeoutMs: 5_000 });
+      workers[0]!.emitError();
+      await expect(p1).rejects.toThrow("stopped unexpectedly");
+      expect(workers[0]?.terminated).toBe(true);
+
+      const p2 = client.scan(new Blob([new Uint8Array([2])]), { timeoutMs: 5_000 });
+      vi.advanceTimersByTime(5_100);
+      await expect(p2).rejects.toThrow("timed out");
+      expect(workers[1]?.terminated).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("VisualModelPanel markup", () => {
+  it("renders opt-in scan controls with model size, WebGPU/WASM badge, and privacy note", () => {
+    const html = renderToStaticMarkup(
+      createElement(VisualModelPanel, {
+        blob: new Blob([new Uint8Array([1, 2, 3])]),
+        scanId: "scan-1",
+      }),
+    );
+    expect(html).toContain("Run Deep Visual AI Scan (local in browser)");
+    expect(html).toContain(formatModelSize(ACTIVE_VISUAL_PROFILE.totalSizeBytes));
+    expect(html).toContain("WebGPU / WASM");
+    expect(html).toContain("never uploads your image");
+    expect(html).not.toContain("100% authentic");
+  });
+
+  it("renders calibrated qualitative verdict meter, per-model breakdown, and benchmark limitations", () => {
+    const ensembleResult: VisualModelResult = {
+      ...SAMPLE_RESULT,
+      backend: "webgpu",
+      perModel: [
+        {
+          modelId: "m1",
+          modelLabel: "Model A",
+          weight: 0.65,
+          rawScore: 0.93,
+          rawLogit: 2.5,
+          inferenceMs: 410,
+        },
+        {
+          modelId: "m2",
+          modelLabel: "Model B",
+          weight: 0.35,
+          rawScore: 0.88,
+          rawLogit: 1.9,
+          inferenceMs: 280,
+        },
+      ],
+    };
+    const html = renderToStaticMarkup(
+      createElement(VisualModelPanel, {
+        blob: new Blob([new Uint8Array([1, 2, 3])]),
+        scanId: "scan-2",
+        result: ensembleResult,
+      }),
+    );
+    expect(html).toContain("Strong visual AI pattern");
+    expect(html).toContain("WEBGPU");
+    expect(html).toContain('role="meter"');
+    expect(html).toContain("Per-model ensemble breakdown");
+    expect(html).toContain("Model A (65% weight)");
+    expect(html).toContain("not a calibrated probability");
+    expect(html).not.toContain("100% authentic");
+  });
+});

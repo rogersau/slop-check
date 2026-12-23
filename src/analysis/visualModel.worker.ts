@@ -1,0 +1,583 @@
+import { validateImageBytes } from "../../shared/imageInfo";
+import { preprocessRgbaToNchw } from "./imageResample";
+import {
+  ACTIVE_VISUAL_PROFILE,
+  buildModelUrls,
+  combineEnsembleScores,
+  interpretVisualScore,
+  MAX_VISUAL_SCAN_BYTES,
+  MAX_VISUAL_SCAN_PIXELS,
+  scoreFromLogits,
+  VISUAL_MODEL_CACHE_NAME,
+  type PerModelScore,
+  type VisualBackend,
+  type VisualDetectorProfile,
+  type VisualModelResult,
+  type VisualModelSpec,
+  type VisualScanProgress,
+} from "./visualModel";
+
+export type VisualWorkerRequest =
+  | { type: "scan"; requestId: number; blob: Blob }
+  | { type: "dispose" };
+
+export type VisualWorkerResponse =
+  | { type: "progress"; requestId: number; progress: VisualScanProgress }
+  | { type: "result"; requestId: number; result: VisualModelResult }
+  | { type: "error"; requestId: number; code: string; message: string }
+  | { type: "disposed" };
+
+type OrtSessionLike = {
+  inputNames: readonly string[];
+  outputNames: readonly string[];
+  run: (feeds: Record<string, unknown>) => Promise<Record<string, { data: ArrayLike<number> }>>;
+  release?: () => Promise<void>;
+};
+
+type LoadedModelRuntime = {
+  spec: VisualModelSpec;
+  dispose: () => Promise<void>;
+  session: OrtSessionLike;
+  inputName: string;
+  outputName: string;
+  backend: VisualBackend;
+};
+
+type TransformersModule = typeof import("@huggingface/transformers");
+
+let transformersPromise: Promise<TransformersModule> | null = null;
+let loadedRuntimes: LoadedModelRuntime[] | null = null;
+let loadedBackend: VisualBackend | null = null;
+
+function post(message: VisualWorkerResponse): void {
+  self.postMessage(message);
+}
+
+async function loadTransformers(): Promise<TransformersModule> {
+  if (!transformersPromise) {
+    transformersPromise = import("@huggingface/transformers");
+  }
+  return await transformersPromise;
+}
+
+async function sha256Hex(bytes: ArrayBuffer | Uint8Array): Promise<string> {
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const copy = new Uint8Array(view.byteLength);
+  copy.set(view);
+  const digest = await crypto.subtle.digest("SHA-256", copy);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** Probes browser WebGPU availability cleanly without throwing in unsupported engines. */
+async function detectWebGpuSupport(): Promise<boolean> {
+  try {
+    const gpu = (navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown> } }).gpu;
+    if (!gpu || typeof gpu.requestAdapter !== "function") return false;
+    const adapter = await gpu.requestAdapter();
+    return adapter !== null && adapter !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+async function openModelCache(): Promise<Cache | null> {
+  try {
+    if (typeof caches === "undefined") return null;
+    return await caches.open(VISUAL_MODEL_CACHE_NAME);
+  } catch {
+    return null;
+  }
+}
+
+async function streamResponseWithProgress(
+  response: Response,
+  expectedBytes: number,
+  onChunk: (loaded: number, total: number) => void,
+): Promise<Uint8Array> {
+  const contentLengthHeader = Number(response.headers.get("content-length") ?? 0);
+  const totalBytes =
+    Number.isFinite(contentLengthHeader) && contentLengthHeader > 0
+      ? contentLengthHeader
+      : expectedBytes;
+
+  if (!response.body) {
+    const buf = new Uint8Array(await response.arrayBuffer());
+    onChunk(buf.byteLength, totalBytes);
+    return buf;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+  let lastEmitAt = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    loaded += value.byteLength;
+    if (loaded > expectedBytes + 1024 * 1024) {
+      await reader.cancel();
+      throw new Error("Model download exceeded the pinned artifact size.");
+    }
+    chunks.push(value);
+    const now = performance.now();
+    if (now - lastEmitAt >= 80 || loaded >= totalBytes) {
+      lastEmitAt = now;
+      onChunk(loaded, totalBytes);
+    }
+  }
+
+  const merged = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  onChunk(loaded, totalBytes);
+  return merged;
+}
+
+/**
+ * Fetches model weights with Cache API persistence, same-origin self-hosted
+ * preference, pinned Hugging Face Hub fallback, real-time streaming progress,
+ * and strict SHA-256 verification before any bytes enter ONNX Runtime.
+ */
+async function fetchVerifiedModelBytes(
+  spec: VisualModelSpec,
+  baseLoaded: number,
+  grandTotal: number,
+  emitProgress: (progress: VisualScanProgress) => void,
+): Promise<Uint8Array> {
+  const origin =
+    typeof self.location?.origin === "string" && self.location.origin !== "null"
+      ? self.location.origin
+      : undefined;
+  const { localUrl, hubUrl, cacheKey } = buildModelUrls(spec, origin);
+  const cache = await openModelCache();
+
+  // 1. Browser Cache API hit (instant subsequent scans, zero network)
+  if (cache) {
+    try {
+      const cached = await cache.match(cacheKey);
+      if (cached && cached.ok) {
+        const bytes = new Uint8Array(await cached.arrayBuffer());
+        if (bytes.byteLength === spec.sizeBytes && (await sha256Hex(bytes)) === spec.sha256) {
+          emitProgress({
+            phase: "downloading",
+            percent: Math.min(
+              100,
+              Math.round(((baseLoaded + bytes.byteLength) / grandTotal) * 100),
+            ),
+            bytesLoaded: baseLoaded + bytes.byteLength,
+            bytesTotal: grandTotal,
+            detail: `Loaded ${spec.label} from browser cache`,
+          });
+          return bytes;
+        }
+        await cache.delete(cacheKey).catch(() => {});
+      }
+    } catch {
+      // Cache read failure is non-fatal; proceed to fetch.
+    }
+  }
+
+  const reportChunk = (loaded: number, total: number, sourceLabel: string) => {
+    const overallLoaded = baseLoaded + loaded;
+    const overallTotal = Math.max(grandTotal, baseLoaded + total);
+    emitProgress({
+      phase: "downloading",
+      percent: Math.min(100, Math.round((overallLoaded / overallTotal) * 100)),
+      bytesLoaded: overallLoaded,
+      bytesTotal: overallTotal,
+      detail: `Downloading ${spec.label} (${sourceLabel})…`,
+    });
+  };
+
+  let verifiedBytes: Uint8Array | null = null;
+
+  // 2. Try same-origin self-hosted `/models/<slug>/<onnxPath>` first (zero external network).
+  if (origin) {
+    try {
+      const localResp = await fetch(localUrl, {
+        credentials: "same-origin",
+        cache: "default",
+      });
+      const contentType = (localResp.headers.get("content-type") ?? "").toLowerCase();
+      if (localResp.ok && !contentType.includes("text/html")) {
+        const bytes = await streamResponseWithProgress(localResp, spec.sizeBytes, (loaded, total) =>
+          reportChunk(loaded, total, "local asset"),
+        );
+        if (bytes.byteLength === spec.sizeBytes && (await sha256Hex(bytes)) === spec.sha256) {
+          verifiedBytes = bytes;
+        }
+      }
+    } catch {
+      // Same-origin model not hosted; fall through to pinned HF Hub revision.
+    }
+  }
+
+  // 3. Fallback to exact pinned Hugging Face Hub revision (user explicitly clicked scan).
+  if (!verifiedBytes) {
+    const hubResp = await fetch(hubUrl, {
+      mode: "cors",
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+    });
+    if (!hubResp.ok) {
+      throw new Error(
+        `Could not download model weights (HTTP ${hubResp.status}). Check your network connection and retry.`,
+      );
+    }
+    const bytes = await streamResponseWithProgress(hubResp, spec.sizeBytes, (loaded, total) =>
+      reportChunk(loaded, total, "pinned Hugging Face revision"),
+    );
+    const actualSha = await sha256Hex(bytes);
+    if (bytes.byteLength !== spec.sizeBytes || actualSha !== spec.sha256) {
+      throw new Error(
+        "Downloaded model weights failed SHA-256 integrity verification and were rejected.",
+      );
+    }
+    verifiedBytes = bytes;
+  }
+
+  // Persist verified weights in Cache API so subsequent scans are instant.
+  if (cache) {
+    try {
+      const storedCopy = new Uint8Array(verifiedBytes.byteLength);
+      storedCopy.set(verifiedBytes);
+      await cache.put(
+        cacheKey,
+        new Response(storedCopy, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(verifiedBytes.byteLength),
+          },
+        }),
+      );
+    } catch {
+      // Storage quota or private-browsing cache errors are non-fatal.
+    }
+  }
+
+  return verifiedBytes;
+}
+
+async function createRuntimeForSpec(
+  transformers: TransformersModule,
+  spec: VisualModelSpec,
+  verifiedBytes: Uint8Array,
+  preferWebGpu: boolean,
+): Promise<LoadedModelRuntime> {
+  const { env, PreTrainedModel } = transformers;
+
+  // Serve strictly our in-memory SHA-256-verified bytes to Transformers.js; block any hidden remote fetches.
+  const configBody = JSON.stringify({
+    model_type: "vit",
+    architectures: ["ViTForImageClassification"],
+  });
+
+  env.allowRemoteModels = false;
+  env.allowLocalModels = true;
+  env.localModelPath = "/models/";
+  env.useBrowserCache = false;
+  env.useCustomCache = true;
+  env.experimental_useCrossOriginStorage = false;
+  env.customCache = {
+    match: async (request: string | URL | Request) => {
+      const url =
+        typeof request === "string" ? request : request instanceof URL ? request.href : request.url;
+      if (url.endsWith("config.json")) {
+        return new Response(configBody, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith(".onnx")) {
+        const copy = new Uint8Array(verifiedBytes.byteLength);
+        copy.set(verifiedBytes);
+        return new Response(copy, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(verifiedBytes.byteLength),
+          },
+        });
+      }
+      return undefined;
+    },
+    put: async () => {},
+  };
+
+  if (env.backends.onnx.wasm) {
+    env.backends.onnx.wasm.numThreads = 1;
+    env.backends.onnx.wasm.proxy = false;
+  }
+
+  const devicesToTry: VisualBackend[] = preferWebGpu ? ["webgpu", "wasm"] : ["wasm"];
+  let lastError: unknown = null;
+
+  for (const device of devicesToTry) {
+    try {
+      const model = await PreTrainedModel.from_pretrained(spec.localSlug, {
+        local_files_only: true,
+        subfolder: spec.subfolder,
+        model_file_name: spec.modelFileName,
+        dtype: "fp32",
+        device,
+      });
+      const sessions = (model as unknown as { sessions: Record<string, OrtSessionLike> }).sessions;
+      const session = sessions.model ?? Object.values(sessions)[0];
+      if (!session) throw new Error("ONNX Runtime session was not created.");
+      return {
+        spec,
+        dispose: async () => {
+          await model.dispose();
+        },
+        session,
+        inputName: session.inputNames[0] ?? "pixel_values",
+        outputName: session.outputNames[0] ?? "logits",
+        backend: device,
+      };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Failed to initialize ONNX Runtime session in browser.");
+}
+
+async function ensureLoaded(
+  profile: VisualDetectorProfile,
+  emitProgress: (progress: VisualScanProgress) => void,
+): Promise<{ runtimes: LoadedModelRuntime[]; backend: VisualBackend; loadMs: number }> {
+  if (loadedRuntimes && loadedBackend) {
+    return { runtimes: loadedRuntimes, backend: loadedBackend, loadMs: 0 };
+  }
+
+  const start = performance.now();
+  const verifiedBuffers: Uint8Array[] = [];
+  let loadedBytes = 0;
+
+  for (const spec of profile.models) {
+    const bytes = await fetchVerifiedModelBytes(
+      spec,
+      loadedBytes,
+      profile.totalSizeBytes,
+      emitProgress,
+    );
+    verifiedBuffers.push(bytes);
+    loadedBytes += bytes.byteLength;
+  }
+
+  emitProgress({
+    phase: "initializing",
+    percent: 15,
+    bytesLoaded: profile.totalSizeBytes,
+    bytesTotal: profile.totalSizeBytes,
+    detail: "Initializing local ONNX runtime (WebGPU / WebAssembly)…",
+  });
+
+  const [transformers, hasWebGpu] = await Promise.all([loadTransformers(), detectWebGpuSupport()]);
+  const runtimes: LoadedModelRuntime[] = [];
+
+  for (let i = 0; i < profile.models.length; i++) {
+    const spec = profile.models[i]!;
+    const buffer = verifiedBuffers[i]!;
+    emitProgress({
+      phase: "initializing",
+      percent: Math.round(25 + ((i + 0.5) / profile.models.length) * 70),
+      bytesLoaded: profile.totalSizeBytes,
+      bytesTotal: profile.totalSizeBytes,
+      detail: `Compiling ${spec.label} (${hasWebGpu ? "WebGPU with WASM fallback" : "WebAssembly"})…`,
+    });
+    const runtime = await createRuntimeForSpec(transformers, spec, buffer, hasWebGpu);
+    runtimes.push(runtime);
+  }
+
+  const effectiveBackend: VisualBackend = runtimes.every((r) => r.backend === "webgpu")
+    ? "webgpu"
+    : "wasm";
+
+  loadedRuntimes = runtimes;
+  loadedBackend = effectiveBackend;
+
+  emitProgress({
+    phase: "initializing",
+    percent: 100,
+    bytesLoaded: profile.totalSizeBytes,
+    bytesTotal: profile.totalSizeBytes,
+    detail: `Ready (${effectiveBackend.toUpperCase()})`,
+  });
+
+  return { runtimes, backend: effectiveBackend, loadMs: performance.now() - start };
+}
+
+async function decodeOriginalRgba(
+  bytes: ArrayBuffer,
+  mime: string,
+): Promise<{ rgba: Uint8ClampedArray; width: number; height: number }> {
+  // Decode a fresh view of the untouched original bytes; never mutates the caller's Blob.
+  const bitmap = await createImageBitmap(new Blob([bytes], { type: mime }));
+  try {
+    const width = bitmap.width;
+    const height = bitmap.height;
+    const canvas = new OffscreenCanvas(width, height);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Browser 2D decoding context is unavailable.");
+    ctx.drawImage(bitmap, 0, 0);
+    const rgba = ctx.getImageData(0, 0, width, height).data;
+    return { rgba, width, height };
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function handleScan(requestId: number, blob: Blob): Promise<void> {
+  const emitProgress = (progress: VisualScanProgress) => {
+    post({ type: "progress", requestId, progress });
+  };
+
+  if (!(blob instanceof Blob) || blob.size === 0) {
+    post({
+      type: "error",
+      requestId,
+      code: "invalid_image",
+      message: "No image data was provided.",
+    });
+    return;
+  }
+  if (blob.size > MAX_VISUAL_SCAN_BYTES) {
+    post({
+      type: "error",
+      requestId,
+      code: "too_large",
+      message: "Deep visual AI scan supports images up to 10 MB.",
+    });
+    return;
+  }
+
+  const bytes = await blob.arrayBuffer();
+  const validation = validateImageBytes(bytes, blob.type);
+  if (!validation.ok) {
+    post({
+      type: "error",
+      requestId,
+      code: validation.error.code,
+      message: validation.error.message,
+    });
+    return;
+  }
+  if (validation.info.width * validation.info.height > MAX_VISUAL_SCAN_PIXELS) {
+    post({
+      type: "error",
+      requestId,
+      code: "dimensions",
+      message: "Image exceeds the 40-megapixel safety limit.",
+    });
+    return;
+  }
+
+  const inputSha256 = await sha256Hex(bytes);
+  const profile = ACTIVE_VISUAL_PROFILE;
+  const { runtimes, backend, loadMs } = await ensureLoaded(profile, emitProgress);
+  const transformers = await loadTransformers();
+
+  emitProgress({
+    phase: "inferring",
+    percent: 15,
+    bytesLoaded: profile.totalSizeBytes,
+    bytesTotal: profile.totalSizeBytes,
+    detail: "Running Pillow-parity resampling and local neural inference…",
+  });
+
+  const inferStart = performance.now();
+  const { rgba, width, height } = await decodeOriginalRgba(bytes, validation.info.mime);
+
+  const perModel: PerModelScore[] = [];
+  for (let i = 0; i < runtimes.length; i++) {
+    const runtime = runtimes[i]!;
+    const modelStart = performance.now();
+    const preprocessed = preprocessRgbaToNchw(rgba, width, height, runtime.spec.preprocess);
+    const inputTensor = new transformers.Tensor("float32", preprocessed.data, preprocessed.dims);
+    const ortTensor = (inputTensor as unknown as { ort_tensor: unknown }).ort_tensor;
+    const outputs = await runtime.session.run({ [runtime.inputName]: ortTensor });
+    const outTensor = outputs[runtime.outputName] ?? Object.values(outputs)[0];
+    if (!outTensor) {
+      throw new Error(`Model ${runtime.spec.id} produced no output tensor.`);
+    }
+    const { score, rawLogit } = scoreFromLogits(outTensor.data, runtime.spec.output);
+    perModel.push({
+      modelId: runtime.spec.id,
+      modelLabel: runtime.spec.label,
+      weight: runtime.spec.weight,
+      rawScore: score,
+      rawLogit,
+      inferenceMs: Number((performance.now() - modelStart).toFixed(1)),
+    });
+    emitProgress({
+      phase: "inferring",
+      percent: Math.round(25 + ((i + 1) / runtimes.length) * 75),
+      bytesLoaded: profile.totalSizeBytes,
+      bytesTotal: profile.totalSizeBytes,
+      detail: `Completed ${runtime.spec.label}`,
+    });
+  }
+
+  const aiScore = combineEnsembleScores(
+    perModel.map((m) => ({ score: m.rawScore, weight: m.weight })),
+  );
+  const interpreted = interpretVisualScore(aiScore, profile.thresholds);
+  const totalInferenceMs = Number((performance.now() - inferStart).toFixed(1));
+
+  const result: VisualModelResult = {
+    modelId: profile.id,
+    modelLabel: profile.label,
+    revision: profile.revision,
+    backend,
+    aiScore: Number(aiScore.toFixed(4)),
+    verdict: interpreted.verdict,
+    verdictLabel: interpreted.verdictLabel,
+    summary: interpreted.summary,
+    ...(perModel.length > 1 ? { perModel } : {}),
+    inferenceMs: totalInferenceMs,
+    loadMs: Number(loadMs.toFixed(1)),
+    preprocessingParity: profile.preprocessingParity,
+    benchmarkSummary: { ...profile.benchmarkSummary },
+    limitations: [...profile.limitations],
+    inputSha256,
+  };
+
+  post({ type: "result", requestId, result });
+}
+
+async function disposeAll(): Promise<void> {
+  if (loadedRuntimes) {
+    for (const runtime of loadedRuntimes) {
+      await runtime.dispose().catch(() => {});
+    }
+    loadedRuntimes = null;
+    loadedBackend = null;
+  }
+  post({ type: "disposed" });
+}
+
+self.addEventListener("message", (event: MessageEvent<VisualWorkerRequest>) => {
+  const msg = event.data;
+  if (msg.type === "dispose") {
+    void disposeAll();
+    return;
+  }
+  if (msg.type === "scan") {
+    void handleScan(msg.requestId, msg.blob).catch((error: unknown) => {
+      const message =
+        error instanceof Error && error.message
+          ? error.message
+          : "The local visual AI scan could not complete.";
+      post({ type: "error", requestId: msg.requestId, code: "visual_scan_failed", message });
+    });
+  }
+});
