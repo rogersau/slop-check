@@ -1,4 +1,4 @@
-import packageJson from "../../package.json";
+import { version } from "../../package.json";
 import type { Finding } from "./analysis";
 import type { EvidenceGuide } from "./evidenceGuide";
 import type { CredentialCheck } from "./credentialChecks";
@@ -7,7 +7,7 @@ import type { CheckOutcome } from "./headline";
 import { NEGATIVE_CAVEAT, type CoverageSummary, type Headline } from "./headline";
 
 export const REPORT_SCHEMA_VERSION = 1;
-export const APP_VERSION = packageJson.version;
+export const APP_VERSION = version;
 
 export type ReportInputMethod = "file" | "paste" | "url" | "example";
 
