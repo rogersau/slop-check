@@ -40,65 +40,54 @@ export function InfoDialogButton({ id, label }: { id: "coverage" | "privacy"; la
   if (id === "coverage") {
     return (
       <Dialog label={label} title="What we check">
-        <p>
-          This tool inspects JPEG, PNG, WebP and AVIF images on your device for two kinds of
-          evidence:
-        </p>
+        <p>Four local checks on JPEG, PNG, WebP, and AVIF images:</p>
         <ul>
           <li>
-            <strong>Signed image history (Content Credentials / C2PA).</strong> We check the
-            embedded cryptographic signature, image binding and declared history against the local
-            trust list (snapshot from {TRUST_SNAPSHOT_DATE}).
+            <strong>Provenance &amp; watermarks:</strong> C2PA Content Credentials (trust snapshot{" "}
+            {TRUST_SNAPSHOT_DATE}), embedded ingredient history, Stable Diffusion{" "}
+            <code>DwtDct</code>, and stealth PNG watermarks.
           </li>
           <li>
-            <strong>File details &amp; forensic context.</strong> We inspect IPTC{" "}
-            <code>DigitalSourceType</code> tags, AI generator signatures (ComfyUI, Automatic1111,
-            InvokeAI, Midjourney, FLUX, Firefly, Imagen and others), editing apps, camera hardware
-            EXIF, ICC colour profiles and screenshot/re-encode clues. Private prompt text and GPS
-            coordinates are never shown or exported.
+            <strong>Metadata &amp; container:</strong> IPTC <code>DigitalSourceType</code>, AI
+            generator tags, camera EXIF, JPEG quantization tables, and screenshot/re-encode clues.
+            Prompts and GPS stay hidden.
           </li>
-        </ul>
-        <p>What we don’t do:</p>
-        <ul>
-          <li>Searching the web for the image, or running probabilistic AI-percentage guesses.</li>
           <li>
-            Invisible remote watermark checks (Google SynthID, Microsoft, AWS) unless an optional
-            provider check is explicitly enabled and approved by you.
+            <strong>Pixel forensics:</strong> Error Level Analysis (ELA), noise residual, 2D FFT
+            frequency spectrum, and Bayer CFA checks.
+          </li>
+          <li>
+            <strong>Visual AI scan (opt-in):</strong> On-device neural model downloaded only when
+            you click to scan.
           </li>
         </ul>
         <p>
-          Finding no information doesn’t prove an image is human-made, and a valid signature doesn’t
-          prove the depicted scene is real.
+          No detection doesn’t prove human authorship, and no heuristic replaces a verified
+          signature.
         </p>
       </Dialog>
     );
   }
   return (
     <Dialog label={label} title="Your privacy">
-      <p>
-        Local checks run inside your browser in an isolated worker with external networking blocked.
-        Nothing leaves your device unless you explicitly enable and trigger an optional provider
-        check.
-      </p>
+      <p>Checks run in your browser with external requests blocked. Images are never uploaded.</p>
       <ul>
         <li>
-          <strong>Session queue &amp; Compare</strong> stay strictly in memory for the current tab
-          and are wiped when you close the page or click Clear session.
+          <strong>In memory only:</strong> Queue and compare tabs clear when you close the page.
         </li>
         <li>
-          <strong>GPS &amp; prompts stay hidden.</strong> If a photo embeds GPS coordinates, we
-          alert you that location tags exist without displaying or exporting the coordinates.
+          <strong>Hidden by default:</strong> GPS coordinates and prompt text are never displayed or
+          exported.
         </li>
         <li>
-          If you paste a direct link, your browser contacts that host directly. We never fetch URLs
-          found inside metadata or copied text.
+          <strong>Opt-in downloads:</strong> The visual AI model only fetches weights when clicked,
+          and remote provider checks require explicit approval.
         </li>
         <li>
-          Optional offline support caches only the static app shell — never your images, API
-          responses or scan results.
+          <strong>Direct links:</strong> Pasting a URL fetches that host from your browser directly.
         </li>
       </ul>
-      <p>There are no accounts, no analytics and no saved scans.</p>
+      <p>No accounts, no analytics, no saved scans.</p>
     </Dialog>
   );
 }

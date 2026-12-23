@@ -507,8 +507,8 @@ describe("fuseDetectionSignals", () => {
       expect(result.layers[2].status).toBe("not-run");
       expect(result.layers[3].status).toBe("not-run");
       expect(result.subtitle).toContain("unsigned AI metadata");
-      expect(result.subtitle).toContain("Pixel & Frequency Forensics");
-      expect(result.subtitle).toContain("Local Visual AI Model");
+      expect(result.subtitle).toContain("Pixel Forensics");
+      expect(result.subtitle).toContain("Visual AI Model");
     });
 
     it("maps single stealth-pnginfo alone to possible-ai-signals (not strong-ai-signals)", () => {
@@ -664,7 +664,7 @@ describe("fuseDetectionSignals", () => {
       expect(result.layers[0].status).toBe("authentic-signal");
       expect(result.layers[2].status).toBe("inconclusive");
       expect(result.layers[3].status).toBe("ai-clue");
-      expect(result.subtitle).toContain("without overriding the signed camera credential");
+      expect(result.subtitle).toContain("Minor heuristic note");
     });
   });
 
@@ -695,7 +695,6 @@ describe("fuseDetectionSignals", () => {
       });
       expect(result.tier).toBe("no-signals");
       expect(result.caveat).toBe(NEGATIVE_CAVEAT);
-      expect(result.subtitle).toContain(NEGATIVE_CAVEAT);
       expect(result.layers[3].badge).not.toMatch(/human|authentic|real/i);
       assertNoFakeProbabilities(result);
     });
@@ -821,7 +820,7 @@ describe("SignalBreakdown component", () => {
     expect(html).toContain('data-layer="pixel-forensics"');
     expect(html).toContain('data-layer="visual-model"');
     expect(html).toContain("Inspect Pixel Forensics");
-    expect(html).toContain("Run Deep Visual AI Scan");
+    expect(html).toContain("Run Visual AI Scan");
     expect(html).toContain("<details");
     expect(html).toContain("<svg");
     expect(html).toContain(NEGATIVE_CAVEAT);
@@ -854,7 +853,7 @@ describe("SignalBreakdown component", () => {
 
     expect(html).toContain('data-tier="possible-ai-signals"');
     expect(html).toContain("Running Pixel Forensics…");
-    expect(html).toContain("Running Deep Visual AI Scan…");
+    expect(html).toContain("Running Visual AI Scan…");
     expect(html).not.toContain("<script>");
     expect(html).toContain("&lt;script&gt;");
   });

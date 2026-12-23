@@ -367,10 +367,10 @@ export function computeElaAnalysis(
 
   if (width < 64 || height < 64) {
     status = "inconclusive";
-    summary = "Image is too small (< 64 px) for reliable regional ELA comparison.";
+    summary = "Too small (< 64 px) for regional ELA.";
   } else if (meanDiff < 0.15 && p95Diff < 0.5) {
     status = "inconclusive";
-    summary = "Recompression delta is near zero across this image (very flat or uniform tones).";
+    summary = "Near-zero delta (very flat or uniform image).";
   } else {
     const ratioScore = clamp((regionVarianceRatio - 1.8) / 3.2, 0, 1);
     const hotspotScore = clamp(hotspotFraction / 0.08, 0, 1);
@@ -378,10 +378,10 @@ export function computeElaAnalysis(
 
     if ((regionVarianceRatio >= 3.2 && hotspotFraction >= 0.015) || score >= 0.65) {
       status = "elevated";
-      summary = `Localized error-level contrast is ${regionVarianceRatio.toFixed(1)}× the image baseline (${(hotspotFraction * 100).toFixed(1)}% hotspot pixels), which can indicate a freshly spliced or edited region.`;
+      summary = `Localized error jump (${regionVarianceRatio.toFixed(1)}× baseline) — inspect bright areas.`;
     } else {
       status = "typical";
-      summary = `Recompression error is broadly consistent across regions (${regionVarianceRatio.toFixed(1)}× regional ratio, p95 ${p95Diff.toFixed(1)}).`;
+      summary = `Consistent compression across regions (${regionVarianceRatio.toFixed(1)}× ratio).`;
     }
   }
 
@@ -661,15 +661,15 @@ export function computeNoiseAnalysis(buffer: RasterBuffer): NoiseAnalysisOutput 
 
   if (validBlockStds.length < 16 || globalStd < 0.25) {
     status = "inconclusive";
-    summary = "Image is too small or too smooth to measure spatial noise-floor variation.";
+    summary = "Too small or smooth to measure noise variation.";
   } else {
     score = clamp((varianceRatio - 2.6) / 4.4, 0, 1);
     if (varianceRatio >= 4.2) {
       status = "elevated";
-      summary = `Noise floor varies strongly across 8×8 blocks (${varianceRatio.toFixed(1)}× p90/p10 ratio; global σ ${globalStd.toFixed(2)}), suggesting mixed smooth and grainy regions.`;
+      summary = `Uneven noise floor (${varianceRatio.toFixed(1)}× ratio) — mixed smooth and grainy regions.`;
     } else {
       status = "typical";
-      summary = `Noise residual is relatively even across non-clipped blocks (${varianceRatio.toFixed(1)}× p90/p10 ratio; global σ ${globalStd.toFixed(2)}).`;
+      summary = `Even noise floor across regions (${varianceRatio.toFixed(1)}× ratio).`;
     }
   }
 
@@ -1081,15 +1081,15 @@ export function computeFftAnalysis(buffer: RasterBuffer): FftAnalysisOutput {
   let periodicSummary: string;
   if (patchW < 32 || patchH < 32 || patchVariance <= 1e-4) {
     periodicStatus = "inconclusive";
-    periodicSummary = "Image patch is too small or uniform for 2D periodic frequency analysis.";
+    periodicSummary = "Too small or uniform for 2D FFT.";
   } else {
     periodicScore = clamp((periodicSpikeRatio - 5.5) / 8.5, 0, 1);
     if (periodicSpikeRatio >= 9.0) {
       periodicStatus = "elevated";
-      periodicSummary = `Strong off-center spectral peak detected (${periodicSpikeRatio.toFixed(1)}× local background), consistent with periodic upsampling, resampling, or grid artifacts.`;
+      periodicSummary = `Periodic off-center spike (${periodicSpikeRatio.toFixed(1)}× bg) — upsampling or grid pattern.`;
     } else {
       periodicStatus = "typical";
-      periodicSummary = `No strong isolated off-center periodic spikes detected (${periodicSpikeRatio.toFixed(1)}× local peak ratio).`;
+      periodicSummary = `No strong periodic grid spikes (${periodicSpikeRatio.toFixed(1)}× peak).`;
     }
   }
 
@@ -1099,7 +1099,7 @@ export function computeFftAnalysis(buffer: RasterBuffer): FftAnalysisOutput {
   let rolloffSummary: string;
   if (patchW < 64 || patchH < 64 || patchVariance <= 1e-4) {
     rolloffStatus = "inconclusive";
-    rolloffSummary = "Image patch is too small or uniform to measure high-frequency roll-off.";
+    rolloffSummary = "Too small or uniform to measure roll-off.";
   } else {
     if (highFreqSlope < -4.2) {
       rolloffScore = clamp((-4.2 - highFreqSlope) / 2.0, 0, 1);
@@ -1111,11 +1111,11 @@ export function computeFftAnalysis(buffer: RasterBuffer): FftAnalysisOutput {
       rolloffStatus = "elevated";
       rolloffSummary =
         highFreqSlope < -4.2
-          ? `High-frequency spectrum drops off unusually steeply (slope ${highFreqSlope.toFixed(2)}), typical of heavy smoothing, blur, or upscaling.`
-          : `Unusually flat high-frequency energy shelf (slope ${highFreqSlope.toFixed(2)}, high/mid ratio ${midHighEnergyRatio.toFixed(2)}), suggesting strong aliasing or synthetic high-frequency texture.`;
+          ? `Steep high-frequency drop (slope ${highFreqSlope.toFixed(2)}) — smoothing or upscaling.`
+          : `Flat high-frequency shelf (slope ${highFreqSlope.toFixed(2)}) — aliasing or synthetic texture.`;
     } else {
       rolloffStatus = "typical";
-      rolloffSummary = `Spectral energy decays within typical natural-image bounds (slope ${highFreqSlope.toFixed(2)}, high/mid ratio ${midHighEnergyRatio.toFixed(2)}).`;
+      rolloffSummary = `Normal frequency roll-off (slope ${highFreqSlope.toFixed(2)}).`;
     }
   }
 
@@ -1288,8 +1288,8 @@ export function computeCfaAnalysis(
     status: detected ? "typical" : "inconclusive",
     score: roundMetric(bayerScore, 3),
     summary: detected
-      ? `2×2 green-channel demosaicing periodicity detected (score ${bayerScore.toFixed(2)}), consistent with a camera Bayer sensor.`
-      : `No strong 2×2 Bayer demosaicing pattern found (score ${bayerScore.toFixed(2)}); common in AI renders, graphics, resized photos, and computational phone cameras.`,
+      ? `2×2 camera Bayer pattern detected (${bayerScore.toFixed(2)}).`
+      : `No Bayer pattern found (${bayerScore.toFixed(2)}) — common in AI, resized, or phone photos.`,
   };
 
   return {

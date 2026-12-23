@@ -65,7 +65,7 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
 
       const files = [...(event.dataTransfer?.files ?? [])];
       if (files.length === 0) {
-        onNotice("We couldn't find an image in that drop. Please try again.");
+        onNotice("No image found in that drop.");
         return;
       }
       onFiles(files);
@@ -149,7 +149,7 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
             <PictureIcon />
             Choose image
           </button>
-          <p className="drop-compact-note">Drop or paste another picture anywhere</p>
+          <p className="drop-compact-note">Drop or paste anywhere</p>
         </>
       ) : (
         <>
@@ -176,9 +176,7 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
               </span>
             </div>
             <p className="sunny-drop-hint">
-              {dragging
-                ? "Release to check your picture!"
-                : "Or drop a picture anywhere. Drop two to compare them."}
+              {dragging ? "Drop to check" : "Drop a file anywhere — drop two to compare."}
             </p>
           </div>
           <SunnyMascot className="sunny-mascot" />

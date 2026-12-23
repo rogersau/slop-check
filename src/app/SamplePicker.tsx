@@ -14,24 +14,21 @@ const EXAMPLE_IMAGES: ExampleImage[] = [
     label: "AI metadata example",
     shortLabel: "AI art",
     path: "/examples/metadata-clue.png",
-    description:
-      "Synthetic PNG with an unsigned Software field naming an AI image tool. It is an editable clue, not proof of origin.",
+    description: "Synthetic PNG with an unsigned AI tool tag (editable clue, not proof).",
   },
   {
     id: "signed-credentials",
     label: "Signed credentials example",
     shortLabel: "Signed photo",
     path: "/examples/signed-credentials.png",
-    description:
-      "Synthetic PNG with a real ES256-signed Content Credentials record demonstrating signature checks and recorded history.",
+    description: "Synthetic PNG with a signed Content Credentials record and edit history.",
   },
   {
     id: "no-provenance",
     label: "No provenance example",
     shortLabel: "Unmarked copy",
     path: "/examples/no-provenance.png",
-    description:
-      "Synthetic PNG with no embedded Content Credentials or supported AI metadata. Missing signals cannot prove human authorship.",
+    description: "Synthetic PNG with no credentials or AI metadata.",
   },
 ];
 
@@ -69,9 +66,7 @@ export function SamplePicker({ onSelect }: SamplePickerProps) {
           ))}
         </ul>
       </div>
-      <p className="sample-picker-disclosure">
-        Synthetic examples, checked by the same local detectors.
-      </p>
+      <p className="sample-picker-disclosure">Synthetic samples checked locally.</p>
     </section>
   );
 }

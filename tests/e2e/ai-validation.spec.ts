@@ -377,7 +377,7 @@ test.describe("AI validation browser suite (mocked remote, zero live calls)", ()
 
     const remoteSection = page.locator(".remote-check");
     await expect(remoteSection).toContainText(
-      "OpenAI currently supports JPEG, PNG and WebP only. Local checks still ran on this AVIF file.",
+      "OpenAI supports JPEG, PNG, and WebP only. Local checks still ran on this AVIF.",
     );
     await expect(
       remoteSection.getByRole("checkbox", { name: "Allow OpenAI to check this image" }),

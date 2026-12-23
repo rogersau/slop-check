@@ -179,19 +179,22 @@ test.describe("4-layer AI detection integration", () => {
 
     const slider = lab.locator(".forensic-range-input");
     await expect(slider).toBeVisible();
-    await lab.getByRole("button", { name: "Map 100%", exact: true }).click();
+    await lab.getByRole("button", { name: "Map", exact: true }).click();
     await expect(slider).toHaveValue("0");
     await lab.getByRole("button", { name: "Original", exact: true }).last().click();
     await expect(slider).toHaveValue("100");
     await lab.getByRole("button", { name: "50 / 50", exact: true }).click();
     await expect(slider).toHaveValue("50");
 
-    // Switch through Noise Residual, 2D FFT Spectrum, and Original modes
-    await lab.getByRole("button", { name: /Noise Residual/i }).click();
+    // Switch through Noise, 2D FFT, and Original modes
+    await lab.locator(".forensic-mode-bar").getByRole("button", { name: /Noise/i }).click();
     await expect(lab).toHaveAttribute("data-mode", "noise");
     await expect(lab.locator(".forensic-stage-img").first()).toBeVisible();
 
-    await lab.getByRole("button", { name: /2D FFT Spectrum/i }).click();
+    await lab
+      .locator(".forensic-mode-bar")
+      .getByRole("button", { name: /2D FFT/i })
+      .click();
     await expect(lab).toHaveAttribute("data-mode", "fft");
     await expect(lab.locator(".forensic-stage-img").first()).toBeVisible();
     const fftToggle = lab.getByRole("checkbox", { name: /Overlay Original vs 2D FFT/i });
@@ -207,19 +210,15 @@ test.describe("4-layer AI detection integration", () => {
       breakdown.locator('.signal-layer-card[data-layer="pixel-forensics"]'),
     ).not.toHaveAttribute("data-status", "not-run");
 
-    // 3. Opt-in Deep Visual AI Scan panel renders without loading model weights or worker
+    // 3. Opt-in Visual AI Scan panel renders without loading model weights or worker
     const visualPanel = page.locator("#visual-model-panel");
     await expect(visualPanel).toBeVisible();
-    await expect(visualPanel).toContainText("Deep Visual AI Scan");
-    await expect(
-      visualPanel.getByRole("button", { name: "Run Deep Visual AI Scan (local in browser)" }),
-    ).toBeEnabled();
+    await expect(visualPanel).toContainText("Visual AI Scan");
+    await expect(visualPanel.getByRole("button", { name: "Run Visual AI Scan" })).toBeEnabled();
 
     // Clicking the scorecard Layer 4 action focuses the opt-in button without starting external fetch
-    await breakdown.getByRole("button", { name: "Run Deep Visual AI Scan" }).click();
-    await expect(
-      visualPanel.getByRole("button", { name: "Run Deep Visual AI Scan (local in browser)" }),
-    ).toBeFocused();
+    await breakdown.getByRole("button", { name: "Run Visual AI Scan" }).click();
+    await expect(visualPanel.getByRole("button", { name: "Run Visual AI Scan" })).toBeFocused();
 
     expect(localRequests.some((url) => url.includes("visualModel.worker"))).toBe(false);
     expect(externalRequests).toEqual([]);

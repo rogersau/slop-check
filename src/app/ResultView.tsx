@@ -421,9 +421,7 @@ export function ResultView({
             {state.previewUrl && info ? (
               <ImagePreview src={state.previewUrl} width={info.width} height={info.height} />
             ) : (
-              <p className="preview-skipped">
-                Preview skipped: this image is too large to display, but the checks still ran.
-              </p>
+              <p className="preview-skipped">Preview skipped (large image) — checks still ran.</p>
             )}
           </div>
           <SunnyMascot className="sunny-friend-mascot" />
@@ -450,7 +448,7 @@ export function ResultView({
       {state.source?.kind === "example" ? (
         <p className="sample-notice">
           <InfoIcon />
-          This is a synthetic sample. It demonstrates file evidence, not known-source AI authorship.
+          Synthetic sample — demonstrates local checks only.
         </p>
       ) : null}
 
@@ -482,19 +480,18 @@ export function ResultView({
 
       {copyState === "copied" ? (
         <p className="copy-status" role="status">
-          Summary copied. It includes the result and its limitations, without the image or
-          fingerprint.
+          Summary copied (excludes image and fingerprint).
         </p>
       ) : null}
       {copyState === "copied-md" ? (
         <p className="copy-status" role="status">
-          Markdown card copied without the image, filename or GPS coordinates.
+          Markdown copied (excludes image, filename, and GPS).
         </p>
       ) : null}
       {copyState === "manual" ? (
         <div className="copy-fallback">
           <label htmlFor="manual-summary">Copy your result summary</label>
-          <p>Clipboard access isn’t available. Select and copy the text below.</p>
+          <p>Clipboard unavailable. Select and copy below.</p>
           <textarea
             id="manual-summary"
             value={manualSummary}
@@ -517,12 +514,12 @@ export function ResultView({
             data-strength={guide.strength}
           >
             <div>
-              <h4>How strong is this clue?</h4>
+              <h4>Signal strength</h4>
               <p className="evidence-strength">{guide.label}</p>
               <p>{guide.explanation}</p>
             </div>
             <div className="evidence-next">
-              <h4>What to do next</h4>
+              <h4>Next step</h4>
               <p>{guide.nextStep}</p>
             </div>
           </section>
@@ -544,17 +541,15 @@ export function ResultView({
               <section className="forensic-lab" aria-label="Pixel and Frequency Forensics Lab">
                 <div className="forensic-lab-callout" role="status">
                   <div className="forensic-lab-callout-copy">
-                    <strong>Pixel &amp; Frequency Forensics Lab — paused while offline</strong>
-                    <p>
-                      Click to run local ELA, Noise Residual, and 2D FFT inspection on this device.
-                    </p>
+                    <strong>Pixel Forensics — paused offline</strong>
+                    <p>Click to run local ELA, Noise, and 2D FFT checks.</p>
                   </div>
                   <button
                     type="button"
                     className="button-primary"
                     onClick={() => setOfflineLabStarted(true)}
                   >
-                    Run Pixel &amp; Frequency Forensics
+                    Run Pixel Forensics
                   </button>
                 </div>
               </section>
@@ -629,9 +624,7 @@ export function ResultView({
                   </div>
                 ))}
               {evidence.findings.length === 0 ? (
-                <p className="empty-findings">
-                  No findings to show. Check the list below to see which checks ran.
-                </p>
+                <p className="empty-findings">No findings.</p>
               ) : null}
             </div>
             {pageCount > 1 ? (
@@ -717,7 +710,7 @@ export function ResultView({
                       ? "Unavailable offline"
                       : "Refresh service availability"}
                 </button>
-                <p>This only checks which services are available. It does not send your image.</p>
+                <p>Checks availability only — never sends your image.</p>
               </div>
             ) : null}
           </section>
@@ -754,17 +747,15 @@ export function ResultView({
         {local && !checking && remoteChecker && remoteProvider ? (
           <section className="remote-check" aria-labelledby="remote-check-heading">
             <h4 id="remote-check-heading">Run additional checks</h4>
-            <p>
-              {remoteProvider.label} can check the original image for its own provenance signals.
-            </p>
+            <p>Check the original image with {remoteProvider.label} for its provenance signals.</p>
             {offline ? (
               <p className="turnstile-note" role="status">
-                Unavailable offline. Local checks continue to work on your device.
+                Unavailable offline. Local checks still work.
               </p>
             ) : !supportsRemoteFormat ? (
               <p className="turnstile-note" role="status">
-                {remoteProvider.label} currently supports JPEG, PNG and WebP only. Local checks
-                still ran on this AVIF file.
+                {remoteProvider.label} supports JPEG, PNG, and WebP only. Local checks still ran on
+                this AVIF.
               </p>
             ) : (
               <>
@@ -863,8 +854,7 @@ export function ResultView({
               <summary>Technical details</summary>
               {technical.truncated ? (
                 <p className="technical-truncated">
-                  Some technical details are omitted to keep this view responsive. The evidence
-                  results are unchanged.
+                  Truncated for display. Evidence results are unchanged.
                 </p>
               ) : null}
               <pre>{technical.text}</pre>
@@ -883,10 +873,7 @@ export function ResultView({
           {!checking && evidence && headline && coverage ? (
             <details className="export-details">
               <summary>Report options</summary>
-              <p>
-                The readable report opens in your browser and can be printed or saved as a PDF. It
-                includes no original image, filename, GPS coordinates or prompt text.
-              </p>
+              <p>Exports exclude the image, filename, GPS, and prompts.</p>
               <div className="export-actions">
                 <button type="button" className="button" onClick={onDownloadReport}>
                   <DownloadIcon />
@@ -896,9 +883,6 @@ export function ResultView({
                   Copy Markdown card
                 </button>
               </div>
-              <span className="field-help">
-                JSON &amp; Markdown · for detailed inspection or sharing
-              </span>
             </details>
           ) : null}
         </div>

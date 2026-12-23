@@ -196,7 +196,7 @@ function renderLayerAction(layer: FusionLayerSummary, props: SignalBreakdownProp
             className="signal-action-link"
             onClick={() => onInspectLayer("pixel-forensics")}
           >
-            Open Forensic Lab
+            Open lab
           </button>
         </div>
       );
@@ -209,7 +209,7 @@ function renderLayerAction(layer: FusionLayerSummary, props: SignalBreakdownProp
         <div className="signal-layer-action">
           <span className="signal-layer-running" role="status">
             <span className="signal-mini-spinner" aria-hidden="true" />
-            Running Deep Visual AI Scan…
+            Running Visual AI Scan…
           </span>
         </div>
       );
@@ -222,7 +222,7 @@ function renderLayerAction(layer: FusionLayerSummary, props: SignalBreakdownProp
             className="signal-action-btn signal-action-btn-primary"
             onClick={onRunVisualModel ?? (() => onInspectLayer?.("visual-model"))}
           >
-            Run Deep Visual AI Scan
+            Run Visual AI Scan
           </button>
         </div>
       );
@@ -235,7 +235,7 @@ function renderLayerAction(layer: FusionLayerSummary, props: SignalBreakdownProp
             className="signal-action-link"
             onClick={() => onInspectLayer("visual-model")}
           >
-            Inspect Visual AI Details
+            View scan
           </button>
         </div>
       );
@@ -254,7 +254,7 @@ function renderLayerAction(layer: FusionLayerSummary, props: SignalBreakdownProp
           className="signal-action-link"
           onClick={() => onInspectLayer(layer.id)}
         >
-          Jump to evidence
+          View evidence
         </button>
       </div>
     );
@@ -323,7 +323,7 @@ export function SignalBreakdown(props: SignalBreakdownProps) {
             {renderLayerAction(layer, props)}
 
             <details className="signal-layer-notes">
-              <summary>Technical notes &amp; limits ({layer.details.length})</summary>
+              <summary>Details ({layer.details.length})</summary>
               <div className="signal-layer-notes-body">
                 <ul className="signal-detail-list">
                   {layer.details.map((detail, idx) => (

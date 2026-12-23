@@ -37,38 +37,31 @@ export const NEGATIVE_CAVEAT =
 const HEADLINES: Record<HeadlineKind, { title: string; detail: string }> = {
   "ai-provenance": {
     title: "Made with AI",
-    detail:
-      "A trusted signed record says AI was used to generate this image. That does not prove the depicted scene or event is accurate.",
+    detail: "A trusted signed record says AI generated this image.",
   },
   "ai-related": {
     title: "Possible AI involvement",
-    detail:
-      "We found hints of AI in the image's details, but they aren't verified and are easy to fake. Treat this as a clue, not proof.",
+    detail: "Unverified AI clues found in file details. Easy to edit — treat as a lead, not proof.",
   },
   credentials: {
     title: "Image history found",
-    detail:
-      "This image carries a digital record of where it came from or how it was made, and the record checks out. It doesn't prove the image is genuine or accurate.",
+    detail: "Verified digital record found. Doesn't prove the scene is real.",
   },
   "unverified-credentials": {
     title: "Image history couldn't be verified",
-    detail:
-      "There is a digital record attached to this image, but it didn't fully pass our checks. That can mean missing information — not necessarily that someone tampered with it.",
+    detail: "A digital record is attached, but verification failed. Doesn't prove tampering.",
   },
   "no-signals": {
     title: "No background information found",
-    detail:
-      "We didn't find a signed record or AI hints in this image. Many images have none, so this doesn't mean the image is original, real or human-made.",
+    detail: "No signed record or AI metadata found. Doesn't prove it's human-made.",
   },
   incomplete: {
     title: "We couldn't finish checking",
-    detail:
-      "Something stopped the checks before they completed, so there is nothing reliable to report yet.",
+    detail: "Checks stopped before finishing.",
   },
   review: {
     title: "Conflicting information found",
-    detail:
-      "Different parts of this image's history contradict each other. We're showing all of it rather than guessing which is right.",
+    detail: "Parts of this image's history contradict each other.",
   },
 };
 
@@ -79,7 +72,7 @@ function headline(kind: HeadlineKind, overrides: Partial<Omit<Headline, "kind">>
 function pendingHeadline(): Headline {
   return headline("incomplete", {
     title: "Checks still running",
-    detail: "The remaining checks may add more evidence. Any completed findings are shown below.",
+    detail: "Completed findings appear below.",
   });
 }
 
@@ -126,28 +119,26 @@ function aiProvenanceHeadline(findings: Finding[], providerWatermark: boolean): 
   if (trustedAi.some((finding) => finding.scope === "edit")) {
     return headline("ai-provenance", {
       title: "AI editing found",
-      detail:
-        "A trusted signed record says AI changed part of this image. That does not mean the entire image was AI-generated or that it is accurate.",
+      detail: "A trusted record says AI changed part of this image (not necessarily all of it).",
     });
   }
   if (trustedAi.some((finding) => finding.scope === "ingredient")) {
     return headline("ai-provenance", {
       title: "AI in source material",
       detail:
-        "A trusted signed record identifies AI-related source material. That does not mean the entire image was AI-generated or that it is accurate.",
+        "A trusted record lists AI source material (doesn't mean the whole image is AI-generated).",
     });
   }
   if (providerWatermark) {
     return headline("ai-provenance", {
       title: "AI provenance found",
       detail:
-        "A provider reported its AI watermark in this image. This supports AI involvement, but does not establish that the entire image was AI-generated or that it is accurate.",
+        "A provider detected its AI watermark (doesn't prove the entire image is AI-generated).",
     });
   }
   return headline("ai-provenance", {
     title: "AI provenance found",
-    detail:
-      "A trusted signed record reports AI involvement, but its scope is not identified here. That does not prove the image is accurate.",
+    detail: "A trusted signed record notes AI involvement.",
   });
 }
 
@@ -221,8 +212,7 @@ export function deriveHeadline(outcomes: CheckOutcome[]): Headline {
     return trustedRecord
       ? headline("credentials")
       : headline("credentials", {
-          detail:
-            "This image carries a signed digital record, but the signer is not confirmed by the current trust policy.",
+          detail: "Signed record found, but the signer is not confirmed by the trust list.",
         });
   }
 

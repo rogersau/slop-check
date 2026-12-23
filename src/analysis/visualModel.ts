@@ -295,31 +295,27 @@ export function interpretVisualScore(
     return {
       verdict: "strong-ai-visual",
       verdictLabel: "Strong visual AI pattern",
-      summary:
-        "Learned visual features strongly resemble AI-generated images from the benchmarked generator families. Treat this as a heuristic visual signal alongside cryptographic provenance and metadata, not standalone proof.",
+      summary: "Visual patterns strongly match AI-generated images. Heuristic signal — not proof.",
     };
   }
   if (score >= thresholds.moderateMin) {
     return {
       verdict: "moderate-ai-visual",
       verdictLabel: "Moderate visual AI pattern",
-      summary:
-        "Visual features lean toward synthetic generation, though with lower separation than a strong match. Corroborate with Content Credentials, metadata, or source context.",
+      summary: "Visual patterns lean synthetic. Check credentials or source context.",
     };
   }
   if (score > thresholds.noStrongMax) {
     return {
       verdict: "inconclusive",
-      verdictLabel: "Visual scan inconclusive",
-      summary:
-        "The model output falls inside the calibrated abstention band where real photographs, artwork, edited images, and synthetic outputs can overlap.",
+      verdictLabel: "Inconclusive",
+      summary: "Score is inside the abstention band where real and AI images overlap.",
     };
   }
   return {
     verdict: "no-strong-ai-visual",
-    verdictLabel: "No strong AI visual pattern",
-    summary:
-      "The local visual model did not find strong AI-generation patterns. No detection does not prove an image is human-made; unfamiliar generators, resizing, or heavy re-encoding can evade visual classifiers.",
+    verdictLabel: "No strong AI pattern",
+    summary: "No strong AI visual patterns found. Does not prove human authorship.",
   };
 }
 

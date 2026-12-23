@@ -306,7 +306,7 @@ test("cancel and replace never leave stale results", async ({ page }) => {
   await page.goto("/");
   await page.locator("#url-input").fill("https://fixture.example.org/slow.png");
   await page.getByRole("button", { name: "Check", exact: true }).click();
-  await expect(page.getByRole("status")).toContainText("Reading the image");
+  await expect(page.getByRole("status")).toContainText("Reading image");
   await page.getByRole("button", { name: "Cancel" }).click();
   await expect(page.getByRole("status")).toContainText("Cancelled");
   expect(await currentScanId(page)).toBeNull();

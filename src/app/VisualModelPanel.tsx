@@ -36,9 +36,9 @@ const VERDICT_TONE: Record<VisualVerdict, "ai" | "caution" | "neutral" | "clean"
 };
 
 const PHASE_LABELS: Record<VisualScanProgress["phase"], string> = {
-  downloading: "Downloading verified model weights (cached locally after first run)",
+  downloading: "Downloading verified model weights (cached locally)",
   initializing: "Starting local ONNX runtime",
-  inferring: "Running Pillow-parity visual analysis on your device",
+  inferring: "Scanning pixels on your device",
 };
 
 function formatPercent(ratio: number): string {
@@ -175,8 +175,8 @@ export function VisualModelPanel({
     >
       <div className="visual-model-head">
         <div>
-          <span className="visual-model-eyebrow">Optional Layer 4 · On-Device Neural Scan</span>
-          <h4 id="visual-model-heading">Deep Visual AI Scan</h4>
+          <span className="visual-model-eyebrow">Layer 4 · On-Device</span>
+          <h4 id="visual-model-heading">Visual AI Scan</h4>
         </div>
         <div className="visual-model-chips">
           <span className="visual-chip" title="Model weight download size (cached after first use)">
@@ -189,10 +189,8 @@ export function VisualModelPanel({
       </div>
 
       <p className="visual-model-desc">
-        Inspects visual pixel structure locally in a browser worker using{" "}
-        <strong>{profile.label}</strong>. Your image never leaves your device. Model weights are
-        fetched only when you click below, verified by SHA-256, and cached locally for instant
-        repeat scans.
+        Scans pixels locally with <strong>{profile.label}</strong>. Downloads once, SHA-256
+        verified, cached on device.
       </p>
 
       {status === "running" && progress ? (
@@ -230,7 +228,7 @@ export function VisualModelPanel({
 
       {status === "cancelled" ? (
         <p className="visual-status-note" role="status">
-          Visual AI scan cancelled. Your image stayed on this device.
+          Scan cancelled.
         </p>
       ) : null}
 
@@ -264,9 +262,9 @@ export function VisualModelPanel({
           {/* Calibrated qualitative verdict meter (never a fake "100% authentic" score) */}
           <div className="visual-meter-block">
             <div className="visual-meter-labels" aria-hidden="true">
-              <span>No strong signal</span>
-              <span>Abstention band</span>
-              <span>Strong AI pattern</span>
+              <span>Low</span>
+              <span>Uncertain</span>
+              <span>Strong AI</span>
             </div>
             <div
               className="visual-meter-track"
@@ -299,8 +297,8 @@ export function VisualModelPanel({
               />
             </div>
             <p className="visual-meter-caption">
-              Raw classifier index: <code>{activeResult.aiScore.toFixed(3)}</code> (not a calibrated
-              probability of AI authorship).
+              Model index: <code>{activeResult.aiScore.toFixed(3)}</code> (not a calibrated
+              probability)
             </p>
           </div>
 
@@ -323,7 +321,7 @@ export function VisualModelPanel({
           ) : null}
 
           <details className="visual-details">
-            <summary>Model provenance, benchmark &amp; measured limitations</summary>
+            <summary>Model &amp; benchmark details</summary>
             <dl className="visual-meta-grid">
               <div>
                 <dt>Model</dt>
@@ -367,14 +365,10 @@ export function VisualModelPanel({
             disabled={!blob || disabled}
             onClick={() => void handleRun()}
           >
-            {activeResult
-              ? "Re-run Deep Visual AI Scan (local in browser)"
-              : "Run Deep Visual AI Scan (local in browser)"}
+            {activeResult ? "Re-run Visual AI Scan" : "Run Visual AI Scan"}
           </button>
         ) : null}
-        <span className="visual-privacy-hint">
-          Local inference only · never uploads your image · never overrides Content Credentials
-        </span>
+        <span className="visual-privacy-hint">Runs locally · never uploads your image</span>
       </div>
     </section>
   );

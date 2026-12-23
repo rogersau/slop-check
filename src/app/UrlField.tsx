@@ -39,8 +39,7 @@ export function UrlField({ inputRef, checkRef, value, onChange, onSubmit }: UrlF
         </button>
       </div>
       <p id="url-help" className="field-help">
-        Use a direct image link. If the site blocks access, download the original and choose the
-        file.
+        Direct image links only. If blocked, download and drop the file.
       </p>
     </form>
   );

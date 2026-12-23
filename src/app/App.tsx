@@ -37,8 +37,7 @@ import "./App.css";
 
 const MAX_SESSION_ITEMS = 12;
 
-const CLIPBOARD_WARNING =
-  "Pasting can remove original metadata. Checking the original downloaded file may find more information.";
+const CLIPBOARD_WARNING = "Pasting can strip metadata. Drop the original file for full checks.";
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -281,10 +280,7 @@ export default function App() {
           scanId,
           failure: {
             code: blob.size === 0 ? "empty" : "too_large",
-            message:
-              blob.size === 0
-                ? "That file is empty. Please choose an image."
-                : "That image is too big (over 10 MiB). Please choose a smaller original file.",
+            message: blob.size === 0 ? "That file is empty." : "File is too big (over 10 MB).",
           },
         });
         return;
@@ -299,7 +295,7 @@ export default function App() {
             scanId,
             failure: {
               code: "read_failed",
-              message: fallbackMessage ?? "We couldn't read that file. Please try another image.",
+              message: fallbackMessage ?? "Couldn't read that file. Try another image.",
             },
           });
         }
@@ -441,7 +437,7 @@ export default function App() {
           scanId,
           failure: {
             code: "sample_unavailable",
-            message: "The sample couldn't be loaded. Try again or choose your own image.",
+            message: "Couldn't load sample. Try again or pick your own image.",
           },
         });
     }
@@ -758,14 +754,12 @@ export default function App() {
               <span className="spinner" aria-hidden="true" />
               <div>
                 <strong>
-                  {activeScanState.status === "acquiring"
-                    ? "Reading the image…"
-                    : "Checking locally…"}
+                  {activeScanState.status === "acquiring" ? "Reading image…" : "Checking locally…"}
                 </strong>
                 <p>
                   {activeScanState.status === "acquiring"
-                    ? "Opening the original bytes and checking the file format."
-                    : "Checking for AI labels and camera history right on your device."}
+                    ? "Checking format and size."
+                    : "Inspecting credentials, metadata, and watermarks."}
                 </p>
               </div>
               <button type="button" className="button-quiet" onClick={onCancel}>
@@ -775,7 +769,7 @@ export default function App() {
           ) : null}
           {activeScanState.status === "cancelled" ? (
             <div className="status-bar" role="status">
-              <span>Cancelled. The image was cleared.</span>
+              <span>Cancelled.</span>
             </div>
           ) : null}
           {activeScanState.status === "error" && activeScanState.failure ? (
@@ -845,7 +839,7 @@ export default function App() {
 
       <footer className="page-footer">
         <span className="privacy-line">
-          <LockIcon /> Checked on your device — never uploaded
+          <LockIcon /> Checked locally · never uploaded
         </span>
         <a className="colophon" href="https://maybalco.com">
           A Maybal Co. tool

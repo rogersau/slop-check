@@ -13,9 +13,7 @@ test("sample picker runs all bundled examples through local detectors", async ({
   });
 
   await page.goto("/");
-  await expect(
-    page.getByText("Synthetic examples, checked by the same local detectors.", { exact: true }),
-  ).toBeVisible();
+  await expect(page.getByText("Synthetic samples checked locally.", { exact: true })).toBeVisible();
 
   const cases = [
     { button: "Signed credentials example", headline: "Image history found" },
@@ -29,7 +27,7 @@ test("sample picker runs all bundled examples through local detectors", async ({
     await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
     await expect(page.locator(".source-label")).toHaveText(/Sample image · synthetic/);
     await expect(page.locator(".sample-notice")).toHaveText(
-      "This is a synthetic sample. It demonstrates file evidence, not known-source AI authorship.",
+      "Synthetic sample — demonstrates local checks only.",
     );
     await expect(page.locator(".headline h3")).toHaveText(item.headline);
 
@@ -69,7 +67,7 @@ test("replacing a delayed sample keeps the newer local result", async ({ page })
   await page.goto("/");
   await page.getByRole("button", { name: "AI metadata example", exact: true }).click();
   await requested;
-  await expect(page.getByRole("status")).toContainText(/Reading the image|Checking locally/);
+  await expect(page.getByRole("status")).toContainText(/Reading image|Checking locally/);
 
   await page.setInputFiles("#image-input", NO_PROVENANCE_FIXTURE);
   const article = page.locator("article[data-scan-id]");

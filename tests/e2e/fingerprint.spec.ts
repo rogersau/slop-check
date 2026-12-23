@@ -25,15 +25,13 @@ test("compares a report fingerprint locally and clears comparisons for a replace
   await field.fill("invalid");
   await field.press("Enter");
   await expect(field).toHaveAttribute("aria-invalid", "true");
-  await expect(page.locator(".fingerprint")).toContainText("exactly 64 letters");
+  await expect(page.locator(".fingerprint")).toContainText("64 hex characters");
 
   await field.fill(`  ${hash.toUpperCase()}  `);
   await field.press("Enter");
   await expect(page.locator(".fingerprint")).toContainText("Fingerprints match.");
   await expect(field).toHaveAttribute("aria-invalid", "false");
-  await expect(page.locator(".fingerprint")).toContainText(
-    "A match does not establish authorship or verify the report.",
-  );
+  await expect(page.locator(".fingerprint")).toContainText("check if the bytes match");
   await field.fill("0".repeat(64));
   await expect(page.locator(".fingerprint")).not.toContainText("Fingerprints match.");
   await page.getByRole("button", { name: "Compare fingerprints" }).click();

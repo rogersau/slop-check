@@ -288,7 +288,7 @@ describe("VisualModelPanel markup", () => {
         scanId: "scan-1",
       }),
     );
-    expect(html).toContain("Run Deep Visual AI Scan (local in browser)");
+    expect(html).toContain("Run Visual AI Scan");
     expect(html).toContain(formatModelSize(ACTIVE_VISUAL_PROFILE.totalSizeBytes));
     expect(html).toContain("WebGPU / WASM");
     expect(html).toContain("never uploads your image");

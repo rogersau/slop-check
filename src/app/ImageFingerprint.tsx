@@ -72,10 +72,7 @@ export function ImageFingerprint({
             }}
           >
             <label htmlFor={inputId}>Compare with a report fingerprint</label>
-            <p id={helpId}>
-              Paste a SHA-256 fingerprint from a saved report to compare the file bytes. A match
-              does not establish authorship or verify the report.
-            </p>
+            <p id={helpId}>Paste a SHA-256 hash from a saved report to check if the bytes match.</p>
             <input
               id={inputId}
               value={expected}
@@ -97,11 +94,11 @@ export function ImageFingerprint({
               className={comparison === "invalid" ? "fingerprint-error" : undefined}
             >
               {comparison === "match"
-                ? "Fingerprints match. This is the same file fingerprint as the report."
+                ? "Fingerprints match."
                 : comparison === "different"
-                  ? "Fingerprints differ. This file does not match that report’s fingerprint. Even a metadata change can cause a difference."
+                  ? "Fingerprints differ. Even a metadata edit changes the hash."
                   : comparison === "invalid"
-                    ? "Enter a SHA-256 fingerprint: exactly 64 letters (A–F) or digits (0–9)."
+                    ? "Enter 64 hex characters (0–9, A–F)."
                     : ""}
             </p>
           </form>

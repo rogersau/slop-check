@@ -119,7 +119,7 @@ export function ForensicLedger({ summary: s }: { summary: ForensicSummaryView })
     pills.push({ label: "Taken", value: s.camera.capturedAt });
   }
   if (s.promptPresent) {
-    pills.push({ label: "Prompt / notes", value: "Present (hidden for privacy)", tone: "ai" });
+    pills.push({ label: "Prompt data", value: "Hidden", tone: "ai" });
   }
   if (profileLabel) {
     pills.push({ label: "Colour", value: profileLabel });
@@ -149,9 +149,7 @@ export function ForensicLedger({ summary: s }: { summary: ForensicSummaryView })
         <p className="privacy-note" role="status">
           <PinIcon />
           <span>
-            <strong>Heads up — GPS location is inside this file.</strong> We never show or export
-            your coordinates, but anyone with this image can read them. Strip location data before
-            sharing.
+            <strong>GPS location tag found</strong> (hidden here). Strip metadata before sharing.
           </span>
         </p>
       ) : null}

@@ -40,52 +40,48 @@ const GUIDE_COPY: Record<EvidenceGuideKind, GuideCopy> = {
   "trusted-ai": {
     strength: "strong",
     label: "Trusted AI provenance",
-    nextStep:
-      "Review the recorded scope and history; provenance does not verify that the depicted event is true.",
+    nextStep: "Review the recorded scope and history below.",
   },
   "provider-ai": {
     strength: "strong",
     label: "Provider AI signal",
-    nextStep:
-      "Review the provider's result and recorded scope; a provenance signal does not verify that the depicted event is true.",
+    nextStep: "Review the provider finding and scope below.",
   },
   "unverified-ai": {
     strength: "limited",
     label: "Unverified AI clue",
-    nextStep: "Treat this as a lead and check the original file or a trusted content record.",
+    nextStep: "Treat as a lead and check the original file.",
   },
   "trusted-credentials": {
     strength: "supporting",
     label: "Verified content record",
-    nextStep: "Review the recorded capture or edit history and compare it with the source context.",
+    nextStep: "Review the capture or edit history below.",
   },
   "untrusted-credentials": {
     strength: "limited",
     label: "Signed record, signer unverified",
-    nextStep: "Use the record as context only and seek the original file or a recognised signer.",
+    nextStep: "Use as context only; check the original source.",
   },
   "invalid-or-incomplete": {
     strength: "incomplete",
     label: "Could not verify the record",
-    nextStep:
-      "Check the original file and try again; a failed validation is not the same as a clean result.",
+    nextStep: "Retry with the original file.",
   },
   incomplete: {
     strength: "incomplete",
     label: "Checks incomplete",
-    nextStep:
-      "Retry with the original image; a failed or unavailable check is not a negative result.",
+    nextStep: "Retry with the original image.",
   },
   "no-signals": {
     strength: "none",
     label: "No supported signal found",
     nextStep:
-      "Treat this as unknown, not proof of human authorship. Try the original file or an available provider check when the source matters.",
+      "Treat as unknown, not proof of human authorship. Try the pixel or visual scans below.",
   },
   conflicting: {
     strength: "conflicting",
     label: "Conflicting signals",
-    nextStep: "Review each finding and the image's source before relying on it.",
+    nextStep: "Review each finding and check the original source.",
   },
 };
 
@@ -128,15 +124,15 @@ function scopeExplanation(
 
   if (statements.length === 0) {
     return subject === "trusted"
-      ? "A trusted signed record or provider watermark says that AI created or changed part of this image."
-      : "The file contains AI-related metadata or a claim from an untrusted signer. These details can be changed or copied.";
+      ? "A trusted record or watermark notes AI involvement."
+      : "Unsigned AI metadata or an untrusted signer (can be changed or copied).";
   }
 
   const sentence = `${statements.join("; ")}.`;
   if (subject === "unverified") {
-    return `${sentence} These details can be changed or copied.`;
+    return `${sentence} Can be changed or copied.`;
   }
-  return `${sentence} This is provenance evidence, not proof that the depicted event is true.`;
+  return sentence;
 }
 
 function providerAiExplanation(findings: readonly Finding[]): string {
@@ -152,7 +148,7 @@ function providerAiExplanation(findings: readonly Finding[]): string {
     ["generation", "edit", "ingredient", "capture"].includes(scope),
   );
   if (knownScope) return scopeExplanation(providerScopes, "trusted");
-  return "A provider check reported an AI provenance signal, but the result does not identify which part of the image it covers. This is provenance evidence, not proof that the depicted event is true.";
+  return "A provider check reported an AI signal, but does not identify which part it covers.";
 }
 
 function trustedCredentialExplanation(findings: readonly Finding[]): string {
@@ -166,15 +162,15 @@ function trustedCredentialExplanation(findings: readonly Finding[]): string {
   );
 
   if (credentialScopes.includes("capture")) {
-    return "A trusted signed record supports a camera capture history for this image. It does not establish AI use or that the image is true.";
+    return "Trusted camera capture record (does not establish AI use).";
   }
   if (credentialScopes.includes("edit")) {
-    return "A trusted signed record supports an edit history for this image. It does not establish AI use or that the image is true.";
+    return "Trusted edit record (does not establish AI use).";
   }
   if (credentialScopes.includes("ingredient")) {
-    return "A trusted signed record records a source ingredient. It does not establish the final image's origin or that it is true.";
+    return "Trusted source ingredient record (does not establish final origin).";
   }
-  return "A signed content record passed integrity and trust checks, but it does not establish AI use or that the image is true.";
+  return "Signed record passed verification (does not establish AI use).";
 }
 
 function explanation(kind: EvidenceGuideKind, findings: readonly Finding[]): string {
@@ -209,15 +205,15 @@ function explanation(kind: EvidenceGuideKind, findings: readonly Finding[]): str
     case "trusted-credentials":
       return trustedCredentialExplanation(findings);
     case "untrusted-credentials":
-      return "The image has a signed content record, but its signer is outside the current trust policy, so the identity is unconfirmed.";
+      return "Signed record found, but the signer is outside the current trust policy.";
     case "invalid-or-incomplete":
-      return "A content record was present, but validation failed or needed information was missing. This does not establish tampering.";
+      return "Record couldn't be verified (does not establish tampering).";
     case "incomplete":
-      return "The checks did not finish, so this scan cannot support a clear conclusion.";
+      return "Checks did not finish.";
     case "no-signals":
-      return "The completed checks found no supported AI provenance or signed content record.";
+      return "No provenance or metadata signals found.";
     case "conflicting":
-      return "Different trusted parts of the image history make incompatible claims.";
+      return "Trusted records make incompatible claims.";
   }
 }
 
@@ -298,9 +294,8 @@ export function deriveEvidenceGuide(outcomes: readonly CheckOutcome[]): Evidence
       kind: "incomplete",
       strength: "incomplete",
       label: "Checks in progress",
-      explanation:
-        "Some checks are still running. The findings below may change as more evidence arrives.",
-      nextStep: "Wait for the remaining checks, or cancel to clear the image.",
+      explanation: "Some checks are still running.",
+      nextStep: "Wait for remaining checks, or cancel.",
     };
   }
   return guide(classify(headline.kind, findings), findings);

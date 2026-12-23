@@ -112,23 +112,23 @@ export type SignalFusionSummary = {
 };
 
 const LAYER_TITLES: Record<FusionLayerId, string> = {
-  "provenance-watermarks": "Cryptographic Provenance & Watermarks",
-  "metadata-container": "File Metadata & Container Forensics",
-  "pixel-forensics": "Pixel & Frequency Forensics",
-  "visual-model": "Local Visual AI Model",
+  "provenance-watermarks": "Provenance & Watermarks",
+  "metadata-container": "Metadata & Container",
+  "pixel-forensics": "Pixel Forensics",
+  "visual-model": "Visual AI Model",
 };
 
 const PROVENANCE_CAVEAT =
-  "A valid C2PA signature verifies who signed the record, not whether the depicted scene is true. Open or stealth watermarks are non-cryptographic and can be stripped or copied.";
+  "C2PA verifies the signer, not whether the scene is real. Open watermarks can be stripped.";
 
 const METADATA_CAVEAT =
-  "Unsigned file metadata and JPEG quantization tables are editable clues, never cryptographic proof of origin. Social platforms and editors routinely strip or re-encode container headers.";
+  "Metadata and JPEG tables are editable clues, not proof, and social apps often strip them.";
 
 const PIXEL_CAVEAT =
-  "Error level analysis, noise residuals, FFT spectra, and Bayer CFA checks highlight compression, splicing, or upsampling patterns. Resizing, filters, and re-saving can trigger anomalies without AI involvement.";
+  "Pixel forensics highlight editing, splicing, or upsampling. Resizing and filters can also trigger them.";
 
 const VISUAL_CAVEAT =
-  "In-browser visual AI models produce uncalibrated statistical scores with nonzero false positives (especially on artwork, screenshots, and recompressed images). They never override cryptographic provenance or prove human authorship.";
+  "Visual AI models produce heuristic scores with nonzero false positives and never override C2PA.";
 
 function isStealthTechnique(technique: string): boolean {
   return /stealth/i.test(technique);
@@ -151,7 +151,7 @@ function formatList(items: readonly string[]): string {
 function unrunLayerNote(layers: readonly FusionLayerSummary[]): string {
   const unrun = layers.filter((layer) => layer.status === "not-run").map((layer) => layer.title);
   if (unrun.length === 0) return "";
-  return ` Not yet checked: ${formatList(unrun)}.`;
+  return ` Unchecked: ${formatList(unrun)}.`;
 }
 
 function describeFinding(finding: Finding): string {
@@ -366,31 +366,30 @@ function buildProvenanceLayer(input: SignalFusionInput, s: ExtractedSignals): Fu
 
   if (hasDirectProvenanceConflict) {
     status = "anomaly";
-    badge = "Conflicting provenance";
-    summary =
-      "Both a trusted camera capture credential and a trusted AI generation or vendor watermark record are present.";
+    badge = "Conflicting";
+    summary = "Trusted camera capture conflicts with an AI generation or watermark record.";
   } else if (s.trustedAiC2pa.length > 0 || s.vendorWatermarks.length > 0) {
     status = "ai-verified";
-    badge = "Verified AI provenance";
+    badge = "Verified AI";
     if (s.trustedAiGen.length > 0) {
-      summary = "A trusted Content Credential explicitly asserts AI image generation.";
+      summary = "Trusted Content Credential declares AI generation.";
     } else if (s.trustedAiEdit.length > 0) {
       summary =
         s.trustedCaptureC2pa.length > 0
-          ? "A trusted Content Credential records AI editing applied to a camera-captured image."
-          : "A trusted Content Credential records AI editing on this image.";
+          ? "Trusted record shows AI edits on a camera photo."
+          : "Trusted Content Credential declares AI editing.";
     } else if (s.trustedAiIngredient.length > 0) {
-      summary = "A trusted Content Credential identifies an AI-generated source ingredient.";
+      summary = "Trusted record lists an AI source ingredient.";
     } else if (s.vendorWatermarks.length > 0) {
-      summary = "An authoritative provenance provider detected its AI watermark in this image.";
+      summary = "Provider detected its AI watermark.";
     } else {
-      summary = "A trusted Content Credential records AI involvement in this image.";
+      summary = "Trusted Content Credential notes AI involvement.";
     }
   } else if (s.strongOpenWatermarks.length > 0) {
     status = "ai-clue";
     badge = "Open watermark found";
     const labels = s.strongOpenWatermarks.map((h) => h.label);
-    summary = `Detected open-source AI watermark (${formatList(labels)}). Non-cryptographic signal — not a signed credential.`;
+    summary = `Open AI watermark detected (${formatList(labels)}). Non-cryptographic.`;
   } else if (
     s.stealthWatermarks.length > 0 ||
     s.moderateOpenWatermarks.length > 0 ||
@@ -399,48 +398,39 @@ function buildProvenanceLayer(input: SignalFusionInput, s: ExtractedSignals): Fu
     status = "ai-clue";
     if (s.untrustedAiC2pa.length > 0) {
       badge = "Untrusted AI claim";
-      summary =
-        "Found a signed AI Content Credential, but its signer is not in the trusted anchor list.";
+      summary = "Signed AI credential found, but signer isn't trusted.";
     } else if (s.stealthWatermarks.length > 0) {
-      badge = "Stealth watermark clue";
-      summary =
-        "Detected hidden pixel-LSB generator parameters (stealth PNG info). Treat as an editable clue, not cryptographic proof.";
+      badge = "Stealth watermark";
+      summary = "Hidden stealth PNG parameters found (editable clue).";
     } else {
       badge = "Open watermark clue";
-      summary =
-        "Detected a moderate-confidence open-source watermark match. Treat as a clue, not verified provenance.";
+      summary = "Moderate open-source watermark match (not verified provenance).";
     }
   } else if (s.trustedCaptureC2pa.length > 0) {
     status = "authentic-signal";
-    badge = "Verified camera record";
-    summary =
-      "A trusted Content Credential passed signature and trust-policy checks for a camera capture.";
+    badge = "Verified camera";
+    summary = "Trusted Content Credential for camera capture.";
   } else if (s.trustedNonAiC2pa.length > 0) {
     status = "authentic-signal";
-    badge = "Verified content record";
-    summary =
-      "A trusted Content Credential passed verification and records non-AI creation or editing history.";
+    badge = "Verified record";
+    summary = "Trusted Content Credential with non-AI history.";
   } else if (s.invalidOrIncompleteC2pa.length > 0) {
     status = "inconclusive";
-    badge = "Unverified credential";
-    summary =
-      "Content Credentials are present, but integrity or trust validation did not complete cleanly.";
+    badge = "Unverified";
+    summary = "Content Credentials present, but validation failed.";
   } else if (s.untrustedNonAiC2pa.length > 0) {
     status = "inconclusive";
     badge = "Signer unverified";
-    summary =
-      "A signed Content Credential is present, but its signer is outside the bundled trust snapshot.";
+    summary = "Signed record found, but signer isn't in the trust list.";
   } else if (
     s.c2paOutcome?.status === "error" ||
     s.c2paOutcome?.status === "cancelled" ||
     Boolean(input.watermarkError)
   ) {
     status = "error";
-    badge = "Check failed";
+    badge = "Failed";
     summary =
-      s.c2paOutcome?.reasonCode ??
-      input.watermarkError ??
-      "Provenance or watermark inspection could not complete.";
+      s.c2paOutcome?.reasonCode ?? input.watermarkError ?? "Provenance check didn't finish.";
   } else if (
     (s.c2paOutcome === undefined ||
       s.c2paOutcome.status === "running" ||
@@ -453,11 +443,11 @@ function buildProvenanceLayer(input: SignalFusionInput, s: ExtractedSignals): Fu
       s.c2paOutcome?.status === "running" || s.c2paOutcome?.status === "queued"
         ? "Running…"
         : "Not run";
-    summary = "Cryptographic provenance and watermark checks have not completed yet.";
+    summary = "Not checked yet.";
   } else {
     status = "clean";
-    badge = "No record found";
-    summary = "No Content Credentials or supported watermarks were found in the completed checks.";
+    badge = "None found";
+    summary = "No Content Credentials or watermarks found.";
   }
 
   if (details.length === 0) {
@@ -517,44 +507,37 @@ function buildMetadataLayer(input: SignalFusionInput, s: ExtractedSignals): Fusi
 
   if (s.aiMetadataFindings.length > 0) {
     status = "ai-clue";
-    badge = "Unsigned AI metadata";
+    badge = "AI metadata";
     summary =
       s.aiMetadataFindings.length === 1
-        ? `Found an unsigned AI-related metadata tag (${s.aiMetadataFindings[0]?.fieldPath ?? s.aiMetadataFindings[0]?.technique}). Editable hint, not verified origin.`
-        : `Found ${s.aiMetadataFindings.length} unsigned AI-related metadata clues in container headers. Editable hints, not verified origin.`;
+        ? `Unsigned AI tag (${s.aiMetadataFindings[0]?.fieldPath ?? s.aiMetadataFindings[0]?.technique}). Editable clue.`
+        : `${s.aiMetadataFindings.length} unsigned AI tags found. Editable clues.`;
   } else if (s.metadataOutcome?.status === "error" || s.metadataOutcome?.status === "cancelled") {
     status = "error";
-    badge = "Check failed";
-    summary = s.metadataOutcome.reasonCode ?? "Embedded file metadata could not be inspected.";
+    badge = "Failed";
+    summary = s.metadataOutcome.reasonCode ?? "Metadata check failed.";
   } else if (s.incompleteMetadataFindings.length > 0) {
     status = "inconclusive";
-    badge = "Metadata partial";
-    summary =
-      "Some embedded metadata fields exceeded parser safety limits, so container coverage is partial.";
+    badge = "Partial";
+    summary = "Some metadata exceeded size limits.";
   } else if (fp?.doubleCompressionSuspected) {
     status = "anomaly";
     badge = "Re-encoded JPEG";
-    summary =
-      "No AI metadata tags found, but JPEG quantization tables suggest double compression from re-saving or editing.";
+    summary = "No AI tags; JPEG tables suggest re-saving.";
   } else if (s.metadataOutcome?.status === "completed" || fp != null) {
     status = "clean";
-    badge = s.nonAiMetadataFindings.length > 0 ? "Non-AI metadata" : "No AI metadata";
-    if (s.nonAiMetadataFindings.length > 0) {
-      summary =
-        "Found non-AI editing or capture tags in file metadata, with no AI generator fields.";
-    } else if (fp) {
-      summary =
-        "No AI generator tags found in EXIF, XMP, IPTC, or text chunks; JPEG container tables inspected.";
-    } else {
-      summary = "No AI generator tags found in EXIF, XMP, IPTC, or PNG text chunks.";
-    }
+    badge = s.nonAiMetadataFindings.length > 0 ? "Non-AI tags" : "No AI tags";
+    summary =
+      s.nonAiMetadataFindings.length > 0
+        ? "Editing or camera tags found; no AI fields."
+        : "No AI tags in EXIF, XMP, IPTC, or PNG.";
   } else {
     status = "not-run";
     badge =
       s.metadataOutcome?.status === "running" || s.metadataOutcome?.status === "queued"
         ? "Running…"
         : "Not run";
-    summary = "Embedded file metadata and container fingerprinting have not completed yet.";
+    summary = "Not checked yet.";
   }
 
   if (details.length === 0) {
@@ -592,11 +575,8 @@ function buildPixelLayer(input: SignalFusionInput): FusionLayerSummary {
       title: LAYER_TITLES["pixel-forensics"],
       status: "not-run",
       badge: "Not run",
-      summary:
-        "Error Level Analysis (ELA), noise residual, 2D FFT spectrum, and Bayer CFA checks have not been run yet.",
-      details: [
-        "Runs 100% locally in a browser worker on a copy of the decoded pixels without modifying original bytes.",
-      ],
+      summary: "ELA, noise, FFT, and Bayer checks haven't run yet.",
+      details: ["Runs locally on a decoded copy without altering original bytes."],
       caveat: PIXEL_CAVEAT,
     };
   }
@@ -623,26 +603,24 @@ function buildPixelLayer(input: SignalFusionInput): FusionLayerSummary {
     const names = elevated.map((ind) => ind.label);
     summary =
       names.length > 0
-        ? `Notable pixel-level anomalies flagged in ${formatList(names)}. Inspect the heatmaps carefully; non-AI editing or splicing can also cause this.`
-        : "Notable pixel-level or frequency anomalies were detected. Inspect the heatmaps before drawing conclusions.";
+        ? `Anomalies in ${formatList(names)}. Inspect the heatmaps below.`
+        : "Notable pixel anomalies found. Inspect the heatmaps below.";
   } else if (metrics.overallAnomalyLevel === "mild") {
     status = "inconclusive";
     badge = "Mild variations";
     const names = elevated.map((ind) => ind.label);
     summary =
       names.length > 0
-        ? `Mild forensic variations observed in ${formatList(names)}, consistent with routine compression or light editing.`
-        : "Mild pixel-level variations observed; insufficient on their own to flag manipulation or AI.";
+        ? `Mild variation in ${formatList(names)} — consistent with routine edits.`
+        : "Mild pixel variations consistent with routine compression.";
   } else if (allInconclusive) {
     status = "inconclusive";
     badge = "Inconclusive";
-    summary =
-      "Pixel and frequency indicators were inconclusive (for example, small dimensions or heavy re-encoding).";
+    summary = "Inconclusive (small dimensions or heavy re-encoding).";
   } else {
     status = "clean";
-    badge = "No strong anomalies";
-    summary =
-      "ELA, noise residual, 2D FFT, and CFA checks did not flag notable structural anomalies.";
+    badge = "Typical";
+    summary = "No notable pixel or frequency anomalies.";
   }
 
   return {
@@ -676,11 +654,8 @@ function buildVisualLayer(input: SignalFusionInput): FusionLayerSummary {
       title: LAYER_TITLES["visual-model"],
       status: "not-run",
       badge: "Not run",
-      summary:
-        "Optional on-device visual AI scan has not been run. Runs locally via WebGPU/WASM only when requested.",
-      details: [
-        "No neural weights are downloaded until you explicitly start the Deep Visual AI Scan.",
-      ],
+      summary: "Opt-in on-device scan. Click below to run.",
+      details: ["Weights download only when you click Run Visual AI Scan."],
       caveat: VISUAL_CAVEAT,
     };
   }
@@ -781,10 +756,9 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
     return {
       tier: "conflicting",
       title: "Conflicting provenance signals",
-      subtitle: `A trusted camera capture Content Credential conflicts with ${formatList(conflicts)}. Both records are shown below rather than guessing which is right.`,
-      strengthLabel: "Conflicting verified records",
-      caveat:
-        "Conflicting provenance requires manual review of the original source file and chain of custody.",
+      subtitle: `Trusted camera capture conflicts with ${formatList(conflicts)}. Review both below.`,
+      strengthLabel: "Conflicting records",
+      caveat: "Conflicting provenance needs manual source review.",
       layers,
     };
   }
@@ -797,34 +771,30 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
 
     if (hasTrustedAiGen) {
       title = "Verified AI generation";
-      subtitle =
-        "A trusted Content Credential explicitly states AI generated this image. Provenance verifies the signed record, not whether the depicted event is accurate.";
+      subtitle = "A trusted Content Credential states AI generated this image.";
     } else if (hasTrustedAiEdit) {
       title = "Verified AI editing";
       subtitle = hasTrustedCapture
-        ? "A trusted Content Credential records AI editing applied to a camera-captured image. This does not mean the entire image was AI-generated."
-        : "A trusted Content Credential states AI was used to edit part of this image. This does not mean the entire image was AI-generated.";
+        ? "Trusted record shows AI editing on a camera-captured image (does not mean the entire image was AI-generated)."
+        : "Trusted record shows AI editing (does not mean the entire image was AI-generated).";
     } else if (hasTrustedAiIngredient) {
       title = "Verified AI source material";
       subtitle =
-        "A trusted Content Credential identifies an AI-generated source ingredient in this image's history. This does not mean the entire final image was AI-generated.";
+        "Trusted record lists an AI source ingredient (does not mean the entire final image was AI-generated).";
     } else if (hasVendorWatermark) {
       title = "Verified provider AI watermark";
-      subtitle =
-        "An authoritative provenance provider detected its AI watermark in this image. This supports AI involvement without proving the whole image was generated or accurate.";
+      subtitle = "A provider detected its AI watermark in this image.";
     } else {
       title = "Verified AI provenance";
-      subtitle =
-        "A trusted Content Credential establishes AI involvement in this image. Provenance does not prove whether the depicted scene is accurate.";
+      subtitle = "A trusted Content Credential notes AI involvement.";
     }
 
     return {
       tier: "verified-ai",
       title,
       subtitle,
-      strengthLabel: "Cryptographic / authoritative provenance",
-      caveat:
-        "Verified provenance records how the file was signed or watermarked, not whether the depicted event is real or accurate.",
+      strengthLabel: "Verified provenance",
+      caveat: "Provenance verifies the record or watermark, not whether the scene is real.",
       layers,
     };
   }
@@ -843,10 +813,10 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
       return {
         tier: "conflicting",
         title: "Camera credential conflicts with other signals",
-        subtitle: `A trusted camera capture Content Credential is present, but other layers flagged ${formatList(nonCryptoConflicts)}. Both facts are surfaced below — neither silently erases the other.`,
+        subtitle: `Trusted camera capture credential conflicts with ${formatList(nonCryptoConflicts)}. Both are shown below.`,
         strengthLabel: "Conflicting signals",
         caveat:
-          "Visual models and pixel forensics have nonzero false positives and cannot invalidate a cryptographic signature, while signed images can still depict screens, prints, or edited scenes.",
+          "Heuristic layers can false-positive and cannot invalidate a signature; signed photos can still capture screens or edits.",
         layers,
       };
     }
@@ -858,17 +828,14 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
       minorNotes.push("mild pixel variations");
     }
     const minorSuffix =
-      minorNotes.length > 0
-        ? ` Note: ${formatList(minorNotes)} appeared in heuristic checks and is shown below for context, without overriding the signed camera credential.`
-        : "";
+      minorNotes.length > 0 ? ` Minor heuristic note: ${formatList(minorNotes)}.` : "";
 
     return {
       tier: "verified-camera",
       title: "Verified camera capture record",
-      subtitle: `A trusted Content Credential records camera capture with no conflicting AI provenance or notable splice anomalies.${minorSuffix}${unrunLayerNote(layers)}`,
-      strengthLabel: "Verified capture provenance",
-      caveat:
-        "A camera capture credential confirms the signed record chains to a trusted camera/app issuer; it does not prove the photographed subject itself is unedited or authentic.",
+      subtitle: `Trusted camera capture record with no conflicting AI signals.${minorSuffix}${unrunLayerNote(layers)}`,
+      strengthLabel: "Verified camera",
+      caveat: "Confirms a trusted camera signature; doesn't prove the depicted scene is unedited.",
       layers,
     };
   }
@@ -936,10 +903,9 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
     return {
       tier: "strong-ai-signals",
       title: "Strong AI signals found",
-      subtitle: `Non-cryptographic evidence points to AI involvement via ${triggerText}. These signals are not a cryptographically verified signature, so review the layer details below.${unrunLayerNote(layers)}`,
+      subtitle: `Flagged ${triggerText}. Strong non-cryptographic clues — not a cryptographically verified signature.${unrunLayerNote(layers)}`,
       strengthLabel: "Strong non-cryptographic clues",
-      caveat:
-        "Open watermarks, unsigned metadata, pixel anomalies, and visual models are strong leads when they agree, but they are not cryptographic proof of authorship.",
+      caveat: "Strong leads when layers agree, but not cryptographic proof.",
       layers,
     };
   }
@@ -950,10 +916,9 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
     return {
       tier: "possible-ai-signals",
       title: "Possible AI signals found",
-      subtitle: `A single non-cryptographic layer flagged ${trigger.label}. Treat this as a clue rather than proof, and consider running additional checks.${unrunLayerNote(layers)}`,
-      strengthLabel: "Single non-cryptographic clue",
-      caveat:
-        "Single unsigned metadata tags, stealth parameters, pixel anomalies, or visual classifier scores can be forged, stripped, or triggered by non-AI edits.",
+      subtitle: `Flagged ${trigger.label}. Single clue — not proof.${unrunLayerNote(layers)}`,
+      strengthLabel: "Single clue",
+      caveat: "A single non-cryptographic clue can be edited or triggered by non-AI edits.",
       layers,
     };
   }
@@ -963,8 +928,8 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
     return {
       tier: "incomplete",
       title: "Content Credentials could not be verified",
-      subtitle: `A digital record is attached to this image, but validation failed or required information was missing. This does not prove tampering.${unrunLayerNote(layers)}`,
-      strengthLabel: "Verification incomplete",
+      subtitle: `Validation failed or required info was missing (does not prove tampering).${unrunLayerNote(layers)}`,
+      strengthLabel: "Unverified",
       caveat: NEGATIVE_CAVEAT,
       layers,
     };
@@ -983,10 +948,8 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
     return {
       tier: "incomplete",
       title: pending ? "Checks still running" : "Checks could not finish",
-      subtitle: pending
-        ? "Analysis is still in progress. Results will update as each layer finishes."
-        : "No detection layers completed, so there is nothing reliable to report yet.",
-      strengthLabel: pending ? "Checks in progress" : "Incomplete",
+      subtitle: pending ? "Updating as each layer finishes." : "No detection layers completed.",
+      strengthLabel: pending ? "Running" : "Incomplete",
       caveat: NEGATIVE_CAVEAT,
       layers,
     };
@@ -1008,8 +971,8 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
     return {
       tier: "incomplete",
       title: "Checks still running",
-      subtitle: "Some checks are still running. Completed layers have found no AI signals so far.",
-      strengthLabel: "Checks in progress",
+      subtitle: "No AI signals in completed layers yet.",
+      strengthLabel: "Running",
       caveat: NEGATIVE_CAVEAT,
       layers,
     };
@@ -1019,8 +982,8 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
     return {
       tier: "incomplete",
       title: "Some checks did not complete",
-      subtitle: `One or more layers failed or hit safety limits before finishing, so a missing signal here cannot be treated as a clean result.${unrunLayerNote(layers)}`,
-      strengthLabel: "Incomplete coverage",
+      subtitle: `A layer failed or hit limits — missing signals aren't a clean result.${unrunLayerNote(layers)}`,
+      strengthLabel: "Incomplete",
       caveat: NEGATIVE_CAVEAT,
       layers,
     };
@@ -1030,9 +993,9 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
   if (hasTrustedNonAiCred) {
     return {
       tier: "no-signals",
-      title: "Verified edit record — no AI signals found",
-      subtitle: `A trusted Content Credential records non-AI history, and completed layers found no AI indicators. ${NEGATIVE_CAVEAT}${unrunLayerNote(layers)}`,
-      strengthLabel: "Verified non-AI record",
+      title: "Verified edit record — no AI signals",
+      subtitle: `Trusted non-AI record; no AI clues found.${unrunLayerNote(layers)}`,
+      strengthLabel: "Verified edit record",
       caveat: NEGATIVE_CAVEAT,
       layers,
     };
@@ -1041,9 +1004,9 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
   // Rule 6: No signals found -> always preserve negative-result caveat!
   return {
     tier: "no-signals",
-    title: "No supported AI or provenance signals found",
-    subtitle: `${NEGATIVE_CAVEAT}${unrunLayerNote(layers)}`,
-    strengthLabel: "No signals detected",
+    title: "No AI signals found",
+    subtitle: `No provenance, metadata, or AI signals detected.${unrunLayerNote(layers)}`,
+    strengthLabel: "No signals",
     caveat: NEGATIVE_CAVEAT,
     layers,
   };

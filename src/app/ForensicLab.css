@@ -467,24 +467,32 @@
 
 /* ---------- Plain-English Guidance Box ---------- */
 .forensic-guide {
-  padding: 12px 14px;
+  padding: 10px 14px;
   border-radius: 12px;
   background: var(--surface);
   border: 1px solid var(--line);
-  display: grid;
-  gap: 8px;
 }
 
-.forensic-guide h5 {
+.forensic-guide summary {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  font-size: 0.86rem;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 0.82rem;
   font-weight: 700;
   color: var(--ink);
+  list-style: none;
 }
 
-.forensic-guide h5 svg {
+.forensic-guide summary::-webkit-details-marker {
+  display: none;
+}
+
+.forensic-guide[open] .forensic-guide-cols {
+  margin-top: 8px;
+}
+
+.forensic-guide summary svg {
   width: 16px;
   height: 16px;
   color: var(--coral);

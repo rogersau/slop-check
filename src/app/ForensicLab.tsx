@@ -35,16 +35,16 @@ const MODE_OPTIONS: readonly {
   indicatorIds: readonly PixelSignalIndicator["id"][];
 }[] = [
   { id: "original", label: "Original", shortLabel: "Original", indicatorIds: [] },
-  { id: "ela", label: "ELA Splice Map", shortLabel: "ELA Map", indicatorIds: ["ela-splice"] },
+  { id: "ela", label: "ELA", shortLabel: "ELA", indicatorIds: ["ela-splice"] },
   {
     id: "noise",
-    label: "Noise Residual",
+    label: "Noise",
     shortLabel: "Noise",
     indicatorIds: ["noise-inconsistency"],
   },
   {
     id: "fft",
-    label: "2D FFT Spectrum",
+    label: "2D FFT",
     shortLabel: "2D FFT",
     indicatorIds: ["fft-periodic", "fft-rolloff"],
   },
@@ -55,38 +55,30 @@ const VIEW_GUIDANCE: Record<
   { title: string; normal: string; suspicious: string; legendLow?: string; legendHigh?: string }
 > = {
   original: {
-    title: "Original image view",
-    normal:
-      "Displays the unaltered image for visual reference while keeping the exact original file bytes untouched.",
-    suspicious:
-      "Switch to ELA, Noise Residual, or 2D FFT to inspect hidden compression, grain, and frequency cues.",
+    title: "Original view",
+    normal: "Unaltered reference image.",
+    suspicious: "Switch to ELA, Noise, or 2D FFT to inspect pixel signals.",
   },
   ela: {
-    title: "How to read Error Level Analysis (ELA)",
-    normal:
-      "Uniform dark-to-plum tones across surfaces of similar texture indicate the whole image shares a consistent JPEG compression history. Sharp edges naturally glow slightly brighter.",
-    suspicious:
-      "A localized patch glowing bright orange or yellow against a calm dark background can mean that area was freshly edited, spliced, or inpainted at a different compression level.",
-    legendLow: "Low error delta",
-    legendHigh: "High error delta (fresh edit / sharp edge)",
+    title: "Reading ELA",
+    normal: "Even dark tones across similar textures (sharp edges glow slightly).",
+    suspicious: "Bright localized patches can indicate edits, splices, or inpainting.",
+    legendLow: "Low delta",
+    legendHigh: "High delta",
   },
   noise: {
-    title: "How to read the Noise Residual Map",
-    normal:
-      "Authentic camera photos usually carry a broadly consistent grain floor across mid-tone regions (steady teal/cyan texture), even across smooth skies and shadows.",
-    suspicious:
-      "Abruptly dark, overly smooth islands sitting inside a grainy photo — or a noisy cutout pasted onto a clean background — point to local smoothing, cloning, or inpainting.",
-    legendLow: "Smooth / low residual",
-    legendHigh: "Strong grain / residual jump",
+    title: "Reading Noise Residual",
+    normal: "Broadly uniform grain across mid-tones.",
+    suspicious: "Smooth islands or noisy cutouts can indicate cloning or inpainting.",
+    legendLow: "Smooth",
+    legendHigh: "Strong grain",
   },
   fft: {
-    title: "How to read the 2D FFT Frequency Spectrum",
-    normal:
-      "The bright dot in the center is low-frequency structure (DC). Natural images fade smoothly outward like a soft starburst, with faint horizontal/vertical lines along strong edges.",
-    suspicious:
-      "Sharp, symmetric star-like dots away from the center indicate periodic grid patterns from upsampling, neural decoders, or screen rescaling. Very abrupt outer fade suggests heavy smoothing.",
-    legendLow: "Low spectral energy",
-    legendHigh: "High energy (DC center · off-center dots = periodic grid)",
+    title: "Reading 2D FFT",
+    normal: "Bright center (DC) fading smoothly outward.",
+    suspicious: "Sharp symmetric off-center dots suggest periodic upsampling grids.",
+    legendLow: "Low energy",
+    legendHigh: "High energy",
   },
 };
 
@@ -100,9 +92,9 @@ const OVERALL_META: Record<
   PixelForensicsMetrics["overallAnomalyLevel"],
   { label: string; tone: "ok" | "caution" | "warn" }
 > = {
-  none: { label: "No strong pixel anomalies", tone: "ok" },
-  mild: { label: "Mild pixel anomalies", tone: "caution" },
-  notable: { label: "Notable pixel anomalies", tone: "warn" },
+  none: { label: "Typical", tone: "ok" },
+  mild: { label: "Mild anomalies", tone: "caution" },
+  notable: { label: "Notable anomalies", tone: "warn" },
 };
 
 function indicatorMetricReadout(
@@ -289,14 +281,14 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
         <div className="forensic-lab-title-group">
           <div className="forensic-lab-eyebrow">
             <CompareIcon />
-            <span>100% Local · Browser Worker</span>
+            <span>Local</span>
             {result ? (
               <span className="forensic-lab-meta">
                 {result.metrics.width}×{result.metrics.height} · {result.metrics.durationMs} ms
               </span>
             ) : null}
           </div>
-          <h4 id={headingId}>Pixel &amp; Frequency Forensics Lab</h4>
+          <h4 id={headingId}>Pixel Forensics</h4>
         </div>
 
         {overall ? (
@@ -312,14 +304,11 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
       {phase === "deferred" ? (
         <div className="forensic-lab-callout" role="status">
           <div className="forensic-lab-callout-copy">
-            <strong>Large image ({megapixels} MP) — pixel forensics paused by default</strong>
-            <p>
-              To keep your browser fast on images over 16 MP, ELA, noise residual, and 2D FFT
-              inspection wait for your click. Everything runs locally on your device.
-            </p>
+            <strong>Large image ({megapixels} MP) — paused</strong>
+            <p>Click to run ELA, noise, and 2D FFT checks locally.</p>
           </div>
           <button type="button" className="button-primary" onClick={triggerForensics}>
-            Run Pixel &amp; Frequency Forensics
+            Run Pixel Forensics
           </button>
         </div>
       ) : null}
@@ -327,7 +316,7 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
       {phase === "running" ? (
         <div className="forensic-lab-status" role="status" aria-live="polite">
           <span className="spinner" aria-hidden="true" />
-          <span>Computing ELA splice map, SRM noise residual, 2D FFT spectrum, and Bayer CFA…</span>
+          <span>Running ELA, noise, FFT, and Bayer checks…</span>
         </div>
       ) : null}
 
@@ -386,8 +375,8 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
                 </div>
               ) : (
                 <p className="forensic-stage-fallback">
-                  Original browser preview was skipped for this large image, while the local
-                  forensic maps remain available in the ELA, Noise, and 2D FFT tabs.
+                  Preview skipped for this large image. Forensic maps are available in the ELA,
+                  Noise, and 2D FFT tabs.
                 </p>
               )
             ) : activeMapUrl ? (
@@ -444,8 +433,7 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
               </div>
             ) : (
               <p className="forensic-stage-fallback">
-                This forensic map could not be rendered in the current browser context. Try
-                switching to Noise Residual or 2D FFT Spectrum.
+                Map unavailable in this browser. Try Noise or 2D FFT.
               </p>
             )}
 
@@ -475,7 +463,7 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
                 {canSplit ? (
                   <div className="forensic-slider-row">
                     <label htmlFor={sliderId} className="forensic-slider-label">
-                      Compare Original vs {activeModeLabel}
+                      Compare
                     </label>
                     <input
                       id={sliderId}
@@ -495,7 +483,7 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
                         aria-pressed={split === 0}
                         onClick={() => setSplit(0)}
                       >
-                        Map 100%
+                        Map
                       </button>
                       <button
                         type="button"
@@ -520,21 +508,21 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
             ) : null}
           </div>
 
-          {/* Plain-English "How to read this view" guidance */}
-          <div className="forensic-guide">
-            <h5>
+          {/* Collapsible "How to read" guidance */}
+          <details className="forensic-guide">
+            <summary>
               <InfoIcon />
               {guidance.title}
-            </h5>
+            </summary>
             <div className="forensic-guide-cols">
               <p>
-                <strong>Typical photo:</strong> {guidance.normal}
+                <strong>Typical:</strong> {guidance.normal}
               </p>
               <p>
-                <strong>What stands out:</strong> {guidance.suspicious}
+                <strong>Look for:</strong> {guidance.suspicious}
               </p>
             </div>
-          </div>
+          </details>
 
           {/* Diagnostic indicator pills */}
           <div className="forensic-indicators" aria-label="Pixel and frequency diagnostic signals">
@@ -567,9 +555,7 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
 
           {/* Collapsible numerical measurements & limitations */}
           <details className="forensic-limits-details">
-            <summary>
-              Forensic measurements &amp; limits ({result.metrics.limitations.length})
-            </summary>
+            <summary>Measurements &amp; limits ({result.metrics.limitations.length})</summary>
             <dl className="forensic-metrics-dl">
               <div>
                 <dt>ELA mean / p95 diff</dt>
@@ -623,10 +609,8 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
           </details>
 
           <p className="forensic-honest-caveat">
-            <strong>Inspection aid only:</strong> Pixel and frequency forensics highlight visual
-            anomalies like local recompression jumps, grain discontinuities, or periodic grids, but
-            cannot prove AI generation or human authorship on their own. Re-saving, sharpening, and
-            computational phone cameras also alter pixel statistics.
+            <strong>Inspection aid only:</strong> Re-saving, sharpening, and phone processing also
+            alter pixel statistics.
           </p>
         </>
       ) : null}
