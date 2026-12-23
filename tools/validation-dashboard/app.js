@@ -425,21 +425,33 @@
 
     if (key === "corpus") {
       const itemsHtml = (snap.corpus?.items || [])
-        .map(
-          (item) => `
+        .map((item) => {
+          const isSkipped = item.passed === null || item.passed === undefined;
+          const badgeClass = isSkipped
+            ? "pill-muted"
+            : item.passed && item.redactionClean !== false
+              ? "pill-pass"
+              : "pill-fail";
+          const badgeText = isSkipped
+            ? "Skipped"
+            : item.passed && item.redactionClean !== false
+              ? "Pass"
+              : "Fail";
+          const actualLabel = item.actualHeadline ?? (isSkipped ? "skipped" : "unknown");
+          return `
           <div class="detail-item">
             <span>
               <strong class="mono">${esc(item.file || item.id)}</strong>
               <span class="pill detail-pill-gap">${esc(item.format)}</span>
               <br/>
-              <span class="text-dim">${esc(item.actualHeadline)} · expected: ${esc(item.expectedHeadline)}</span>
+              <span class="text-dim">${esc(actualLabel)} · expected: ${esc(item.expectedHeadline)}</span>
             </span>
-            <span class="pill ${item.passed && item.redactionClean ? "pill-pass" : "pill-fail"}">
-              ${item.passed ? "Pass" : "Fail"}
+            <span class="pill ${badgeClass}">
+              ${badgeText}
             </span>
           </div>
-        `,
-        )
+        `;
+        })
         .join("");
       drawer.innerHTML = `
         <div class="panel-header detail-header">
@@ -693,6 +705,7 @@
       { key: "synthetic", label: "Synthetic" },
       { key: "optional_cached", label: "Optional Cached" },
       { key: "blocked_deferred", label: "Blocked / Deferred" },
+      { key: "failed", label: "Failed" },
     ];
 
     const bindChips = (id, list, filterKey) => {
@@ -725,8 +738,15 @@
 
     const search = state.filters.search.trim().toLowerCase();
     const filtered = allRows.filter((row) => {
-      if (state.filters.container !== "All" && row.container !== state.filters.container) {
-        return false;
+      if (state.filters.container !== "All") {
+        const target = state.filters.container.toLowerCase();
+        const tokens = String(row.container || "")
+          .split(/[/,|]+/)
+          .map((tok) => tok.trim().toLowerCase())
+          .filter(Boolean);
+        if (!tokens.includes(target) && !tokens.includes("all")) {
+          return false;
+        }
       }
       if (state.filters.layer !== "All" && row.layer !== state.filters.layer) return false;
       if (state.filters.status !== "All" && row.status !== state.filters.status) return false;
@@ -740,7 +760,13 @@
 
     const summaryEl = document.getElementById("coverage-summary-pills");
     if (summaryEl) {
-      const counts = { verified: 0, synthetic: 0, optional_cached: 0, blocked_deferred: 0 };
+      const counts = {
+        verified: 0,
+        synthetic: 0,
+        optional_cached: 0,
+        blocked_deferred: 0,
+        failed: 0,
+      };
       for (const r of allRows) {
         if (counts[r.status] !== undefined) counts[r.status] += 1;
       }
@@ -750,6 +776,7 @@
         <span class="pill pill-info">Synthetic: ${counts.synthetic}</span>
         <span class="pill pill-warn">Optional Cached: ${counts.optional_cached}</span>
         <span class="pill pill-violet">Blocked / Deferred: ${counts.blocked_deferred}</span>
+        <span class="pill ${counts.failed > 0 ? "pill-fail" : "pill-muted"}">Failed: ${counts.failed}</span>
       `;
     }
 
@@ -863,7 +890,9 @@
                       : "hm-info";
               const clueCount = Array.isArray(res.deliveryClues) ? res.deliveryClues.length : 0;
               const subParts = [
-                res.c2paState && res.c2paState !== "absent" ? `C2PA:${res.c2paState}` : null,
+                res.c2paState && res.c2paState !== "absent" && res.c2paState !== "not_present"
+                  ? `C2PA:${res.c2paState}`
+                  : null,
                 clueCount > 0 ? `${clueCount} clue${clueCount > 1 ? "s" : ""}` : null,
                 res.redactionClean ? "Clean" : "LEAK",
               ]
@@ -944,10 +973,20 @@
         const cells = transforms
           .map((t) => {
             if (t.key === "original") {
+              if (row.originalVerified === null || row.originalVerified === undefined) {
+                return `
+                  <td>
+                    <div class="hm-cell hm-muted">
+                      <span class="hm-label">${esc(row.originalOutcome || "Skipped")}</span>
+                      <span class="hm-sub">Run --full</span>
+                    </div>
+                  </td>
+                `;
+              }
               return `
                 <td>
                   <div class="hm-cell ${row.originalVerified ? "hm-pass" : "hm-fail"}">
-                    <span class="hm-label">${esc(row.originalOutcome)}</span>
+                    <span class="hm-label">${esc(row.originalOutcome || "unknown")}</span>
                     <span class="hm-sub">${row.redactionClean ? "SHA+Clean" : "LEAK"}</span>
                   </div>
                 </td>
@@ -1018,14 +1057,18 @@
 
     const controlsHtml = (fp.controls || [])
       .slice(0, 6)
-      .map(
-        (c) => `
+      .map((c) => {
+        const isSkipped = c.passed === null || c.passed === undefined;
+        const iconClass = isSkipped ? "pending" : c.passed ? "ok" : "bad";
+        const iconChar = isSkipped ? "○" : c.passed ? "✓" : "✕";
+        const outcome = c.actualHeadline ?? (isSkipped ? "skipped" : "unknown");
+        return `
         <li>
-          <span class="check-icon ${c.passed ? "ok" : "bad"}">${c.passed ? "✓" : "✕"}</span>
-          <span><code class="mono">${esc(c.id)}</code> → ${esc(c.actualHeadline)}</span>
+          <span class="check-icon ${iconClass}">${iconChar}</span>
+          <span><code class="mono">${esc(c.id)}</code> → ${esc(outcome)}</span>
         </li>
-      `,
-      )
+      `;
+      })
       .join("");
 
     const redactionList = (red.invariants || [])
@@ -1057,7 +1100,7 @@
             <span class="mini-stat-label">False-Positive Controls</span>
             <div class="guard-metric ${fp.count === 0 ? "text-pass" : "text-fail"}">${esc(fp.count)} FP</div>
           </div>
-          <span class="pill ${statusPillClass(fp.status)}">${esc(fp.controlsChecked)} controls · ${esc(fp.ruleTestsPassed)}/${esc(fp.ruleTestsTotal)} rule tests</span>
+          <span class="pill ${statusPillClass(fp.status)}">${esc(fp.controlsChecked)} controls${fp.controlsSkipped > 0 ? ` (${esc(fp.controlsSkipped)} skipped)` : ""} · ${esc(fp.ruleTestsPassed)}/${esc(fp.ruleTestsTotal)} rule tests</span>
         </div>
         <ul class="check-list">${controlsHtml}</ul>
         <p class="guard-footnote">${esc(fp.note)}</p>
@@ -1106,7 +1149,11 @@
 
     const trustEl = document.getElementById("trust-health-card");
     if (trustEl && trust) {
-      const certs = Array.isArray(trust.certificates) ? trust.certificates : [];
+      const certs = Array.isArray(trust.certificates)
+        ? [...trust.certificates].sort(
+            (a, b) => Number(a?.daysRemaining ?? Infinity) - Number(b?.daysRemaining ?? Infinity),
+          )
+        : [];
       const visibleCerts = state.showAllCerts ? certs : certs.slice(0, 8);
       const maxDays = Math.max(365, ...certs.map((c) => Number(c.daysRemaining || 0)));
 

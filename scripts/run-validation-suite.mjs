@@ -901,12 +901,22 @@ function buildProviderGates(trustHealth, openaiLive, workerSuite) {
   const openaiWorkerPassed = openaiWorkerTests.reduce((acc, f) => acc + f.passed, 0);
   const openaiWorkerTotal = openaiWorkerTests.reduce((acc, f) => acc + f.total, 0);
 
+  const liveCases = Array.isArray(openaiLive?.cases) ? openaiLive.cases : [];
+  const liveResults = Array.isArray(openaiLive?.results) ? openaiLive.results : [];
   const hasLivePositive = Boolean(
-    openaiLive &&
-    Array.isArray(openaiLive.results) &&
-    openaiLive.results.some(
-      (r) => (r.expected === "detected" || r.category === "known-positive") && r.passed === true,
-    ),
+    liveCases.some(
+      (c) =>
+        c?.ok === true &&
+        c?.expectedMatch !== false &&
+        Array.isArray(c?.findings) &&
+        c.findings.some((f) => f?.detection === "detected"),
+    ) ||
+    liveResults.some(
+      (r) => (r?.expected === "detected" || r?.category === "known-positive") && r?.passed === true,
+    ) ||
+    (openaiLive?.ok === true &&
+      Array.isArray(openaiLive?.findings) &&
+      openaiLive.findings.some((f) => f?.detection === "detected")),
   );
 
   return [
@@ -1027,6 +1037,9 @@ function buildProviderGates(trustHealth, openaiLive, workerSuite) {
 
 function normalizeCoverageStatus(rawStatus) {
   const s = String(rawStatus || "").toLowerCase();
+  if (s === "failed" || s === "fail" || s === "error") {
+    return { status: "failed", statusLabel: "Failed" };
+  }
   if (s === "verified" || s === "passed" || s === "pass") {
     return { status: "verified", statusLabel: "Verified" };
   }
@@ -1039,13 +1052,27 @@ function normalizeCoverageStatus(rawStatus) {
   return { status: "blocked_deferred", statusLabel: "Blocked / Deferred" };
 }
 
+function normalizeContainerToken(token) {
+  const s = token.trim().toUpperCase();
+  if (!s) return null;
+  if (s === "PNG") return "PNG";
+  if (s === "JPEG" || s === "JPG") return "JPEG";
+  if (s === "WEBP") return "WebP";
+  if (s === "AVIF") return "AVIF";
+  if (s === "ALL" || s === "*") return "All";
+  return token.trim();
+}
+
 function normalizeContainer(raw) {
-  const s = String(raw || "").toUpperCase();
-  if (s.includes("PNG")) return "PNG";
-  if (s.includes("JPEG") || s.includes("JPG")) return "JPEG";
-  if (s.includes("WEBP")) return "WebP";
-  if (s.includes("AVIF")) return "AVIF";
-  return raw || "All";
+  const text = String(raw || "").trim();
+  if (!text) return "All";
+  const tokens = text
+    .split(/[/,|]+/)
+    .map(normalizeContainerToken)
+    .filter(Boolean);
+  if (tokens.length === 0) return "All";
+  const unique = [...new Set(tokens)];
+  return unique.join("/");
 }
 
 function normalizeLayer(raw) {
@@ -1295,11 +1322,21 @@ function buildGuardrails(unitSuite, corpusResult, transformResult) {
   const imageInfoFile = unitFiles.find((f) => f.file.endsWith("imageInfo.test.ts")) ?? null;
 
   const corpusItems = corpusResult?.data?.items ?? [];
+  const executedCorpusItems = corpusItems.filter(
+    (item) => item.passed === true || item.passed === false,
+  );
   const nonAiControls = corpusItems.filter((item) =>
     /negative|edit|capture|photo|non-ai|control|screen/i.test(
       `${item.category || ""} ${item.id || ""} ${item.file || ""}`,
     ),
   );
+  const executedNonAiControls = nonAiControls.filter(
+    (item) => item.passed === true || item.passed === false,
+  );
+  const skippedNonAiControls = nonAiControls.filter(
+    (item) => item.passed === null || item.passed === undefined,
+  );
+  const orderedNonAiControls = [...executedNonAiControls, ...skippedNonAiControls];
   const corpusFalsePositives = Number(corpusResult?.data?.summary?.falsePositives ?? 0);
   const corpusRedactionLeaks = Number(corpusResult?.data?.summary?.redactionLeaks ?? 0);
 
@@ -1319,21 +1356,25 @@ function buildGuardrails(unitSuite, corpusResult, transformResult) {
   return {
     falsePositives: {
       count: corpusFalsePositives,
-      controlsChecked: nonAiControls.length,
+      controlsChecked: executedNonAiControls.length,
+      controlsSkipped: skippedNonAiControls.length,
       ruleTestsPassed: rulesFile?.passed ?? 0,
       ruleTestsTotal: rulesFile?.total ?? 0,
       status: corpusFalsePositives === 0 && (rulesFile?.failed ?? 0) === 0 ? "passed" : "failed",
-      controls: nonAiControls.slice(0, 12).map((item) => ({
+      controls: orderedNonAiControls.slice(0, 12).map((item) => ({
         id: item.id || item.file,
         category: item.category || "negative",
-        passed: Boolean(item.passed),
-        actualHeadline: item.actualHeadline || "no-signals",
+        passed: item.passed === true ? true : item.passed === false ? false : null,
+        actualHeadline:
+          item.actualHeadline ??
+          (item.passed === null || item.passed === undefined ? "skipped" : "unknown"),
       })),
       note: "Zero false positives on tested synthetic/non-AI controls does not prove a 0% false-positive rate on arbitrary real-world images.",
     },
     redaction: {
       leaks: corpusRedactionLeaks + transformRedactionLeaks,
-      corpusItemsChecked: corpusItems.length,
+      corpusItemsChecked: executedCorpusItems.length,
+      corpusItemsSkipped: corpusItems.length - executedCorpusItems.length,
       transformChecksChecked: transformRedactionChecked,
       metadataTestsPassed: metaFile?.passed ?? 0,
       forensicTestsPassed: forensicFile?.passed ?? 0,
@@ -1434,9 +1475,11 @@ function buildTransformMatrixView(transformResult, corpusResult) {
       fixtureId: item.id,
       category: item.category,
       format: item.format,
-      originalVerified: Boolean(item.passed),
-      originalOutcome: item.actualHeadline,
-      redactionClean: Boolean(item.redactionClean),
+      originalVerified: item.passed === true ? true : item.passed === false ? false : null,
+      originalOutcome:
+        item.actualHeadline ??
+        (item.passed === null || item.passed === undefined ? "skipped (browser C2PA)" : "unknown"),
+      redactionClean: item.redactionClean === false ? false : true,
       isTamperBaseline: item.id === "corrupted-asset",
     }));
 
@@ -1668,7 +1711,7 @@ async function main() {
     const e2eOutPath = join(RAW_DIR, "e2e.json");
     const e2eCmd = await runCommand("pnpm", ["exec", "playwright", "test", "--reporter=json"], {
       timeoutMs: 360_000,
-      env: { PLAYWRIGHT_JSON_OUTPUT_NAME: e2eOutPath },
+      env: { CI: "1", PLAYWRIGHT_JSON_OUTPUT_NAME: e2eOutPath },
     });
     const e2eJson = await readJsonSafe(e2eOutPath);
     e2eSuite = summarizePlaywrightJson(e2eJson, e2eCmd.durationMs, e2eCmd.exitCode);
@@ -1687,7 +1730,7 @@ async function main() {
       ["exec", "playwright", "test", "--config", "playwright.preview.config.ts", "--reporter=json"],
       {
         timeoutMs: 180_000,
-        env: { PLAYWRIGHT_JSON_OUTPUT_NAME: previewOutPath },
+        env: { CI: "1", PLAYWRIGHT_JSON_OUTPUT_NAME: previewOutPath },
       },
     );
     const previewJson = await readJsonSafe(previewOutPath);
@@ -1886,6 +1929,11 @@ async function main() {
     trustHealth: {
       source: trustResult.source,
       ...trustResult.data,
+      certificates: Array.isArray(trustResult.data?.certificates)
+        ? [...trustResult.data.certificates].sort(
+            (a, b) => Number(a?.daysRemaining ?? Infinity) - Number(b?.daysRemaining ?? Infinity),
+          )
+        : [],
     },
     providerGates,
     openaiLive: {
