@@ -1,6 +1,7 @@
 import type { C2paReport } from "./c2paReport";
 import type { ForensicContext } from "./forensicContext";
 import type { MetadataReport } from "./metadata";
+import type { LocalWatermarkReport } from "./watermarks";
 
 export type LocalCheckReport = {
   c2pa: C2paReport | null;
@@ -8,6 +9,7 @@ export type LocalCheckReport = {
   metadata: MetadataReport | null;
   metadataError: string | null;
   forensics?: ForensicContext | null;
+  watermarks?: LocalWatermarkReport | null;
 };
 
 export type LocalCheckRequest = {

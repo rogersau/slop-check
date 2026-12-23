@@ -1,6 +1,6 @@
 import type { MetadataReport } from "./metadata";
 import type { C2paReport } from "./c2paReport";
-import { inspectJpegFingerprint, type JpegFingerprint } from "./jpegFingerprint";
+import { inspectJpegFingerprint, type JpegFingerprint } from "./jpegFingerprint.ts";
 
 export type ForensicCamera = {
   make: string | null;

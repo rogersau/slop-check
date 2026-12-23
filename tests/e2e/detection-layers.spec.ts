@@ -1,0 +1,327 @@
+import { test, expect, type BrowserContext, type Page } from "@playwright/test";
+import { join } from "node:path";
+import { deflateSync } from "node:zlib";
+import {
+  buildStandardQuantTable,
+  JPEG_ZIGZAG_TO_NATURAL,
+} from "../../src/analysis/jpegFingerprint";
+import { embedSdDwtDctWatermarkForTest } from "../../src/analysis/watermarks";
+
+const BASE_URL = "http://127.0.0.1:4173";
+const FIXTURES = join(import.meta.dirname, "..", "fixtures", "images");
+
+function crc32(buf: Uint8Array): number {
+  let c = ~0;
+  for (const byte of buf) {
+    c ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) {
+      c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+    }
+  }
+  return ~c >>> 0;
+}
+
+function makePngChunk(type: string, data: Uint8Array): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.byteLength, 0);
+  const typeBytes = Buffer.from(type, "ascii");
+  const body = Buffer.concat([typeBytes, Buffer.from(data)]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body), 0);
+  return Buffer.concat([len, body, crc]);
+}
+
+function encodeRgbaToPng(rgba: Uint8ClampedArray, width: number, height: number): Buffer {
+  const stride = width * 4;
+  const raw = Buffer.alloc((stride + 1) * height);
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * (stride + 1);
+    raw[rowStart] = 0; // PNG filter type 0 (None)
+    raw.set(rgba.subarray(y * stride, (y + 1) * stride), rowStart + 1);
+  }
+  const compressed = deflateSync(raw, { level: 1 });
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // color type RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    makePngChunk("IHDR", ihdr),
+    makePngChunk("IDAT", compressed),
+    makePngChunk("IEND", new Uint8Array(0)),
+  ]);
+}
+
+function makePhotographicGradientRgba(width: number, height: number): Uint8ClampedArray {
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  let state = 0x1234_5678;
+  const nextJitter = (): number => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (((t ^ (t >>> 14)) >>> 0) / 0x1_0000_0000 - 0.5) * 6;
+  };
+
+  for (let y = 0; y < height; y += 1) {
+    const ny = y / Math.max(1, height - 1);
+    for (let x = 0; x < width; x += 1) {
+      const nx = x / Math.max(1, width - 1);
+      const wave = Math.sin(nx * Math.PI * 3) * Math.cos(ny * Math.PI * 2) * 18;
+      const jitter = nextJitter();
+      const idx = (y * width + x) * 4;
+      rgba[idx] = Math.max(30, Math.min(225, Math.round(72 + nx * 108 + wave + jitter)));
+      rgba[idx + 1] = Math.max(30, Math.min(225, Math.round(88 + ny * 92 - wave * 0.4 + jitter)));
+      rgba[idx + 2] = Math.max(
+        30,
+        Math.min(225, Math.round(138 - nx * 46 + ny * 38 + wave * 0.5 + jitter)),
+      );
+      rgba[idx + 3] = 255;
+    }
+  }
+  return rgba;
+}
+
+/** Builds a valid minimal 1x1 baseline JPEG with standard Annex-K Q=85 quantization table. */
+function buildAnnexKJpegQ85(): Buffer {
+  const natural = buildStandardQuantTable("luminance", 85, true);
+  const zigzag = new Uint8Array(64);
+  for (let k = 0; k < 64; k += 1) {
+    zigzag[k] = natural[JPEG_ZIGZAG_TO_NATURAL[k]!]!;
+  }
+  const dqt = Buffer.concat([Buffer.from([0xff, 0xdb, 0x00, 0x43, 0x00]), Buffer.from(zigzag)]);
+  const sof0 = Buffer.from([
+    0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+  ]);
+  const dhtDc = Buffer.from([
+    0xff, 0xc4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  ]);
+  const dhtAc = Buffer.from([
+    0xff, 0xc4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  ]);
+  const sosAndData = Buffer.from([
+    0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x7f, 0xff, 0xd9,
+  ]);
+
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), dqt, sof0, dhtDc, dhtAc, sosAndData]);
+}
+
+async function setupLocalOnlyPage(page: Page, context: BrowserContext) {
+  const consoleErrors: string[] = [];
+  const externalRequests: string[] = [];
+  const localRequests: string[] = [];
+
+  page.on("console", (message) => {
+    if (message.type() === "error") consoleErrors.push(message.text());
+  });
+  page.on("pageerror", (error) => {
+    consoleErrors.push(error.message);
+  });
+
+  await context.route("**/*", (route) => {
+    const url = route.request().url();
+    if (url.startsWith("blob:") || url.startsWith("data:")) {
+      return route.continue();
+    }
+    if (!url.startsWith(BASE_URL)) {
+      externalRequests.push(url);
+      return route.abort();
+    }
+    if (url.includes("/api/check")) {
+      externalRequests.push(url);
+      return route.abort();
+    }
+    localRequests.push(url);
+    return route.continue();
+  });
+
+  await page.goto("/");
+  return { consoleErrors, externalRequests, localRequests };
+}
+
+test.describe("4-layer AI detection integration", () => {
+  test("renders SignalBreakdown, interactive ForensicLab modes & slider, and opt-in VisualModelPanel with zero external requests", async ({
+    page,
+    context,
+  }) => {
+    const { consoleErrors, externalRequests, localRequests } = await setupLocalOnlyPage(
+      page,
+      context,
+    );
+
+    await page.setInputFiles("#image-input", join(FIXTURES, "metadata-ai-tool.png"));
+    const article = page.locator("article[data-scan-id]");
+    await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
+
+    // 1. 4-layer SignalBreakdown scorecard
+    const breakdown = page.locator(".signal-breakdown");
+    await expect(breakdown).toBeVisible();
+    await expect(breakdown.locator(".signal-layer-card")).toHaveCount(4);
+    await expect(
+      breakdown.locator('.signal-layer-card[data-layer="metadata-container"]'),
+    ).toHaveAttribute("data-status", "ai-clue");
+    await expect(
+      breakdown.locator('.signal-layer-card[data-layer="visual-model"]'),
+    ).toHaveAttribute("data-status", "not-run");
+
+    // 2. Interactive ForensicLab completes locally and switches all 4 view modes + split slider
+    const lab = page.locator(".forensic-lab");
+    await expect(lab).toHaveAttribute("data-phase", "ready", { timeout: 30_000 });
+    await expect(lab).toHaveAttribute("data-mode", "ela");
+    await expect(lab.locator(".forensic-stage-img").first()).toHaveJSProperty("complete", true);
+
+    const slider = lab.locator(".forensic-range-input");
+    await expect(slider).toBeVisible();
+    await lab.getByRole("button", { name: "Map 100%", exact: true }).click();
+    await expect(slider).toHaveValue("0");
+    await lab.getByRole("button", { name: "Original", exact: true }).last().click();
+    await expect(slider).toHaveValue("100");
+    await lab.getByRole("button", { name: "50 / 50", exact: true }).click();
+    await expect(slider).toHaveValue("50");
+
+    // Switch through Noise Residual, 2D FFT Spectrum, and Original modes
+    await lab.getByRole("button", { name: /Noise Residual/i }).click();
+    await expect(lab).toHaveAttribute("data-mode", "noise");
+    await expect(lab.locator(".forensic-stage-img").first()).toBeVisible();
+
+    await lab.getByRole("button", { name: /2D FFT Spectrum/i }).click();
+    await expect(lab).toHaveAttribute("data-mode", "fft");
+    await expect(lab.locator(".forensic-stage-img").first()).toBeVisible();
+    const fftToggle = lab.getByRole("checkbox", { name: /Overlay Original vs 2D FFT/i });
+    await fftToggle.check();
+    await expect(lab.locator(".forensic-range-input")).toBeVisible();
+
+    await lab.locator(".forensic-mode-bar").getByRole("button", { name: "Original" }).click();
+    await expect(lab).toHaveAttribute("data-mode", "original");
+    await expect(lab.locator(".forensic-stage-img")).toBeVisible();
+
+    // Pixel forensics layer card reflects completed metrics
+    await expect(
+      breakdown.locator('.signal-layer-card[data-layer="pixel-forensics"]'),
+    ).not.toHaveAttribute("data-status", "not-run");
+
+    // 3. Opt-in Deep Visual AI Scan panel renders without loading model weights or worker
+    const visualPanel = page.locator("#visual-model-panel");
+    await expect(visualPanel).toBeVisible();
+    await expect(visualPanel).toContainText("Deep Visual AI Scan");
+    await expect(
+      visualPanel.getByRole("button", { name: "Run Deep Visual AI Scan (local in browser)" }),
+    ).toBeEnabled();
+
+    // Clicking the scorecard Layer 4 action focuses the opt-in button without starting external fetch
+    await breakdown.getByRole("button", { name: "Run Deep Visual AI Scan" }).click();
+    await expect(
+      visualPanel.getByRole("button", { name: "Run Deep Visual AI Scan (local in browser)" }),
+    ).toBeFocused();
+
+    expect(localRequests.some((url) => url.includes("visualModel.worker"))).toBe(false);
+    expect(externalRequests).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("detects an embedded Stable Diffusion DwtDct watermark locally in the browser worker with zero network calls", async ({
+    page,
+    context,
+  }) => {
+    const { consoleErrors, externalRequests } = await setupLocalOnlyPage(page, context);
+
+    const width = 256;
+    const height = 256;
+    const base = makePhotographicGradientRgba(width, height);
+    const watermarked = embedSdDwtDctWatermarkForTest(base, width, height, { payload: "SDV2" });
+    const pngBuffer = encodeRgbaToPng(watermarked, width, height);
+
+    await page.setInputFiles("#image-input", {
+      name: "sd-dwtdct-watermarked.png",
+      mimeType: "image/png",
+      buffer: pngBuffer,
+    });
+
+    const article = page.locator("article[data-scan-id]");
+    await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
+
+    // Headline elevates from no-signals -> ai-related ("Possible AI involvement"), never fake provider provenance
+    await expect(page.locator(".headline h3")).toHaveText("Possible AI involvement");
+
+    // 4-layer scorecard elevates to strong-ai-signals via Layer 1 open watermark without double-counting Layer 2
+    const breakdown = page.locator(".signal-breakdown");
+    await expect(breakdown).toHaveAttribute("data-tier", "strong-ai-signals");
+    const layer1 = breakdown.locator('.signal-layer-card[data-layer="provenance-watermarks"]');
+    const layer2 = breakdown.locator('.signal-layer-card[data-layer="metadata-container"]');
+    await expect(layer1).toHaveAttribute("data-status", "ai-clue");
+    await expect(layer1).toContainText("Open watermark found");
+    await expect(layer2).toHaveAttribute("data-status", "clean");
+
+    // Evidence card & coverage show local watermark detection
+    await expect(page.locator(".findings")).toContainText("Open AI watermark");
+    await expect(page.locator(".findings")).toContainText("On your device");
+    await expect(page.locator(".findings")).toContainText("DwtDct");
+    await expect(page.locator(".coverage")).toContainText("Open watermarks: checked");
+
+    expect(externalRequests).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("shows JPEG encoder fingerprint pill in ForensicLedger and keeps zero horizontal overflow at 320px", async ({
+    page,
+    context,
+  }) => {
+    const { consoleErrors, externalRequests } = await setupLocalOnlyPage(page, context);
+
+    // 1. Verify JPEG DQT fingerprint pill in ForensicLedger
+    await page.setInputFiles("#image-input", {
+      name: "annex-k-q85.jpg",
+      mimeType: "image/jpeg",
+      buffer: buildAnnexKJpegQ85(),
+    });
+    const article = page.locator("article[data-scan-id]");
+    await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
+    await expect(page.locator(".sunny-clues")).toContainText("JPEG:");
+    await expect(page.locator(".sunny-clues")).toContainText("~Q85");
+    await expect(page.locator(".sunny-clues")).toContainText("Standard Annex-K");
+
+    // 2. Verify zero horizontal overflow at 320px in both light & dark modes with all 4 layers rendered
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.setViewportSize({ width: 320, height: 900 });
+      await page.emulateMedia({ colorScheme });
+      await page.setInputFiles("#image-input", join(FIXTURES, "metadata-ai-tool.png"));
+      await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
+      await expect(page.locator(".forensic-lab")).toHaveAttribute("data-phase", "ready", {
+        timeout: 30_000,
+      });
+      await expect(page.locator(".signal-breakdown")).toBeVisible();
+      await expect(page.locator("#visual-model-panel")).toBeVisible();
+
+      const overflow = await page.evaluate(() => ({
+        viewport: window.innerWidth,
+        docScroll: document.documentElement.scrollWidth,
+        bodyScroll: document.body.scrollWidth,
+        breakdownOverflow:
+          (document.querySelector(".signal-breakdown")?.scrollWidth ?? 0) >
+          (document.querySelector(".signal-breakdown")?.clientWidth ?? 0),
+        labOverflow:
+          (document.querySelector(".forensic-lab")?.scrollWidth ?? 0) >
+          (document.querySelector(".forensic-lab")?.clientWidth ?? 0),
+        visualOverflow:
+          (document.querySelector("#visual-model-panel")?.scrollWidth ?? 0) >
+          (document.querySelector("#visual-model-panel")?.clientWidth ?? 0),
+      }));
+
+      expect(overflow.docScroll).toBeLessThanOrEqual(overflow.viewport);
+      expect(overflow.bodyScroll).toBeLessThanOrEqual(overflow.viewport);
+      expect(overflow.breakdownOverflow).toBe(false);
+      expect(overflow.labOverflow).toBe(false);
+      expect(overflow.visualOverflow).toBe(false);
+    }
+
+    expect(externalRequests).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+});

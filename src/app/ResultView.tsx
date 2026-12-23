@@ -1,5 +1,7 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
+import type { PixelForensicsMetrics } from "../analysis/forensicsClient";
 import { TRUST_SNAPSHOT } from "../analysis/trust/snapshot";
+import type { VisualModelResult } from "../analysis/visualModel";
 import type { RemoteCapabilities } from "../../shared/remote";
 import type { CredentialValidation, Detection, Finding, FindingScope } from "../domain/analysis";
 import { buildMarkdownSummary } from "../domain/compare";
@@ -9,13 +11,17 @@ import { localEvidence } from "../domain/localEvidence";
 import { buildSanitisedReport } from "../domain/report";
 import { buildReadableReport, buildSummaryText } from "../domain/readableReport";
 import { hasRemoteConsent, type ScanState } from "../domain/scan";
+import { fuseDetectionSignals, type FusionLayerId } from "../domain/signalFusion";
 import { CredentialChecks } from "./CredentialChecks";
 import { EmptyDiagnostic } from "./EmptyDiagnostic";
+import { ForensicLab } from "./ForensicLab";
 import { ForensicLedger, toForensicSummaryView } from "./ForensicLedger";
 import { ImagePreview } from "./ImagePreview";
 import { ImageFingerprint } from "./ImageFingerprint";
 import { RecordedHistory } from "./RecordedHistory";
+import { SignalBreakdown } from "./SignalBreakdown";
 import { TurnstileWidget } from "./TurnstileWidget";
+import { VisualModelPanel } from "./VisualModelPanel";
 import { deriveRecordedHistory } from "../domain/recordedHistory";
 import { deriveCredentialChecks } from "../domain/credentialChecks";
 import { formatTechnicalDetails } from "../domain/technicalDetails";
@@ -57,6 +63,8 @@ const TECHNIQUE_LABELS: Record<string, string> = {
   exif: "Camera/app details",
   xmp: "Editing / IPTC details",
   synthid: "Invisible watermark (SynthID)",
+  "sd-dwtdct": "Open watermark (Stable Diffusion DwtDct)",
+  "stealth-pnginfo": "Hidden pixel metadata (Stealth PNG Info)",
   "metadata-coverage": "Metadata coverage",
 };
 
@@ -110,6 +118,8 @@ function sourceKindLabel(kind: string | undefined): string {
 }
 
 function checkerLabel(finding: Finding): string {
+  if (finding.technique === "sd-dwtdct") return "Open AI watermark";
+  if (finding.technique === "stealth-pnginfo") return "Hidden pixel metadata";
   if (finding.kind === "c2pa") return "Image history";
   if (finding.kind === "metadata") return "File details";
   if (finding.kind === "unknown") return "Unrecognised result";
@@ -134,8 +144,56 @@ export function ResultView({
   const [findingPage, setFindingPage] = useState(0);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [turnstileResetNonce, setTurnstileResetNonce] = useState(0);
+  const [pixelState, setPixelState] = useState<{
+    scanId: string | null;
+    metrics: PixelForensicsMetrics | null;
+  }>({ scanId: state.scanId, metrics: null });
+  const [visualState, setVisualState] = useState<{
+    scanId: string | null;
+    result: VisualModelResult | null;
+  }>({ scanId: state.scanId, result: null });
+  const [offlineLabStarted, setOfflineLabStarted] = useState(false);
   const evidenceHeading = useRef<HTMLHeadingElement>(null);
+  const forensicLabRef = useRef<HTMLDivElement>(null);
+  const visualPanelRef = useRef<HTMLDivElement>(null);
   const { info, localCheck } = state;
+  const pixelMetrics = pixelState.scanId === state.scanId ? pixelState.metrics : null;
+  const visualResult = visualState.scanId === state.scanId ? visualState.result : null;
+
+  const handlePixelMetrics = useCallback(
+    (metrics: PixelForensicsMetrics | null) => {
+      setPixelState({ scanId: state.scanId, metrics });
+    },
+    [state.scanId],
+  );
+
+  const handleVisualResult = useCallback(
+    (result: VisualModelResult | null) => {
+      setVisualState({ scanId: state.scanId, result });
+    },
+    [state.scanId],
+  );
+
+  const handleInspectLayer = useCallback((layerId: FusionLayerId) => {
+    const behavior: ScrollBehavior =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+        ? "auto"
+        : "smooth";
+    if (layerId === "pixel-forensics") {
+      forensicLabRef.current?.scrollIntoView({ behavior, block: "start" });
+      return;
+    }
+    if (layerId === "visual-model") {
+      visualPanelRef.current?.scrollIntoView({ behavior, block: "start" });
+      visualPanelRef.current?.querySelector<HTMLButtonElement>(".button-primary")?.focus({
+        preventScroll: true,
+      });
+      return;
+    }
+    evidenceHeading.current?.scrollIntoView({ behavior, block: "start" });
+    evidenceHeading.current?.focus({ preventScroll: true });
+  }, []);
   const local =
     (localCheck && "local" in localCheck ? localCheck.local : null) ?? state.localProgress;
   const checking = state.status === "analyzing";
@@ -216,12 +274,40 @@ export function ResultView({
     () => (evidence ? summarizeCoverage(evidence.outcomes) : null),
     [evidence],
   );
+  const fusionOutcomes = useMemo(
+    () =>
+      evidence
+        ? evidence.outcomes.filter((outcome) => outcome.checkerId !== "local-watermarks")
+        : [],
+    [evidence],
+  );
+  const fusion = useMemo(
+    () =>
+      evidence
+        ? fuseDetectionSignals({
+            outcomes: fusionOutcomes,
+            watermarks: local?.watermarks ?? null,
+            jpegFingerprint: local?.forensics?.jpegFingerprint ?? null,
+            pixelMetrics,
+            visualResult,
+          })
+        : null,
+    [
+      evidence,
+      fusionOutcomes,
+      local?.watermarks,
+      local?.forensics?.jpegFingerprint,
+      pixelMetrics,
+      visualResult,
+    ],
+  );
 
   const limitations = useMemo(() => {
     if (!local) return [];
     const list = [
       ...(local.c2paError ? [`The image history check failed: ${local.c2paError}`] : []),
       ...(local.c2pa?.limitations ?? []),
+      ...(local.watermarks?.limitations ?? []),
       ...(local.metadataError ? [`The file details check failed: ${local.metadataError}`] : []),
       ...(local.metadata?.limitsHit.map(
         (reason) => `Some file details were skipped (${LIMIT_REASONS[reason] ?? reason}).`,
@@ -440,6 +526,50 @@ export function ResultView({
               <p>{guide.nextStep}</p>
             </div>
           </section>
+        ) : null}
+
+        {fusion ? <SignalBreakdown summary={fusion} onInspectLayer={handleInspectLayer} /> : null}
+
+        {state.bytes && info && state.scanId ? (
+          <div ref={forensicLabRef} id="forensic-lab-section" className="detection-layer-anchor">
+            {!offline || offlineLabStarted ? (
+              <ForensicLab
+                originalUrl={state.previewUrl}
+                blob={state.bytes}
+                info={info}
+                scanId={state.scanId}
+                onResult={handlePixelMetrics}
+              />
+            ) : (
+              <section className="forensic-lab" aria-label="Pixel and Frequency Forensics Lab">
+                <div className="forensic-lab-callout" role="status">
+                  <div className="forensic-lab-callout-copy">
+                    <strong>Pixel &amp; Frequency Forensics Lab — paused while offline</strong>
+                    <p>
+                      Click to run local ELA, Noise Residual, and 2D FFT inspection on this device.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="button-primary"
+                    onClick={() => setOfflineLabStarted(true)}
+                  >
+                    Run Pixel &amp; Frequency Forensics
+                  </button>
+                </div>
+              </section>
+            )}
+          </div>
+        ) : null}
+
+        {state.bytes && state.scanId ? (
+          <div ref={visualPanelRef} className="detection-layer-anchor">
+            <VisualModelPanel
+              blob={state.bytes}
+              scanId={state.scanId}
+              onResult={handleVisualResult}
+            />
+          </div>
         ) : null}
 
         {evidence ? (

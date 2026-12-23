@@ -11,6 +11,9 @@ import type {
   LocalWorkerResponse,
 } from "./protocol";
 import { PRODUCTION_TRUST_ANCHORS_PEM } from "./trust/snapshot";
+import { detectLocalWatermarksFromRgba } from "./watermarks";
+
+const MAX_WATERMARK_PIXELS = 16_000_000;
 
 const workerScope = self as unknown as {
   postMessage(message: unknown): void;
@@ -84,6 +87,46 @@ async function checkC2pa(request: LocalCheckRequest): Promise<LocalCheckReport["
   }
 }
 
+async function checkWatermarks(
+  request: LocalCheckRequest,
+): Promise<LocalCheckReport["watermarks"]> {
+  if (typeof createImageBitmap !== "function" || typeof OffscreenCanvas !== "function") {
+    return null;
+  }
+  if (
+    typeof request.width === "number" &&
+    typeof request.height === "number" &&
+    request.width * request.height > MAX_WATERMARK_PIXELS
+  ) {
+    return null;
+  }
+
+  let bitmap: ImageBitmap | null = null;
+  try {
+    // Decode a separate RGBA copy without ever mutating the original request.blob.
+    bitmap = await createImageBitmap(request.blob);
+    const { width, height } = bitmap;
+    if (width <= 0 || height <= 0 || width * height > MAX_WATERMARK_PIXELS) {
+      return null;
+    }
+    const canvas = new OffscreenCanvas(width, height);
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(bitmap, 0, 0);
+    const imageData = ctx.getImageData(0, 0, width, height);
+    const checkStealthPng = request.format === "image/png" || request.format === "image/webp";
+    return await detectLocalWatermarksFromRgba(imageData.data, width, height, {
+      checkStealthPng,
+      checkSdDwtDct: true,
+    });
+  } catch {
+    // Gracefully ignore decode failures on head-only/malformed fixtures so C2PA & metadata never fail.
+    return null;
+  } finally {
+    bitmap?.close();
+  }
+}
+
 async function handleCheck(request: LocalCheckRequest): Promise<void> {
   const started = Date.now();
   const local: LocalCheckReport = {
@@ -92,6 +135,7 @@ async function handleCheck(request: LocalCheckRequest): Promise<void> {
     metadata: null,
     metadataError: null,
     forensics: null,
+    watermarks: null,
   };
 
   let buffer: ArrayBuffer | null = null;
@@ -143,6 +187,8 @@ async function handleCheck(request: LocalCheckRequest): Promise<void> {
       // Keep any earlier forensic context rather than failing the scan.
     }
   }
+
+  local.watermarks = await checkWatermarks(request);
 
   respond({
     type: "result",

@@ -2,6 +2,22 @@ import { cloudflare } from "@cloudflare/vite-plugin";
 import react from "@vitejs/plugin-react";
 import { defineConfig, lazyPlugins } from "vite-plus";
 
+/**
+ * `@huggingface/transformers` overrides `ONNX_ENV.wasm.wasmPaths` to jsDelivr
+ * on opt-in click, leaving onnxruntime-web's static `new URL("ort-wasm-*.wasm")`
+ * fallback unused while exceeding Cloudflare Workers' 25 MiB static asset cap.
+ */
+const dropUnusedOrtWasm = {
+  name: "drop-unused-ort-wasm",
+  generateBundle(_options: unknown, bundle: Record<string, unknown>) {
+    for (const fileName of Object.keys(bundle)) {
+      if (/(?:^|\/)ort-wasm[^/]*\.wasm$/.test(fileName)) {
+        delete bundle[fileName];
+      }
+    }
+  },
+};
+
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => ({
   staged: {
@@ -34,7 +50,12 @@ export default defineConfig(({ mode }) => ({
       },
     ],
   },
+  worker: {
+    plugins: () => [dropUnusedOrtWasm],
+  },
   // The Cloudflare plugin rejects Vitest's Node resolution settings, and pure
   // logic tests do not need the Workers runtime.
-  plugins: lazyPlugins(() => (mode === "test" ? [react()] : [react(), cloudflare()])),
+  plugins: lazyPlugins(() =>
+    mode === "test" ? [react()] : [react(), cloudflare(), dropUnusedOrtWasm],
+  ),
 }));

@@ -758,8 +758,12 @@ async function runBuildIsolationCheck() {
       stats.workerBytes += info.size;
     }
 
+    const isLazyLayer4Asset = /^dist\/client\/assets\/visualModel\.worker-[^/]+\.js$/.test(rel);
+
     if (/validation-dashboard/i.test(rel)) dashboardHits.push(`path:${rel}`);
-    if (/visual-clues|\.onnx$|ort-wasm/i.test(rel)) visualCluesHits.push(`path:${rel}`);
+    if (/visual-clues|\.onnx$/i.test(rel) || (!isLazyLayer4Asset && /ort-wasm/i.test(rel))) {
+      visualCluesHits.push(`path:${rel}`);
+    }
     if (/\.dev\.vars/i.test(basename(rel))) devVarsHits.push(`path:${rel}`);
     if (/test-roots\.pem/i.test(rel)) testRootHits.push(`path:${rel}`);
 
@@ -772,7 +776,10 @@ async function runBuildIsolationCheck() {
       ) {
         dashboardHits.push(`content:${rel}`);
       }
-      if (/onnx-community\/ai-image-detect|visual-clues-model|ort-wasm/.test(content)) {
+      if (
+        /onnx-community\/ai-image-detect|visual-clues-model/.test(content) ||
+        (!isLazyLayer4Asset && /ort-wasm/.test(content))
+      ) {
         visualCluesHits.push(`content:${rel}`);
       }
       if (/FOR TESTING_ONLY/.test(content)) {
@@ -808,11 +815,12 @@ async function runBuildIsolationCheck() {
     },
     {
       id: "no-visual-clues-assets",
-      label: "Zero experimental visual-clues weights or ONNX/WASM in dist/",
+      label:
+        "Zero experimental visual-clues assets or .onnx weights in dist/ (Layer 4 worker isolated)",
       passed: visualCluesHits.length === 0,
       detail:
         visualCluesHits.length === 0
-          ? "0 matches across all dist/ files"
+          ? "0 forbidden visual-clues / .onnx / eager ort-wasm matches across all dist/ files"
           : visualCluesHits.join(", "),
     },
     {

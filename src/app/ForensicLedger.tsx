@@ -15,9 +15,28 @@ export type ForensicSummaryView = {
   };
   colorProfile?: string;
   dpi?: number;
+  jpegFingerprint?: { label: string; warn: boolean };
   promptPresent: boolean;
   gpsPresent: boolean;
 };
+
+function formatJpegFingerprintPill(
+  fp: ForensicContext["jpegFingerprint"],
+): { label: string; warn: boolean } | undefined {
+  if (!fp) return undefined;
+  if (fp.estimatedQuality === null && fp.dqtTableCount === 0) return undefined;
+
+  const parts: string[] = [];
+  if (fp.estimatedQuality !== null) parts.push(`~Q${fp.estimatedQuality}`);
+  if (fp.subsampling !== "unknown") parts.push(fp.subsampling);
+  if (fp.matchesStandardAnnexK) parts.push("Standard Annex-K");
+  else if (fp.dqtTableCount > 0) parts.push("Custom tables");
+  if (fp.progressive) parts.push("Progressive");
+  if (fp.doubleCompressionSuspected) parts.push("Re-encoded");
+
+  if (parts.length === 0) return undefined;
+  return { label: parts.join(" · "), warn: fp.doubleCompressionSuspected };
+}
 
 const AI_TOOL_RE = METADATA_RULES.find((r) => r.id === "generator-tool")?.value;
 const EDIT_TOOL_RE = METADATA_RULES.find((r) => r.id === "edit-tool")?.value;
@@ -64,6 +83,7 @@ export function toForensicSummaryView(
       : undefined,
     colorProfile: ctx.colorProfile ?? undefined,
     dpi: ctx.dpi ?? undefined,
+    jpegFingerprint: formatJpegFingerprintPill(ctx.jpegFingerprint),
     promptPresent: ctx.privacy.redactedFieldCount > 0,
     gpsPresent: ctx.privacy.hasGps,
   };
@@ -103,6 +123,13 @@ export function ForensicLedger({ summary: s }: { summary: ForensicSummaryView })
   }
   if (profileLabel) {
     pills.push({ label: "Colour", value: profileLabel });
+  }
+  if (s.jpegFingerprint) {
+    pills.push({
+      label: "JPEG",
+      value: s.jpegFingerprint.label,
+      tone: s.jpegFingerprint.warn ? "warn" : undefined,
+    });
   }
 
   if (pills.length === 0 && !s.gpsPresent) return null;

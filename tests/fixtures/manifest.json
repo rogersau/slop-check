@@ -294,6 +294,28 @@
       "synthetic": true,
       "sha256": "ecc870bc0c60158e2e4216013a43dadf1583697ea4923b4858bbe24b0f2c1e84",
       "bytes": 28575
+    },
+    {
+      "file": "jpeg-iptc-ai-credit.jpg",
+      "format": "jpeg",
+      "category": "metadata-ai",
+      "expectedHeadline": "ai-related",
+      "expected": "JPEG APP13 IPTC IIM Credit declaring AI generation (Made with Google AI)",
+      "expectedRules": ["iptc-ai-credit"],
+      "synthetic": true,
+      "sha256": "f75fab030fe204bfa1a3f524c159a32c0fd4d19aca09f94ea9e65c5877670572",
+      "bytes": 368
+    },
+    {
+      "file": "jpeg-iptc-ai-credit-edit.jpg",
+      "format": "jpeg",
+      "category": "metadata-ai",
+      "expectedHeadline": "ai-related",
+      "expected": "JPEG APP13 IPTC IIM Credit declaring AI-assisted editing (Edited with Generative AI)",
+      "expectedRules": ["iptc-ai-credit-edit"],
+      "synthetic": true,
+      "sha256": "512208da76423bab42f9457a498b746c0e0a3f105ef22bfdbf3fbe1a810beb2d",
+      "bytes": 373
     }
   ]
 }

@@ -309,6 +309,112 @@ describe("localEvidence", () => {
       expect(summarizeCoverage(evidence.outcomes).failed).toHaveLength(1);
     }
   });
+
+  it("includes completed local watermark coverage without adding findings on clean images", () => {
+    const evidence = localEvidence(
+      {
+        c2pa: c2paReport(
+          [
+            {
+              kind: "c2pa",
+              technique: "c2pa",
+              detection: "not_detected",
+              validation: "not_present",
+              scope: "unknown",
+              aiRelated: false,
+              issuer: null,
+              model: null,
+              generatedAt: null,
+              fieldPath: null,
+              summary: "No Content Credentials found.",
+            },
+          ],
+          { manifestPresent: false, validationState: null },
+        ),
+        c2paError: null,
+        metadata: { entries: [], limitsHit: [], skippedReason: null },
+        metadataError: null,
+        watermarks: {
+          checked: ["stealth-pnginfo", "sd-dwtdct"],
+          hits: [],
+          limitations: [],
+        },
+      },
+      unavailableCapabilities,
+      initialRemoteState,
+    );
+
+    expect(evidence.outcomes).toHaveLength(4);
+    expect(evidence.outcomes[2]).toMatchObject({
+      checkerId: "local-watermarks",
+      label: "Open watermarks",
+      status: "completed",
+      findings: [],
+    });
+    expect(evidence.findings).toHaveLength(1);
+    expect(deriveHeadline(evidence.outcomes).kind).toBe("no-signals");
+    expect(summarizeCoverage(evidence.outcomes).completed).toContain("Open watermarks");
+  });
+
+  it("elevates local open DwtDct watermark hits to ai-related without claiming provider provenance", () => {
+    const evidence = localEvidence(
+      {
+        c2pa: c2paReport(
+          [
+            {
+              kind: "c2pa",
+              technique: "c2pa",
+              detection: "not_detected",
+              validation: "not_present",
+              scope: "unknown",
+              aiRelated: false,
+              issuer: null,
+              model: null,
+              generatedAt: null,
+              fieldPath: null,
+              summary: "No Content Credentials found.",
+            },
+          ],
+          { manifestPresent: false, validationState: null },
+        ),
+        c2paError: null,
+        metadata: { entries: [], limitsHit: [], skippedReason: null },
+        metadataError: null,
+        watermarks: {
+          checked: ["stealth-pnginfo", "sd-dwtdct"],
+          hits: [
+            {
+              technique: "sd-dwtdct",
+              label: "Stable Diffusion DwtDct watermark",
+              confidence: "strong",
+              bitAccuracy: 1,
+              matchedPayload: "SDV2",
+              variant: "SDV2",
+              summary:
+                "Detected open Stable Diffusion / Diffusers DwtDct frequency-domain watermark (SDV2, 48/48 magic bits matched).",
+              aiRelated: true,
+            },
+          ],
+          limitations: [],
+        },
+      },
+      unavailableCapabilities,
+      initialRemoteState,
+    );
+
+    const headline = deriveHeadline(evidence.outcomes);
+    expect(headline.kind).toBe("ai-related");
+    expect(headline.title).toBe("Possible AI involvement");
+    expect(evidence.findings).toContainEqual(
+      expect.objectContaining({
+        technique: "sd-dwtdct",
+        detection: "detected",
+        validation: "not_applicable",
+        aiRelated: true,
+        fieldPath: "sd-dwtdct:SDV2",
+      }),
+    );
+  });
 });
 
 type LocalC2paMatrixKey =

@@ -843,6 +843,17 @@ input::placeholder {
   opacity: 0.82;
 }
 
+.clue-pill[data-tone="warn"] {
+  background: var(--v-caution-bg);
+  border-color: var(--v-caution-bd);
+  color: var(--v-caution-fg);
+}
+
+.clue-pill[data-tone="warn"] span {
+  color: inherit;
+  opacity: 0.84;
+}
+
 .privacy-note {
   display: flex;
   gap: 8px;
@@ -981,6 +992,25 @@ input::placeholder {
   gap: 18px;
   padding-top: 18px;
   border-top: 1px solid var(--line);
+}
+
+.sunny-details-stack > * {
+  min-width: 0;
+}
+
+.detection-layer-anchor,
+#visual-model-panel {
+  scroll-margin-top: 16px;
+}
+
+.signal-breakdown,
+.visual-model-panel {
+  min-width: 0;
+  overflow-x: clip;
+}
+
+.forensic-split-presets {
+  flex-wrap: wrap;
 }
 
 .evidence-guide {

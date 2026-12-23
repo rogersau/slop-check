@@ -37,6 +37,25 @@ function remoteFailureReason(reasonCode: string | null): string {
   return (reasonCode && reasons[reasonCode]) ?? "The provider check did not complete.";
 }
 
+function watermarkFindings(local: LocalCheckReport): Finding[] {
+  const hits = local.watermarks?.hits ?? [];
+  return hits.map((hit) => ({
+    // Open and stealth watermarks are non-cryptographic local clues, not authoritative
+    // provider provenance, so they map as unverified local detections (never provider SynthID).
+    kind: "metadata" as const,
+    technique: hit.technique,
+    detection: "detected" as const,
+    validation: "not_applicable" as const,
+    scope: "generation" as const,
+    aiRelated: hit.aiRelated,
+    issuer: null,
+    model: null,
+    generatedAt: null,
+    fieldPath: hit.matchedPayload ? `${hit.technique}:${hit.matchedPayload}` : hit.variant,
+    summary: hit.summary,
+  }));
+}
+
 export function localEvidence(
   local: LocalCheckReport,
   capabilities: RemoteCapabilities | null = null,
@@ -111,6 +130,17 @@ export function localEvidence(
       reasonCode: local.metadataError,
       findings: metadata,
     },
+    ...(local.watermarks && local.watermarks.checked.length > 0
+      ? [
+          {
+            checkerId: "local-watermarks",
+            label: "Open watermarks",
+            status: "completed" as const,
+            reasonCode: null,
+            findings: watermarkFindings(local),
+          },
+        ]
+      : []),
     remoteOutcome,
   ];
 

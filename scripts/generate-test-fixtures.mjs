@@ -421,6 +421,25 @@ function jpegXmpSegment(xmpBuf) {
   );
 }
 
+function jpegApp13IptcSegment(datasets) {
+  const iptcChunks = datasets.map(({ dataset, value }) => {
+    const valBuf = Buffer.from(value, "utf8");
+    return Buffer.concat([Buffer.from([0x1c, 0x02, dataset]), u16(valBuf.length, false), valBuf]);
+  });
+  const iptcBlock = Buffer.concat(iptcChunks);
+  const pad = iptcBlock.length % 2 === 1 ? Buffer.from([0x00]) : Buffer.alloc(0);
+  const irb = Buffer.concat([
+    Buffer.from("Photoshop 3.0\0", "ascii"),
+    Buffer.from("8BIM", "ascii"),
+    u16(0x0404, false),
+    Buffer.from([0x00, 0x00]),
+    u32(iptcBlock.length, false),
+    iptcBlock,
+    pad,
+  ]);
+  return jpegSegment(0xed, irb);
+}
+
 // ---------------------------------------------------------------------------
 // Extended Lossless WebP builder (VP8X + VP8L + EXIF/XMP, browser-decodable)
 // ---------------------------------------------------------------------------
@@ -916,6 +935,20 @@ writeFileSync(join(IMAGES, "png-retina-screenshot.png"), makeRetinaDisplayP3Png(
 // 14. False-positive control: Stripped social-preset 1080px JPEG (1080x720, zero metadata)
 writeFileSync(join(IMAGES, "jpeg-stripped-1080.jpg"), makeJpeg(1080, 720, 34, []));
 
+// 15. JPEG APP13 IPTC IIM Credit naming AI generation (`iptc-ai-credit`)
+writeFileSync(
+  join(IMAGES, "jpeg-iptc-ai-credit.jpg"),
+  makeJpeg(64, 64, 35, [jpegApp13IptcSegment([{ dataset: 110, value: "Made with Google AI" }])]),
+);
+
+// 16. JPEG APP13 IPTC IIM Credit naming AI-assisted editing (`iptc-ai-credit-edit`)
+writeFileSync(
+  join(IMAGES, "jpeg-iptc-ai-credit-edit.jpg"),
+  makeJpeg(64, 64, 36, [
+    jpegApp13IptcSegment([{ dataset: 110, value: "Edited with Generative AI" }]),
+  ]),
+);
+
 // ---------------------------------------------------------------------------
 // Step 3: Rewrite `tests/fixtures/manifest.json` with exact SHA-256 & metadata
 // ---------------------------------------------------------------------------
@@ -1135,6 +1168,23 @@ const FIXTURE_SPECS = [
     expectedHeadline: "no-signals",
     expectedDeliveryClue: "stripped-reencode",
     expected: "Stripped 1080px social-preset JPEG with zero metadata; non-AI control",
+  },
+  {
+    file: "jpeg-iptc-ai-credit.jpg",
+    format: "jpeg",
+    category: "metadata-ai",
+    expectedHeadline: "ai-related",
+    expectedRules: ["iptc-ai-credit"],
+    expected: "JPEG APP13 IPTC IIM Credit declaring AI generation (Made with Google AI)",
+  },
+  {
+    file: "jpeg-iptc-ai-credit-edit.jpg",
+    format: "jpeg",
+    category: "metadata-ai",
+    expectedHeadline: "ai-related",
+    expectedRules: ["iptc-ai-credit-edit"],
+    expected:
+      "JPEG APP13 IPTC IIM Credit declaring AI-assisted editing (Edited with Generative AI)",
   },
 ];
 
