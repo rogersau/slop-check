@@ -1,5 +1,6 @@
 export type MetadataSource =
   | "jpeg-exif"
+  | "jpeg-iptc"
   | "png-exif"
   | "webp-exif"
   | "avif-exif"
@@ -37,6 +38,13 @@ const XMP_NAMESPACE = "http://ns.adobe.com/xap/1.0/";
 const RDF_NAMESPACE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const XMP_META_NAMESPACE = "adobe:ns:meta/";
 const IPTC_EXT_NAMESPACE = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/";
+const PHOTOSHOP_3_HEADER = [
+  0x50, 0x68, 0x6f, 0x74, 0x6f, 0x73, 0x68, 0x6f, 0x70, 0x20, 0x33, 0x2e, 0x30, 0x00,
+];
+const EIGHT_BIM_SIGNATURE = [0x38, 0x42, 0x49, 0x4d];
+const MIDJOURNEY_JOB_ID_RE =
+  /\bJob ID:\s*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;
+const STRUCTURAL_SNIPPET_LIMIT = 64 * 1024;
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
 
@@ -106,6 +114,48 @@ function fieldKind(field: string): FieldKind {
   return null;
 }
 
+function looksLikeComfyUiGraph(raw: Uint8Array): boolean {
+  const sample = textDecoder.decode(
+    raw.subarray(0, Math.min(raw.byteLength, STRUCTURAL_SNIPPET_LIMIT)),
+  );
+  return /^\s*\{/.test(sample) && /"class_type"\s*:/.test(sample) && /"inputs"\s*:/.test(sample);
+}
+
+function looksLikeNovelAiComment(raw: Uint8Array): boolean {
+  const sample = textDecoder.decode(
+    raw.subarray(0, Math.min(raw.byteLength, STRUCTURAL_SNIPPET_LIMIT)),
+  );
+  return (
+    /^\s*\{/.test(sample) &&
+    /"uc"\s*:/.test(sample) &&
+    /"steps"\s*:/.test(sample) &&
+    /"sampler"\s*:/.test(sample) &&
+    /"scale"\s*:/.test(sample)
+  );
+}
+
+function looksLikeMidjourneyDescription(raw: Uint8Array): boolean {
+  const slice =
+    raw.byteLength <= STRUCTURAL_SNIPPET_LIMIT
+      ? raw
+      : raw.subarray(raw.byteLength - STRUCTURAL_SNIPPET_LIMIT);
+  return MIDJOURNEY_JOB_ID_RE.test(textDecoder.decode(slice));
+}
+
+function classifyRedactedPngField(field: string, valueBytes: Uint8Array): string {
+  const localName = field.slice(field.lastIndexOf(":") + 1).toLowerCase();
+  if (localName === "prompt" && looksLikeComfyUiGraph(valueBytes)) {
+    return "prompt:comfyui-graph";
+  }
+  if (localName === "comment" && looksLikeNovelAiComment(valueBytes)) {
+    return "Comment:novelai-params";
+  }
+  if (localName === "description" && looksLikeMidjourneyDescription(valueBytes)) {
+    return "Description:midjourney-job";
+  }
+  return field;
+}
+
 function addField(
   state: ParseState,
   source: MetadataSource,
@@ -129,8 +179,12 @@ function addField(
     return;
   }
 
+  const recordedField =
+    kind === "redacted" && source === "png-text"
+      ? classifyRedactedPngField(field, valueBytes)
+      : field;
   const value = kind === "tool" ? truncate(textDecoder.decode(valueBytes)) : null;
-  state.entries.push({ source, field, value, bytes: valueBytes.byteLength });
+  state.entries.push({ source, field: recordedField, value, bytes: valueBytes.byteLength });
   state.cumulativeBytes += valueBytes.byteLength;
 }
 
@@ -634,7 +688,7 @@ function parseTiff(state: ParseState, source: MetadataSource, tiff: Uint8Array):
       }
       continue;
     }
-    if (tag !== 0x0131 && tag !== 0x0132) {
+    if (tag !== 0x010e && tag !== 0x0131 && tag !== 0x0132) {
       continue;
     }
     const type = readU16(tiff, entryOffset + 2, littleEndian);
@@ -644,7 +698,6 @@ function parseTiff(state: ParseState, source: MetadataSource, tiff: Uint8Array):
     }
 
     let valueBytes: Uint8Array | null = null;
-    const field: "Software" | "DateTime" = tag === 0x0131 ? "Software" : "DateTime";
     if (count <= 4) {
       valueBytes = tiff.subarray(entryOffset + 8, entryOffset + 8 + count);
     } else {
@@ -663,6 +716,20 @@ function parseTiff(state: ParseState, source: MetadataSource, tiff: Uint8Array):
       }
       valueBytes = tiff.subarray(valueOffset, valueOffset + count);
     }
+    if (tag === 0x010e) {
+      if (valueBytes !== null) {
+        let end = valueBytes.byteLength;
+        while (end > 0 && valueBytes[end - 1] === 0) {
+          end -= 1;
+        }
+        const trimmedDesc = valueBytes.subarray(0, end);
+        if (trimmedDesc.byteLength > 0 && looksLikeMidjourneyDescription(trimmedDesc)) {
+          addRedactedPresence(state, source, "Description:midjourney-job", trimmedDesc.byteLength);
+        }
+      }
+      continue;
+    }
+    const field: "Software" | "DateTime" = tag === 0x0131 ? "Software" : "DateTime";
     const trimmed = valueBytes === null ? null : trimAscii(valueBytes);
     if (trimmed !== null) {
       addField(state, source, field, trimmed);
@@ -1102,6 +1169,122 @@ function extractXmpMetadata(
   }
 }
 
+function parseIptcIimDatasets(state: ParseState, block: Uint8Array): void {
+  if (!accountMetadataPacket(state, block.byteLength)) {
+    return;
+  }
+  let cursor = 0;
+  let datasets = 0;
+  while (cursor < block.byteLength && datasets < 512) {
+    if (block[cursor] !== 0x1c) break;
+    if (!canRead(block, cursor, 5)) {
+      skip(state, "truncated IPTC IIM dataset");
+      return;
+    }
+    datasets += 1;
+    const recordNumber = block[cursor + 1]!;
+    const datasetNumber = block[cursor + 2]!;
+    const sizeField = readU16(block, cursor + 3, false);
+    if (sizeField === null) {
+      skip(state, "truncated IPTC IIM dataset");
+      return;
+    }
+    cursor += 5;
+
+    let dataLen: number;
+    if ((sizeField & 0x8000) === 0) {
+      dataLen = sizeField;
+    } else {
+      const extLenBytes = sizeField & 0x7fff;
+      if (extLenBytes === 0 || extLenBytes > 4 || !canRead(block, cursor, extLenBytes)) {
+        skip(state, "malformed IPTC IIM extended dataset");
+        return;
+      }
+      const parsedLen = readUintBE(block, cursor, extLenBytes);
+      if (parsedLen === null) {
+        skip(state, "malformed IPTC IIM extended dataset");
+        return;
+      }
+      dataLen = parsedLen;
+      cursor += extLenBytes;
+    }
+
+    if (dataLen > FIELD_LIMIT) {
+      addOversizedField(state);
+      return;
+    }
+    if (!canRead(block, cursor, dataLen)) {
+      skip(state, "truncated IPTC IIM dataset");
+      return;
+    }
+
+    const payload = block.subarray(cursor, cursor + dataLen);
+    cursor += dataLen;
+
+    if (recordNumber === 2 && (datasetNumber === 110 || datasetNumber === 115)) {
+      const field = datasetNumber === 110 ? "iptc:Credit" : "iptc:Source";
+      let end = payload.byteLength;
+      while (end > 0 && payload[end - 1] === 0) {
+        end -= 1;
+      }
+      const decoded = textDecoder.decode(payload.subarray(0, end)).trim();
+      if (decoded.length === 0) continue;
+      if (state.entries.length >= ENTRY_LIMIT) {
+        addLimit(state, "entry limit reached");
+        return;
+      }
+      const encoded = textEncoder.encode(decoded);
+      state.entries.push({
+        source: "jpeg-iptc",
+        field,
+        value: truncate(decoded),
+        bytes: encoded.byteLength,
+      });
+    }
+  }
+}
+
+function parseJpegApp13Photoshop(state: ParseState, data: Uint8Array): void {
+  let cursor = 0;
+  let blocks = 0;
+  while (cursor + 4 <= data.byteLength && blocks < 256) {
+    if (!startsWith(data.subarray(cursor), EIGHT_BIM_SIGNATURE)) {
+      break;
+    }
+    blocks += 1;
+    if (!canRead(data, cursor, 8)) {
+      skip(state, "truncated JPEG APP13 resource block");
+      return;
+    }
+    const resourceId = readU16(data, cursor + 4, false);
+    if (resourceId === null) {
+      skip(state, "truncated JPEG APP13 resource block");
+      return;
+    }
+    const nameLen = data[cursor + 6]!;
+    const nameFieldLen = (nameLen + 2) & ~1;
+    const sizeOffset = cursor + 6 + nameFieldLen;
+    const resourceSize = readU32(data, sizeOffset, false);
+    if (resourceSize === null) {
+      skip(state, "truncated JPEG APP13 resource block");
+      return;
+    }
+    const dataOffset = sizeOffset + 4;
+    if (resourceSize > FIELD_LIMIT) {
+      addOversizedField(state);
+      return;
+    }
+    if (!canRead(data, dataOffset, resourceSize)) {
+      skip(state, "truncated JPEG APP13 resource block");
+      return;
+    }
+    if (resourceId === 0x0404) {
+      parseIptcIimDatasets(state, data.subarray(dataOffset, dataOffset + resourceSize));
+    }
+    cursor = dataOffset + resourceSize + (resourceSize & 1);
+  }
+}
+
 function parseJpeg(data: Uint8Array, state: ParseState): MetadataReport {
   let offset = 2;
   let segments = 0;
@@ -1160,6 +1343,8 @@ function parseJpeg(data: Uint8Array, state: ParseState): MetadataReport {
       ) {
         extractXmpMetadata(state, "jpeg-xmp", segment.subarray(29));
       }
+    } else if (marker === 0xed && startsWith(segment, PHOTOSHOP_3_HEADER)) {
+      parseJpegApp13Photoshop(state, segment.subarray(PHOTOSHOP_3_HEADER.length));
     }
     offset += segmentLength;
   }

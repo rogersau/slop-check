@@ -1,5 +1,6 @@
 import type { MetadataReport } from "./metadata";
 import type { C2paReport } from "./c2paReport";
+import { inspectJpegFingerprint, type JpegFingerprint } from "./jpegFingerprint";
 
 export type ForensicCamera = {
   make: string | null;
@@ -32,6 +33,7 @@ export type ForensicContext = {
   colorProfile: string | null;
   dpi: number | null;
   deliveryClues: ForensicDeliveryClue[];
+  jpegFingerprint?: JpegFingerprint | null;
 };
 
 const textDecoder = new TextDecoder();
@@ -537,6 +539,12 @@ export function inspectForensicContext(
     });
   }
 
+  const jpegFingerprint =
+    options.format === "image/jpeg" ||
+    (data.byteLength >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff)
+      ? inspectJpegFingerprint(data)
+      : null;
+
   return {
     camera: details.camera,
     software: [...softwareSet].slice(0, 6),
@@ -548,5 +556,6 @@ export function inspectForensicContext(
     colorProfile: details.colorProfile,
     dpi: details.dpi,
     deliveryClues,
+    jpegFingerprint,
   };
 }

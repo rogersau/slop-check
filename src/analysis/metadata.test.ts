@@ -1173,4 +1173,234 @@ describe("parseMetadata", () => {
       expect(JSON.stringify(gpsRes)).not.toContain("37,46.49N");
     });
   });
+
+  describe("deeper AI generator metadata and JPEG IPTC IIM (APP13)", () => {
+    function u16be(value: number): Uint8Array {
+      const out = new Uint8Array(2);
+      new DataView(out.buffer).setUint16(0, value, false);
+      return out;
+    }
+
+    function iptcDataset(record: number, dataset: number, value: string): Uint8Array {
+      const data = ascii(value);
+      return join(Uint8Array.of(0x1c, record, dataset), u16be(data.byteLength), data);
+    }
+
+    function photoshopIrb(resourceId: number, payload: Uint8Array, name = ""): Uint8Array {
+      const nameBytes = ascii(name);
+      const namePad = (1 + nameBytes.byteLength) % 2 === 1 ? Uint8Array.of(0) : new Uint8Array();
+      const payloadPad = payload.byteLength % 2 === 1 ? Uint8Array.of(0) : new Uint8Array();
+      return join(
+        ascii("8BIM"),
+        u16be(resourceId),
+        Uint8Array.of(nameBytes.byteLength),
+        nameBytes,
+        namePad,
+        u32(payload.byteLength, false),
+        payload,
+        payloadPad,
+      );
+    }
+
+    it("detects ComfyUI prompt-only graphs across PNG tEXt, iTXt, and zTXt without leaking prompt text", async () => {
+      const secret = "COMFY_SECRET_PROMPT_CANARY_7741";
+      const comfyPrompt = ascii(
+        JSON.stringify({
+          "3": { class_type: "KSampler", inputs: { seed: 42, steps: 20 } },
+          "6": { class_type: "CLIPTextEncode", inputs: { text: secret } },
+        }),
+      );
+
+      // tEXt
+      const textRes = await parseMetadata(arrayBuffer(pngText("prompt", comfyPrompt)));
+      expect(textRes.entries).toEqual([
+        {
+          source: "png-text",
+          field: "prompt:comfyui-graph",
+          value: null,
+          bytes: comfyPrompt.byteLength,
+        },
+      ]);
+      expect(JSON.stringify(textRes)).not.toContain(secret);
+
+      // uncompressed iTXt
+      const itxtRes = await parseMetadata(arrayBuffer(pngItxt("prompt", comfyPrompt, 0)));
+      expect(itxtRes.entries).toEqual([
+        {
+          source: "png-text",
+          field: "prompt:comfyui-graph",
+          value: null,
+          bytes: comfyPrompt.byteLength,
+        },
+      ]);
+      expect(JSON.stringify(itxtRes)).not.toContain(secret);
+
+      // compressed iTXt
+      const deflated = await deflate(comfyPrompt);
+      const itxtCompRes = await parseMetadata(arrayBuffer(pngItxt("prompt", deflated, 1)));
+      expect(itxtCompRes.entries).toEqual([
+        {
+          source: "png-text",
+          field: "prompt:comfyui-graph",
+          value: null,
+          bytes: comfyPrompt.byteLength,
+        },
+      ]);
+      expect(JSON.stringify(itxtCompRes)).not.toContain(secret);
+
+      // zTXt
+      const ztxtChunk = join(ascii("prompt"), Uint8Array.of(0, 0), deflated);
+      const ztxtRes = await parseMetadata(
+        arrayBuffer(
+          join(PNG_SIGNATURE, pngChunk("zTXt", ztxtChunk), pngChunk("IEND", new Uint8Array())),
+        ),
+      );
+      expect(ztxtRes.entries).toEqual([
+        {
+          source: "png-text",
+          field: "prompt:comfyui-graph",
+          value: null,
+          bytes: comfyPrompt.byteLength,
+        },
+      ]);
+      expect(JSON.stringify(ztxtRes)).not.toContain(secret);
+
+      // Non-ComfyUI plain prompt remains plain redacted "prompt"
+      const plain = ascii(`Plain non-graph ${secret}`);
+      const plainRes = await parseMetadata(arrayBuffer(pngText("prompt", plain)));
+      expect(plainRes.entries).toEqual([
+        { source: "png-text", field: "prompt", value: null, bytes: plain.byteLength },
+      ]);
+      expect(JSON.stringify(plainRes)).not.toContain(secret);
+    });
+
+    it("detects NovelAI Comment JSON in PNG chunks without leaking prompt or negative prompt", async () => {
+      const secret = "NOVELAI_SECRET_PROMPT_CANARY_5512";
+      const secretUc = "NOVELAI_SECRET_NEGATIVE_CANARY_5512";
+      const novelAiJson = ascii(
+        JSON.stringify({
+          prompt: secret,
+          steps: 28,
+          height: 1216,
+          width: 832,
+          scale: 5.5,
+          seed: 987654321,
+          sampler: "k_euler_ancestral",
+          uc: secretUc,
+        }),
+      );
+
+      const res = await parseMetadata(arrayBuffer(pngText("Comment", novelAiJson)));
+      expect(res.entries).toEqual([
+        {
+          source: "png-text",
+          field: "Comment:novelai-params",
+          value: null,
+          bytes: novelAiJson.byteLength,
+        },
+      ]);
+      expect(JSON.stringify(res)).not.toContain(secret);
+      expect(JSON.stringify(res)).not.toContain(secretUc);
+
+      // Ordinary Comment without NovelAI keys remains redacted "Comment"
+      const ordinary = ascii('{"note":"taken at Sydney Harbour"}');
+      const ordinaryRes = await parseMetadata(arrayBuffer(pngText("Comment", ordinary)));
+      expect(ordinaryRes.entries).toEqual([
+        { source: "png-text", field: "Comment", value: null, bytes: ordinary.byteLength },
+      ]);
+    });
+
+    it("detects Midjourney Job ID in PNG Description and JPEG EXIF ImageDescription (0x010e) without leaking prompt", async () => {
+      const secret = "MIDJOURNEY_SECRET_PROMPT_CANARY_3391";
+      const mjText = `${secret} — cinematic lighting --ar 16:9 --v 6.1 Job ID: 123e4567-e89b-12d3-a456-426614174000`;
+      const mjBytes = ascii(mjText);
+
+      // PNG Description
+      const pngRes = await parseMetadata(arrayBuffer(pngText("Description", mjBytes)));
+      expect(pngRes.entries).toEqual([
+        {
+          source: "png-text",
+          field: "Description:midjourney-job",
+          value: null,
+          bytes: mjBytes.byteLength,
+        },
+      ]);
+      expect(JSON.stringify(pngRes)).not.toContain(secret);
+      expect(JSON.stringify(pngRes)).not.toContain("123e4567-e89b-12d3-a456-426614174000");
+
+      // JPEG EXIF ImageDescription (0x010e) in both little-endian and big-endian TIFF
+      for (const littleEndian of [true, false]) {
+        const exifSeg = makeExif(littleEndian, 0x010e, `${mjText}\0`);
+        const jpgRes = await parseMetadata(arrayBuffer(jpeg(jpegSegment(0xe1, exifSeg))));
+        expect(jpgRes.entries).toEqual([
+          {
+            source: "jpeg-exif",
+            field: "Description:midjourney-job",
+            value: null,
+            bytes: mjBytes.byteLength,
+          },
+        ]);
+        expect(JSON.stringify(jpgRes)).not.toContain(secret);
+      }
+
+      // Ordinary EXIF ImageDescription produces no entries and never leaks caption
+      const ordinaryExif = makeExif(false, 0x010e, "OLYMPUS DIGITAL CAMERA private caption\0");
+      const ordinaryRes = await parseMetadata(arrayBuffer(jpeg(jpegSegment(0xe1, ordinaryExif))));
+      expect(ordinaryRes.entries).toEqual([]);
+      expect(JSON.stringify(ordinaryRes)).not.toContain("private caption");
+    });
+
+    it("extracts bounded Credit (2:110) and Source (2:115) from JPEG APP13 Photoshop 3.0 8BIM 0x0404", async () => {
+      const iptcBlock = join(
+        iptcDataset(1, 90, "\x1b%G"),
+        iptcDataset(2, 110, "Made with Google AI"),
+        iptcDataset(2, 115, "Google Imagen 3"),
+        iptcDataset(2, 120, "PRIVATE_CAPTION_SHOULD_NOT_BE_EXTRACTED"),
+      );
+      const app13Payload = join(
+        ascii("Photoshop 3.0\0"),
+        photoshopIrb(0x040c, ascii("thumb"), "Odd"),
+        photoshopIrb(0x0404, iptcBlock, "IPTC"),
+      );
+
+      const res = await parseMetadata(arrayBuffer(jpeg(jpegSegment(0xed, app13Payload))));
+      expect(res.skippedReason).toBeNull();
+      expect(res.entries).toEqual([
+        { source: "jpeg-iptc", field: "iptc:Credit", value: "Made with Google AI", bytes: 19 },
+        { source: "jpeg-iptc", field: "iptc:Source", value: "Google Imagen 3", bytes: 15 },
+      ]);
+      expect(JSON.stringify(res)).not.toContain("PRIVATE_CAPTION_SHOULD_NOT_BE_EXTRACTED");
+    });
+
+    it("bounds long IPTC APP13 fields and safely handles truncated or non-Photoshop APP13 segments", async () => {
+      const longCredit = "A".repeat(260);
+      const app13Long = join(
+        ascii("Photoshop 3.0\0"),
+        photoshopIrb(0x0404, iptcDataset(2, 110, longCredit)),
+      );
+      const longRes = await parseMetadata(arrayBuffer(jpeg(jpegSegment(0xed, app13Long))));
+      expect(longRes.entries).toEqual([
+        { source: "jpeg-iptc", field: "iptc:Credit", value: "A".repeat(200), bytes: 260 },
+      ]);
+
+      // Truncated 8BIM block does not throw
+      const truncated = join(
+        ascii("Photoshop 3.0\0"),
+        ascii("8BIM"),
+        u16be(0x0404),
+        Uint8Array.of(0, 0),
+        u32(100, false),
+        Uint8Array.of(0x1c, 2, 110),
+      );
+      const truncRes = await parseMetadata(arrayBuffer(jpeg(jpegSegment(0xed, truncated))));
+      expect(truncRes.entries).toEqual([]);
+      expect(truncRes.skippedReason).toMatch(/truncated/i);
+
+      // Non-Photoshop APP13 segment is silently ignored
+      const otherApp13 = ascii("SomeOtherVendor\0payload");
+      const otherRes = await parseMetadata(arrayBuffer(jpeg(jpegSegment(0xed, otherApp13))));
+      expect(otherRes.entries).toEqual([]);
+      expect(otherRes.skippedReason).toBeNull();
+    });
+  });
 });
