@@ -49,7 +49,7 @@ export const METADATA_RULES: MetadataRule[] = [
     id: "generator-tool",
     field: /^(Software|xmp:CreatorTool|Generator)$/i,
     value:
-      /\b(?:dall[-·\s]?e|midjourney|stable[-_\s]+diffusion|sdxl|comfyui|invokeai|automatic1111|novelai|firefly|imagen|gemini|grok|leonardo|ideogram|flux|black[\s_-]+forest[\s_-]+labs|gpt[-_\s]*image|openai|recraft|playground[\s_-]*ai|krea|bria|luma|runway|sora|dreamstudio|fooocus|swarmui|draw[\s_-]+things|civitai|seedream|qwen[-_\s]*image|nano[-_\s]+banana|bing[\s_-]+image[\s_-]+creator)\b/i,
+      /\b(?:dall[-·\s]?e|midjourney|stable[-_\s]+diffusion|sdxl|comfyui|invokeai|automatic1111|novelai|adobe[\s_-]+firefly|firefly[\s._-]+(?:image|ai|gen(?:erative)?|model|v?[1-9]\d?(?:\.\d+)?)|google[\s_-]+imagen|imagen[\s._-]*(?:[1-9]\d?(?:\.\d+)?|fast|ultra)|google[\s_-]+gemini|gemini[\s._-]+(?:ai|pro|flash|ultra|nano|image|imagen|exp|live|advanced|[1-9]\d?\.\d+|[1-9]\d?[\s._-]+(?:pro|flash|ultra|nano|image|exp|live|thinking))|xai[\s_-]+grok|grok[\s._-]+(?:ai|imagine|image|aurora|[1-9]\d?(?:\.\d+)?)|leonardo[\s._-]+(?:ai|phoenix|diffusion|kino|vision)|ideogram|flux(?:[._-][1-9]\d?(?:\.\d+)*|[\s_-]+(?:[1-9]\d?(?:\.\d+)*|dev|schnell|pro|kontext|ultra|fill|canny|depth|redux|ai))|black[\s_-]+forest[\s_-]+labs|gpt[-_\s]*image|openai|recraft|playground[\s_-]*ai|krea[\s._-]+(?:ai|realtime|image|video|flux)|bria[\s._-]+(?:ai|fibo|image|diffusion)|luma[\s._-]+(?:ai|labs|dream[\s_-]+machine|photon|ray)|runway[\s._-]*(?:ml|ai|gen[-_\s]*\d+)|sora[\s._-]+(?:ai|video|image|[1-9]\d?(?:\.\d+)?)|dreamstudio|fooocus|swarmui|draw[\s_-]+things|civitai|seedream|qwen[-_\s]*image|nano[-_\s]+banana|bing[\s_-]+image[\s_-]+creator)\b/i,
     aiRelated: true,
     scope: "generation",
     summary:

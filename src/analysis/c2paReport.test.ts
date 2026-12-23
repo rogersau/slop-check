@@ -438,9 +438,7 @@ describe("buildC2paReport", () => {
 
   it("uses active-manifest validation results instead of aggregate legacy statuses", () => {
     const store = makeStore({ state: "Trusted", success: TRUSTED_CODES });
-    store.validation_status = [
-      { code: "ingredient.claimSignature.mismatch", success: false },
-    ];
+    store.validation_status = [{ code: "ingredient.claimSignature.mismatch", success: false }];
     const report = buildC2paReport(store);
     expect(report.validationCodes.failure).not.toContain("ingredient.claimSignature.mismatch");
     expect(report.validationState).toBe("Trusted");
@@ -523,5 +521,293 @@ describe("buildC2paReport", () => {
     expect(report.findings).toContainEqual(
       expect.objectContaining({ scope: "generation", aiRelated: true }),
     );
+  });
+
+  it("never elevates a vendor-spoofing untrusted issuer to trusted", () => {
+    const validUntrusted = buildC2paReport(
+      makeStore({
+        state: "Valid",
+        issuer: "OpenAI OpCo, LLC",
+        success: ["claimSignature.validated", "assertion.dataHash.match"],
+        failure: ["signingCredential.untrusted"],
+        sourceType: "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+      }),
+    );
+    expect(validUntrusted.validationState).toBe("Valid");
+    expect(validUntrusted.signature?.issuer).toBe("OpenAI OpCo, LLC");
+    expect(validUntrusted.findings[0]).toMatchObject({
+      technique: "c2pa",
+      validation: "valid_untrusted",
+      issuer: "OpenAI OpCo, LLC",
+    });
+    expect(validUntrusted.findings).toContainEqual(
+      expect.objectContaining({
+        technique: "c2pa.actions",
+        validation: "valid_untrusted",
+        scope: "generation",
+        aiRelated: true,
+        issuer: "OpenAI OpCo, LLC",
+      }),
+    );
+
+    // Even if SDK reports state "Trusted" alongside signingCredential.untrusted, downgrade to Valid.
+    const downgraded = buildC2paReport(
+      makeStore({
+        state: "Trusted",
+        issuer: "OpenAI OpCo, LLC",
+        success: ["claimSignature.validated", "assertion.dataHash.match"],
+        failure: ["signingCredential.untrusted"],
+        sourceType: "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+      }),
+    );
+    expect(downgraded.validationState).toBe("Valid");
+    expect(downgraded.findings[0]).toMatchObject({ validation: "valid_untrusted" });
+    expect(downgraded.limitations.join(" ")).toMatch(/prevented treating this record as trusted/i);
+  });
+
+  it("maps expired or outside-validity signatures (claimSignature.outsideValidity) to invalid", () => {
+    for (const reportedState of ["Invalid", "Valid", "Trusted"] as const) {
+      const report = buildC2paReport(
+        makeStore({
+          state: reportedState,
+          success: ["assertion.dataHash.match"],
+          failure: ["claimSignature.outsideValidity"],
+          sourceType: "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+        }),
+      );
+      expect(report.validationState).toBe("Invalid");
+      expect(report.validationCodes.failure).toContain("claimSignature.outsideValidity");
+      expect(report.findings[0]).toMatchObject({ validation: "invalid" });
+      expect(report.findings[1]).toMatchObject({
+        technique: "c2pa.actions",
+        validation: "invalid",
+        scope: "generation",
+        aiRelated: true,
+      });
+    }
+  });
+
+  it("maps assertion.hashedURI.mismatch to invalid both in activeManifest and legacy fallback", () => {
+    const activeMismatch = buildC2paReport(
+      makeStore({
+        state: "Invalid",
+        success: ["claimSignature.validated"],
+        failure: ["assertion.hashedURI.mismatch"],
+        sourceType: "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+      }),
+    );
+    expect(activeMismatch.validationState).toBe("Invalid");
+    expect(activeMismatch.validationCodes.failure).toContain("assertion.hashedURI.mismatch");
+    expect(activeMismatch.findings[0]).toMatchObject({ validation: "invalid" });
+
+    // Legacy fallback when validation_results is absent
+    const legacyStore = makeStore({
+      state: "Trusted",
+      success: TRUSTED_CODES,
+      sourceType: "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture",
+    });
+    legacyStore.validation_results = null;
+    legacyStore.validation_status = [{ code: "assertion.hashedURI.mismatch", success: false }];
+    const legacyReport = buildC2paReport(legacyStore);
+    expect(legacyReport.validationState).toBe("Invalid");
+    expect(legacyReport.findings[0]).toMatchObject({ validation: "invalid" });
+  });
+
+  it("preserves separate findings across combined capture, non-AI edit, AI edit, and AI ingredient chains", () => {
+    const source = "http://cv.iptc.org/newscodes/digitalsourcetype/";
+    const store = makeStore({
+      state: "Trusted",
+      success: TRUSTED_CODES,
+      actions: [
+        { action: "c2pa.created", sourceType: `${source}digitalCapture` },
+        { action: "c2pa.cropped" },
+        { action: "c2pa.edited", sourceType: `${source}compositeWithTrainedAlgorithmicMedia` },
+        { action: "c2pa.edited", sourceType: `${source}algorithmicallyEnhanced` },
+      ],
+    });
+    store.manifests![store.active_manifest!]!.ingredients = [
+      {
+        title: "camera-base.jpg",
+        relationship: "parentOf",
+        ...({ digitalSourceType: `${source}digitalCapture` } as Record<string, unknown>),
+      },
+      {
+        title: "ai-sky-layer.png",
+        relationship: "componentOf",
+        ...({ digitalSourceType: `${source}trainedAlgorithmicMedia` } as Record<string, unknown>),
+      },
+    ];
+
+    const report = buildC2paReport(store);
+    expect(report.validationState).toBe("Trusted");
+    expect(report.ingredients).toEqual([
+      {
+        title: "camera-base.jpg",
+        relationship: "parentOf",
+        digitalSourceType: `${source}digitalCapture`,
+        aiRelated: false,
+      },
+      {
+        title: "ai-sky-layer.png",
+        relationship: "componentOf",
+        digitalSourceType: `${source}trainedAlgorithmicMedia`,
+        aiRelated: true,
+      },
+    ]);
+    expect(
+      report.findings.slice(1).map((f) => ({
+        technique: f.technique,
+        scope: f.scope,
+        aiRelated: f.aiRelated,
+        fieldPath: f.fieldPath,
+      })),
+    ).toEqual([
+      {
+        technique: "c2pa.actions",
+        scope: "capture",
+        aiRelated: false,
+        fieldPath: "c2pa.actions.actions[0].digitalSourceType",
+      },
+      {
+        technique: "c2pa.actions",
+        scope: "edit",
+        aiRelated: false,
+        fieldPath: "c2pa.actions.actions[1].action",
+      },
+      {
+        technique: "c2pa.actions",
+        scope: "edit",
+        aiRelated: true,
+        fieldPath: "c2pa.actions.actions[2].digitalSourceType",
+      },
+      {
+        technique: "c2pa.actions",
+        scope: "edit",
+        aiRelated: true,
+        fieldPath: "c2pa.actions.actions[3].digitalSourceType",
+      },
+      {
+        technique: "c2pa.ingredients",
+        scope: "ingredient",
+        aiRelated: true,
+        fieldPath: "c2pa.ingredients[1].digitalSourceType",
+      },
+    ]);
+    // AI edits + AI ingredient must never collapse into full-image AI generation.
+    expect(report.findings.some((f) => f.scope === "generation")).toBe(false);
+  });
+
+  it("treats computationalCapture as non-AI capture evidence", () => {
+    const report = buildC2paReport(
+      makeStore({
+        state: "Trusted",
+        success: TRUSTED_CODES,
+        action: "c2pa.created",
+        sourceType: "http://cv.iptc.org/newscodes/digitalsourcetype/computationalCapture",
+      }),
+    );
+
+    expect(report.actions).toEqual([
+      expect.objectContaining({
+        action: "c2pa.created",
+        digitalSourceType: "http://cv.iptc.org/newscodes/digitalsourcetype/computationalCapture",
+        aiRelated: false,
+        scope: "capture",
+      }),
+    ]);
+    expect(report.findings).toContainEqual(
+      expect.objectContaining({
+        technique: "c2pa.actions",
+        detection: "detected",
+        validation: "trusted",
+        scope: "capture",
+        aiRelated: false,
+      }),
+    );
+    expect(report.findings.some((finding) => finding.aiRelated)).toBe(false);
+  });
+
+  it("handles c2pa.actions.v2 template edge cases (null overrides, missing properties, malformed entries, assertion isolation)", () => {
+    const source = "http://cv.iptc.org/newscodes/digitalsourcetype/";
+    const store = makeStore({ state: "Trusted", success: TRUSTED_CODES });
+    store.manifests![store.active_manifest!]!.assertions = [
+      {
+        label: "c2pa.actions.v2",
+        data: {
+          templates: [
+            null,
+            { action: "*", digitalSourceType: `${source}trainedAlgorithmicMedia` },
+            // Later template for same action without digitalSourceType must not erase earlier source default
+            { action: "*", softwareAgent: "OtherTool/2.0" },
+            // Specific action template setting non-string null clears wildcard AI default for c2pa.edited
+            { action: "c2pa.edited", digitalSourceType: null },
+            // Specific action template setting capture overrides wildcard AI default
+            { action: "c2pa.created", digitalSourceType: `${source}computationalCapture` },
+          ],
+          actions: [
+            null,
+            { action: "" },
+            { action: "c2pa.created" },
+            { action: "c2pa.edited" },
+            { action: "c2pa.watermarked" },
+            { action: "c2pa.watermarked", digitalSourceType: `${source}humanEdits` },
+          ],
+        },
+      },
+      // Second v2 assertion has no templates — templates from the first assertion must not bleed across
+      {
+        label: "c2pa.actions.v2",
+        data: {
+          actions: [{ action: "c2pa.created" }],
+        },
+      },
+    ];
+
+    const report = buildC2paReport(store);
+    expect(
+      report.actions.map((a) => ({
+        action: a.action,
+        scope: a.scope,
+        aiRelated: a.aiRelated,
+        sourceFieldPath: a.sourceFieldPath,
+        actionFieldPath: a.actionFieldPath,
+      })),
+    ).toEqual([
+      {
+        action: "c2pa.created",
+        scope: "capture",
+        aiRelated: false,
+        sourceFieldPath: "c2pa.actions.v2.templates[4].digitalSourceType",
+        actionFieldPath: "c2pa.actions.v2.actions[2].action",
+      },
+      {
+        action: "c2pa.edited",
+        scope: "edit",
+        aiRelated: false,
+        sourceFieldPath: "c2pa.actions.v2.templates[3].digitalSourceType",
+        actionFieldPath: "c2pa.actions.v2.actions[3].action",
+      },
+      {
+        action: "c2pa.watermarked",
+        scope: "generation",
+        aiRelated: true,
+        sourceFieldPath: "c2pa.actions.v2.templates[1].digitalSourceType",
+        actionFieldPath: "c2pa.actions.v2.actions[4].action",
+      },
+      {
+        action: "c2pa.watermarked",
+        scope: "edit",
+        aiRelated: false,
+        sourceFieldPath: "c2pa.actions.v2.actions[5].digitalSourceType",
+        actionFieldPath: "c2pa.actions.v2.actions[5].action",
+      },
+      {
+        action: "c2pa.created",
+        scope: "unknown",
+        aiRelated: false,
+        sourceFieldPath: undefined,
+        actionFieldPath: "c2pa.actions.v2.actions[0].action",
+      },
+    ]);
   });
 });

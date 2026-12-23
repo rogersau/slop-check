@@ -220,4 +220,137 @@ describe("inspectForensicContext", () => {
     });
     expect(ctx.privacy.redactedFieldCount).toBe(1);
   });
+
+  it("does not false-alarm GPS for an empty single-tag GPS IFD and never leaks XMP GPS coordinates", () => {
+    // Minimal JPEG with a 1-tag GPS IFD (e.g. GPSVersionID only, no coordinates)
+    const gpsTiff = new Uint8Array(48);
+    const gView = new DataView(gpsTiff.buffer);
+    gpsTiff.set(enc.encode("MM"), 0);
+    gView.setUint16(2, 42, false);
+    gView.setUint32(4, 8, false);
+    gView.setUint16(8, 1, false); // 1 IFD0 entry
+    gView.setUint16(10, 0x8825, false); // GPSInfoIFDPointer
+    gView.setUint16(12, 4, false);
+    gView.setUint32(14, 1, false);
+    gView.setUint32(18, 26, false);
+    gView.setUint16(26, 1, false); // only 1 GPS tag (< 2 required)
+    const gpsExif = join(enc.encode("Exif\0\0"), gpsTiff);
+    const segLen = new Uint8Array(2);
+    new DataView(segLen.buffer).setUint16(0, gpsExif.byteLength + 2, false);
+    const singleTagGpsJpeg = join(
+      Uint8Array.of(0xff, 0xd8, 0xff, 0xe1),
+      segLen,
+      gpsExif,
+      Uint8Array.of(0xff, 0xd9),
+    );
+    const singleTagCtx = inspectForensicContext(singleTagGpsJpeg.buffer as ArrayBuffer, {
+      format: "image/jpeg",
+      width: 1200,
+      height: 800,
+      metadata: { entries: [], limitsHit: [], skippedReason: null },
+      c2pa: null,
+    });
+    expect(singleTagCtx.privacy.hasGps).toBe(false);
+
+    const xmp = enc.encode(
+      '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:GPSLatitude="33,52.1S" exif:GPSLongitude="151,12.5E"/></rdf:RDF></x:xmpmeta>',
+    );
+    const webpXmpChunk = join(
+      enc.encode("XMP "),
+      (() => {
+        const b = new Uint8Array(4);
+        new DataView(b.buffer).setUint32(0, xmp.byteLength, true);
+        return b;
+      })(),
+      xmp,
+      xmp.byteLength % 2 === 1 ? Uint8Array.of(0) : new Uint8Array(),
+    );
+    const riffLen = new Uint8Array(4);
+    new DataView(riffLen.buffer).setUint32(0, 4 + webpXmpChunk.byteLength, true);
+    const webpBytes = join(enc.encode("RIFF"), riffLen, enc.encode("WEBP"), webpXmpChunk);
+
+    const ctx = inspectForensicContext(webpBytes.buffer as ArrayBuffer, {
+      format: "image/webp",
+      width: 1200,
+      height: 800,
+      metadata: { entries: [], limitsHit: [], skippedReason: null },
+      c2pa: null,
+    });
+
+    expect(ctx.privacy.hasGps).toBe(true);
+    expect(JSON.stringify(ctx)).not.toContain("33,52.1S");
+    expect(JSON.stringify(ctx)).not.toContain("151,12.5E");
+    expect(ctx.deliveryClues).toEqual([]);
+  });
+
+  it("strips control characters and bounds field lengths in software strings", () => {
+    const longHostile = `\x00\x07\x1b${"A".repeat(160)}\x7f`;
+    const ctx = inspectForensicContext(new ArrayBuffer(0), {
+      format: "image/avif",
+      width: 1080,
+      height: 1080,
+      metadata: {
+        entries: [{ source: "avif-exif", field: "Software", value: longHostile, bytes: 164 }],
+        limitsHit: [],
+        skippedReason: null,
+      },
+      c2pa: null,
+    });
+
+    expect(ctx.software).toEqual(["A".repeat(120)]);
+    // Metadata entry present -> not treated as stripped re-encode
+    expect(ctx.deliveryClues).toEqual([]);
+  });
+
+  it("flags stripped AVIF files and decodes all IPTC digitalSourceType categories", () => {
+    const strippedAvif = inspectForensicContext(new ArrayBuffer(0), {
+      format: "image/avif",
+      width: 1080,
+      height: 1080,
+      metadata: { entries: [], limitsHit: [], skippedReason: null },
+      c2pa: null,
+    });
+    expect(strippedAvif.deliveryClues).toHaveLength(1);
+    expect(strippedAvif.deliveryClues[0]?.id).toBe("stripped-reencode");
+    expect(strippedAvif.deliveryClues[0]?.detail).toContain("AVIF");
+    expect(strippedAvif.deliveryClues[0]?.detail).toContain("1080px");
+
+    const categories: { uri: string; category: "ai" | "ai-edit" | "capture" | "other" }[] = [
+      {
+        uri: "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+        category: "ai",
+      },
+      {
+        uri: "http://cv.iptc.org/newscodes/digitalsourcetype/algorithmicallyEnhanced",
+        category: "ai-edit",
+      },
+      {
+        uri: "http://cv.iptc.org/newscodes/digitalsourcetype/computationalCapture",
+        category: "capture",
+      },
+      {
+        uri: "http://cv.iptc.org/newscodes/digitalsourcetype/humanEdits",
+        category: "other",
+      },
+    ];
+    for (const item of categories) {
+      const ctx = inspectForensicContext(new ArrayBuffer(0), {
+        format: "image/png",
+        metadata: {
+          entries: [
+            {
+              source: "png-xmp",
+              field: "iptcExt:DigitalSourceType",
+              value: item.uri,
+              bytes: item.uri.length,
+            },
+          ],
+          limitsHit: [],
+          skippedReason: null,
+        },
+        c2pa: null,
+      });
+      expect(ctx.digitalSourceType?.category).toBe(item.category);
+    }
+  });
 });
