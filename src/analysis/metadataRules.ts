@@ -46,6 +46,26 @@ export const METADATA_RULES: MetadataRule[] = [
       "Unsigned IPTC metadata declares camera or device capture. This is editable metadata, not cryptographic proof.",
   },
   {
+    id: "iptc-ai-credit-edit",
+    field: /^iptc:(?:Credit|Source)$/i,
+    value:
+      /\b(?:(?:edited|modified|enhanced|retouched)\s+(?:with|by|using)\s+(?:[\w-]+\s+){0,2}(?:generative\s+)?ai|ai[-\s]+(?:edited|modified|enhanced)|compositeWithTrainedAlgorithmicMedia|algorithmicallyEnhanced)\b/i,
+    aiRelated: true,
+    scope: "edit",
+    summary:
+      "Unsigned IPTC credit/source metadata declares AI-assisted editing. Metadata can be edited, so treat this as a clue, not proof.",
+  },
+  {
+    id: "iptc-ai-credit",
+    field: /^iptc:(?:Credit|Source)$/i,
+    value:
+      /\b(?:(?:made|generated|created|produced|synthesi[sz]ed|imagined)\s+(?:with|by|using)\s+(?:[\w-]+\s+){0,2}(?:generative\s+)?ai|ai[-\s]+generated|generative\s+ai|trainedAlgorithmicMedia|(?:made|generated|created)\s+(?:with|by|using)\s+(?:adobe\s+firefly|midjourney|dall[-·\s]?e|stable[-_\s]+diffusion|google\s+(?:imagen|gemini)|bing\s+image\s+creator|meta\s+ai)|adobe[\s_-]+firefly|firefly[\s._-]+(?:ai|image|gen(?:erative)?|v?[1-9]\d?(?:\.\d+)?)|google[\s_-]+(?:ai|imagen|gemini)|meta[\s_-]+ai|dall[-·\s]?e|midjourney|stable[-_\s]+diffusion|comfyui|invokeai|automatic1111|novelai|ideogram|gpt[-_\s]*image|bing[\s_-]+image[\s_-]+creator|grok[\s._-]+imagine|black[\s_-]+forest[\s_-]+labs)\b/i,
+    aiRelated: true,
+    scope: "generation",
+    summary:
+      "Unsigned IPTC credit/source metadata declares AI generation. Metadata can be edited, so treat this as a clue, not proof.",
+  },
+  {
     id: "generator-tool",
     field: /^(Software|xmp:CreatorTool|Generator)$/i,
     value:
@@ -73,7 +93,7 @@ export const METADATA_RULES: MetadataRule[] = [
   {
     id: "ai-generator-chunk",
     field:
-      /^(?:invokeai_metadata|invokeai_graph|sd-metadata|dream|sui_image_params|generation_data|novelai_metadata|comfyui|UserComment:ai-parameters)$/i,
+      /^(?:invokeai_metadata|invokeai_graph|sd-metadata|dream|sui_image_params|generation_data|novelai_metadata|comfyui|UserComment:ai-parameters|prompt:comfyui-graph|Comment:novelai-params|Description:midjourney-job)$/i,
     aiRelated: true,
     scope: "generation",
     summary:
@@ -101,6 +121,7 @@ export const METADATA_RULES: MetadataRule[] = [
 
 function techniqueFor(entry: MetadataEntry): string {
   if (entry.source === "png-text") return "png-text";
+  if (entry.source === "jpeg-iptc") return "iptc";
   if (
     entry.source === "jpeg-exif" ||
     entry.source === "png-exif" ||

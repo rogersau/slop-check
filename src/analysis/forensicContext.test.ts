@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import { inspectForensicContext } from "./forensicContext";
+import { buildStandardQuantTable, JPEG_ZIGZAG_TO_NATURAL } from "./jpegFingerprint";
 import type { MetadataReport } from "./metadata";
 
 const PNG_SIG = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -352,5 +353,63 @@ describe("inspectForensicContext", () => {
       });
       expect(ctx.digitalSourceType?.category).toBe(item.category);
     }
+  });
+
+  it("attaches jpegFingerprint for JPEG images and null for non-JPEG formats", () => {
+    const luma = buildStandardQuantTable("luminance", 95);
+    const chroma = buildStandardQuantTable("chrominance", 95);
+    const packTable = (id: number, natural: Uint16Array) => {
+      const out = new Uint8Array(65);
+      out[0] = id;
+      for (let k = 0; k < 64; k += 1) {
+        out[1 + k] = natural[JPEG_ZIGZAG_TO_NATURAL[k]!]!;
+      }
+      return out;
+    };
+    const dqtPayload = join(packTable(0, luma), packTable(1, chroma));
+    const dqtLen = new Uint8Array(2);
+    new DataView(dqtLen.buffer).setUint16(0, dqtPayload.byteLength + 2, false);
+    const sofPayload = Uint8Array.of(8, 2, 0, 2, 0, 3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1);
+    const sofLen = new Uint8Array(2);
+    new DataView(sofLen.buffer).setUint16(0, sofPayload.byteLength + 2, false);
+    const jpg = join(
+      Uint8Array.of(0xff, 0xd8),
+      Uint8Array.of(0xff, 0xdb),
+      dqtLen,
+      dqtPayload,
+      Uint8Array.of(0xff, 0xc0),
+      sofLen,
+      sofPayload,
+      Uint8Array.of(0xff, 0xd9),
+    );
+
+    const jpgCtx = inspectForensicContext(jpg.buffer as ArrayBuffer, {
+      format: "image/jpeg",
+      width: 512,
+      height: 512,
+      metadata: { entries: [], limitsHit: [], skippedReason: null },
+      c2pa: null,
+    });
+    expect(jpgCtx.jpegFingerprint).toMatchObject({
+      estimatedQuality: 95,
+      subsampling: "4:4:4",
+      progressive: false,
+      dqtTableCount: 2,
+      matchesStandardAnnexK: true,
+      encoderHint: "software-libjpeg-pillow",
+      doubleCompressionSuspected: false,
+    });
+
+    const pngCtx = inspectForensicContext(
+      join(PNG_SIG, pngChunk("IEND", new Uint8Array())).buffer as ArrayBuffer,
+      {
+        format: "image/png",
+        width: 512,
+        height: 512,
+        metadata: { entries: [], limitsHit: [], skippedReason: null },
+        c2pa: null,
+      },
+    );
+    expect(pngCtx.jpegFingerprint).toBeNull();
   });
 });

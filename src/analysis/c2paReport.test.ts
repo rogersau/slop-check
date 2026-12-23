@@ -810,4 +810,369 @@ describe("buildC2paReport", () => {
       },
     ]);
   });
+
+  describe("offline embedded ingredient manifest traversal", () => {
+    const SRC = "http://cv.iptc.org/newscodes/digitalsourcetype/";
+
+    function makeChainStore(
+      manifests: NonNullable<ManifestStore["manifests"]>,
+      activeLabel = "urn:uuid:active",
+    ): ManifestStore {
+      return {
+        active_manifest: activeLabel,
+        validation_state: "Trusted",
+        validation_status: [],
+        validation_results: {
+          activeManifest: {
+            success: TRUSTED_CODES.map((code) => ({ code, success: true })),
+            informational: [],
+            failure: [],
+          },
+        },
+        manifests,
+      };
+    }
+
+    it("traverses locally embedded active_manifest and activeManifest ancestors to detect AI generation and AI edits", () => {
+      const store = makeChainStore({
+        "urn:uuid:active": {
+          label: "urn:uuid:active",
+          claim_generator: "Photoshop/26.0",
+          signature_info: { issuer: "Adobe Inc.", alg: "Es256" },
+          assertions: [
+            {
+              label: "c2pa.actions",
+              data: { actions: [{ action: "c2pa.edited" }] },
+            },
+          ],
+          ingredients: [
+            {
+              title: "ai-base.png",
+              relationship: "parentOf",
+              active_manifest: "urn:uuid:ai-parent",
+              // Real c2pa-web stores also attach validation_results on embedded ingredients
+              ...({ validation_results: { activeManifest: { success: [] } } } as Record<
+                string,
+                unknown
+              >),
+            },
+            {
+              title: "ai-edit-layer.png",
+              relationship: "componentOf",
+              ...({ activeManifest: "urn:uuid:ai-edit-child" } as Record<string, unknown>),
+            },
+          ],
+        },
+        "urn:uuid:ai-parent": {
+          label: "urn:uuid:ai-parent",
+          claim_generator: "Firefly/3.0",
+          assertions: [
+            {
+              label: "c2pa.actions",
+              data: {
+                actions: [
+                  { action: "c2pa.opened" },
+                  {
+                    action: "c2pa.created",
+                    digitalSourceType: `${SRC}trainedAlgorithmicMedia`,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        "urn:uuid:ai-edit-child": {
+          label: "urn:uuid:ai-edit-child",
+          claim_generator: "Editor/2.0",
+          assertions: [
+            {
+              label: "c2pa.actions.v2",
+              data: {
+                templates: [
+                  {
+                    action: "c2pa.edited",
+                    digitalSourceType: `${SRC}compositeWithTrainedAlgorithmicMedia`,
+                  },
+                ],
+                actions: [{ action: "c2pa.edited" }],
+              },
+            },
+          ],
+        },
+      });
+
+      const report = buildC2paReport(store);
+      expect(report.limitations.join(" ")).not.toMatch(/ingredient history.*not expanded/i);
+      expect(report.ingredients).toEqual([
+        {
+          title: "ai-base.png",
+          relationship: "parentOf",
+          digitalSourceType: `${SRC}trainedAlgorithmicMedia`,
+          aiRelated: true,
+        },
+        {
+          title: "ai-edit-layer.png",
+          relationship: "componentOf",
+          digitalSourceType: `${SRC}compositeWithTrainedAlgorithmicMedia`,
+          aiRelated: true,
+        },
+      ]);
+      expect(
+        report.findings
+          .filter((f) => f.technique === "c2pa.ingredients")
+          .map((f) => ({
+            kind: f.kind,
+            scope: f.scope,
+            aiRelated: f.aiRelated,
+            validation: f.validation,
+            fieldPath: f.fieldPath,
+          })),
+      ).toEqual([
+        {
+          kind: "c2pa",
+          scope: "ingredient",
+          aiRelated: true,
+          validation: "trusted",
+          fieldPath: "c2pa.ingredients[0]->manifest.actions[1].digitalSourceType",
+        },
+        {
+          kind: "c2pa",
+          scope: "ingredient",
+          aiRelated: true,
+          validation: "trusted",
+          fieldPath: "c2pa.ingredients[1]->manifest.actions[0].digitalSourceType",
+        },
+      ]);
+      // Ingredient AI findings must never collapse into full-image generation.
+      expect(report.findings.some((f) => f.scope === "generation")).toBe(false);
+    });
+
+    it("walks multi-hop embedded ancestor chains and only sets partial history when an ancestor label is missing", () => {
+      const store = makeChainStore({
+        "urn:uuid:active": {
+          label: "urn:uuid:active",
+          claim_generator: "Export/1.0",
+          assertions: [{ label: "c2pa.actions", data: { actions: [{ action: "c2pa.cropped" }] } }],
+          ingredients: [
+            {
+              title: "cropped.jpg",
+              relationship: "parentOf",
+              active_manifest: "urn:uuid:mid",
+            },
+            {
+              title: "external-unbundled.jpg",
+              relationship: "componentOf",
+              active_manifest: "urn:uuid:not-in-store",
+            },
+          ],
+        },
+        "urn:uuid:mid": {
+          label: "urn:uuid:mid",
+          claim_generator: "Lightroom/1.0",
+          assertions: [{ label: "c2pa.actions", data: { actions: [{ action: "c2pa.edited" }] } }],
+          ingredients: [
+            {
+              title: "origin.png",
+              relationship: "parentOf",
+              active_manifest: "urn:uuid:origin-ai",
+            },
+          ],
+        },
+        "urn:uuid:origin-ai": {
+          label: "urn:uuid:origin-ai",
+          claim_generator: "GenAI/1.0",
+          assertions: [
+            {
+              label: "c2pa.actions",
+              data: {
+                actions: [
+                  {
+                    action: "c2pa.created",
+                    digitalSourceType: `${SRC}trainedAlgorithmicMedia`,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      });
+
+      const report = buildC2paReport(store);
+      expect(report.findings).toContainEqual(
+        expect.objectContaining({
+          kind: "c2pa",
+          technique: "c2pa.ingredients",
+          scope: "ingredient",
+          aiRelated: true,
+          fieldPath: "c2pa.ingredients[0]->manifest.actions[0].digitalSourceType",
+        }),
+      );
+      expect(report.ingredients[1]).toMatchObject({ digitalSourceType: null, aiRelated: false });
+      expect(report.limitations.join(" ")).toMatch(/ingredient history.*not expanded/i);
+    });
+
+    it("does not flag partial history or AI when a locally embedded ancestor is a clean camera capture", () => {
+      const store = makeChainStore({
+        "urn:uuid:active": {
+          label: "urn:uuid:active",
+          claim_generator: "Lightroom/14.0",
+          assertions: [{ label: "c2pa.actions", data: { actions: [{ action: "c2pa.cropped" }] } }],
+          ingredients: [
+            {
+              title: "raw-photo.dng",
+              relationship: "parentOf",
+              active_manifest: "urn:uuid:camera-capture",
+            },
+          ],
+        },
+        "urn:uuid:camera-capture": {
+          label: "urn:uuid:camera-capture",
+          claim_generator: "Leica M11-P",
+          assertions: [
+            {
+              label: "c2pa.actions",
+              data: {
+                actions: [
+                  {
+                    action: "c2pa.created",
+                    digitalSourceType: `${SRC}digitalCapture`,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      });
+
+      const report = buildC2paReport(store);
+      expect(report.findings.some((f) => f.aiRelated)).toBe(false);
+      expect(report.findings.some((f) => f.scope === "ingredient")).toBe(false);
+      expect(report.limitations.join(" ")).not.toMatch(/ingredient history.*not expanded/i);
+    });
+
+    it("guards against cyclic ingredient manifest references without infinite recursion", () => {
+      const store = makeChainStore({
+        "urn:uuid:active": {
+          label: "urn:uuid:active",
+          claim_generator: "Tool/1.0",
+          assertions: [
+            {
+              label: "c2pa.actions",
+              data: { actions: [{ action: "c2pa.edited" }] },
+            },
+          ],
+          ingredients: [
+            { title: "a.png", relationship: "parentOf", active_manifest: "urn:uuid:node-a" },
+            { title: "self.png", relationship: "componentOf", active_manifest: "urn:uuid:active" },
+          ],
+        },
+        "urn:uuid:node-a": {
+          label: "urn:uuid:node-a",
+          claim_generator: "Tool/1.0",
+          assertions: [],
+          ingredients: [
+            { title: "b.png", relationship: "parentOf", active_manifest: "urn:uuid:node-b" },
+          ],
+        },
+        "urn:uuid:node-b": {
+          label: "urn:uuid:node-b",
+          claim_generator: "Gen/1.0",
+          assertions: [
+            {
+              label: "c2pa.actions",
+              data: {
+                actions: [
+                  {
+                    action: "c2pa.edited",
+                    digitalSourceType: `${SRC}algorithmicallyEnhanced`,
+                  },
+                ],
+              },
+            },
+          ],
+          ingredients: [
+            { title: "cycle-a.png", relationship: "parentOf", active_manifest: "urn:uuid:node-a" },
+            {
+              title: "cycle-active.png",
+              relationship: "componentOf",
+              active_manifest: "urn:uuid:active",
+            },
+          ],
+        },
+      });
+
+      const report = buildC2paReport(store);
+      expect(report.findings).toContainEqual(
+        expect.objectContaining({
+          technique: "c2pa.ingredients",
+          scope: "ingredient",
+          aiRelated: true,
+          fieldPath: "c2pa.ingredients[0]->manifest.actions[0].digitalSourceType",
+        }),
+      );
+      expect(report.limitations.join(" ")).not.toMatch(/ingredient history.*not expanded/i);
+    });
+
+    it("enforces max ancestor traversal depth of 8", () => {
+      const buildDepthChain = (aiAtDepth: number) => {
+        const manifests: NonNullable<ManifestStore["manifests"]> = {
+          "urn:uuid:active": {
+            label: "urn:uuid:active",
+            claim_generator: "Chain/1.0",
+            assertions: [],
+            ingredients: [
+              { title: "hop-1.png", relationship: "parentOf", active_manifest: "urn:uuid:hop-1" },
+            ],
+          },
+        };
+        for (let d = 1; d <= aiAtDepth; d += 1) {
+          manifests[`urn:uuid:hop-${d}`] = {
+            label: `urn:uuid:hop-${d}`,
+            claim_generator: `Hop/${d}`,
+            assertions:
+              d === aiAtDepth
+                ? [
+                    {
+                      label: "c2pa.actions",
+                      data: {
+                        actions: [
+                          {
+                            action: "c2pa.created",
+                            digitalSourceType: `${SRC}trainedAlgorithmicMedia`,
+                          },
+                        ],
+                      },
+                    },
+                  ]
+                : [],
+            ...(d < aiAtDepth
+              ? {
+                  ingredients: [
+                    {
+                      title: `hop-${d + 1}.png`,
+                      relationship: "parentOf" as const,
+                      active_manifest: `urn:uuid:hop-${d + 1}`,
+                    },
+                  ],
+                }
+              : {}),
+          };
+        }
+        return makeChainStore(manifests);
+      };
+
+      const depth8 = buildC2paReport(buildDepthChain(8));
+      expect(depth8.findings).toContainEqual(
+        expect.objectContaining({
+          technique: "c2pa.ingredients",
+          scope: "ingredient",
+          aiRelated: true,
+          fieldPath: "c2pa.ingredients[0]->manifest.actions[0].digitalSourceType",
+        }),
+      );
+
+      const depth9 = buildC2paReport(buildDepthChain(9));
+      expect(depth9.findings.some((f) => f.scope === "ingredient")).toBe(false);
+    });
+  });
 });

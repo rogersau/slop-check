@@ -23,6 +23,7 @@ const EDIT_ACTIONS = new Set([
   "c2pa.watermarked",
 ]);
 const NON_FATAL_TRUST_FAILURES = new Set(["signingCredential.untrusted"]);
+const MAX_INGREDIENT_DEPTH = 8;
 
 export type C2paAction = {
   action: string;
@@ -158,9 +159,8 @@ function actionScope(action: string, digitalSourceType: string | null): FindingS
   return "unknown";
 }
 
-function readActions(store: ManifestStore): C2paAction[] {
-  const { manifest: active } = activeManifest(store);
-  const assertions = active?.assertions ?? [];
+function readManifestActions(manifest: ManifestMap[string] | undefined): C2paAction[] {
+  const assertions = manifest?.assertions ?? [];
   const actions: C2paAction[] = [];
 
   for (const assertion of assertions) {
@@ -218,29 +218,35 @@ function readActions(store: ManifestStore): C2paAction[] {
   return actions;
 }
 
-function readIngredients(store: ManifestStore): C2paIngredient[] {
+function readActions(store: ManifestStore): C2paAction[] {
   const { manifest: active } = activeManifest(store);
-  const ingredients = active?.ingredients ?? [];
-
-  return ingredients.map((ingredient) => {
-    const rawSourceType = ingredientHistoryReferenced(ingredient)
-      ? undefined
-      : (ingredient as { digitalSourceType?: unknown }).digitalSourceType;
-    const digitalSourceType = typeof rawSourceType === "string" ? rawSourceType : null;
-    return {
-      title: ingredient.title ?? null,
-      relationship: ingredient.relationship ?? null,
-      digitalSourceType,
-      aiRelated: digitalSourceType !== null && AI_SOURCE_TYPES.has(digitalSourceType),
-    };
-  });
+  return readManifestActions(active);
 }
 
-function ingredientHistoryReferenced(ingredient: unknown): boolean {
-  if (typeof ingredient !== "object" || ingredient === null) return false;
+type IngredientFindingEntry = {
+  fieldPath: string;
+  summary: string;
+};
+
+type IngredientInspection = {
+  ingredients: C2paIngredient[];
+  ingredientFindings: IngredientFindingEntry[];
+  ingredientHistoryIsPartial: boolean;
+};
+
+function ingredientManifestLabel(ingredient: unknown): string | null {
+  if (typeof ingredient !== "object" || ingredient === null) return null;
   const value = ingredient as {
     active_manifest?: unknown;
     activeManifest?: unknown;
+  };
+  const raw = value.active_manifest ?? value.activeManifest;
+  return typeof raw === "string" && raw.length > 0 ? raw : null;
+}
+
+function hasOpaqueHistoryReference(ingredient: unknown): boolean {
+  if (typeof ingredient !== "object" || ingredient === null) return false;
+  const value = ingredient as {
     manifest_data?: unknown;
     manifestData?: unknown;
     c2pa_manifest?: unknown;
@@ -249,8 +255,6 @@ function ingredientHistoryReferenced(ingredient: unknown): boolean {
     validationResults?: unknown;
   };
   return [
-    value.active_manifest,
-    value.activeManifest,
     value.manifest_data,
     value.manifestData,
     value.c2pa_manifest,
@@ -258,6 +262,131 @@ function ingredientHistoryReferenced(ingredient: unknown): boolean {
     value.validation_results,
     value.validationResults,
   ].some((reference) => reference !== null && reference !== undefined);
+}
+
+function lookupLocalManifest(
+  manifests: ManifestStore["manifests"],
+  label: string,
+): ManifestMap[string] | undefined {
+  if (!manifests || !hasOwn(manifests, label)) return undefined;
+  const manifest = manifests[label];
+  return manifest && typeof manifest === "object" ? manifest : undefined;
+}
+
+function inspectIngredients(store: ManifestStore): IngredientInspection {
+  const { label: activeLabel, manifest: active } = activeManifest(store);
+  const rawIngredients = active?.ingredients ?? [];
+  const manifests = store.manifests;
+  const ingredients: C2paIngredient[] = [];
+  const ingredientFindings: IngredientFindingEntry[] = [];
+  let ingredientHistoryIsPartial = false;
+
+  for (const [ingredientIndex, ingredient] of rawIngredients.entries()) {
+    const refLabel = ingredientManifestLabel(ingredient);
+
+    if (refLabel !== null) {
+      const localTarget = lookupLocalManifest(manifests, refLabel);
+      if (!localTarget) {
+        ingredientHistoryIsPartial = true;
+        ingredients.push({
+          title: ingredient.title ?? null,
+          relationship: ingredient.relationship ?? null,
+          digitalSourceType: null,
+          aiRelated: false,
+        });
+        continue;
+      }
+
+      // Traverse locally embedded ancestor manifests offline (cycle-guarded, bounded depth).
+      const visited = new Set<string>();
+      if (activeLabel !== null) visited.add(activeLabel);
+      let firstAiSourceType: string | null = null;
+      const seenPaths = new Set<string>();
+
+      const walk = (manifestLabel: string, depth: number): void => {
+        if (depth > MAX_INGREDIENT_DEPTH || visited.has(manifestLabel)) return;
+        const ancestor = lookupLocalManifest(manifests, manifestLabel);
+        if (!ancestor) {
+          ingredientHistoryIsPartial = true;
+          return;
+        }
+        visited.add(manifestLabel);
+
+        const ancestorActions = readManifestActions(ancestor);
+        for (const [actionIndex, action] of ancestorActions.entries()) {
+          if (!action.aiRelated || action.digitalSourceType === null) continue;
+          if (firstAiSourceType === null) {
+            firstAiSourceType = action.digitalSourceType;
+          }
+          const fieldPath = `c2pa.ingredients[${ingredientIndex}]->manifest.actions[${actionIndex}].digitalSourceType`;
+          if (!seenPaths.has(fieldPath)) {
+            seenPaths.add(fieldPath);
+            ingredientFindings.push({
+              fieldPath,
+              summary:
+                action.scope === "generation"
+                  ? "An embedded source ingredient's signed record declares AI generation; that does not establish the whole image was AI-generated."
+                  : "An embedded source ingredient's signed record declares AI-assisted editing; that does not establish the whole image was AI-generated.",
+            });
+          }
+        }
+
+        if (depth >= MAX_INGREDIENT_DEPTH) return;
+        for (const childIngredient of ancestor.ingredients ?? []) {
+          const childLabel = ingredientManifestLabel(childIngredient);
+          if (childLabel !== null) {
+            if (lookupLocalManifest(manifests, childLabel)) {
+              walk(childLabel, depth + 1);
+            } else {
+              ingredientHistoryIsPartial = true;
+            }
+          } else if (hasOpaqueHistoryReference(childIngredient)) {
+            ingredientHistoryIsPartial = true;
+          }
+        }
+      };
+
+      walk(refLabel, 1);
+
+      ingredients.push({
+        title: ingredient.title ?? null,
+        relationship: ingredient.relationship ?? null,
+        digitalSourceType: firstAiSourceType,
+        aiRelated: firstAiSourceType !== null,
+      });
+      continue;
+    }
+
+    if (hasOpaqueHistoryReference(ingredient)) {
+      ingredientHistoryIsPartial = true;
+      ingredients.push({
+        title: ingredient.title ?? null,
+        relationship: ingredient.relationship ?? null,
+        digitalSourceType: null,
+        aiRelated: false,
+      });
+      continue;
+    }
+
+    const rawSourceType = (ingredient as { digitalSourceType?: unknown }).digitalSourceType;
+    const digitalSourceType = typeof rawSourceType === "string" ? rawSourceType : null;
+    const aiRelated = digitalSourceType !== null && AI_SOURCE_TYPES.has(digitalSourceType);
+    ingredients.push({
+      title: ingredient.title ?? null,
+      relationship: ingredient.relationship ?? null,
+      digitalSourceType,
+      aiRelated,
+    });
+    if (aiRelated) {
+      ingredientFindings.push({
+        fieldPath: `c2pa.ingredients[${ingredientIndex}].digitalSourceType`,
+        summary:
+          "The signed record identifies an AI-related source ingredient; that does not establish the whole image was AI-generated.",
+      });
+    }
+  }
+
+  return { ingredients, ingredientFindings, ingredientHistoryIsPartial };
 }
 
 function deriveValidation(
@@ -299,7 +428,10 @@ function effectiveValidationState(
   }
 }
 
-function baseFindings(report: Omit<C2paReport, "findings">): Finding[] {
+function baseFindings(
+  report: Omit<C2paReport, "findings">,
+  ingredientFindings: IngredientFindingEntry[] = [],
+): Finding[] {
   const findings: Finding[] = [];
   const validation: CredentialValidation = !report.manifestPresent
     ? "not_present"
@@ -397,8 +529,7 @@ function baseFindings(report: Omit<C2paReport, "findings">): Finding[] {
     }
   }
 
-  for (const [index, ingredient] of report.ingredients.entries()) {
-    if (!ingredient.aiRelated) continue;
+  for (const item of ingredientFindings) {
     findings.push({
       kind: "c2pa",
       technique: "c2pa.ingredients",
@@ -409,9 +540,8 @@ function baseFindings(report: Omit<C2paReport, "findings">): Finding[] {
       issuer: report.signature?.issuer ?? null,
       model: null,
       generatedAt: null,
-      fieldPath: `c2pa.ingredients[${index}].digitalSourceType`,
-      summary:
-        "The signed record identifies an AI-related source ingredient; that does not establish the whole image was AI-generated.",
+      fieldPath: item.fieldPath,
+      summary: item.summary,
     });
   }
 
@@ -490,7 +620,7 @@ export function buildC2paReport(
     active !== undefined,
     validationCodes,
   );
-  const ingredientHistoryIsPartial = (active?.ingredients ?? []).some(ingredientHistoryReferenced);
+  const { ingredients, ingredientFindings, ingredientHistoryIsPartial } = inspectIngredients(store);
 
   const signature = active?.signature_info
     ? {
@@ -517,7 +647,7 @@ export function buildC2paReport(
     signature,
     claimGenerator,
     actions: readActions(store),
-    ingredients: readIngredients(store),
+    ingredients,
     trustSnapshot: TRUST_SNAPSHOT,
     limitations: [...OFFLINE_LIMITATIONS],
   };
@@ -549,5 +679,5 @@ export function buildC2paReport(
     ];
   }
 
-  return { ...partial, findings: baseFindings(partial) };
+  return { ...partial, findings: baseFindings(partial, ingredientFindings) };
 }
