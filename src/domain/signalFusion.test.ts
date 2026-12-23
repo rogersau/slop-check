@@ -319,7 +319,14 @@ function assertNoFakeProbabilities(result: SignalFusionSummary) {
     result.subtitle,
     result.strengthLabel,
     result.caveat,
-    ...result.layers.flatMap((l) => [l.title, l.badge, l.summary, l.caveat, ...l.details]),
+    ...result.layers.flatMap((l) => [
+      l.title,
+      l.badge,
+      l.summary,
+      l.caveat,
+      ...l.details,
+      ...l.detailRows.flatMap((row) => [row.label, row.tech ?? "", row.status, row.note]),
+    ]),
   ];
   for (const text of texts) {
     expect(text).not.toMatch(FAKE_PROBABILITY_RE);
@@ -798,6 +805,72 @@ describe("fuseDetectionSignals", () => {
       });
       expect(pctResult.layers[3].details.join(" ")).toContain("90.0% AI recall");
       expect(pctResult.layers[3].details.join(" ")).toContain("5.0% non-AI false-positive");
+    });
+
+    it("populates structured detailRows and sorts flagged pixel indicators before normal and unclear ones", () => {
+      const result = fuseDetectionSignals({
+        outcomes: cleanOutcomes,
+        pixelMetrics: {
+          overallAnomalyLevel: "notable",
+          indicators: [
+            {
+              id: "ela-splice",
+              label: "Compression check (ELA)",
+              status: "typical",
+              score: 0.02,
+              summary: "Consistent compression across regions (1.4× ratio).",
+            },
+            {
+              id: "cfa-demosaic",
+              label: "Camera sensor (Bayer CFA)",
+              status: "inconclusive",
+              score: 0,
+              summary: "No Bayer pattern found (0.00).",
+            },
+            {
+              id: "noise-inconsistency",
+              label: "Grain consistency (Noise)",
+              status: "elevated",
+              score: 1,
+              summary: "Uneven noise floor (7.7× ratio).",
+            },
+          ],
+        },
+        visualResult: strongVisualAi,
+      });
+
+      const pixelRows = result.layers[2].detailRows;
+      expect(pixelRows.map((row) => row.tone)).toEqual(["flagged", "ok", "muted"]);
+      expect(pixelRows[0]).toMatchObject({
+        label: "Grain consistency",
+        tech: "Noise",
+        status: "Flagged",
+      });
+      expect(pixelRows[1]).toMatchObject({
+        label: "Compression check",
+        tech: "ELA",
+        status: "Normal",
+      });
+      expect(pixelRows[2]).toMatchObject({
+        label: "Camera sensor",
+        tech: "Bayer",
+        status: "Unclear",
+      });
+      expect(result.layers[2].summary).toContain("Unusual grain consistency");
+
+      const visualRows = result.layers[3].detailRows;
+      expect(visualRows[0]).toMatchObject({
+        label: "Pattern score",
+        tech: "0–1 index",
+        status: "0.940",
+        tone: "flagged",
+      });
+
+      const html = renderToStaticMarkup(createElement(SignalBreakdown, { summary: result }));
+      expect(html).toContain('class="signal-detail-rows"');
+      expect(html).toContain('data-tone="flagged"');
+      expect(html).toContain("Grain consistency");
+      assertNoFakeProbabilities(result);
     });
   });
 });

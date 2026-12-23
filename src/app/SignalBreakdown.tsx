@@ -323,11 +323,22 @@ export function SignalBreakdown(props: SignalBreakdownProps) {
             {renderLayerAction(layer, props)}
 
             <details className="signal-layer-notes">
-              <summary>Details ({layer.details.length})</summary>
+              <summary>Details ({layer.detailRows.length})</summary>
               <div className="signal-layer-notes-body">
-                <ul className="signal-detail-list">
-                  {layer.details.map((detail, idx) => (
-                    <li key={idx}>{detail}</li>
+                <ul className="signal-detail-rows" role="list">
+                  {layer.detailRows.map((row, idx) => (
+                    <li key={idx} className="signal-detail-row" data-tone={row.tone}>
+                      <div className="signal-detail-row-top">
+                        <span className="signal-detail-label">
+                          {row.label}
+                          {row.tech ? <span className="signal-detail-tech">{row.tech}</span> : null}
+                        </span>
+                        <span className="signal-detail-status" data-tone={row.tone}>
+                          {row.status}
+                        </span>
+                      </div>
+                      <p className="signal-detail-note">{row.note}</p>
+                    </li>
                   ))}
                 </ul>
                 <p className="signal-layer-caveat">{layer.caveat}</p>

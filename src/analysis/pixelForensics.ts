@@ -394,7 +394,7 @@ export function computeElaAnalysis(
     },
     indicator: {
       id: "ela-splice",
-      label: "Error Level Analysis (ELA)",
+      label: "Compression check (ELA)",
       status,
       score: roundMetric(score, 3),
       summary,
@@ -446,10 +446,10 @@ export function computeNoiseAnalysis(buffer: RasterBuffer): NoiseAnalysisOutput 
       },
       indicator: {
         id: "noise-inconsistency",
-        label: "Noise Residual Consistency",
+        label: "Grain consistency (Noise)",
         status: "inconclusive",
         score: 0,
-        summary: "Image pixel buffer could not be analyzed for noise consistency.",
+        summary: "Image pixel buffer could not be analyzed for grain consistency.",
       },
       map: { width: 1, height: 1, data: new Uint8ClampedArray([8, 16, 30, 255]) },
     };
@@ -683,7 +683,7 @@ export function computeNoiseAnalysis(buffer: RasterBuffer): NoiseAnalysisOutput 
     },
     indicator: {
       id: "noise-inconsistency",
-      label: "Noise Residual Consistency",
+      label: "Grain consistency (Noise)",
       status,
       score: roundMetric(score, 3),
       summary,
@@ -805,14 +805,14 @@ export function computeFftAnalysis(buffer: RasterBuffer): FftAnalysisOutput {
       metrics: { highFreqSlope: 0, periodicSpikeRatio: 1, midHighEnergyRatio: 0 },
       periodicIndicator: {
         id: "fft-periodic",
-        label: "2D FFT Periodic Peaks",
+        label: "Grid artifacts (2D FFT)",
         status: "inconclusive",
         score: 0,
         summary: "Frequency spectrum could not be computed for this image.",
       },
       rolloffIndicator: {
         id: "fft-rolloff",
-        label: "Frequency Roll-Off",
+        label: "Detail sharpness (Roll-off)",
         status: "inconclusive",
         score: 0,
         summary: "Frequency roll-off could not be computed for this image.",
@@ -1127,14 +1127,14 @@ export function computeFftAnalysis(buffer: RasterBuffer): FftAnalysisOutput {
     },
     periodicIndicator: {
       id: "fft-periodic",
-      label: "2D FFT Periodic Peaks",
+      label: "Grid artifacts (2D FFT)",
       status: periodicStatus,
       score: roundMetric(periodicScore, 3),
       summary: periodicSummary,
     },
     rolloffIndicator: {
       id: "fft-rolloff",
-      label: "Frequency Roll-Off",
+      label: "Detail sharpness (Roll-off)",
       status: rolloffStatus,
       score: roundMetric(rolloffScore, 3),
       summary: rolloffSummary,
@@ -1169,7 +1169,7 @@ export function computeCfaAnalysis(
     metrics: { bayerScore: 0, applicable: false },
     indicator: {
       id: "cfa-demosaic",
-      label: "Bayer CFA Demosaicing",
+      label: "Camera sensor (Bayer CFA)",
       status: "inconclusive",
       score: 0,
       summary: reason,
@@ -1284,7 +1284,7 @@ export function computeCfaAnalysis(
   const detected = bayerScore >= 0.2;
   const indicator: PixelSignalIndicator = {
     id: "cfa-demosaic",
-    label: "Bayer CFA Demosaicing",
+    label: "Camera sensor (Bayer CFA)",
     status: detected ? "typical" : "inconclusive",
     score: roundMetric(bayerScore, 3),
     summary: detected

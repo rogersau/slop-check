@@ -92,6 +92,21 @@ export type FusionLayerStatus =
   | "inconclusive"
   | "error";
 
+export type FusionDetailTone = "flagged" | "ok" | "muted" | "info";
+
+export type FusionDetailRow = {
+  /** Plain-English check name (e.g. "Grain consistency"). */
+  label: string;
+  /** Optional short technical tag (e.g. "Noise", "ELA", "WebGPU"). */
+  tech?: string;
+  /** Short status badge (e.g. "Flagged", "Normal", "Unclear", "0.997"). */
+  status: string;
+  /** Visual emphasis tone so flagged items stand out immediately. */
+  tone: FusionDetailTone;
+  /** One crisp plain-English takeaway. */
+  note: string;
+};
+
 export type FusionLayerSummary = {
   id: FusionLayerId;
   title: string;
@@ -99,6 +114,7 @@ export type FusionLayerSummary = {
   badge: string;
   summary: string;
   details: string[];
+  detailRows: FusionDetailRow[];
   caveat: string;
 };
 
@@ -289,25 +305,109 @@ function extractSignals(input: SignalFusionInput): ExtractedSignals {
   };
 }
 
+const PIXEL_FRIENDLY_NAMES: Record<string, { label: string; tech: string }> = {
+  "ela-splice": { label: "Compression check", tech: "ELA" },
+  "noise-inconsistency": { label: "Grain consistency", tech: "Noise" },
+  "fft-periodic": { label: "Grid artifacts", tech: "2D FFT" },
+  "fft-rolloff": { label: "Detail sharpness", tech: "Roll-off" },
+  "cfa-demosaic": { label: "Camera sensor", tech: "Bayer" },
+};
+
+function pixelRowMeta(ind: FusionPixelIndicator): { label: string; tech?: string } {
+  const known = PIXEL_FRIENDLY_NAMES[ind.id];
+  if (known) return known;
+  return { label: ind.label };
+}
+
+function pixelStatusMeta(status: FusionPixelIndicator["status"]): {
+  label: string;
+  tone: FusionDetailTone;
+  order: number;
+} {
+  if (status === "elevated") return { label: "Flagged", tone: "flagged", order: 0 };
+  if (status === "typical") return { label: "Normal", tone: "ok", order: 1 };
+  return { label: "Unclear", tone: "muted", order: 2 };
+}
+
+function formatModelShortName(modelLabel: string): string {
+  return modelLabel.replace(/\s*\([^)]*\)\s*/g, "").trim() || modelLabel;
+}
+
 function buildProvenanceLayer(input: SignalFusionInput, s: ExtractedSignals): FusionLayerSummary {
   const details: string[] = [];
+  const detailRows: FusionDetailRow[] = [];
 
-  for (const f of s.trustedAiC2pa)
+  for (const f of s.trustedAiC2pa) {
     details.push(`Trusted C2PA AI (${f.scope}): ${describeFinding(f)}`);
-  for (const f of s.vendorWatermarks) details.push(`Vendor watermark: ${describeFinding(f)}`);
-  for (const f of s.trustedCaptureC2pa)
+    detailRows.push({
+      label: `Content Credentials (${f.scope})`,
+      tech: "C2PA",
+      status: "Verified AI",
+      tone: "flagged",
+      note: f.issuer ? `Signed by ${f.issuer} — ${f.summary}` : f.summary,
+    });
+  }
+  for (const f of s.vendorWatermarks) {
+    details.push(`Vendor watermark: ${describeFinding(f)}`);
+    detailRows.push({
+      label: "Provider watermark",
+      tech: f.technique,
+      status: "Found",
+      tone: "flagged",
+      note: f.issuer ? `${f.issuer} — ${f.summary}` : f.summary,
+    });
+  }
+  for (const f of s.trustedCaptureC2pa) {
     details.push(`Trusted camera capture: ${describeFinding(f)}`);
+    detailRows.push({
+      label: "Camera capture record",
+      tech: "C2PA",
+      status: "Verified",
+      tone: "ok",
+      note: f.issuer ? `Signed by ${f.issuer}` : f.summary,
+    });
+  }
   for (const f of s.trustedNonAiC2pa) {
-    if (f.scope !== "capture") details.push(`Trusted record (${f.scope}): ${describeFinding(f)}`);
+    if (f.scope !== "capture") {
+      details.push(`Trusted record (${f.scope}): ${describeFinding(f)}`);
+      detailRows.push({
+        label: `Content Credentials (${f.scope})`,
+        tech: "C2PA",
+        status: "Verified",
+        tone: "ok",
+        note: f.issuer ? `Signed by ${f.issuer}` : f.summary,
+      });
+    }
   }
   for (const f of s.untrustedAiC2pa) {
     details.push(`Untrusted C2PA AI claim: ${describeFinding(f)}`);
+    detailRows.push({
+      label: "Signed AI claim",
+      tech: "C2PA",
+      status: "Untrusted",
+      tone: "flagged",
+      note: f.issuer ? `Signer "${f.issuer}" is not in the trust list.` : f.summary,
+    });
   }
   for (const f of s.untrustedNonAiC2pa) {
     details.push(`Untrusted C2PA claim: ${describeFinding(f)}`);
+    detailRows.push({
+      label: "Signed record",
+      tech: "C2PA",
+      status: "Untrusted",
+      tone: "muted",
+      note: f.issuer ? `Signer "${f.issuer}" is not in the trust list.` : f.summary,
+    });
   }
   for (const f of s.invalidOrIncompleteC2pa) {
     details.push(`Unverified C2PA record (${f.validation}): ${describeFinding(f)}`);
+    detailRows.push({
+      label: "Content Credentials",
+      tech: "C2PA",
+      status: f.validation === "invalid" ? "Failed" : "Incomplete",
+      tone: "flagged",
+      note: f.summary,
+    });
   }
 
   for (const hit of [
@@ -324,6 +424,13 @@ function buildProvenanceLayer(input: SignalFusionInput, s: ExtractedSignals): Fu
     details.push(
       `${hit.label} (${hit.technique}, ${hit.confidence}${bitInfo}${payloadInfo}): ${hit.summary}`,
     );
+    detailRows.push({
+      label: hit.label,
+      tech: hit.technique,
+      status: hit.confidence === "strong" ? "Found" : "Possible",
+      tone: hit.aiRelated ? "flagged" : "info",
+      note: `${hit.summary}${bitInfo}`,
+    });
   }
 
   if (input.watermarks) {
@@ -331,29 +438,94 @@ function buildProvenanceLayer(input: SignalFusionInput, s: ExtractedSignals): Fu
       details.push(
         `Local watermark decoders checked (${input.watermarks.checked.join(", ")}): no hits.`,
       );
+      detailRows.push({
+        label: "Open & stealth watermarks",
+        tech: input.watermarks.checked.join(" · "),
+        status: "None",
+        tone: "muted",
+        note: "Checked locally — no embedded watermark matched.",
+      });
     } else if (input.watermarks.checked.length > 0) {
       details.push(`Local watermark decoders checked: ${input.watermarks.checked.join(", ")}.`);
     }
   }
   if (input.watermarkError) {
     details.push(`Local watermark decoder error: ${input.watermarkError}`);
+    detailRows.push({
+      label: "Open watermarks",
+      status: "Error",
+      tone: "flagged",
+      note: input.watermarkError,
+    });
   }
 
   if (s.c2paOutcome?.status === "error") {
     details.push(`C2PA check error: ${s.c2paOutcome.reasonCode ?? "failed to complete"}.`);
-  } else if (s.c2paOutcome?.status === "completed" && s.c2paOutcome.findings.length === 0) {
-    details.push("Local C2PA verification completed: no embedded Content Credentials found.");
+    detailRows.push({
+      label: "Content Credentials",
+      tech: "C2PA",
+      status: "Error",
+      tone: "flagged",
+      note: s.c2paOutcome.reasonCode ?? "Failed to complete.",
+    });
+  } else if (
+    s.c2paOutcome?.status === "completed" &&
+    s.trustedAiC2pa.length === 0 &&
+    s.trustedCaptureC2pa.length === 0 &&
+    s.trustedNonAiC2pa.length === 0 &&
+    s.untrustedAiC2pa.length === 0 &&
+    s.untrustedNonAiC2pa.length === 0 &&
+    s.invalidOrIncompleteC2pa.length === 0
+  ) {
+    if (s.c2paOutcome.findings.length === 0) {
+      details.push("Local C2PA verification completed: no embedded Content Credentials found.");
+    }
+    detailRows.push({
+      label: "Content Credentials",
+      tech: "C2PA",
+      status: "None",
+      tone: "muted",
+      note: "No embedded signed record in this file.",
+    });
   }
 
   for (const remote of s.remoteOutcomes) {
     if (remote.status === "unavailable") {
       details.push(`${remote.label}: unavailable (${remote.reasonCode ?? "not configured"}).`);
+      detailRows.push({
+        label: remote.label,
+        tech: "Remote",
+        status: "Off",
+        tone: "muted",
+        note: remote.reasonCode ?? "Not enabled in this version.",
+      });
     } else if (remote.status === "skipped") {
       details.push(`${remote.label}: not run (requires per-scan opt-in).`);
+      detailRows.push({
+        label: remote.label,
+        tech: "Remote",
+        status: "Not run",
+        tone: "muted",
+        note: "Requires opt-in below.",
+      });
     } else if (remote.status === "error" || remote.status === "cancelled") {
       details.push(`${remote.label}: ${remote.status} (${remote.reasonCode ?? "failed"}).`);
+      detailRows.push({
+        label: remote.label,
+        tech: "Remote",
+        status: remote.status === "cancelled" ? "Cancelled" : "Error",
+        tone: "flagged",
+        note: remote.reasonCode ?? "Check did not complete.",
+      });
     } else if (remote.status === "completed" && remote.findings.length === 0) {
       details.push(`${remote.label}: completed with no provenance detections.`);
+      detailRows.push({
+        label: remote.label,
+        tech: "Remote",
+        status: "None",
+        tone: "ok",
+        note: "No provider provenance signals found.",
+      });
     }
   }
 
@@ -453,6 +625,14 @@ function buildProvenanceLayer(input: SignalFusionInput, s: ExtractedSignals): Fu
   if (details.length === 0) {
     details.push("No provenance assertions or watermark matches recorded.");
   }
+  if (detailRows.length === 0) {
+    detailRows.push({
+      label: "Provenance & watermarks",
+      status: status === "not-run" ? "Pending" : "None",
+      tone: "muted",
+      note: summary,
+    });
+  }
 
   return {
     id: "provenance-watermarks",
@@ -461,21 +641,43 @@ function buildProvenanceLayer(input: SignalFusionInput, s: ExtractedSignals): Fu
     badge,
     summary,
     details,
+    detailRows,
     caveat: PROVENANCE_CAVEAT,
   };
 }
 
 function buildMetadataLayer(input: SignalFusionInput, s: ExtractedSignals): FusionLayerSummary {
   const details: string[] = [];
+  const detailRows: FusionDetailRow[] = [];
 
   for (const f of s.aiMetadataFindings) {
     details.push(`Unsigned AI metadata: ${describeFinding(f)}`);
+    detailRows.push({
+      label: "AI tag found",
+      tech: f.fieldPath ?? f.technique,
+      status: "Flagged",
+      tone: "flagged",
+      note: f.summary,
+    });
   }
   for (const f of s.nonAiMetadataFindings) {
     details.push(`Non-AI file detail: ${describeFinding(f)}`);
+    detailRows.push({
+      label: "File tag",
+      tech: f.fieldPath ?? f.technique,
+      status: "Info",
+      tone: "info",
+      note: f.summary,
+    });
   }
   for (const f of s.incompleteMetadataFindings) {
     details.push(`Partial metadata coverage: ${f.summary}`);
+    detailRows.push({
+      label: "Metadata coverage",
+      status: "Partial",
+      tone: "muted",
+      note: f.summary,
+    });
   }
 
   const fp = input.jpegFingerprint;
@@ -487,6 +689,15 @@ function buildMetadataLayer(input: SignalFusionInput, s: ExtractedSignals): Fusi
     details.push(
       `JPEG fingerprint: ${qText}, subsampling ${fp.subsampling}, ${annexText}, encoder hint "${fp.encoderHint}".`,
     );
+    detailRows.push({
+      label: "JPEG encoder",
+      tech: `${qText} · ${fp.subsampling}`,
+      status: fp.doubleCompressionSuspected ? "Re-saved" : "Info",
+      tone: fp.doubleCompressionSuspected ? "flagged" : "info",
+      note: fp.doubleCompressionSuspected
+        ? `Double compression suspected (${annexText}).`
+        : `${fp.matchesStandardAnnexK ? "Standard software" : "Custom camera/app"} quantization tables.`,
+    });
     if (fp.doubleCompressionSuspected) {
       details.push(
         "Double JPEG compression suspected (indicates re-saving or re-encoding; does not by itself prove AI).",
@@ -499,6 +710,12 @@ function buildMetadataLayer(input: SignalFusionInput, s: ExtractedSignals): Fusi
 
   if (s.metadataOutcome?.status === "error" || s.metadataOutcome?.status === "cancelled") {
     details.push(`Metadata check error: ${s.metadataOutcome.reasonCode ?? "failed to complete"}.`);
+    detailRows.push({
+      label: "Metadata parser",
+      status: "Error",
+      tone: "flagged",
+      note: s.metadataOutcome.reasonCode ?? "Could not inspect file metadata.",
+    });
   }
 
   let status: FusionLayerStatus;
@@ -543,6 +760,15 @@ function buildMetadataLayer(input: SignalFusionInput, s: ExtractedSignals): Fusi
   if (details.length === 0) {
     details.push("No EXIF, XMP, IPTC, PNG text, or JPEG container anomalies recorded.");
   }
+  if (detailRows.length === 0) {
+    detailRows.push({
+      label: "Embedded headers",
+      tech: "EXIF · XMP · IPTC · PNG",
+      status: status === "not-run" ? "Pending" : "None",
+      tone: "muted",
+      note: "No AI generator fields found.",
+    });
+  }
 
   return {
     id: "metadata-container",
@@ -551,6 +777,7 @@ function buildMetadataLayer(input: SignalFusionInput, s: ExtractedSignals): Fusi
     badge,
     summary,
     details,
+    detailRows,
     caveat: METADATA_CAVEAT,
   };
 }
@@ -564,6 +791,14 @@ function buildPixelLayer(input: SignalFusionInput): FusionLayerSummary {
       badge: "Analysis failed",
       summary: `Pixel and frequency analysis failed: ${input.pixelError}`,
       details: [`Worker error: ${input.pixelError}`],
+      detailRows: [
+        {
+          label: "Pixel worker",
+          status: "Error",
+          tone: "flagged",
+          note: input.pixelError,
+        },
+      ],
       caveat: PIXEL_CAVEAT,
     };
   }
@@ -577,6 +812,15 @@ function buildPixelLayer(input: SignalFusionInput): FusionLayerSummary {
       badge: "Not run",
       summary: "ELA, noise, FFT, and Bayer checks haven't run yet.",
       details: ["Runs locally on a decoded copy without altering original bytes."],
+      detailRows: [
+        {
+          label: "Local pixel checks",
+          tech: "ELA · Noise · 2D FFT · Bayer",
+          status: "Not run",
+          tone: "muted",
+          note: "Runs locally on a decoded copy without altering original bytes.",
+        },
+      ],
       caveat: PIXEL_CAVEAT,
     };
   }
@@ -593,6 +837,29 @@ function buildPixelLayer(input: SignalFusionInput): FusionLayerSummary {
     details.push(`Overall pixel anomaly level: ${metrics.overallAnomalyLevel}.`);
   }
 
+  // Sort flagged checks first so users see what actually triggered immediately
+  const detailRows: FusionDetailRow[] = [...metrics.indicators]
+    .sort((a, b) => pixelStatusMeta(a.status).order - pixelStatusMeta(b.status).order)
+    .map((ind) => {
+      const meta = pixelRowMeta(ind);
+      const st = pixelStatusMeta(ind.status);
+      return {
+        label: meta.label,
+        tech: meta.tech,
+        status: st.label,
+        tone: st.tone,
+        note: ind.summary,
+      };
+    });
+  if (detailRows.length === 0) {
+    detailRows.push({
+      label: "Overall pixel check",
+      status: metrics.overallAnomalyLevel,
+      tone: metrics.overallAnomalyLevel === "notable" ? "flagged" : "ok",
+      note: `Anomaly level: ${metrics.overallAnomalyLevel}.`,
+    });
+  }
+
   let status: FusionLayerStatus;
   let badge: string;
   let summary: string;
@@ -600,15 +867,15 @@ function buildPixelLayer(input: SignalFusionInput): FusionLayerSummary {
   if (metrics.overallAnomalyLevel === "notable") {
     status = "anomaly";
     badge = "Notable anomalies";
-    const names = elevated.map((ind) => ind.label);
+    const names = elevated.map((ind) => pixelRowMeta(ind).label.toLowerCase());
     summary =
       names.length > 0
-        ? `Anomalies in ${formatList(names)}. Inspect the heatmaps below.`
+        ? `Unusual ${formatList(names)} — inspect the heatmap below.`
         : "Notable pixel anomalies found. Inspect the heatmaps below.";
   } else if (metrics.overallAnomalyLevel === "mild") {
     status = "inconclusive";
     badge = "Mild variations";
-    const names = elevated.map((ind) => ind.label);
+    const names = elevated.map((ind) => pixelRowMeta(ind).label.toLowerCase());
     summary =
       names.length > 0
         ? `Mild variation in ${formatList(names)} — consistent with routine edits.`
@@ -630,6 +897,7 @@ function buildPixelLayer(input: SignalFusionInput): FusionLayerSummary {
     badge,
     summary,
     details,
+    detailRows,
     caveat: PIXEL_CAVEAT,
   };
 }
@@ -643,6 +911,14 @@ function buildVisualLayer(input: SignalFusionInput): FusionLayerSummary {
       badge: "Model failed",
       summary: `Local visual AI model scan failed: ${input.visualError}`,
       details: [`Runtime error: ${input.visualError}`],
+      detailRows: [
+        {
+          label: "Visual AI model",
+          status: "Error",
+          tone: "flagged",
+          note: input.visualError,
+        },
+      ],
       caveat: VISUAL_CAVEAT,
     };
   }
@@ -656,6 +932,15 @@ function buildVisualLayer(input: SignalFusionInput): FusionLayerSummary {
       badge: "Not run",
       summary: "Opt-in on-device scan. Click below to run.",
       details: ["Weights download only when you click Run Visual AI Scan."],
+      detailRows: [
+        {
+          label: "On-device neural scan",
+          tech: "WebGPU / WASM",
+          status: "Not run",
+          tone: "muted",
+          note: "Downloads weights once when you click Run Visual AI Scan.",
+        },
+      ],
       caveat: VISUAL_CAVEAT,
     };
   }
@@ -666,11 +951,37 @@ function buildVisualLayer(input: SignalFusionInput): FusionLayerSummary {
     `Raw model score: ${visual.aiScore.toFixed(3)} (uncalibrated statistical score, NOT an authorship probability).`,
   ];
 
+  const isAiVisual =
+    visual.verdict === "strong-ai-visual" || visual.verdict === "moderate-ai-visual";
+  const detailRows: FusionDetailRow[] = [
+    {
+      label: "Pattern score",
+      tech: "0–1 index",
+      status: visual.aiScore.toFixed(3),
+      tone: isAiVisual ? "flagged" : visual.verdict === "inconclusive" ? "muted" : "ok",
+      note: "Heuristic index — not a probability of AI authorship.",
+    },
+    {
+      label: "Model",
+      tech: backendLabel,
+      status: "On-device",
+      tone: "info",
+      note: formatModelShortName(visual.modelLabel),
+    },
+  ];
+
   if (visual.benchmarkSummary) {
     const { corpusSize, aiRecall, nonAiFpr } = visual.benchmarkSummary;
     details.push(
       `Measured benchmark (${corpusSize} images): ${formatRateAsPercent(aiRecall)} AI recall, ${formatRateAsPercent(nonAiFpr)} non-AI false-positive rate.`,
     );
+    detailRows.push({
+      label: "Benchmark",
+      tech: `${corpusSize} images`,
+      status: `${formatRateAsPercent(aiRecall)} recall`,
+      tone: "info",
+      note: `${formatRateAsPercent(nonAiFpr)} false-positive rate on non-AI test images.`,
+    });
   }
 
   let status: FusionLayerStatus;
@@ -702,6 +1013,7 @@ function buildVisualLayer(input: SignalFusionInput): FusionLayerSummary {
     badge,
     summary: visual.summary,
     details,
+    detailRows,
     caveat: VISUAL_CAVEAT,
   };
 }

@@ -524,33 +524,39 @@ function ForensicLabSession({ originalUrl, blob, info, scanId, onResult }: Foren
             </div>
           </details>
 
-          {/* Diagnostic indicator pills */}
+          {/* Diagnostic indicator pills (elevated checks surfaced first) */}
           <div className="forensic-indicators" aria-label="Pixel and frequency diagnostic signals">
-            {result.metrics.indicators.map((indicator) => (
-              <div
-                key={indicator.id}
-                className="forensic-indicator-card"
-                data-status={indicator.status}
-              >
-                <div className="forensic-indicator-top">
-                  <span className="forensic-indicator-name">{indicator.label}</span>
-                  <span className="forensic-indicator-pill" data-status={indicator.status}>
-                    <span className="forensic-status-symbol" aria-hidden="true">
-                      {indicator.status === "elevated"
-                        ? "!"
-                        : indicator.status === "typical"
-                          ? "✓"
-                          : "–"}
+            {[...result.metrics.indicators]
+              .sort((a, b) => {
+                const rank = (s: PixelSignalStatus) =>
+                  s === "elevated" ? 0 : s === "typical" ? 1 : 2;
+                return rank(a.status) - rank(b.status);
+              })
+              .map((indicator) => (
+                <div
+                  key={indicator.id}
+                  className="forensic-indicator-card"
+                  data-status={indicator.status}
+                >
+                  <div className="forensic-indicator-top">
+                    <span className="forensic-indicator-name">{indicator.label}</span>
+                    <span className="forensic-indicator-pill" data-status={indicator.status}>
+                      <span className="forensic-status-symbol" aria-hidden="true">
+                        {indicator.status === "elevated"
+                          ? "!"
+                          : indicator.status === "typical"
+                            ? "✓"
+                            : "–"}
+                      </span>
+                      {STATUS_LABELS[indicator.status]}
                     </span>
-                    {STATUS_LABELS[indicator.status]}
-                  </span>
+                  </div>
+                  <p className="forensic-indicator-summary">{indicator.summary}</p>
+                  <p className="forensic-indicator-metric">
+                    {indicatorMetricReadout(indicator, result.metrics)}
+                  </p>
                 </div>
-                <p className="forensic-indicator-summary">{indicator.summary}</p>
-                <p className="forensic-indicator-metric">
-                  {indicatorMetricReadout(indicator, result.metrics)}
-                </p>
-              </div>
-            ))}
+              ))}
           </div>
 
           {/* Collapsible numerical measurements & limitations */}
