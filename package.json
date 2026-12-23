@@ -20,6 +20,12 @@
     "visual:dev": "vp dev --config experiments/visual-clues/vite.config.ts",
     "test:visual": "playwright test --config playwright.visual.config.ts --project=chromium --project=firefox",
     "visual:benchmark": "node scripts/benchmark-visual-clues.mjs",
+    "validate:trust": "node scripts/check-trust-list.mjs",
+    "validate:corpus": "node scripts/validate-corpus.mjs",
+    "validate:transforms": "node scripts/run-transform-matrix.mjs",
+    "validate:quick": "node scripts/run-validation-suite.mjs --quick",
+    "validate:all": "node scripts/run-validation-suite.mjs --full",
+    "validate:dashboard": "node tools/validation-dashboard/server.mjs",
     "prepare": "vp config"
   },
   "dependencies": {
