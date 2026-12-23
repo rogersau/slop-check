@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Slop Check · Validation Dashboard (Local QA)</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230284c7'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='system-ui,sans-serif' font-size='14' font-weight='800' fill='white'%3ESC%3C/text%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar" role="banner">
+      <div class="topbar-inner">
+        <div class="brand-group">
+          <div class="brand-mark" aria-hidden="true">SC</div>
+          <div>
+            <div class="brand-title-row">
+              <h1>Slop Check Validation</h1>
+              <span class="pill pill-isolation">Local QA · Isolated from dist/</span>
+              <span class="pill pill-offline" id="mode-badge" hidden>Offline Snapshot</span>
+            </div>
+            <p class="brand-meta" id="run-meta">Loading latest validation snapshot…</p>
+          </div>
+        </div>
+
+        <div class="controls-group">
+          <div class="run-status" id="live-status" aria-live="polite">
+            <span class="status-dot" id="live-dot"></span>
+            <span id="live-status-text">Idle</span>
+          </div>
+          <button type="button" class="btn btn-primary" id="btn-run-quick">Run Quick Check</button>
+          <button type="button" class="btn btn-secondary" id="btn-run-full">Run Full Suite</button>
+          <button
+            type="button"
+            class="btn btn-ghost"
+            id="btn-toggle-logs"
+            aria-expanded="false"
+            aria-controls="console-drawer"
+          >
+            Logs <span class="badge-count" id="log-count">0</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost"
+            id="btn-theme"
+            aria-label="Toggle light or dark theme"
+          >
+            Light Mode
+          </button>
+        </div>
+      </div>
+
+      <nav class="subnav" aria-label="Dashboard sections">
+        <div class="subnav-inner">
+          <a href="#panel-overview">1. Overview</a>
+          <a href="#panel-trends">2. Run Trends</a>
+          <a href="#panel-coverage">3. Coverage Matrix</a>
+          <a href="#panel-transforms">4. Transform Survival</a>
+          <a href="#panel-guardrails">5. Safety &amp; Guardrails</a>
+          <a href="#panel-trust-providers">6. Trust &amp; Providers</a>
+        </div>
+      </nav>
+    </header>
+
+    <div class="caveat-strip" role="note">
+      <div class="container caveat-inner">
+        <span class="caveat-label">Honest Reporting Boundary</span>
+        <p id="caveat-text">
+          No detection does not prove an image is human-made. Images may be unmarked, altered, or
+          made with unsupported tools. Automated suites never call live remote provider APIs.
+        </p>
+      </div>
+    </div>
+
+    <section
+      id="console-drawer"
+      class="console-drawer"
+      aria-label="Live validation console output"
+      hidden
+    >
+      <div class="container">
+        <div class="console-header">
+          <div class="console-steps" id="console-steps"></div>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-close-logs">Close</button>
+        </div>
+        <pre class="console-log" id="console-log">No live logs captured in this session yet.</pre>
+      </div>
+    </section>
+
+    <main class="container main-content" id="dashboard-root">
+      <div class="empty-banner" id="empty-state" hidden>
+        <h2>No Validation Snapshot Found</h2>
+        <p>
+          Run <code>pnpm validate:quick</code> (or click <strong>Run Quick Check</strong> above) to
+          generate <code>.cache/validation-results/latest.json</code> and populate every panel.
+        </p>
+      </div>
+
+      <!-- PANEL 1: Executive Overview -->
+      <section class="panel" id="panel-overview" aria-labelledby="heading-overview">
+        <div class="panel-header">
+          <div>
+            <span class="panel-kicker">Panel 01</span>
+            <h2 id="heading-overview">Executive Overview &amp; Suite Status</h2>
+          </div>
+          <div class="panel-actions" id="overview-meta-pills"></div>
+        </div>
+
+        <div class="overview-grid">
+          <div class="hero-card" id="hero-pass-ring"></div>
+          <div class="kpi-grid" id="suite-kpi-grid"></div>
+        </div>
+
+        <div class="suite-detail-drawer" id="suite-detail-drawer" hidden></div>
+      </section>
+
+      <!-- PANEL 2: Run-over-Run Trend Charts -->
+      <section class="panel" id="panel-trends" aria-labelledby="heading-trends">
+        <div class="panel-header">
+          <div>
+            <span class="panel-kicker">Panel 02</span>
+            <h2 id="heading-trends">Run-over-Run Validation Trends</h2>
+          </div>
+          <div class="panel-meta" id="trends-meta"></div>
+        </div>
+        <div class="trends-grid" id="trends-grid"></div>
+      </section>
+
+      <!-- PANEL 3: AI Detection Coverage Matrix -->
+      <section class="panel" id="panel-coverage" aria-labelledby="heading-coverage">
+        <div class="panel-header">
+          <div>
+            <span class="panel-kicker">Panel 03</span>
+            <h2 id="heading-coverage">AI Detection Coverage Matrix</h2>
+          </div>
+          <div class="panel-meta" id="coverage-summary-pills"></div>
+        </div>
+
+        <div class="filter-bar" role="region" aria-label="Coverage matrix filters">
+          <div class="filter-group">
+            <span class="filter-label">Container</span>
+            <div class="chip-row" id="filter-containers"></div>
+          </div>
+          <div class="filter-group">
+            <span class="filter-label">Layer</span>
+            <div class="chip-row" id="filter-layers"></div>
+          </div>
+          <div class="filter-group">
+            <span class="filter-label">Status</span>
+            <div class="chip-row" id="filter-statuses"></div>
+          </div>
+          <div class="filter-group filter-search-group">
+            <label for="coverage-search" class="filter-label">Search</label>
+            <input
+              id="coverage-search"
+              type="search"
+              class="search-input"
+              placeholder="Filter signal family, fixture, or detail…"
+            />
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table" id="coverage-table">
+            <thead>
+              <tr>
+                <th scope="col">Generator / Signal Family</th>
+                <th scope="col">Container</th>
+                <th scope="col">Layer</th>
+                <th scope="col">Status</th>
+                <th scope="col">Source</th>
+                <th scope="col">Details</th>
+              </tr>
+            </thead>
+            <tbody id="coverage-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- PANEL 4: Transformation Survival Heatmap -->
+      <section class="panel" id="panel-transforms" aria-labelledby="heading-transforms">
+        <div class="panel-header">
+          <div>
+            <span class="panel-kicker">Panel 04</span>
+            <h2 id="heading-transforms">Transformation Survival Heatmap</h2>
+          </div>
+          <div class="panel-meta" id="transforms-meta"></div>
+        </div>
+        <div class="info-callout" id="transforms-callout" hidden></div>
+        <div class="table-wrap" id="transforms-heatmap-wrap"></div>
+        <div class="cell-inspector" id="transform-inspector" hidden></div>
+      </section>
+
+      <!-- PANEL 5: Safety, Redaction & False-Positive Guardrails -->
+      <section class="panel" id="panel-guardrails" aria-labelledby="heading-guardrails">
+        <div class="panel-header">
+          <div>
+            <span class="panel-kicker">Panel 05</span>
+            <h2 id="heading-guardrails">Safety, Redaction &amp; False-Positive Guardrails</h2>
+          </div>
+          <div class="panel-meta" id="guardrails-meta"></div>
+        </div>
+        <div class="guardrails-grid" id="guardrails-grid"></div>
+      </section>
+
+      <!-- PANEL 6: C2PA Trust List Health & Provider Activation Gates -->
+      <section class="panel" id="panel-trust-providers" aria-labelledby="heading-trust-providers">
+        <div class="panel-header">
+          <div>
+            <span class="panel-kicker">Panel 06</span>
+            <h2 id="heading-trust-providers">
+              C2PA Trust List Health, Provider Gates &amp; Experimental Pilot
+            </h2>
+          </div>
+          <div class="panel-meta" id="trust-meta"></div>
+        </div>
+
+        <div class="trust-providers-grid">
+          <div class="subpanel" id="trust-health-card"></div>
+          <div class="subpanel" id="provider-gates-card"></div>
+        </div>
+
+        <div class="pilot-card" id="visual-clues-pilot-card"></div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <span>
+          Slop Check Local Validation Dashboard · Zero external CDN/tracking · Strictly excluded
+          from <code>dist/</code>
+        </span>
+        <span id="footer-runtime"></span>
+      </div>
+    </footer>
+
+    <script src="/app.js" defer></script>
+  </body>
+</html>
