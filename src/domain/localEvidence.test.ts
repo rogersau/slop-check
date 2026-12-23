@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 import { localEvidence } from "./localEvidence";
+import { deriveHeadline, summarizeCoverage, type HeadlineKind } from "./headline";
+import type { C2paReport } from "../analysis/c2paReport";
+import type { MetadataReport } from "../analysis/metadata";
 import type { LocalCheckReport } from "../analysis/protocol";
 import type { RemoteCapabilities } from "../../shared/remote";
+import type { Finding } from "./analysis";
 import { initialRemoteState, type RemoteScanState } from "./scan";
 
 const emptyLocal: LocalCheckReport = {
@@ -37,8 +41,38 @@ const capabilities: RemoteCapabilities = {
   },
 };
 
+const unavailableCapabilities: RemoteCapabilities = {
+  ...capabilities,
+  checkers: [
+    {
+      id: "openai-provenance",
+      kind: "remote",
+      available: false,
+      reasonCode: "public_activation_not_approved",
+      techniques: ["c2pa", "synthid"],
+    },
+  ],
+};
+
 function remote(overrides: Partial<RemoteScanState>): RemoteScanState {
   return { ...initialRemoteState, ...overrides };
+}
+
+function c2paReport(findings: Finding[], overrides: Partial<C2paReport> = {}): C2paReport {
+  return {
+    manifestPresent: findings.some((f) => f.detection !== "not_detected"),
+    activeLabel: "urn:uuid:test",
+    validationState: "Trusted",
+    validationCodes: { success: [], informational: [], failure: [] },
+    signature: null,
+    claimGenerator: [],
+    actions: [],
+    ingredients: [],
+    findings,
+    trustSnapshot: { source: "test", retrievedAt: "2026-09-15", sha256: "abc" },
+    limitations: [],
+    ...overrides,
+  };
 }
 
 describe("localEvidence", () => {
@@ -176,4 +210,520 @@ describe("localEvidence", () => {
       reasonCode: "The additional check was cancelled.",
     });
   });
+
+  it("preserves local invalid C2PA finding visibly when remote synthid elevates headline to ai-provenance", () => {
+    const invalidFinding: Finding = {
+      kind: "c2pa",
+      technique: "c2pa",
+      detection: "detected",
+      validation: "invalid",
+      scope: "unknown",
+      aiRelated: false,
+      issuer: null,
+      model: null,
+      generatedAt: null,
+      fieldPath: null,
+      summary: "Content Credentials failed verification.",
+    };
+    const synthidFinding: Finding = {
+      kind: "watermark",
+      technique: "synthid",
+      detection: "detected",
+      validation: "not_applicable",
+      scope: "generation",
+      aiRelated: true,
+      issuer: null,
+      model: null,
+      generatedAt: null,
+      fieldPath: null,
+      summary: "OpenAI's SynthID watermark was detected.",
+    };
+    const evidence = localEvidence(
+      {
+        c2pa: c2paReport([invalidFinding], { validationState: "Invalid" }),
+        c2paError: null,
+        metadata: { entries: [], limitsHit: [], skippedReason: null },
+        metadataError: null,
+      },
+      capabilities,
+      remote({
+        status: "completed",
+        checkerId: "openai-provenance",
+        findings: [synthidFinding],
+      }),
+    );
+
+    expect(deriveHeadline(evidence.outcomes).kind).toBe("ai-provenance");
+    expect(evidence.findings).toContainEqual(invalidFinding);
+    expect(evidence.findings).toContainEqual(synthidFinding);
+  });
+
+  it("maps every documented remote error code without injecting negative detections", () => {
+    const errorCodes: [string, RegExp][] = [
+      ["access_denied", /denied access/i],
+      ["rate_limited", /limiting requests/i],
+      ["provider_error", /could not complete/i],
+      ["malformed_response", /unreadable result/i],
+      ["timeout", /too long/i],
+      ["network_error", /could not be reached/i],
+      ["invalid_input", /could not use this image/i],
+    ];
+
+    for (const [reasonCode, expectedMessage] of errorCodes) {
+      const evidence = localEvidence(
+        {
+          c2pa: c2paReport(
+            [
+              {
+                kind: "c2pa",
+                technique: "c2pa",
+                detection: "not_detected",
+                validation: "not_present",
+                scope: "unknown",
+                aiRelated: false,
+                issuer: null,
+                model: null,
+                generatedAt: null,
+                fieldPath: null,
+                summary: "No Content Credentials found.",
+              },
+            ],
+            { manifestPresent: false, validationState: null },
+          ),
+          c2paError: null,
+          metadata: {
+            entries: [{ source: "png-text", field: "Software", value: "Midjourney", bytes: 10 }],
+            limitsHit: [],
+            skippedReason: null,
+          },
+          metadataError: null,
+        },
+        capabilities,
+        remote({ status: "error", checkerId: "openai-provenance", reasonCode, findings: [] }),
+      );
+
+      expect(evidence.outcomes[2]).toMatchObject({ status: "error" });
+      expect(evidence.outcomes[2]?.reasonCode).toMatch(expectedMessage);
+      expect(evidence.outcomes[2]?.findings).toEqual([]);
+      expect(deriveHeadline(evidence.outcomes).kind).toBe("ai-related");
+      expect(summarizeCoverage(evidence.outcomes).failed).toHaveLength(1);
+    }
+  });
+});
+
+type LocalC2paMatrixKey =
+  | "trusted-ai"
+  | "trusted-capture"
+  | "untrusted-ai"
+  | "invalid"
+  | "not-present"
+  | "error";
+
+type LocalMetaMatrixKey = "none" | "ai-tool" | "edit-tool" | "truncated" | "error";
+
+type RemoteMatrixKey =
+  | "c2pa-trusted"
+  | "synthid-detected"
+  | "not_detected"
+  | "inconclusive"
+  | "error"
+  | "unavailable"
+  | "cancelled";
+
+const LOCAL_C2PA_REPORTS: Record<
+  LocalC2paMatrixKey,
+  { c2pa: C2paReport | null; c2paError: string | null }
+> = {
+  "trusted-ai": {
+    c2pa: c2paReport([
+      {
+        kind: "c2pa",
+        technique: "c2pa.actions",
+        detection: "detected",
+        validation: "trusted",
+        scope: "generation",
+        aiRelated: true,
+        issuer: "Trusted AI Issuer",
+        model: null,
+        generatedAt: null,
+        fieldPath: "c2pa.actions[].digitalSourceType",
+        summary: "Trusted AI generation claim.",
+      },
+    ]),
+    c2paError: null,
+  },
+  "trusted-capture": {
+    c2pa: c2paReport([
+      {
+        kind: "c2pa",
+        technique: "c2pa.actions",
+        detection: "detected",
+        validation: "trusted",
+        scope: "capture",
+        aiRelated: false,
+        issuer: "Trusted Camera Issuer",
+        model: null,
+        generatedAt: null,
+        fieldPath: "c2pa.actions[].digitalSourceType",
+        summary: "Trusted capture claim.",
+      },
+    ]),
+    c2paError: null,
+  },
+  "untrusted-ai": {
+    c2pa: c2paReport(
+      [
+        {
+          kind: "c2pa",
+          technique: "c2pa.actions",
+          detection: "detected",
+          validation: "valid_untrusted",
+          scope: "generation",
+          aiRelated: true,
+          issuer: "Unknown Issuer",
+          model: null,
+          generatedAt: null,
+          fieldPath: "c2pa.actions[].digitalSourceType",
+          summary: "Valid signature, untrusted signer.",
+        },
+      ],
+      { validationState: "Valid" },
+    ),
+    c2paError: null,
+  },
+  invalid: {
+    c2pa: c2paReport(
+      [
+        {
+          kind: "c2pa",
+          technique: "c2pa",
+          detection: "detected",
+          validation: "invalid",
+          scope: "unknown",
+          aiRelated: false,
+          issuer: null,
+          model: null,
+          generatedAt: null,
+          fieldPath: null,
+          summary: "Invalid signature.",
+        },
+      ],
+      { validationState: "Invalid" },
+    ),
+    c2paError: null,
+  },
+  "not-present": {
+    c2pa: c2paReport(
+      [
+        {
+          kind: "c2pa",
+          technique: "c2pa",
+          detection: "not_detected",
+          validation: "not_present",
+          scope: "unknown",
+          aiRelated: false,
+          issuer: null,
+          model: null,
+          generatedAt: null,
+          fieldPath: null,
+          summary: "No Content Credentials found.",
+        },
+      ],
+      { manifestPresent: false, validationState: null },
+    ),
+    c2paError: null,
+  },
+  error: {
+    c2pa: null,
+    c2paError: "worker_terminated",
+  },
+};
+
+const LOCAL_META_REPORTS: Record<
+  LocalMetaMatrixKey,
+  { metadata: MetadataReport | null; metadataError: string | null }
+> = {
+  none: { metadata: { entries: [], limitsHit: [], skippedReason: null }, metadataError: null },
+  "ai-tool": {
+    metadata: {
+      entries: [{ source: "png-text", field: "Software", value: "FLUX.1 Dev", bytes: 10 }],
+      limitsHit: [],
+      skippedReason: null,
+    },
+    metadataError: null,
+  },
+  "edit-tool": {
+    metadata: {
+      entries: [{ source: "png-text", field: "Software", value: "Adobe Photoshop", bytes: 15 }],
+      limitsHit: [],
+      skippedReason: null,
+    },
+    metadataError: null,
+  },
+  truncated: {
+    metadata: { entries: [], limitsHit: ["field exceeds 1 MiB"], skippedReason: null },
+    metadataError: null,
+  },
+  error: { metadata: null, metadataError: "parse_failed" },
+};
+
+const REMOTE_MATRIX_STATES: Record<
+  RemoteMatrixKey,
+  { caps: RemoteCapabilities; state: RemoteScanState }
+> = {
+  "c2pa-trusted": {
+    caps: capabilities,
+    state: remote({
+      status: "completed",
+      checkerId: "openai-provenance",
+      findings: [
+        {
+          kind: "c2pa",
+          technique: "c2pa",
+          detection: "detected",
+          validation: "trusted",
+          scope: "generation",
+          aiRelated: true,
+          issuer: "OpenAI",
+          model: null,
+          generatedAt: null,
+          fieldPath: null,
+          summary: "OpenAI reports AI-generation Content Credentials (trusted).",
+        },
+        {
+          kind: "watermark",
+          technique: "synthid",
+          detection: "not_detected",
+          validation: "not_applicable",
+          scope: "unknown",
+          aiRelated: false,
+          issuer: null,
+          model: null,
+          generatedAt: null,
+          fieldPath: null,
+          summary: "OpenAI did not detect its SynthID watermark.",
+        },
+      ],
+    }),
+  },
+  "synthid-detected": {
+    caps: capabilities,
+    state: remote({
+      status: "completed",
+      checkerId: "openai-provenance",
+      findings: [
+        {
+          kind: "c2pa",
+          technique: "c2pa",
+          detection: "not_detected",
+          validation: "not_present",
+          scope: "unknown",
+          aiRelated: false,
+          issuer: null,
+          model: null,
+          generatedAt: null,
+          fieldPath: null,
+          summary: "OpenAI found no OpenAI-issued C2PA AI-generation credentials.",
+        },
+        {
+          kind: "watermark",
+          technique: "synthid",
+          detection: "detected",
+          validation: "not_applicable",
+          scope: "generation",
+          aiRelated: true,
+          issuer: null,
+          model: null,
+          generatedAt: null,
+          fieldPath: null,
+          summary: "OpenAI's SynthID watermark was detected.",
+        },
+      ],
+    }),
+  },
+  not_detected: {
+    caps: capabilities,
+    state: remote({
+      status: "completed",
+      checkerId: "openai-provenance",
+      findings: [
+        {
+          kind: "c2pa",
+          technique: "c2pa",
+          detection: "not_detected",
+          validation: "not_present",
+          scope: "unknown",
+          aiRelated: false,
+          issuer: null,
+          model: null,
+          generatedAt: null,
+          fieldPath: null,
+          summary: "OpenAI found no OpenAI-issued C2PA AI-generation credentials.",
+        },
+        {
+          kind: "watermark",
+          technique: "synthid",
+          detection: "not_detected",
+          validation: "not_applicable",
+          scope: "unknown",
+          aiRelated: false,
+          issuer: null,
+          model: null,
+          generatedAt: null,
+          fieldPath: null,
+          summary: "OpenAI did not detect its SynthID watermark.",
+        },
+      ],
+    }),
+  },
+  inconclusive: {
+    caps: capabilities,
+    state: remote({
+      status: "completed",
+      checkerId: "openai-provenance",
+      findings: [
+        {
+          kind: "unknown",
+          technique: "future_watermark",
+          detection: "inconclusive",
+          validation: "incomplete",
+          scope: "unknown",
+          aiRelated: false,
+          issuer: null,
+          model: null,
+          generatedAt: null,
+          fieldPath: null,
+          summary: "OpenAI returned an unrecognised result type.",
+        },
+      ],
+    }),
+  },
+  error: {
+    caps: capabilities,
+    state: remote({
+      status: "error",
+      checkerId: "openai-provenance",
+      reasonCode: "timeout",
+      findings: [],
+    }),
+  },
+  unavailable: {
+    caps: unavailableCapabilities,
+    state: initialRemoteState,
+  },
+  cancelled: {
+    caps: capabilities,
+    state: remote({
+      status: "cancelled",
+      checkerId: "openai-provenance",
+      reasonCode: "cancelled",
+      findings: [],
+    }),
+  },
+};
+
+function expectedLocalEvidenceHeadline(
+  c2pa: LocalC2paMatrixKey,
+  meta: LocalMetaMatrixKey,
+  remoteKey: RemoteMatrixKey,
+): HeadlineKind {
+  const anyCompleted =
+    c2pa !== "error" ||
+    meta !== "error" ||
+    remoteKey === "c2pa-trusted" ||
+    remoteKey === "synthid-detected" ||
+    remoteKey === "not_detected" ||
+    remoteKey === "inconclusive";
+  if (!anyCompleted) return "incomplete";
+
+  if (
+    c2pa === "trusted-capture" &&
+    (remoteKey === "c2pa-trusted" || remoteKey === "synthid-detected")
+  ) {
+    return "review";
+  }
+
+  if (c2pa === "trusted-ai" || remoteKey === "c2pa-trusted" || remoteKey === "synthid-detected") {
+    return "ai-provenance";
+  }
+
+  if (c2pa === "untrusted-ai" || meta === "ai-tool") return "ai-related";
+  if (c2pa === "invalid") return "unverified-credentials";
+  if (c2pa === "trusted-capture") return "credentials";
+
+  if (
+    c2pa === "error" ||
+    meta === "error" ||
+    meta === "truncated" ||
+    remoteKey === "error" ||
+    remoteKey === "cancelled" ||
+    remoteKey === "inconclusive"
+  ) {
+    return "incomplete";
+  }
+
+  return "no-signals";
+}
+
+const MATRIX_CASES: [LocalC2paMatrixKey, LocalMetaMatrixKey, RemoteMatrixKey, HeadlineKind][] = [];
+for (const c2pa of Object.keys(LOCAL_C2PA_REPORTS) as LocalC2paMatrixKey[]) {
+  for (const meta of Object.keys(LOCAL_META_REPORTS) as LocalMetaMatrixKey[]) {
+    for (const remoteKey of Object.keys(REMOTE_MATRIX_STATES) as RemoteMatrixKey[]) {
+      MATRIX_CASES.push([
+        c2pa,
+        meta,
+        remoteKey,
+        expectedLocalEvidenceHeadline(c2pa, meta, remoteKey),
+      ]);
+    }
+  }
+}
+
+describe("localEvidence + deriveHeadline reconciliation matrix", () => {
+  it("covers all 210 combinations of local C2PA x local metadata x remote provider states", () => {
+    expect(MATRIX_CASES).toHaveLength(6 * 5 * 7);
+  });
+
+  it.each(MATRIX_CASES)(
+    "composes localC2pa=%s + localMeta=%s + remote=%s -> %s",
+    (c2pa, meta, remoteKey, expectedKind) => {
+      const report: LocalCheckReport = {
+        ...LOCAL_C2PA_REPORTS[c2pa],
+        ...LOCAL_META_REPORTS[meta],
+      };
+      const remoteCase = REMOTE_MATRIX_STATES[remoteKey];
+      const evidence = localEvidence(report, remoteCase.caps, remoteCase.state);
+      const headline = deriveHeadline(evidence.outcomes);
+      const coverage = summarizeCoverage(evidence.outcomes);
+
+      expect(evidence.outcomes).toHaveLength(3);
+      expect(headline.kind).toBe(expectedKind);
+
+      if (remoteKey === "error") {
+        expect(evidence.outcomes[2]?.findings).toEqual([]);
+        expect(coverage.failed.some((entry) => entry.label === "OpenAI")).toBe(true);
+      } else if (remoteKey === "unavailable") {
+        expect(evidence.outcomes[2]?.findings).toEqual([]);
+        expect(coverage.unavailable.some((entry) => entry.label === "Extra services")).toBe(true);
+      } else if (remoteKey === "cancelled") {
+        expect(evidence.outcomes[2]?.findings).toEqual([]);
+        expect(coverage.notRun).toContain("OpenAI");
+      } else {
+        expect(coverage.completed).toContain("OpenAI");
+      }
+
+      if (c2pa === "invalid") {
+        expect(
+          evidence.findings.some((item) => item.kind === "c2pa" && item.validation === "invalid"),
+        ).toBe(true);
+      }
+      if (c2pa === "not-present") {
+        expect(
+          evidence.findings.some(
+            (item) => item.kind === "c2pa" && item.validation === "not_present",
+          ),
+        ).toBe(true);
+      }
+    },
+  );
 });
