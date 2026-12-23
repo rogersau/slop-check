@@ -1,0 +1,266 @@
+{
+  "candidates": [
+    {
+      "id": "distilled-q8-canvas",
+      "label": "Distilled ViT (q8 · canvas baseline)",
+      "repoId": "onnx-community/ai-image-detect-distilled-ONNX",
+      "revision": "7f067e23521eeb6d6525221af82c613fb746aaff",
+      "license": "MIT (declared in card; no LICENSE file)",
+      "localDir": "visual-clues",
+      "subfolder": "onnx",
+      "modelFileName": "model_quantized",
+      "onnxPath": "onnx/model_quantized.onnx",
+      "bytes": 15258532,
+      "sha256": "2851ac1386acd399576a205efce6d9e10e4167363317b74fa8259065a9ee7540",
+      "preprocessingMode": "canvas",
+      "preprocess": {
+        "resize": { "kind": "exact", "width": 224, "height": 224 },
+        "resample": "bilinear",
+        "rescaleFactor": 0.00392156862745098,
+        "mean": [0.5, 0.5, 0.5],
+        "std": [0.5, 0.5, 0.5]
+      },
+      "output": { "kind": "softmax", "aiIndices": [0], "numClasses": 2 }
+    },
+    {
+      "id": "distilled-q8-pil",
+      "label": "Distilled ViT (q8 · PIL-parity bilinear)",
+      "repoId": "onnx-community/ai-image-detect-distilled-ONNX",
+      "revision": "7f067e23521eeb6d6525221af82c613fb746aaff",
+      "license": "MIT (declared in card; no LICENSE file)",
+      "localDir": "visual-clues",
+      "subfolder": "onnx",
+      "modelFileName": "model_quantized",
+      "onnxPath": "onnx/model_quantized.onnx",
+      "bytes": 15258532,
+      "sha256": "2851ac1386acd399576a205efce6d9e10e4167363317b74fa8259065a9ee7540",
+      "preprocessingMode": "pil-parity",
+      "preprocess": {
+        "resize": { "kind": "exact", "width": 224, "height": 224 },
+        "resample": "bilinear",
+        "rescaleFactor": 0.00392156862745098,
+        "mean": [0.5, 0.5, 0.5],
+        "std": [0.5, 0.5, 0.5]
+      },
+      "output": { "kind": "softmax", "aiIndices": [0], "numClasses": 2 }
+    },
+    {
+      "id": "distilled-fp16-pil",
+      "label": "Distilled ViT (fp16 · PIL-parity bilinear)",
+      "repoId": "onnx-community/ai-image-detect-distilled-ONNX",
+      "revision": "7f067e23521eeb6d6525221af82c613fb746aaff",
+      "license": "MIT (declared in card; no LICENSE file)",
+      "localDir": "distilled-fp16",
+      "subfolder": "onnx",
+      "modelFileName": "model_fp16",
+      "onnxPath": "onnx/model_fp16.onnx",
+      "bytes": 29273325,
+      "sha256": "9594bacb70d9c65fcaa656e0d17038c5cac7a6c48d04cd10f2ebf972a01ba3ee",
+      "preprocessingMode": "pil-parity",
+      "preprocess": {
+        "resize": { "kind": "exact", "width": 224, "height": 224 },
+        "resample": "bilinear",
+        "rescaleFactor": 0.00392156862745098,
+        "mean": [0.5, 0.5, 0.5],
+        "std": [0.5, 0.5, 0.5]
+      },
+      "output": { "kind": "softmax", "aiIndices": [0], "numClasses": 2 }
+    },
+    {
+      "id": "distilled-fp32-pil",
+      "label": "Distilled ViT (fp32 · PIL-parity bilinear)",
+      "repoId": "onnx-community/ai-image-detect-distilled-ONNX",
+      "revision": "7f067e23521eeb6d6525221af82c613fb746aaff",
+      "license": "MIT (declared in card; no LICENSE file)",
+      "localDir": "distilled-fp32",
+      "subfolder": "onnx",
+      "modelFileName": "model",
+      "onnxPath": "onnx/model.onnx",
+      "bytes": 58410332,
+      "sha256": "87b4331f22418a4cb50901851a1c28f64a0ca4f58728442d073b4bed9922ba86",
+      "preprocessingMode": "pil-parity",
+      "preprocess": {
+        "resize": { "kind": "exact", "width": 224, "height": 224 },
+        "resample": "bilinear",
+        "rescaleFactor": 0.00392156862745098,
+        "mean": [0.5, 0.5, 0.5],
+        "std": [0.5, 0.5, 0.5]
+      },
+      "output": { "kind": "softmax", "aiIndices": [0], "numClasses": 2 }
+    },
+    {
+      "id": "commfor-vit-int8",
+      "label": "CommunityForensics ViT-Small 384 (int8 · PIL bicubic)",
+      "repoId": "buildborderless/CommunityForensics-DeepfakeDet-ViT",
+      "revision": "ac6ee457bea904a373065754107451793b56db00",
+      "license": "MIT (LICENSE file verified)",
+      "localDir": "commfor-vit-int8",
+      "subfolder": "onnx",
+      "modelFileName": "model_int8",
+      "onnxPath": "onnx/model_int8.onnx",
+      "bytes": 23028026,
+      "sha256": "968f113f1107d58bfc73444b6e87020e2d541780ad43b7a1ac3e3b18b86c2bbd",
+      "preprocessingMode": "pil-parity",
+      "preprocess": {
+        "resize": {
+          "kind": "shortest-edge",
+          "shortestEdge": 440,
+          "cropWidth": 384,
+          "cropHeight": 384
+        },
+        "resample": "bicubic",
+        "rescaleFactor": 0.00392156862745098,
+        "mean": [0.48145466, 0.4578275, 0.40821073],
+        "std": [0.26862954, 0.26130258, 0.27577711]
+      },
+      "output": { "kind": "sigmoid", "slope": 1.0, "intercept": 0.0 }
+    },
+    {
+      "id": "commfor-vit-fp32",
+      "label": "CommunityForensics ViT-Small 384 (fp32 · PIL bicubic)",
+      "repoId": "buildborderless/CommunityForensics-DeepfakeDet-ViT",
+      "revision": "ac6ee457bea904a373065754107451793b56db00",
+      "license": "MIT (LICENSE file verified)",
+      "localDir": "commfor-vit-fp32",
+      "subfolder": "onnx",
+      "modelFileName": "model",
+      "onnxPath": "onnx/model.onnx",
+      "bytes": 87442080,
+      "sha256": "a42c7d740fbb345ba9a26d469b22f301d73089ce3c6da993877ed2b6965a8ba1",
+      "preprocessingMode": "pil-parity",
+      "preprocess": {
+        "resize": {
+          "kind": "shortest-edge",
+          "shortestEdge": 440,
+          "cropWidth": 384,
+          "cropHeight": 384
+        },
+        "resample": "bicubic",
+        "rescaleFactor": 0.00392156862745098,
+        "mean": [0.48145466, 0.4578275, 0.40821073],
+        "std": [0.26862954, 0.26130258, 0.27577711]
+      },
+      "output": { "kind": "sigmoid", "slope": 1.0, "intercept": 0.0 }
+    },
+    {
+      "id": "commfor-frontier-2026-fp16",
+      "label": "CommunityForensics Frontier 2026 ViT-384 (fp16 · PIL bicubic)",
+      "repoId": "Thermostatic/community-forensics-frontier-detector-2026-08",
+      "revision": "16db135220b318d811b207db576d90368980b595",
+      "license": "MIT (declared in card/config; OwensLab MIT base)",
+      "localDir": "commfor-frontier-2026-fp16",
+      "subfolder": "",
+      "modelFileName": "community_forensics_frontier_fp16",
+      "onnxPath": "community_forensics_frontier_fp16.onnx",
+      "bytes": 43778110,
+      "sha256": "d75791ba2fa59146025d342cfaafa9ddeab24af117642a94f752ee4c1619375d",
+      "preprocessingMode": "pil-parity",
+      "preprocess": {
+        "resize": {
+          "kind": "shortest-edge",
+          "shortestEdge": 440,
+          "cropWidth": 384,
+          "cropHeight": 384
+        },
+        "resample": "bicubic",
+        "rescaleFactor": 0.00392156862745098,
+        "mean": [0.485, 0.456, 0.406],
+        "std": [0.229, 0.224, 0.225]
+      },
+      "output": { "kind": "sigmoid", "slope": 1.0, "intercept": -0.7403357915937764 }
+    },
+    {
+      "id": "commfor-lowq-2026-fp16",
+      "label": "CommunityForensics Low-Quality 2026 ViT-384 (fp16 · PIL bicubic)",
+      "repoId": "Thermostatic/community-forensics-low-quality-detector-2026-08",
+      "revision": "6fca3e7f4365363ee5c0fdb1a17d73917d54413d",
+      "license": "MIT (declared in card/config; OwensLab MIT base)",
+      "localDir": "commfor-lowq-2026-fp16",
+      "subfolder": "",
+      "modelFileName": "community_forensics_low_quality_fp16",
+      "onnxPath": "community_forensics_low_quality_fp16.onnx",
+      "bytes": 43778110,
+      "sha256": "88ca8e90e5ab33e6e13887124614e14ba96d7c8cc9ecb21505b63cdc6549ff17",
+      "preprocessingMode": "pil-parity",
+      "preprocess": {
+        "resize": {
+          "kind": "shortest-edge",
+          "shortestEdge": 440,
+          "cropWidth": 384,
+          "cropHeight": 384
+        },
+        "resample": "bicubic",
+        "rescaleFactor": 0.00392156862745098,
+        "mean": [0.485, 0.456, 0.406],
+        "std": [0.229, 0.224, 0.225]
+      },
+      "output": { "kind": "sigmoid", "slope": 0.6352260751077209, "intercept": -0.2643220522904507 }
+    },
+    {
+      "id": "deepfake-v2-q4f16",
+      "label": "Deep-Fake-Detector-v2 ViT-Base 224 (q4f16 · PIL bilinear)",
+      "repoId": "onnx-community/Deep-Fake-Detector-v2-Model-ONNX",
+      "revision": "4ea3d66dfb1bedca29727c6a0c6fa061d5f3f9c9",
+      "license": "Apache-2.0 (declared in card)",
+      "localDir": "deepfake-v2-q4f16",
+      "subfolder": "onnx",
+      "modelFileName": "model_q4f16",
+      "onnxPath": "onnx/model_q4f16.onnx",
+      "bytes": 49718585,
+      "sha256": "d3ac808c1e632abe7d62160e67db63d10f6a952ebc0507cf3b6d5cd0de4a2594",
+      "preprocessingMode": "pil-parity",
+      "preprocess": {
+        "resize": { "kind": "exact", "width": 224, "height": 224 },
+        "resample": "bilinear",
+        "rescaleFactor": 0.00392156862745098,
+        "mean": [0.5, 0.5, 0.5],
+        "std": [0.5, 0.5, 0.5]
+      },
+      "output": { "kind": "softmax", "aiIndices": [1], "numClasses": 2 }
+    },
+    {
+      "id": "ai-vs-deepfake-q4f16",
+      "label": "AI-vs-Deepfake-vs-Real ViT-B/32 224 (q4f16 · PIL bilinear)",
+      "repoId": "prithivMLmods/AI-vs-Deepfake-vs-Real-ONNX",
+      "revision": "8a3d50ffa59655423ccaa7d2b3270cba20921cef",
+      "license": "Apache-2.0 (declared in card)",
+      "localDir": "ai-vs-deepfake-q4f16",
+      "subfolder": "onnx",
+      "modelFileName": "model_q4f16",
+      "onnxPath": "onnx/model_q4f16.onnx",
+      "bytes": 49732444,
+      "sha256": "ac0cbb611f552bed2a733344a28dd69dead3eedc79a17c32bf17cbe34d22648c",
+      "preprocessingMode": "pil-parity",
+      "preprocess": {
+        "resize": { "kind": "exact", "width": 224, "height": 224 },
+        "resample": "bilinear",
+        "rescaleFactor": 0.00392156862745098,
+        "mean": [0.5, 0.5, 0.5],
+        "std": [0.5, 0.5, 0.5]
+      },
+      "output": { "kind": "softmax", "aiIndices": [0, 1], "numClasses": 3 }
+    },
+    {
+      "id": "ai-image-detection-q4f16",
+      "label": "CapCheck/CIFAKE ViT-Base 224 (q4f16 · PIL bilinear)",
+      "repoId": "onnx-community/ai-image-detection-ONNX",
+      "revision": "e3cfe99f2841930a040a6281682c10c989965603",
+      "license": "Apache-2.0 (declared in card)",
+      "localDir": "ai-image-detection-q4f16",
+      "subfolder": "onnx",
+      "modelFileName": "model_q4f16",
+      "onnxPath": "onnx/model_q4f16.onnx",
+      "bytes": 49718585,
+      "sha256": "67166d3dc105897bdef235739256dfef12a0d8fe4ab2086b36d905815866c2aa",
+      "preprocessingMode": "pil-parity",
+      "preprocess": {
+        "resize": { "kind": "exact", "width": 224, "height": 224 },
+        "resample": "bilinear",
+        "rescaleFactor": 0.00392156862745098,
+        "mean": [0.5, 0.5, 0.5],
+        "std": [0.5, 0.5, 0.5]
+      },
+      "output": { "kind": "softmax", "aiIndices": [1], "numClasses": 2 }
+    }
+  ]
+}

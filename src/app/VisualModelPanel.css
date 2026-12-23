@@ -1,0 +1,387 @@
+/* ==========================================================================
+   VisualModelPanel — Opt-in In-Browser Neural Visual AI Scan
+   Matches Slop Check "Sunny" design tokens (light & dark themes in index.css)
+   ========================================================================== */
+
+.visual-model-panel {
+  display: grid;
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: var(--radius-md);
+  background: var(--bubble);
+  border: 1.5px solid var(--line-strong);
+  box-shadow: var(--shadow-soft);
+}
+
+.visual-model-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.visual-model-eyebrow {
+  display: block;
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.visual-model-head h4 {
+  margin-top: 3px;
+  font-family: var(--font-serif);
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.visual-model-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.visual-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 0.75rem;
+  font-weight: 700;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+}
+
+.visual-chip-runtime {
+  background: var(--v-unk-bg);
+  color: var(--v-unk-fg);
+  border-color: var(--v-unk-bd);
+}
+
+.visual-model-desc {
+  font-size: 0.88rem;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.visual-model-desc strong {
+  color: var(--ink);
+}
+
+/* ---------- Progress Bar ---------- */
+.visual-progress-box {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: 13px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.visual-progress-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.visual-progress-pct {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.visual-progress-track {
+  position: relative;
+  height: 10px;
+  border-radius: var(--radius-pill);
+  background: var(--paper);
+  border: 1px solid var(--line-strong);
+  overflow: hidden;
+}
+
+.visual-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--coral);
+  transition: width 0.16s ease-out;
+}
+
+.visual-progress-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.visual-status-note {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.visual-error-box {
+  padding: 11px 14px;
+  border-radius: 12px;
+  background: var(--v-warn-bg);
+  border: 1px solid var(--v-warn-bd);
+  color: var(--v-warn-fg);
+  font-size: 0.87rem;
+}
+
+/* ---------- Result Card & Qualitative Verdict Meter ---------- */
+.visual-result-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 14px;
+  background: var(--paper);
+  border: 1.5px solid var(--line);
+}
+
+.visual-result-card[data-tone="ai"] {
+  border-color: var(--v-ai-bd);
+}
+
+.visual-result-card[data-tone="caution"] {
+  border-color: var(--v-caution-bd);
+}
+
+.visual-result-card[data-tone="clean"] {
+  border-color: var(--v-ok-bd);
+}
+
+.visual-result-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.visual-verdict-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 12px;
+  border-radius: var(--radius-pill);
+  font-size: 0.82rem;
+  font-weight: 700;
+  background: var(--v-unk-bg);
+  color: var(--v-unk-fg);
+  border: 1px solid var(--v-unk-bd);
+}
+
+.visual-verdict-badge[data-tone="ai"] {
+  background: var(--v-ai-bg);
+  color: var(--v-ai-fg);
+  border-color: var(--v-ai-bd);
+}
+
+.visual-verdict-badge[data-tone="caution"] {
+  background: var(--v-caution-bg);
+  color: var(--v-caution-fg);
+  border-color: var(--v-caution-bd);
+}
+
+.visual-verdict-badge[data-tone="clean"] {
+  background: var(--v-ok-bg);
+  color: var(--v-ok-fg);
+  border-color: var(--v-ok-bd);
+}
+
+.visual-timing-meta {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.visual-result-summary {
+  font-size: 0.9rem;
+  color: var(--ink);
+  line-height: 1.5;
+}
+
+.visual-meter-block {
+  display: grid;
+  gap: 6px;
+}
+
+.visual-meter-labels {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.visual-meter-track {
+  position: relative;
+  height: 14px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  overflow: hidden;
+}
+
+.visual-meter-zone {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+
+.visual-meter-zone-clean {
+  background: var(--v-ok-bg);
+}
+
+.visual-meter-zone-abstain {
+  background: var(--v-unk-bg);
+}
+
+.visual-meter-zone-moderate {
+  background: var(--v-caution-bg);
+}
+
+.visual-meter-zone-strong {
+  background: var(--v-ai-bg);
+}
+
+.visual-meter-marker {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  width: 6px;
+  margin-left: -3px;
+  border-radius: 3px;
+  background: var(--ink);
+  box-shadow: 0 0 0 2px var(--paper);
+}
+
+.visual-meter-caption {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.visual-meter-caption code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+/* ---------- Ensemble Breakdown ---------- */
+.visual-ensemble-breakdown {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.visual-ensemble-breakdown h5 {
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
+.visual-ensemble-breakdown ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.visual-ensemble-breakdown li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.82rem;
+  color: var(--ink);
+}
+
+/* ---------- Details Accordion ---------- */
+.visual-details {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+
+.visual-details > summary {
+  cursor: pointer;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.visual-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
+  margin: 10px 0;
+  font-size: 0.82rem;
+}
+
+.visual-meta-grid dt {
+  font-weight: 700;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.visual-meta-grid dd {
+  margin: 2px 0 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.visual-limitations {
+  margin: 8px 0 0;
+  padding-left: 1.15rem;
+  display: grid;
+  gap: 4px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+/* ---------- Actions ---------- */
+.visual-model-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+}
+
+.visual-privacy-hint {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+@media (max-width: 600px) {
+  .visual-model-panel {
+    padding: 15px 14px;
+  }
+
+  .visual-meta-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .visual-progress-fill {
+    transition: none;
+  }
+}

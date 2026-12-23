@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <style>
+      body {
+        margin: 0;
+        padding: 28px;
+        background: #14171f;
+        color: #e6ebf5;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      .shell {
+        border: 1px solid #2b3242;
+        border-radius: 12px;
+        background: #1b202b;
+        padding: 22px;
+      }
+      .bar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        border-bottom: 1px solid #2b3242;
+        padding-bottom: 12px;
+        margin-bottom: 18px;
+        font-size: 13px;
+        color: #9aa7bd;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 14px;
+        margin-bottom: 18px;
+      }
+      .kpi {
+        background: #12161f;
+        border: 1px solid #293142;
+        border-radius: 8px;
+        padding: 14px;
+      }
+      .kpi label {
+        display: block;
+        font-size: 11px;
+        color: #8b98b0;
+        text-transform: uppercase;
+      }
+      .kpi strong {
+        display: block;
+        margin-top: 6px;
+        font-size: 24px;
+        color: #7ee787;
+      }
+      pre {
+        margin: 0;
+        padding: 14px;
+        background: #0f121a;
+        border: 1px solid #252c3b;
+        border-radius: 8px;
+        font-size: 12.5px;
+        line-height: 1.55;
+        color: #c9d5e8;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <div class="bar">
+        <span>slop-check · local diagnostic screenshot fixture</span>
+        <span>build 2026.09 · dark theme</span>
+      </div>
+      <div class="grid">
+        <div class="kpi"><label>Container</label><strong>PNG-24</strong></div>
+        <div class="kpi"><label>Resolution</label><strong>800×600</strong></div>
+        <div class="kpi"><label>Network I/O</label><strong>0 bytes</strong></div>
+      </div>
+      <pre>
+{
+  "fixture": "browser-dashboard",
+  "purpose": "Non-AI UI negative for visual classifier false-positive testing",
+  "renderer": "Headless Chromium deterministic HTML/CSS",
+  "metrics": [0.12, 0.44, 0.71, 0.89, 0.94]
+}</pre>
+    </div>
+  </body>
+</html>

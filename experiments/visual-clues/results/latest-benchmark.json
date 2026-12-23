@@ -1,0 +1,5305 @@
+{
+  "schemaVersion": "1.0.0",
+  "evaluatedAt": "2026-12-23T02:56:52.345Z",
+  "browser": "chromium",
+  "browserVersion": "156.0.8078.4",
+  "platform": "linux",
+  "cpu": "Intel(R) Core(TM) i7-8700T CPU @ 2.40GHz",
+  "runtime": "@huggingface/transformers 4.3.0; onnxruntime-web WASM (single-threaded); local-only assets",
+  "corpus": {
+    "total": 36,
+    "generated": 18,
+    "nonGenerated": 18,
+    "byGenerator": {
+      "Midjourney": 3,
+      "Stable Diffusion 1.5": 2,
+      "Stable Diffusion 3.5": 2,
+      "FLUX": 3,
+      "SDXL": 2,
+      "OpenAI (DALL-E 3 / GPT-Image)": 3,
+      "Adobe Firefly": 1,
+      "Imagen 3": 1,
+      "Ideogram": 1
+    },
+    "byNegativeCategory": {
+      "photo": 11,
+      "artwork": 4,
+      "screenshot": 3
+    }
+  },
+  "recommendedModelId": "commfor-lowq-2026-fp16",
+  "models": [
+    {
+      "id": "distilled-q8-canvas",
+      "label": "Distilled ViT (q8 · canvas baseline)",
+      "repoId": "onnx-community/ai-image-detect-distilled-ONNX",
+      "revision": "7f067e23521eeb6d6525221af82c613fb746aaff",
+      "onnxPath": "onnx/model_quantized.onnx",
+      "sha256": "2851ac1386acd399576a205efce6d9e10e4167363317b74fa8259065a9ee7540",
+      "license": "MIT (declared in card; no LICENSE file)",
+      "sizeBytes": 15258532,
+      "backend": "wasm",
+      "preprocessing": "canvas (bilinear)",
+      "status": "baseline-deprecated",
+      "variants": {
+        "original": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.544,
+          "truePositive": 4,
+          "falseNegative": 14,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.2222,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0,
+          "rocAuc": 0.7253,
+          "atHalf": {
+            "aiRecall": 0.3889,
+            "nonAiFpr": 0.1111,
+            "truePositive": 7,
+            "falsePositive": 2
+          },
+          "medianInferenceMs": 214.3,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "FLUX": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "jpeg-65": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.544,
+          "truePositive": 4,
+          "falseNegative": 14,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.2222,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0,
+          "rocAuc": 0.7377,
+          "atHalf": {
+            "aiRecall": 0.3889,
+            "nonAiFpr": 0.1111,
+            "truePositive": 7,
+            "falsePositive": 2
+          },
+          "medianInferenceMs": 203.9,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "FLUX": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "resize-128": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.544,
+          "truePositive": 5,
+          "falseNegative": 13,
+          "falsePositive": 2,
+          "trueNegative": 16,
+          "aiRecall": 0.2778,
+          "nonAiFpr": 0.1111,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0,
+          "rocAuc": 0.7068,
+          "atHalf": {
+            "aiRecall": 0.3889,
+            "nonAiFpr": 0.1111,
+            "truePositive": 7,
+            "falsePositive": 2
+          },
+          "medianInferenceMs": 179.8,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "FLUX": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "center-crop-70": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.544,
+          "truePositive": 3,
+          "falseNegative": 15,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0.1667,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 0.1667,
+          "rocAuc": 0.716,
+          "atHalf": {
+            "aiRecall": 0.3889,
+            "nonAiFpr": 0.1667,
+            "truePositive": 7,
+            "falsePositive": 3
+          },
+          "medianInferenceMs": 204.8,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "FLUX": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        }
+      },
+      "overall": {
+        "aiRecall": 0.2222,
+        "nonAiFpr": 0.0556,
+        "worstSubgroupFpr": 0.25,
+        "tprAt5Fpr": 0,
+        "rocAuc": 0.7253,
+        "threshold": 0.544,
+        "abstentionBand": [0.341, 0.807],
+        "loadMs": 1846.6,
+        "medianInferenceMs": 214.3
+      },
+      "byGenerator": {
+        "Midjourney": {
+          "detected": 0,
+          "total": 3,
+          "tpr": 0
+        },
+        "Stable Diffusion 1.5": {
+          "detected": 0,
+          "total": 2,
+          "tpr": 0
+        },
+        "Stable Diffusion 3.5": {
+          "detected": 1,
+          "total": 2,
+          "tpr": 0.5
+        },
+        "FLUX": {
+          "detected": 2,
+          "total": 3,
+          "tpr": 0.6667
+        },
+        "SDXL": {
+          "detected": 0,
+          "total": 2,
+          "tpr": 0
+        },
+        "OpenAI (DALL-E 3 / GPT-Image)": {
+          "detected": 1,
+          "total": 3,
+          "tpr": 0.3333
+        },
+        "Adobe Firefly": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        },
+        "Imagen 3": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        },
+        "Ideogram": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        }
+      },
+      "byNegativeCategory": {
+        "photo": {
+          "falsePositives": 0,
+          "total": 11,
+          "fpr": 0
+        },
+        "artwork": {
+          "falsePositives": 1,
+          "total": 4,
+          "fpr": 0.25
+        },
+        "screenshot": {
+          "falsePositives": 0,
+          "total": 3,
+          "fpr": 0
+        }
+      }
+    },
+    {
+      "id": "distilled-q8-pil",
+      "label": "Distilled ViT (q8 · PIL-parity bilinear)",
+      "repoId": "onnx-community/ai-image-detect-distilled-ONNX",
+      "revision": "7f067e23521eeb6d6525221af82c613fb746aaff",
+      "onnxPath": "onnx/model_quantized.onnx",
+      "sha256": "2851ac1386acd399576a205efce6d9e10e4167363317b74fa8259065a9ee7540",
+      "license": "MIT (declared in card; no LICENSE file)",
+      "sizeBytes": 15258532,
+      "backend": "wasm",
+      "preprocessing": "pil-parity (bilinear)",
+      "status": "experimental",
+      "variants": {
+        "original": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.81,
+          "truePositive": 0,
+          "falseNegative": 18,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 0,
+          "rocAuc": 0.7099,
+          "atHalf": {
+            "aiRecall": 0.3889,
+            "nonAiFpr": 0.1111,
+            "truePositive": 7,
+            "falsePositive": 2
+          },
+          "medianInferenceMs": 210.3,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "jpeg-65": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.81,
+          "truePositive": 0,
+          "falseNegative": 18,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 0,
+          "rocAuc": 0.7068,
+          "atHalf": {
+            "aiRecall": 0.3889,
+            "nonAiFpr": 0.1111,
+            "truePositive": 7,
+            "falsePositive": 2
+          },
+          "medianInferenceMs": 202.2,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "resize-128": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.81,
+          "truePositive": 0,
+          "falseNegative": 18,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 0,
+          "rocAuc": 0.7006,
+          "atHalf": {
+            "aiRecall": 0.4444,
+            "nonAiFpr": 0.1111,
+            "truePositive": 8,
+            "falsePositive": 2
+          },
+          "medianInferenceMs": 179.8,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "center-crop-70": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.81,
+          "truePositive": 0,
+          "falseNegative": 18,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 0.1667,
+          "rocAuc": 0.7037,
+          "atHalf": {
+            "aiRecall": 0.4444,
+            "nonAiFpr": 0.3333,
+            "truePositive": 8,
+            "falsePositive": 6
+          },
+          "medianInferenceMs": 203.8,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        }
+      },
+      "overall": {
+        "aiRecall": 0,
+        "nonAiFpr": 0,
+        "worstSubgroupFpr": 0,
+        "tprAt5Fpr": 0,
+        "rocAuc": 0.7099,
+        "threshold": 0.81,
+        "abstentionBand": [0.346, 0.81],
+        "loadMs": 1822.9,
+        "medianInferenceMs": 210.3
+      },
+      "byGenerator": {
+        "Midjourney": {
+          "detected": 0,
+          "total": 3,
+          "tpr": 0
+        },
+        "Stable Diffusion 1.5": {
+          "detected": 0,
+          "total": 2,
+          "tpr": 0
+        },
+        "Stable Diffusion 3.5": {
+          "detected": 0,
+          "total": 2,
+          "tpr": 0
+        },
+        "FLUX": {
+          "detected": 0,
+          "total": 3,
+          "tpr": 0
+        },
+        "SDXL": {
+          "detected": 0,
+          "total": 2,
+          "tpr": 0
+        },
+        "OpenAI (DALL-E 3 / GPT-Image)": {
+          "detected": 0,
+          "total": 3,
+          "tpr": 0
+        },
+        "Adobe Firefly": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        },
+        "Imagen 3": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        },
+        "Ideogram": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        }
+      },
+      "byNegativeCategory": {
+        "photo": {
+          "falsePositives": 0,
+          "total": 11,
+          "fpr": 0
+        },
+        "artwork": {
+          "falsePositives": 0,
+          "total": 4,
+          "fpr": 0
+        },
+        "screenshot": {
+          "falsePositives": 0,
+          "total": 3,
+          "fpr": 0
+        }
+      }
+    },
+    {
+      "id": "distilled-fp16-pil",
+      "label": "Distilled ViT (fp16 · PIL-parity bilinear)",
+      "repoId": "onnx-community/ai-image-detect-distilled-ONNX",
+      "revision": "7f067e23521eeb6d6525221af82c613fb746aaff",
+      "onnxPath": "onnx/model_fp16.onnx",
+      "sha256": "9594bacb70d9c65fcaa656e0d17038c5cac7a6c48d04cd10f2ebf972a01ba3ee",
+      "license": "MIT (declared in card; no LICENSE file)",
+      "sizeBytes": 29273325,
+      "backend": "wasm",
+      "preprocessing": "pil-parity (bilinear)",
+      "status": "experimental",
+      "variants": {
+        "original": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.565,
+          "truePositive": 1,
+          "falseNegative": 17,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.0556,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0,
+          "rocAuc": 0.713,
+          "atHalf": {
+            "aiRecall": 0.3889,
+            "nonAiFpr": 0.1111,
+            "truePositive": 7,
+            "falsePositive": 2
+          },
+          "medianInferenceMs": 325.6,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "FLUX": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "jpeg-65": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.565,
+          "truePositive": 1,
+          "falseNegative": 17,
+          "falsePositive": 2,
+          "trueNegative": 16,
+          "aiRecall": 0.0556,
+          "nonAiFpr": 0.1111,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0,
+          "rocAuc": 0.7099,
+          "atHalf": {
+            "aiRecall": 0.3889,
+            "nonAiFpr": 0.1111,
+            "truePositive": 7,
+            "falsePositive": 2
+          },
+          "medianInferenceMs": 320.9,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "FLUX": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "resize-128": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.565,
+          "truePositive": 3,
+          "falseNegative": 15,
+          "falsePositive": 2,
+          "trueNegative": 16,
+          "aiRecall": 0.1667,
+          "nonAiFpr": 0.1111,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0,
+          "rocAuc": 0.6975,
+          "atHalf": {
+            "aiRecall": 0.3889,
+            "nonAiFpr": 0.1111,
+            "truePositive": 7,
+            "falsePositive": 2
+          },
+          "medianInferenceMs": 302.9,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "FLUX": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "center-crop-70": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.565,
+          "truePositive": 3,
+          "falseNegative": 15,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.1667,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.0909,
+          "tprAt5Fpr": 0.1667,
+          "rocAuc": 0.7006,
+          "atHalf": {
+            "aiRecall": 0.4444,
+            "nonAiFpr": 0.3333,
+            "truePositive": 8,
+            "falsePositive": 6
+          },
+          "medianInferenceMs": 323.6,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "FLUX": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        }
+      },
+      "overall": {
+        "aiRecall": 0.0556,
+        "nonAiFpr": 0.0556,
+        "worstSubgroupFpr": 0.25,
+        "tprAt5Fpr": 0,
+        "rocAuc": 0.713,
+        "threshold": 0.565,
+        "abstentionBand": [0.346, 0.809],
+        "loadMs": 2240.9,
+        "medianInferenceMs": 325.6
+      },
+      "byGenerator": {
+        "Midjourney": {
+          "detected": 0,
+          "total": 3,
+          "tpr": 0
+        },
+        "Stable Diffusion 1.5": {
+          "detected": 0,
+          "total": 2,
+          "tpr": 0
+        },
+        "Stable Diffusion 3.5": {
+          "detected": 1,
+          "total": 2,
+          "tpr": 0.5
+        },
+        "FLUX": {
+          "detected": 0,
+          "total": 3,
+          "tpr": 0
+        },
+        "SDXL": {
+          "detected": 0,
+          "total": 2,
+          "tpr": 0
+        },
+        "OpenAI (DALL-E 3 / GPT-Image)": {
+          "detected": 0,
+          "total": 3,
+          "tpr": 0
+        },
+        "Adobe Firefly": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        },
+        "Imagen 3": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        },
+        "Ideogram": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        }
+      },
+      "byNegativeCategory": {
+        "photo": {
+          "falsePositives": 0,
+          "total": 11,
+          "fpr": 0
+        },
+        "artwork": {
+          "falsePositives": 1,
+          "total": 4,
+          "fpr": 0.25
+        },
+        "screenshot": {
+          "falsePositives": 0,
+          "total": 3,
+          "fpr": 0
+        }
+      }
+    },
+    {
+      "id": "distilled-fp32-pil",
+      "label": "Distilled ViT (fp32 · PIL-parity bilinear)",
+      "repoId": "onnx-community/ai-image-detect-distilled-ONNX",
+      "revision": "7f067e23521eeb6d6525221af82c613fb746aaff",
+      "onnxPath": "onnx/model.onnx",
+      "sha256": "87b4331f22418a4cb50901851a1c28f64a0ca4f58728442d073b4bed9922ba86",
+      "license": "MIT (declared in card; no LICENSE file)",
+      "sizeBytes": 58410332,
+      "backend": "wasm",
+      "preprocessing": "pil-parity (bilinear)",
+      "status": "experimental",
+      "variants": {
+        "original": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.566,
+          "truePositive": 1,
+          "falseNegative": 17,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.0556,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0,
+          "rocAuc": 0.713,
+          "atHalf": {
+            "aiRecall": 0.3889,
+            "nonAiFpr": 0.1111,
+            "truePositive": 7,
+            "falsePositive": 2
+          },
+          "medianInferenceMs": 323.1,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "FLUX": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "jpeg-65": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.566,
+          "truePositive": 0,
+          "falseNegative": 18,
+          "falsePositive": 2,
+          "trueNegative": 16,
+          "aiRecall": 0,
+          "nonAiFpr": 0.1111,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0,
+          "rocAuc": 0.7099,
+          "atHalf": {
+            "aiRecall": 0.3889,
+            "nonAiFpr": 0.1111,
+            "truePositive": 7,
+            "falsePositive": 2
+          },
+          "medianInferenceMs": 318.5,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "resize-128": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.566,
+          "truePositive": 3,
+          "falseNegative": 15,
+          "falsePositive": 2,
+          "trueNegative": 16,
+          "aiRecall": 0.1667,
+          "nonAiFpr": 0.1111,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0,
+          "rocAuc": 0.6975,
+          "atHalf": {
+            "aiRecall": 0.3889,
+            "nonAiFpr": 0.1111,
+            "truePositive": 7,
+            "falsePositive": 2
+          },
+          "medianInferenceMs": 289.8,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "FLUX": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "center-crop-70": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.566,
+          "truePositive": 3,
+          "falseNegative": 15,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.1667,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.0909,
+          "tprAt5Fpr": 0.1667,
+          "rocAuc": 0.7006,
+          "atHalf": {
+            "aiRecall": 0.4444,
+            "nonAiFpr": 0.3333,
+            "truePositive": 8,
+            "falsePositive": 6
+          },
+          "medianInferenceMs": 309.1,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "FLUX": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        }
+      },
+      "overall": {
+        "aiRecall": 0.0556,
+        "nonAiFpr": 0.0556,
+        "worstSubgroupFpr": 0.25,
+        "tprAt5Fpr": 0,
+        "rocAuc": 0.713,
+        "threshold": 0.566,
+        "abstentionBand": [0.346, 0.81],
+        "loadMs": 2327.7,
+        "medianInferenceMs": 323.1
+      },
+      "byGenerator": {
+        "Midjourney": {
+          "detected": 0,
+          "total": 3,
+          "tpr": 0
+        },
+        "Stable Diffusion 1.5": {
+          "detected": 0,
+          "total": 2,
+          "tpr": 0
+        },
+        "Stable Diffusion 3.5": {
+          "detected": 1,
+          "total": 2,
+          "tpr": 0.5
+        },
+        "FLUX": {
+          "detected": 0,
+          "total": 3,
+          "tpr": 0
+        },
+        "SDXL": {
+          "detected": 0,
+          "total": 2,
+          "tpr": 0
+        },
+        "OpenAI (DALL-E 3 / GPT-Image)": {
+          "detected": 0,
+          "total": 3,
+          "tpr": 0
+        },
+        "Adobe Firefly": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        },
+        "Imagen 3": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        },
+        "Ideogram": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        }
+      },
+      "byNegativeCategory": {
+        "photo": {
+          "falsePositives": 0,
+          "total": 11,
+          "fpr": 0
+        },
+        "artwork": {
+          "falsePositives": 1,
+          "total": 4,
+          "fpr": 0.25
+        },
+        "screenshot": {
+          "falsePositives": 0,
+          "total": 3,
+          "fpr": 0
+        }
+      }
+    },
+    {
+      "id": "commfor-vit-int8",
+      "label": "CommunityForensics ViT-Small 384 (int8 · PIL bicubic)",
+      "repoId": "buildborderless/CommunityForensics-DeepfakeDet-ViT",
+      "revision": "ac6ee457bea904a373065754107451793b56db00",
+      "onnxPath": "onnx/model_int8.onnx",
+      "sha256": "968f113f1107d58bfc73444b6e87020e2d541780ad43b7a1ac3e3b18b86c2bbd",
+      "license": "MIT (LICENSE file verified)",
+      "sizeBytes": 23028026,
+      "backend": "wasm",
+      "preprocessing": "pil-parity (bicubic)",
+      "status": "experimental",
+      "variants": {
+        "original": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.546,
+          "truePositive": 9,
+          "falseNegative": 9,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0.5,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 0.5,
+          "rocAuc": 0.8611,
+          "atHalf": {
+            "aiRecall": 0.5,
+            "nonAiFpr": 0,
+            "truePositive": 9,
+            "falsePositive": 0
+          },
+          "medianInferenceMs": 1118.4,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "SDXL": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "jpeg-65": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.546,
+          "truePositive": 5,
+          "falseNegative": 13,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.2778,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.0909,
+          "tprAt5Fpr": 0.1667,
+          "rocAuc": 0.7932,
+          "atHalf": {
+            "aiRecall": 0.2778,
+            "nonAiFpr": 0.0556,
+            "truePositive": 5,
+            "falsePositive": 1
+          },
+          "medianInferenceMs": 1104.3,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "resize-128": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.546,
+          "truePositive": 1,
+          "falseNegative": 17,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0.0556,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 0.1111,
+          "rocAuc": 0.4691,
+          "atHalf": {
+            "aiRecall": 0.0556,
+            "nonAiFpr": 0,
+            "truePositive": 1,
+            "falsePositive": 0
+          },
+          "medianInferenceMs": 1072.5,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "center-crop-70": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.546,
+          "truePositive": 14,
+          "falseNegative": 4,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.7778,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.0909,
+          "tprAt5Fpr": 0.7222,
+          "rocAuc": 0.9167,
+          "atHalf": {
+            "aiRecall": 0.7778,
+            "nonAiFpr": 0.0556,
+            "truePositive": 14,
+            "falsePositive": 1
+          },
+          "medianInferenceMs": 1104.8,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "SDXL": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        }
+      },
+      "overall": {
+        "aiRecall": 0.5,
+        "nonAiFpr": 0,
+        "worstSubgroupFpr": 0,
+        "tprAt5Fpr": 0.5,
+        "rocAuc": 0.8611,
+        "threshold": 0.546,
+        "abstentionBand": [0.05, 0.546],
+        "loadMs": 1510.3,
+        "medianInferenceMs": 1118.4
+      },
+      "byGenerator": {
+        "Midjourney": {
+          "detected": 1,
+          "total": 3,
+          "tpr": 0.3333
+        },
+        "Stable Diffusion 1.5": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "Stable Diffusion 3.5": {
+          "detected": 0,
+          "total": 2,
+          "tpr": 0
+        },
+        "FLUX": {
+          "detected": 2,
+          "total": 3,
+          "tpr": 0.6667
+        },
+        "SDXL": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "OpenAI (DALL-E 3 / GPT-Image)": {
+          "detected": 1,
+          "total": 3,
+          "tpr": 0.3333
+        },
+        "Adobe Firefly": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        },
+        "Imagen 3": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        },
+        "Ideogram": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        }
+      },
+      "byNegativeCategory": {
+        "photo": {
+          "falsePositives": 0,
+          "total": 11,
+          "fpr": 0
+        },
+        "artwork": {
+          "falsePositives": 0,
+          "total": 4,
+          "fpr": 0
+        },
+        "screenshot": {
+          "falsePositives": 0,
+          "total": 3,
+          "fpr": 0
+        }
+      }
+    },
+    {
+      "id": "commfor-vit-fp32",
+      "label": "CommunityForensics ViT-Small 384 (fp32 · PIL bicubic)",
+      "repoId": "buildborderless/CommunityForensics-DeepfakeDet-ViT",
+      "revision": "ac6ee457bea904a373065754107451793b56db00",
+      "onnxPath": "onnx/model.onnx",
+      "sha256": "a42c7d740fbb345ba9a26d469b22f301d73089ce3c6da993877ed2b6965a8ba1",
+      "license": "MIT (LICENSE file verified)",
+      "sizeBytes": 87442080,
+      "backend": "wasm",
+      "preprocessing": "pil-parity (bicubic)",
+      "status": "experimental",
+      "variants": {
+        "original": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.15,
+          "truePositive": 10,
+          "falseNegative": 8,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.5556,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.0909,
+          "tprAt5Fpr": 0.4444,
+          "rocAuc": 0.9074,
+          "atHalf": {
+            "aiRecall": 0.4444,
+            "nonAiFpr": 0.0556,
+            "truePositive": 8,
+            "falsePositive": 1
+          },
+          "medianInferenceMs": 1497.1,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "SDXL": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "jpeg-65": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.15,
+          "truePositive": 8,
+          "falseNegative": 10,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.4444,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.0909,
+          "tprAt5Fpr": 0.1667,
+          "rocAuc": 0.8302,
+          "atHalf": {
+            "aiRecall": 0.2778,
+            "nonAiFpr": 0.0556,
+            "truePositive": 5,
+            "falsePositive": 1
+          },
+          "medianInferenceMs": 1494.2,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "SDXL": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "resize-128": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.15,
+          "truePositive": 1,
+          "falseNegative": 17,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.0556,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.0909,
+          "tprAt5Fpr": 0.0556,
+          "rocAuc": 0.5864,
+          "atHalf": {
+            "aiRecall": 0.0556,
+            "nonAiFpr": 0,
+            "truePositive": 1,
+            "falsePositive": 0
+          },
+          "medianInferenceMs": 1454.5,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "center-crop-70": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.15,
+          "truePositive": 14,
+          "falseNegative": 4,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.7778,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.0909,
+          "tprAt5Fpr": 0.7222,
+          "rocAuc": 0.9321,
+          "atHalf": {
+            "aiRecall": 0.7222,
+            "nonAiFpr": 0,
+            "truePositive": 13,
+            "falsePositive": 0
+          },
+          "medianInferenceMs": 1488,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "SDXL": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        }
+      },
+      "overall": {
+        "aiRecall": 0.5556,
+        "nonAiFpr": 0.0556,
+        "worstSubgroupFpr": 0.0909,
+        "tprAt5Fpr": 0.4444,
+        "rocAuc": 0.9074,
+        "threshold": 0.15,
+        "abstentionBand": [0.05, 0.96],
+        "loadMs": 1918.9,
+        "medianInferenceMs": 1497.1
+      },
+      "byGenerator": {
+        "Midjourney": {
+          "detected": 3,
+          "total": 3,
+          "tpr": 1
+        },
+        "Stable Diffusion 1.5": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "Stable Diffusion 3.5": {
+          "detected": 0,
+          "total": 2,
+          "tpr": 0
+        },
+        "FLUX": {
+          "detected": 2,
+          "total": 3,
+          "tpr": 0.6667
+        },
+        "SDXL": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "OpenAI (DALL-E 3 / GPT-Image)": {
+          "detected": 1,
+          "total": 3,
+          "tpr": 0.3333
+        },
+        "Adobe Firefly": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        },
+        "Imagen 3": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        },
+        "Ideogram": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        }
+      },
+      "byNegativeCategory": {
+        "photo": {
+          "falsePositives": 1,
+          "total": 11,
+          "fpr": 0.0909
+        },
+        "artwork": {
+          "falsePositives": 0,
+          "total": 4,
+          "fpr": 0
+        },
+        "screenshot": {
+          "falsePositives": 0,
+          "total": 3,
+          "fpr": 0
+        }
+      }
+    },
+    {
+      "id": "commfor-frontier-2026-fp16",
+      "label": "CommunityForensics Frontier 2026 ViT-384 (fp16 · PIL bicubic)",
+      "repoId": "Thermostatic/community-forensics-frontier-detector-2026-08",
+      "revision": "16db135220b318d811b207db576d90368980b595",
+      "onnxPath": "community_forensics_frontier_fp16.onnx",
+      "sha256": "d75791ba2fa59146025d342cfaafa9ddeab24af117642a94f752ee4c1619375d",
+      "license": "MIT (declared in card/config; OwensLab MIT base)",
+      "sizeBytes": 43778110,
+      "backend": "wasm",
+      "preprocessing": "pil-parity (bicubic)",
+      "status": "experimental",
+      "variants": {
+        "original": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.866,
+          "truePositive": 18,
+          "falseNegative": 0,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 1,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 1,
+          "rocAuc": 1,
+          "atHalf": {
+            "aiRecall": 1,
+            "nonAiFpr": 0.0556,
+            "truePositive": 18,
+            "falsePositive": 1
+          },
+          "medianInferenceMs": 1612.1,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "FLUX": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "SDXL": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "jpeg-65": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.866,
+          "truePositive": 17,
+          "falseNegative": 1,
+          "falsePositive": 2,
+          "trueNegative": 16,
+          "aiRecall": 0.9444,
+          "nonAiFpr": 0.1111,
+          "worstSubgroupFpr": 0.1818,
+          "tprAt5Fpr": 0.9444,
+          "rocAuc": 0.9846,
+          "atHalf": {
+            "aiRecall": 0.9444,
+            "nonAiFpr": 0.2222,
+            "truePositive": 17,
+            "falsePositive": 4
+          },
+          "medianInferenceMs": 1602.3,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "FLUX": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "SDXL": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 2,
+              "total": 11,
+              "fpr": 0.1818
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "resize-128": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.866,
+          "truePositive": 5,
+          "falseNegative": 13,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0.2778,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 0.4444,
+          "rocAuc": 0.8241,
+          "atHalf": {
+            "aiRecall": 0.4444,
+            "nonAiFpr": 0,
+            "truePositive": 8,
+            "falsePositive": 0
+          },
+          "medianInferenceMs": 1564.1,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "SDXL": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "center-crop-70": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.866,
+          "truePositive": 17,
+          "falseNegative": 1,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0.9444,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 1,
+          "rocAuc": 1,
+          "atHalf": {
+            "aiRecall": 1,
+            "nonAiFpr": 0,
+            "truePositive": 18,
+            "falsePositive": 0
+          },
+          "medianInferenceMs": 1585.6,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "FLUX": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "SDXL": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        }
+      },
+      "overall": {
+        "aiRecall": 1,
+        "nonAiFpr": 0,
+        "worstSubgroupFpr": 0,
+        "tprAt5Fpr": 1,
+        "rocAuc": 1,
+        "threshold": 0.866,
+        "abstentionBand": [0.816, 0.965],
+        "loadMs": 1880.7,
+        "medianInferenceMs": 1612.1
+      },
+      "byGenerator": {
+        "Midjourney": {
+          "detected": 3,
+          "total": 3,
+          "tpr": 1
+        },
+        "Stable Diffusion 1.5": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "Stable Diffusion 3.5": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "FLUX": {
+          "detected": 3,
+          "total": 3,
+          "tpr": 1
+        },
+        "SDXL": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "OpenAI (DALL-E 3 / GPT-Image)": {
+          "detected": 3,
+          "total": 3,
+          "tpr": 1
+        },
+        "Adobe Firefly": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        },
+        "Imagen 3": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        },
+        "Ideogram": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        }
+      },
+      "byNegativeCategory": {
+        "photo": {
+          "falsePositives": 0,
+          "total": 11,
+          "fpr": 0
+        },
+        "artwork": {
+          "falsePositives": 0,
+          "total": 4,
+          "fpr": 0
+        },
+        "screenshot": {
+          "falsePositives": 0,
+          "total": 3,
+          "fpr": 0
+        }
+      }
+    },
+    {
+      "id": "commfor-lowq-2026-fp16",
+      "label": "CommunityForensics Low-Quality 2026 ViT-384 (fp16 · PIL bicubic)",
+      "repoId": "Thermostatic/community-forensics-low-quality-detector-2026-08",
+      "revision": "6fca3e7f4365363ee5c0fdb1a17d73917d54413d",
+      "onnxPath": "community_forensics_low_quality_fp16.onnx",
+      "sha256": "88ca8e90e5ab33e6e13887124614e14ba96d7c8cc9ecb21505b63cdc6549ff17",
+      "license": "MIT (declared in card/config; OwensLab MIT base)",
+      "sizeBytes": 43778110,
+      "backend": "wasm",
+      "preprocessing": "pil-parity (bicubic)",
+      "status": "recommended",
+      "variants": {
+        "original": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.821,
+          "truePositive": 18,
+          "falseNegative": 0,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 1,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 1,
+          "rocAuc": 1,
+          "atHalf": {
+            "aiRecall": 1,
+            "nonAiFpr": 0.0556,
+            "truePositive": 18,
+            "falsePositive": 1
+          },
+          "medianInferenceMs": 1612.3,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "FLUX": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "SDXL": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "jpeg-65": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.821,
+          "truePositive": 17,
+          "falseNegative": 1,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0.9444,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 0.9444,
+          "rocAuc": 0.9815,
+          "atHalf": {
+            "aiRecall": 0.9444,
+            "nonAiFpr": 0.2222,
+            "truePositive": 17,
+            "falsePositive": 4
+          },
+          "medianInferenceMs": 1599.4,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "FLUX": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "SDXL": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "resize-128": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.821,
+          "truePositive": 14,
+          "falseNegative": 4,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0.7778,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 0.8333,
+          "rocAuc": 0.966,
+          "atHalf": {
+            "aiRecall": 0.9444,
+            "nonAiFpr": 0.2222,
+            "truePositive": 17,
+            "falsePositive": 4
+          },
+          "medianInferenceMs": 1563.1,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "FLUX": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "SDXL": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "center-crop-70": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.821,
+          "truePositive": 17,
+          "falseNegative": 1,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0.9444,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 1,
+          "rocAuc": 1,
+          "atHalf": {
+            "aiRecall": 1,
+            "nonAiFpr": 0,
+            "truePositive": 18,
+            "falsePositive": 0
+          },
+          "medianInferenceMs": 1587.2,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "FLUX": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "SDXL": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        }
+      },
+      "overall": {
+        "aiRecall": 1,
+        "nonAiFpr": 0,
+        "worstSubgroupFpr": 0,
+        "tprAt5Fpr": 1,
+        "rocAuc": 1,
+        "threshold": 0.821,
+        "abstentionBand": [0.771, 0.843],
+        "loadMs": 2115.5,
+        "medianInferenceMs": 1612.3
+      },
+      "byGenerator": {
+        "Midjourney": {
+          "detected": 3,
+          "total": 3,
+          "tpr": 1
+        },
+        "Stable Diffusion 1.5": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "Stable Diffusion 3.5": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "FLUX": {
+          "detected": 3,
+          "total": 3,
+          "tpr": 1
+        },
+        "SDXL": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "OpenAI (DALL-E 3 / GPT-Image)": {
+          "detected": 3,
+          "total": 3,
+          "tpr": 1
+        },
+        "Adobe Firefly": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        },
+        "Imagen 3": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        },
+        "Ideogram": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        }
+      },
+      "byNegativeCategory": {
+        "photo": {
+          "falsePositives": 0,
+          "total": 11,
+          "fpr": 0
+        },
+        "artwork": {
+          "falsePositives": 0,
+          "total": 4,
+          "fpr": 0
+        },
+        "screenshot": {
+          "falsePositives": 0,
+          "total": 3,
+          "fpr": 0
+        }
+      }
+    },
+    {
+      "id": "deepfake-v2-q4f16",
+      "label": "Deep-Fake-Detector-v2 ViT-Base 224 (q4f16 · PIL bilinear)",
+      "repoId": "onnx-community/Deep-Fake-Detector-v2-Model-ONNX",
+      "revision": "4ea3d66dfb1bedca29727c6a0c6fa061d5f3f9c9",
+      "onnxPath": "onnx/model_q4f16.onnx",
+      "sha256": "d3ac808c1e632abe7d62160e67db63d10f6a952ebc0507cf3b6d5cd0de4a2594",
+      "license": "Apache-2.0 (declared in card)",
+      "sizeBytes": 49718585,
+      "backend": "wasm",
+      "preprocessing": "pil-parity (bilinear)",
+      "status": "experimental",
+      "variants": {
+        "original": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.71,
+          "truePositive": 3,
+          "falseNegative": 15,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.1667,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0.0556,
+          "rocAuc": 0.5,
+          "atHalf": {
+            "aiRecall": 0.9444,
+            "nonAiFpr": 1,
+            "truePositive": 17,
+            "falsePositive": 18
+          },
+          "medianInferenceMs": 1782.9,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "FLUX": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "SDXL": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "jpeg-65": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.71,
+          "truePositive": 2,
+          "falseNegative": 16,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.1111,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0.0556,
+          "rocAuc": 0.5093,
+          "atHalf": {
+            "aiRecall": 0.9444,
+            "nonAiFpr": 1,
+            "truePositive": 17,
+            "falsePositive": 18
+          },
+          "medianInferenceMs": 1766.7,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "SDXL": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "resize-128": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.71,
+          "truePositive": 2,
+          "falseNegative": 16,
+          "falsePositive": 2,
+          "trueNegative": 16,
+          "aiRecall": 0.1111,
+          "nonAiFpr": 0.1111,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0.0556,
+          "rocAuc": 0.5154,
+          "atHalf": {
+            "aiRecall": 0.9444,
+            "nonAiFpr": 0.9444,
+            "truePositive": 17,
+            "falsePositive": 17
+          },
+          "medianInferenceMs": 1750.4,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "SDXL": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "center-crop-70": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.71,
+          "truePositive": 1,
+          "falseNegative": 17,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0.0556,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 0.1111,
+          "rocAuc": 0.4691,
+          "atHalf": {
+            "aiRecall": 0.9444,
+            "nonAiFpr": 1,
+            "truePositive": 17,
+            "falsePositive": 18
+          },
+          "medianInferenceMs": 1774.5,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        }
+      },
+      "overall": {
+        "aiRecall": 0.1667,
+        "nonAiFpr": 0.0556,
+        "worstSubgroupFpr": 0.25,
+        "tprAt5Fpr": 0.0556,
+        "rocAuc": 0.5,
+        "threshold": 0.71,
+        "abstentionBand": [0.56, 0.758],
+        "loadMs": 1667.8,
+        "medianInferenceMs": 1782.9
+      },
+      "byGenerator": {
+        "Midjourney": {
+          "detected": 0,
+          "total": 3,
+          "tpr": 0
+        },
+        "Stable Diffusion 1.5": {
+          "detected": 0,
+          "total": 2,
+          "tpr": 0
+        },
+        "Stable Diffusion 3.5": {
+          "detected": 1,
+          "total": 2,
+          "tpr": 0.5
+        },
+        "FLUX": {
+          "detected": 1,
+          "total": 3,
+          "tpr": 0.3333
+        },
+        "SDXL": {
+          "detected": 1,
+          "total": 2,
+          "tpr": 0.5
+        },
+        "OpenAI (DALL-E 3 / GPT-Image)": {
+          "detected": 0,
+          "total": 3,
+          "tpr": 0
+        },
+        "Adobe Firefly": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        },
+        "Imagen 3": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        },
+        "Ideogram": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        }
+      },
+      "byNegativeCategory": {
+        "photo": {
+          "falsePositives": 0,
+          "total": 11,
+          "fpr": 0
+        },
+        "artwork": {
+          "falsePositives": 1,
+          "total": 4,
+          "fpr": 0.25
+        },
+        "screenshot": {
+          "falsePositives": 0,
+          "total": 3,
+          "fpr": 0
+        }
+      }
+    },
+    {
+      "id": "ai-vs-deepfake-q4f16",
+      "label": "AI-vs-Deepfake-vs-Real ViT-B/32 224 (q4f16 · PIL bilinear)",
+      "repoId": "prithivMLmods/AI-vs-Deepfake-vs-Real-ONNX",
+      "revision": "8a3d50ffa59655423ccaa7d2b3270cba20921cef",
+      "onnxPath": "onnx/model_q4f16.onnx",
+      "sha256": "ac0cbb611f552bed2a733344a28dd69dead3eedc79a17c32bf17cbe34d22648c",
+      "license": "Apache-2.0 (declared in card)",
+      "sizeBytes": 49732444,
+      "backend": "wasm",
+      "preprocessing": "pil-parity (bilinear)",
+      "status": "experimental",
+      "variants": {
+        "original": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.795,
+          "truePositive": 14,
+          "falseNegative": 4,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.7778,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0.3889,
+          "rocAuc": 0.9383,
+          "atHalf": {
+            "aiRecall": 1,
+            "nonAiFpr": 1,
+            "truePositive": 18,
+            "falsePositive": 18
+          },
+          "medianInferenceMs": 1764.7,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "FLUX": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "SDXL": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "jpeg-65": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.795,
+          "truePositive": 10,
+          "falseNegative": 8,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.5556,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0.4444,
+          "rocAuc": 0.9321,
+          "atHalf": {
+            "aiRecall": 1,
+            "nonAiFpr": 1,
+            "truePositive": 18,
+            "falsePositive": 18
+          },
+          "medianInferenceMs": 1759.4,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "SDXL": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "resize-128": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.795,
+          "truePositive": 9,
+          "falseNegative": 9,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0.5,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 0.5,
+          "rocAuc": 0.8827,
+          "atHalf": {
+            "aiRecall": 1,
+            "nonAiFpr": 1,
+            "truePositive": 18,
+            "falsePositive": 18
+          },
+          "medianInferenceMs": 1734.4,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "SDXL": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "center-crop-70": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.795,
+          "truePositive": 7,
+          "falseNegative": 11,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.3889,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.25,
+          "tprAt5Fpr": 0.3889,
+          "rocAuc": 0.8148,
+          "atHalf": {
+            "aiRecall": 1,
+            "nonAiFpr": 1,
+            "truePositive": 18,
+            "falsePositive": 18
+          },
+          "medianInferenceMs": 1759.7,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        }
+      },
+      "overall": {
+        "aiRecall": 0.7778,
+        "nonAiFpr": 0.0556,
+        "worstSubgroupFpr": 0.25,
+        "tprAt5Fpr": 0.3889,
+        "rocAuc": 0.9383,
+        "threshold": 0.795,
+        "abstentionBand": [0.745, 0.81],
+        "loadMs": 1667.9,
+        "medianInferenceMs": 1764.7
+      },
+      "byGenerator": {
+        "Midjourney": {
+          "detected": 3,
+          "total": 3,
+          "tpr": 1
+        },
+        "Stable Diffusion 1.5": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "Stable Diffusion 3.5": {
+          "detected": 1,
+          "total": 2,
+          "tpr": 0.5
+        },
+        "FLUX": {
+          "detected": 3,
+          "total": 3,
+          "tpr": 1
+        },
+        "SDXL": {
+          "detected": 1,
+          "total": 2,
+          "tpr": 0.5
+        },
+        "OpenAI (DALL-E 3 / GPT-Image)": {
+          "detected": 2,
+          "total": 3,
+          "tpr": 0.6667
+        },
+        "Adobe Firefly": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        },
+        "Imagen 3": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        },
+        "Ideogram": {
+          "detected": 0,
+          "total": 1,
+          "tpr": 0
+        }
+      },
+      "byNegativeCategory": {
+        "photo": {
+          "falsePositives": 0,
+          "total": 11,
+          "fpr": 0
+        },
+        "artwork": {
+          "falsePositives": 1,
+          "total": 4,
+          "fpr": 0.25
+        },
+        "screenshot": {
+          "falsePositives": 0,
+          "total": 3,
+          "fpr": 0
+        }
+      }
+    },
+    {
+      "id": "ai-image-detection-q4f16",
+      "label": "CapCheck/CIFAKE ViT-Base 224 (q4f16 · PIL bilinear)",
+      "repoId": "onnx-community/ai-image-detection-ONNX",
+      "revision": "e3cfe99f2841930a040a6281682c10c989965603",
+      "onnxPath": "onnx/model_q4f16.onnx",
+      "sha256": "67166d3dc105897bdef235739256dfef12a0d8fe4ab2086b36d905815866c2aa",
+      "license": "Apache-2.0 (declared in card)",
+      "sizeBytes": 49718585,
+      "backend": "wasm",
+      "preprocessing": "pil-parity (bilinear)",
+      "status": "experimental",
+      "variants": {
+        "original": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.95,
+          "truePositive": 14,
+          "falseNegative": 4,
+          "falsePositive": 4,
+          "trueNegative": 14,
+          "aiRecall": 0.7778,
+          "nonAiFpr": 0.2222,
+          "worstSubgroupFpr": 0.2727,
+          "tprAt5Fpr": 0.1111,
+          "rocAuc": 0.858,
+          "atHalf": {
+            "aiRecall": 1,
+            "nonAiFpr": 0.7778,
+            "truePositive": 18,
+            "falsePositive": 14
+          },
+          "medianInferenceMs": 1751.3,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "FLUX": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "SDXL": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 3,
+              "total": 11,
+              "fpr": 0.2727
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "jpeg-65": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.95,
+          "truePositive": 13,
+          "falseNegative": 5,
+          "falsePositive": 3,
+          "trueNegative": 15,
+          "aiRecall": 0.7222,
+          "nonAiFpr": 0.1667,
+          "worstSubgroupFpr": 0.3333,
+          "tprAt5Fpr": 0,
+          "rocAuc": 0.8519,
+          "atHalf": {
+            "aiRecall": 1,
+            "nonAiFpr": 0.7778,
+            "truePositive": 18,
+            "falsePositive": 14
+          },
+          "medianInferenceMs": 1737.8,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "FLUX": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 1,
+              "total": 4,
+              "fpr": 0.25
+            },
+            "screenshot": {
+              "falsePositives": 1,
+              "total": 3,
+              "fpr": 0.3333
+            }
+          }
+        },
+        "resize-128": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.95,
+          "truePositive": 12,
+          "falseNegative": 6,
+          "falsePositive": 5,
+          "trueNegative": 13,
+          "aiRecall": 0.6667,
+          "nonAiFpr": 0.2778,
+          "worstSubgroupFpr": 0.5,
+          "tprAt5Fpr": 0,
+          "rocAuc": 0.8333,
+          "atHalf": {
+            "aiRecall": 1,
+            "nonAiFpr": 0.7778,
+            "truePositive": 18,
+            "falsePositive": 14
+          },
+          "medianInferenceMs": 1722.2,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "FLUX": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "SDXL": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 3,
+              "total": 11,
+              "fpr": 0.2727
+            },
+            "artwork": {
+              "falsePositives": 2,
+              "total": 4,
+              "fpr": 0.5
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "center-crop-70": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.95,
+          "truePositive": 7,
+          "falseNegative": 11,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.3889,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.0909,
+          "tprAt5Fpr": 0.2778,
+          "rocAuc": 0.8148,
+          "atHalf": {
+            "aiRecall": 1,
+            "nonAiFpr": 0.6667,
+            "truePositive": 18,
+            "falsePositive": 12
+          },
+          "medianInferenceMs": 1743.3,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "SDXL": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        }
+      },
+      "overall": {
+        "aiRecall": 0.7778,
+        "nonAiFpr": 0.2222,
+        "worstSubgroupFpr": 0.2727,
+        "tprAt5Fpr": 0.1111,
+        "rocAuc": 0.858,
+        "threshold": 0.95,
+        "abstentionBand": [0.9, 0.98],
+        "loadMs": 1568.7,
+        "medianInferenceMs": 1751.3
+      },
+      "byGenerator": {
+        "Midjourney": {
+          "detected": 3,
+          "total": 3,
+          "tpr": 1
+        },
+        "Stable Diffusion 1.5": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "Stable Diffusion 3.5": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "FLUX": {
+          "detected": 0,
+          "total": 3,
+          "tpr": 0
+        },
+        "SDXL": {
+          "detected": 1,
+          "total": 2,
+          "tpr": 0.5
+        },
+        "OpenAI (DALL-E 3 / GPT-Image)": {
+          "detected": 3,
+          "total": 3,
+          "tpr": 1
+        },
+        "Adobe Firefly": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        },
+        "Imagen 3": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        },
+        "Ideogram": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        }
+      },
+      "byNegativeCategory": {
+        "photo": {
+          "falsePositives": 3,
+          "total": 11,
+          "fpr": 0.2727
+        },
+        "artwork": {
+          "falsePositives": 1,
+          "total": 4,
+          "fpr": 0.25
+        },
+        "screenshot": {
+          "falsePositives": 0,
+          "total": 3,
+          "fpr": 0
+        }
+      }
+    },
+    {
+      "id": "ensemble-commfor-frontier-2026-fp16+commfor-lowq-2026-fp16",
+      "label": "Weighted Ensemble (0.65× commfor-frontier-2026-fp16 + 0.35× commfor-lowq-2026-fp16)",
+      "repoId": "Thermostatic/community-forensics-frontier-detector-2026-08 + Thermostatic/community-forensics-low-quality-detector-2026-08",
+      "revision": "16db1352+6fca3e7f",
+      "license": "MIT (declared in card/config; OwensLab MIT base); MIT (declared in card/config; OwensLab MIT base)",
+      "sizeBytes": 87556220,
+      "backend": "wasm",
+      "preprocessing": "pil-parity (per-model exact kernel)",
+      "status": "experimental",
+      "members": [
+        {
+          "id": "commfor-frontier-2026-fp16",
+          "weight": 0.65
+        },
+        {
+          "id": "commfor-lowq-2026-fp16",
+          "weight": 0.35
+        }
+      ],
+      "variants": {
+        "original": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.85,
+          "truePositive": 18,
+          "falseNegative": 0,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 1,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 1,
+          "rocAuc": 1,
+          "atHalf": {
+            "aiRecall": 1,
+            "nonAiFpr": 0.0556,
+            "truePositive": 18,
+            "falsePositive": 1
+          },
+          "medianInferenceMs": 3223.1,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "FLUX": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "SDXL": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "jpeg-65": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.85,
+          "truePositive": 17,
+          "falseNegative": 1,
+          "falsePositive": 1,
+          "trueNegative": 17,
+          "aiRecall": 0.9444,
+          "nonAiFpr": 0.0556,
+          "worstSubgroupFpr": 0.0909,
+          "tprAt5Fpr": 0.9444,
+          "rocAuc": 0.9846,
+          "atHalf": {
+            "aiRecall": 0.9444,
+            "nonAiFpr": 0.2222,
+            "truePositive": 17,
+            "falsePositive": 4
+          },
+          "medianInferenceMs": 3217,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 2,
+              "total": 3,
+              "tpr": 0.6667
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "FLUX": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "SDXL": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 1,
+              "total": 11,
+              "fpr": 0.0909
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "resize-128": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.85,
+          "truePositive": 5,
+          "falseNegative": 13,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0.2778,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 0.5,
+          "rocAuc": 0.9383,
+          "atHalf": {
+            "aiRecall": 0.4444,
+            "nonAiFpr": 0,
+            "truePositive": 8,
+            "falsePositive": 0
+          },
+          "medianInferenceMs": 3129.5,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 0,
+              "total": 3,
+              "tpr": 0
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 0,
+              "total": 2,
+              "tpr": 0
+            },
+            "FLUX": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "SDXL": {
+              "detected": 1,
+              "total": 2,
+              "tpr": 0.5
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 1,
+              "total": 3,
+              "tpr": 0.3333
+            },
+            "Adobe Firefly": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Imagen 3": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        },
+        "center-crop-70": {
+          "samples": 36,
+          "errors": 0,
+          "generated": 18,
+          "nonGenerated": 18,
+          "threshold": 0.85,
+          "truePositive": 17,
+          "falseNegative": 1,
+          "falsePositive": 0,
+          "trueNegative": 18,
+          "aiRecall": 0.9444,
+          "nonAiFpr": 0,
+          "worstSubgroupFpr": 0,
+          "tprAt5Fpr": 1,
+          "rocAuc": 1,
+          "atHalf": {
+            "aiRecall": 1,
+            "nonAiFpr": 0,
+            "truePositive": 18,
+            "falsePositive": 0
+          },
+          "medianInferenceMs": 3180.8,
+          "byGenerator": {
+            "Midjourney": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Stable Diffusion 1.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "Stable Diffusion 3.5": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "FLUX": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "SDXL": {
+              "detected": 2,
+              "total": 2,
+              "tpr": 1
+            },
+            "OpenAI (DALL-E 3 / GPT-Image)": {
+              "detected": 3,
+              "total": 3,
+              "tpr": 1
+            },
+            "Adobe Firefly": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Imagen 3": {
+              "detected": 1,
+              "total": 1,
+              "tpr": 1
+            },
+            "Ideogram": {
+              "detected": 0,
+              "total": 1,
+              "tpr": 0
+            }
+          },
+          "byNegativeCategory": {
+            "photo": {
+              "falsePositives": 0,
+              "total": 11,
+              "fpr": 0
+            },
+            "artwork": {
+              "falsePositives": 0,
+              "total": 4,
+              "fpr": 0
+            },
+            "screenshot": {
+              "falsePositives": 0,
+              "total": 3,
+              "fpr": 0
+            }
+          }
+        }
+      },
+      "overall": {
+        "aiRecall": 1,
+        "nonAiFpr": 0,
+        "worstSubgroupFpr": 0,
+        "tprAt5Fpr": 1,
+        "rocAuc": 1,
+        "threshold": 0.85,
+        "abstentionBand": [0.8, 0.921],
+        "loadMs": 3996.2,
+        "medianInferenceMs": 3223.1
+      },
+      "byGenerator": {
+        "Midjourney": {
+          "detected": 3,
+          "total": 3,
+          "tpr": 1
+        },
+        "Stable Diffusion 1.5": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "Stable Diffusion 3.5": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "FLUX": {
+          "detected": 3,
+          "total": 3,
+          "tpr": 1
+        },
+        "SDXL": {
+          "detected": 2,
+          "total": 2,
+          "tpr": 1
+        },
+        "OpenAI (DALL-E 3 / GPT-Image)": {
+          "detected": 3,
+          "total": 3,
+          "tpr": 1
+        },
+        "Adobe Firefly": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        },
+        "Imagen 3": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        },
+        "Ideogram": {
+          "detected": 1,
+          "total": 1,
+          "tpr": 1
+        }
+      },
+      "byNegativeCategory": {
+        "photo": {
+          "falsePositives": 0,
+          "total": 11,
+          "fpr": 0
+        },
+        "artwork": {
+          "falsePositives": 0,
+          "total": 4,
+          "fpr": 0
+        },
+        "screenshot": {
+          "falsePositives": 0,
+          "total": 3,
+          "fpr": 0
+        }
+      }
+    }
+  ],
+  "externalRequests": [],
+  "limitations": [
+    "Measured on 36 independent public images (18 AI-generated across 9 generator families, 18 non-AI across photos, historical artwork, and UI screenshots).",
+    "Transformed variants (JPEG-65, 128px resize, 70% center crop) are derived from the same source images and are not independent samples.",
+    "Small-sample thresholds and ROC-AUC estimates carry meaningful confidence intervals; raw visual scores are not calibrated authorship probabilities.",
+    "Severe downscaling (128px), heavy multi-hop re-encoding, partial AI inpainting/edits, and unseen future generators can degrade recall.",
+    "Visual model clues never override cryptographic C2PA provenance and never prove human authorship when negative."
+  ]
+}
