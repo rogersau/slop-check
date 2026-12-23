@@ -1,6 +1,6 @@
 // Static-shell-only Service Worker for offline local provenance checks.
 // Privacy guarantee: NEVER caches /api/* requests, Turnstile, POST requests, user images, or scan results.
-const CACHE_NAME = "image-provenance-shell-v3";
+const CACHE_NAME = "slop-check-shell-v4";
 const PRECACHE_URLS = [
   "/",
   "/theme-boot.js",
@@ -27,7 +27,12 @@ self.addEventListener("activate", (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((key) => key.startsWith("image-provenance-shell-") && key !== CACHE_NAME)
+            .filter(
+              (key) =>
+                (key.startsWith("image-provenance-shell-") ||
+                  key.startsWith("slop-check-shell-")) &&
+                key !== CACHE_NAME,
+            )
             .map((key) => caches.delete(key)),
         ),
       )

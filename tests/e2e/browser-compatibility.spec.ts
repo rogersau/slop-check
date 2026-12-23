@@ -117,9 +117,9 @@ test("keyboard file selection and image preview work at 320px", async ({ page, c
   await compareField.fill(hash);
   await page.getByRole("button", { name: "Compare fingerprints" }).click();
   await expect(page.locator(".fingerprint")).toContainText("Fingerprints match.");
-  expect(
-    await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-  ).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  );
 
   const trigger = page.getByRole("button", { name: "Enlarge image preview" });
   await trigger.focus();
@@ -127,9 +127,9 @@ test("keyboard file selection and image preview work at 320px", async ({ page, c
   const dialog = page.locator("dialog.image-preview-dialog");
   await expect(dialog).toHaveJSProperty("open", true);
   await expect(dialog.getByRole("heading", { name: "Image preview" })).toBeVisible();
-  expect(
-    await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-  ).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(
+    true,
+  );
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveJSProperty("open", false);
   await expect(trigger).toBeFocused();
@@ -142,11 +142,11 @@ test("local result exports remain browser-only", async ({ page, context }) => {
 
   const readableDownload = page.waitForEvent("download");
   await page.getByRole("button", { name: "Save readable report" }).click();
-  expect((await readableDownload).suggestedFilename()).toBe("image-provenance-report.html");
+  expect((await readableDownload).suggestedFilename()).toBe("slop-check-report.html");
 
   await page.getByText("Report options", { exact: true }).click();
   const jsonDownload = page.waitForEvent("download");
   await page.getByRole("button", { name: "Download report" }).click();
-  expect((await jsonDownload).suggestedFilename()).toBe("image-provenance-report.json");
+  expect((await jsonDownload).suggestedFilename()).toBe("slop-check-report.json");
   assertLocalOnly(network);
 });

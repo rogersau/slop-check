@@ -8,7 +8,7 @@ import {
 import type { Env } from "../../worker/env";
 
 function makeRequest(headers: Record<string, string> = {}): Request {
-  return new Request("https://provenance.maybalco.com/api/check", {
+  return new Request("https://slop.maybalco.com/api/check", {
     method: "POST",
     headers,
   });
@@ -29,9 +29,13 @@ describe("extractClientIp", () => {
 
   it("falls back to dev-local only in development and rejects malformed headers", () => {
     expect(extractClientIp(makeRequest(), { ENVIRONMENT: "development" })).toBe("dev-local");
-    expect(extractClientIp(makeRequest({ "CF-Connecting-IP": "bad ip" }), { ENVIRONMENT: "production" })).toBeNull();
     expect(
-      extractClientIp(makeRequest({ "CF-Connecting-IP": "a".repeat(65) }), { ENVIRONMENT: "production" }),
+      extractClientIp(makeRequest({ "CF-Connecting-IP": "bad ip" }), { ENVIRONMENT: "production" }),
+    ).toBeNull();
+    expect(
+      extractClientIp(makeRequest({ "CF-Connecting-IP": "a".repeat(65) }), {
+        ENVIRONMENT: "production",
+      }),
     ).toBeNull();
   });
 });
@@ -92,10 +96,10 @@ describe("checkIpRateLimit", () => {
         throw new Error("edge limiter failure");
       },
     };
-    const decision = await checkIpRateLimit(
-      makeRequest({ "CF-Connecting-IP": "203.0.113.42" }),
-      { ENVIRONMENT: "production", IP_RATE_LIMITER: broken },
-    );
+    const decision = await checkIpRateLimit(makeRequest({ "CF-Connecting-IP": "203.0.113.42" }), {
+      ENVIRONMENT: "production",
+      IP_RATE_LIMITER: broken,
+    });
     expect(decision).toEqual({
       ok: false,
       reason: "rate_limiter_unavailable",

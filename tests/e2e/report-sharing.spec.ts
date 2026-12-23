@@ -18,7 +18,7 @@ test("a readable report can be saved and read offline with no embedded image", a
   const downloadPromise = page.waitForEvent("download");
   await page.getByRole("button", { name: "Save readable report" }).click();
   const download = await downloadPromise;
-  expect(download.suggestedFilename()).toBe("image-provenance-report.html");
+  expect(download.suggestedFilename()).toBe("slop-check-report.html");
   const path = await download.path();
   const html = await readFile(path!, "utf8");
   expect(html).not.toContain("metadata-ai-tool.png");

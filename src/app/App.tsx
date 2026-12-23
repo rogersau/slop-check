@@ -664,7 +664,7 @@ export default function App() {
       <header className="site-header">
         <div className="brand">
           <BrandMark className="brand-mark" />
-          <p className="product-name">Image Provenance</p>
+          <p className="product-name">Slop Check</p>
         </div>
         <nav className="header-actions" aria-label="About this tool">
           <InfoDialogButton id="coverage" label="What we check" />
@@ -685,7 +685,7 @@ export default function App() {
         >
           {hasActiveSurface ? (
             <h1 id="input-heading" className="visually-hidden">
-              Image Provenance — Check another image
+              Slop Check — Check another image
             </h1>
           ) : null}
           <DropZone

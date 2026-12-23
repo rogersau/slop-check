@@ -13,7 +13,7 @@
   },
   "routes": [
     {
-      "pattern": "provenance.maybalco.com",
+      "pattern": "slop.maybalco.com",
       "custom_domain": true,
     },
   ],
@@ -21,7 +21,7 @@
   // are never stored here: local dev uses .dev.vars, production uses `wrangler secret put`.
   "vars": {
     "ENVIRONMENT": "production",
-    "ALLOWED_ORIGINS": "https://provenance.maybalco.com",
+    "ALLOWED_ORIGINS": "https://slop.maybalco.com",
     "OPENAI_PUBLIC_APPROVED": "false",
     "OPENAI_FEATURE_FLAG": "false",
     "OPENAI_DAILY_QUOTA": "0",

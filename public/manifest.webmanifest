@@ -1,6 +1,6 @@
 {
-  "name": "Image Provenance",
-  "short_name": "Provenance",
+  "name": "Slop Check",
+  "short_name": "Slop Check",
   "description": "Check if an image has AI labels or verified camera history — privately on your device.",
   "start_url": "/",
   "scope": "/",

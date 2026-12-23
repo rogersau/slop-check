@@ -282,13 +282,13 @@ export function ResultView({
       download(
         `${JSON.stringify(report, null, 2)}\n`,
         "application/json",
-        "image-provenance-report.json",
+        "slop-check-report.json",
       );
   }
 
   function onReadableReport() {
     const report = currentReport();
-    if (report) download(buildReadableReport(report), "text/html", "image-provenance-report.html");
+    if (report) download(buildReadableReport(report), "text/html", "slop-check-report.html");
   }
 
   async function onCopySummary() {

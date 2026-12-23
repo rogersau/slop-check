@@ -29,7 +29,7 @@ export interface Env {
   ENVIRONMENT?: string;
   /**
    * Optional comma-separated exact origin allowlist for POST /api/check
-   * (e.g. "https://provenance.maybalco.com"). Enforced outside local development.
+   * (e.g. "https://slop.maybalco.com"). Enforced outside local development.
    */
   ALLOWED_ORIGINS?: string;
   /** Cloudflare Turnstile public site key (safe to advertise via /api/capabilities). */

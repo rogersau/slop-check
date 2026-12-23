@@ -12,7 +12,7 @@ import type { FetchLike } from "../../worker/providers/openai";
 
 const SECRET = "turnstile-secret-never-leak";
 const VALID_TOKEN = "0.valid-turnstile-token-payload-123456";
-const HOSTNAME = "provenance.maybalco.com";
+const HOSTNAME = "slop.maybalco.com";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(typeof body === "string" ? body : JSON.stringify(body), {
@@ -246,7 +246,8 @@ describe("verifyTurnstileToken", () => {
 
   it("fails closed on redirects, upstream 5xx, network errors, invalid JSON, and oversized bodies", async () => {
     const cases: FetchLike[] = [
-      async () => new Response(null, { status: 302, headers: { location: "https://evil.example" } }),
+      async () =>
+        new Response(null, { status: 302, headers: { location: "https://evil.example" } }),
       async () => jsonResponse({ error: "internal" }, 502),
       async () => Promise.reject(new TypeError("network down")),
       async () => jsonResponse("<html>not json</html>", 200),

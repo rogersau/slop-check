@@ -16,7 +16,7 @@ import { handleRequest } from "../../worker/index";
 import { assessOpenAIActivation } from "../../worker/providers/activation";
 import type { OpenAICheckOutcome } from "../../worker/providers/openai";
 
-const PROD_ORIGIN = "https://provenance.maybalco.com";
+const PROD_ORIGIN = "https://slop.maybalco.com";
 const TEST_OPENAI_KEY = "test-openai-secret-never-leak";
 const TEST_TURNSTILE_SITE_KEY = "0x4AAAAAAA_public_site_key_test";
 const TEST_TURNSTILE_SECRET = "0x4AAAAAAA_turnstile_secret_never_leak";
@@ -72,15 +72,17 @@ function fullProductionEnv(overrides: Partial<Env> = {}): Env {
   };
 }
 
-function buildCheckRequest(options: {
-  url?: string;
-  origin?: string | null;
-  secFetchSite?: string;
-  ip?: string | null;
-  token?: string | null;
-  contentLength?: string;
-  body?: Uint8Array | ReadableStream<Uint8Array>;
-} = {}): Request {
+function buildCheckRequest(
+  options: {
+    url?: string;
+    origin?: string | null;
+    secFetchSite?: string;
+    ip?: string | null;
+    token?: string | null;
+    contentLength?: string;
+    body?: Uint8Array | ReadableStream<Uint8Array>;
+  } = {},
+): Request {
   const headers = new Headers({
     "x-provider": "openai-provenance",
     "x-consent-policy": REMOTE_CONSENT_POLICY_VERSION,
@@ -118,7 +120,11 @@ describe("Production fail-closed activation gating", () => {
     });
 
     const singleMissingCases: [string, Partial<Env>, string][] = [
-      ["missing public approval", { OPENAI_PUBLIC_APPROVED: "false" }, "public_activation_not_approved"],
+      [
+        "missing public approval",
+        { OPENAI_PUBLIC_APPROVED: "false" },
+        "public_activation_not_approved",
+      ],
       ["missing Turnstile site key", { TURNSTILE_SITE_KEY: "" }, "turnstile_not_configured"],
       ["missing Turnstile secret", { TURNSTILE_SECRET_KEY: "" }, "turnstile_not_configured"],
       ["missing IP rate limiter", { IP_RATE_LIMITER: undefined }, "rate_limiter_unavailable"],
@@ -316,7 +322,9 @@ describe("POST /api/check public hardening, Turnstile and rate limiting", () => 
             );
           },
           claimReplayId: async (replayId, ttlMs) => {
-            const stub = currentEnv.QUOTA!.get(currentEnv.QUOTA!.idFromName("turnstile-replay-test"));
+            const stub = currentEnv.QUOTA!.get(
+              currentEnv.QUOTA!.idFromName("turnstile-replay-test"),
+            );
             const claim = await stub.claimReplayId(replayId, ttlMs);
             return claim.ok
               ? { ok: true }

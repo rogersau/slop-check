@@ -287,7 +287,7 @@ export function buildMarkdownSummary(
   forensics: ForensicContext | null = null,
 ): string {
   const lines: string[] = [
-    `### Image Provenance — ${report.headline.title}`,
+    `### Slop Check — ${report.headline.title}`,
     "",
     `> ${report.headline.detail}`,
     "",

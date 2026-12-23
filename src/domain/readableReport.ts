@@ -2,7 +2,7 @@ import type { SanitisedReport } from "./report";
 
 /** Clipboard summaries deliberately omit the image fingerprint and any original image data. */
 export function buildSummaryText(report: SanitisedReport): string {
-  const lines = [`Image Provenance — ${report.headline.title}`, report.headline.detail];
+  const lines = [`Slop Check — ${report.headline.title}`, report.headline.detail];
   if (report.evidence)
     lines.push(
       "",
@@ -65,10 +65,10 @@ export function buildReadableReport(report: SanitisedReport): string {
     )
     .join("");
   return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>Image Provenance report</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>Slop Check report</title>
 <style>
 :root{color-scheme:light}*{box-sizing:border-box}body{font:16px/1.6 system-ui,sans-serif;color:#182d2a;background:#f7f9f8;margin:0}main{max-width:850px;margin:2rem auto;padding:2.5rem;background:white;border:1px solid #dce5df;border-radius:16px}header{border-bottom:1px solid #dce5df;padding-bottom:1rem;margin-bottom:1.5rem}.brand{color:#176b53;font-weight:700;font-size:.85rem}h1{font-size:2rem;line-height:1.2}h2{font-size:1.1rem;margin:1.7rem 0 .6rem}h3{font-size:1rem;margin:.25rem 0}p{margin:.5rem 0}.note{padding:1rem;background:#f0f6f2;border-left:3px solid #176b53}.finding{padding:1rem 0;border-bottom:1px solid #dce5df}dl{display:grid;grid-template-columns:8rem minmax(0,1fr);gap:.25rem 1rem;font-size:.9rem}dt{color:#566b65}dd{margin:0;overflow-wrap:anywhere}code{overflow-wrap:anywhere}footer{margin-top:2rem;font-size:.8rem;color:#566b65}li{margin:.35rem 0}@media(max-width:600px){main{padding:1.2rem;margin:0;border:0;border-radius:0}h1{font-size:1.6rem}dl{grid-template-columns:1fr}dt{font-weight:600}}@media print{body{background:white}main{margin:0;padding:0;border:0}.finding,.note{break-inside:avoid}.print-help{display:none}h2,h3{break-after:avoid}}
-</style></head><body><main><header><p class="brand">IMAGE PROVENANCE · EVIDENCE REPORT</p><h1>${escapeHtml(report.headline.title)}</h1><p>${escapeHtml(report.headline.detail)}</p></header>
+</style></head><body><main><header><p class="brand">SLOP CHECK · EVIDENCE REPORT</p><h1>${escapeHtml(report.headline.title)}</h1><p>${escapeHtml(report.headline.detail)}</p></header>
 ${evidence ? `<section class="note"><h2>Evidence strength: ${escapeHtml(evidence.label)}</h2><p>${escapeHtml(evidence.explanation)}</p><h3>What to do next</h3><p>${escapeHtml(evidence.nextStep)}</p></section>` : ""}
 <h2>Image and scan</h2><dl><dt>Scan time (UTC)</dt><dd>${escapeHtml(report.scannedAt ?? "Not recorded")}</dd><dt>Report time (UTC)</dt><dd>${escapeHtml(report.generatedAt)}</dd><dt>Input</dt><dd>${escapeHtml(report.inputMethod)}</dd>${facts ? `<dt>Image</dt><dd>${escapeHtml(facts.format.toUpperCase())} · ${escapeHtml(facts.width)} × ${escapeHtml(facts.height)} pixels · ${escapeHtml(facts.bytes)} bytes</dd><dt>SHA-256</dt><dd><code>${escapeHtml(facts.sha256 ?? "Unavailable")}</code></dd>` : ""}</dl>
 <h2>Findings</h2>${rows || "<p>No findings were produced by the completed checks.</p>"}

@@ -134,7 +134,7 @@ describe("buildMarkdownSummary", () => {
       deliveryClues: [],
     });
 
-    expect(md).toContain("### Image Provenance — Possible AI involvement");
+    expect(md).toContain("### Slop Check — Possible AI involvement");
     expect(md).toContain("AI-generated media (IPTC)");
     expect(md).toContain("Midjourney");
     expect(md).toContain("coordinates omitted");
