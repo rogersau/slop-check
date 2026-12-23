@@ -1,0 +1,661 @@
+/* ==========================================================================
+   Pixel & Frequency Forensics Lab — Sunny Design System (Light & Dark)
+   ========================================================================== */
+
+.forensic-lab {
+  display: grid;
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: var(--radius-md);
+  background: var(--bubble);
+  border: 1.5px solid var(--line-strong);
+  box-shadow: var(--shadow-soft);
+  overflow-x: clip;
+}
+
+.forensic-lab-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.forensic-lab-title-group {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.forensic-lab-eyebrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--coral);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.forensic-lab-eyebrow svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.forensic-lab-meta {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+
+.forensic-lab-head h4 {
+  font-family: var(--font-serif);
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.2;
+}
+
+.forensic-overall-pill,
+.forensic-indicator-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border-radius: var(--radius-pill);
+  font-size: 0.76rem;
+  font-weight: 700;
+  white-space: nowrap;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.forensic-overall-pill[data-tone="ok"],
+.forensic-indicator-pill[data-status="typical"] {
+  background: var(--v-ok-bg);
+  color: var(--v-ok-fg);
+  border-color: var(--v-ok-bd);
+}
+
+.forensic-overall-pill[data-tone="caution"] {
+  background: var(--v-caution-bg);
+  color: var(--v-caution-fg);
+  border-color: var(--v-caution-bd);
+}
+
+.forensic-overall-pill[data-tone="warn"],
+.forensic-indicator-pill[data-status="elevated"] {
+  background: var(--v-warn-bg);
+  color: var(--v-warn-fg);
+  border-color: var(--v-warn-bd);
+}
+
+.forensic-indicator-pill[data-status="inconclusive"] {
+  background: var(--v-unk-bg);
+  color: var(--v-unk-fg);
+  border-color: var(--v-unk-bd);
+}
+
+.forensic-status-symbol {
+  display: inline-grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  font-size: 0.7rem;
+  font-weight: 800;
+  line-height: 1;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+}
+
+/* ---------- Deferred / Running / Error States ---------- */
+.forensic-lab-callout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+  padding: 14px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px dashed var(--line-strong);
+}
+
+.forensic-lab-callout-copy {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 18rem;
+}
+
+.forensic-lab-callout-copy strong {
+  font-size: 0.92rem;
+  color: var(--ink);
+}
+
+.forensic-lab-callout-copy p {
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+
+.forensic-lab-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.forensic-lab-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--v-warn-bg);
+  border: 1px solid var(--v-warn-bd);
+  color: var(--v-warn-fg);
+  font-size: 0.875rem;
+}
+
+.forensic-lab-error svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+
+.forensic-lab-error button {
+  margin-left: auto;
+}
+
+/* ---------- 4-Mode Selector Bar ---------- */
+.forensic-mode-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border-radius: 13px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.forensic-mode-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  min-height: 40px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font: 700 0.84rem / 1.15 var(--font-sans);
+  color: var(--muted);
+  transition:
+    background-color 0.15s,
+    color 0.15s,
+    border-color 0.15s;
+}
+
+.forensic-mode-btn:hover {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--bubble) 65%, transparent);
+}
+
+.forensic-mode-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on);
+  border-color: var(--accent);
+}
+
+.forensic-mode-alert {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  font-size: 0.7rem;
+  font-weight: 800;
+  background: var(--v-warn-bg);
+  color: var(--v-warn-fg);
+  border: 1px solid var(--v-warn-bd);
+  flex: none;
+}
+
+/* ---------- Interactive Visual Stage ---------- */
+.forensic-stage-wrap {
+  display: grid;
+  gap: 10px;
+}
+
+.forensic-stage {
+  position: relative;
+  width: 100%;
+  max-height: min(62vh, 32rem);
+  margin-inline: auto;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #14110f;
+  border: 1.5px solid var(--line-strong);
+  user-select: none;
+}
+
+.forensic-stage-splittable {
+  cursor: ew-resize;
+  touch-action: pan-y;
+}
+
+.forensic-stage-splittable.is-dragging {
+  cursor: grabbing;
+}
+
+.forensic-stage-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.forensic-stage-fft {
+  image-rendering: pixelated;
+}
+
+.forensic-stage-overlay {
+  position: absolute;
+  inset: 0;
+}
+
+.forensic-split-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: #fff9eb;
+  box-shadow: 0 0 0 1px rgb(20 17 15 / 65%);
+  pointer-events: none;
+}
+
+.forensic-split-knob {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  translate: -50% -50%;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: #fff9eb;
+  color: #322419;
+  border: 2px solid #322419;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 45%);
+  display: grid;
+  place-items: center;
+  font-size: 0.9rem;
+  font-weight: 800;
+}
+
+.forensic-corner-tag {
+  position: absolute;
+  top: 10px;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  background: rgb(20 17 15 / 78%);
+  color: #fff9eb;
+  border: 1px solid rgb(255 249 235 / 22%);
+  pointer-events: none;
+}
+
+.forensic-corner-left {
+  left: 10px;
+}
+
+.forensic-corner-right {
+  right: 10px;
+}
+
+.forensic-stage-fallback {
+  padding: 18px 16px;
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.875rem;
+  text-align: center;
+}
+
+/* ---------- Color Scale Legend ---------- */
+.forensic-legend {
+  display: grid;
+  grid-template-columns: auto minmax(6rem, 1fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.forensic-legend-bar {
+  height: 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+}
+
+.forensic-legend-ela {
+  background: linear-gradient(
+    90deg,
+    #000004 0%,
+    #1b0c41 18%,
+    #781c6d 45%,
+    #cf4446 70%,
+    #fb9b06 88%,
+    #fcffa4 100%
+  );
+}
+
+.forensic-legend-noise {
+  background: linear-gradient(
+    90deg,
+    #08101e 0%,
+    #123854 25%,
+    #1d7e92 48%,
+    #56d2da 70%,
+    #fcd05c 88%,
+    #ff704a 100%
+  );
+}
+
+.forensic-legend-fft {
+  background: linear-gradient(
+    90deg,
+    #070816 0%,
+    #171e58 24%,
+    #1a6291 48%,
+    #3ebcb0 70%,
+    #f6ba46 88%,
+    #fffcec 100%
+  );
+}
+
+/* ---------- Split Slider Controls ---------- */
+.forensic-split-controls {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.forensic-fft-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.forensic-fft-toggle input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--coral);
+}
+
+.forensic-slider-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.forensic-slider-label {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.forensic-range-input {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  accent-color: var(--coral);
+  cursor: pointer;
+}
+
+.forensic-split-presets {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.forensic-preset-btn {
+  appearance: none;
+  border: 1px solid var(--line-strong);
+  background: var(--bubble);
+  color: var(--ink);
+  min-height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  cursor: pointer;
+  font: 700 0.74rem / 1 var(--font-sans);
+}
+
+.forensic-preset-btn:hover {
+  border-color: var(--ink);
+}
+
+.forensic-preset-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on);
+  border-color: var(--accent);
+}
+
+/* ---------- Plain-English Guidance Box ---------- */
+.forensic-guide {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 8px;
+}
+
+.forensic-guide h5 {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.forensic-guide h5 svg {
+  width: 16px;
+  height: 16px;
+  color: var(--coral);
+  flex: none;
+}
+
+.forensic-guide-cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 18px;
+  font-size: 0.83rem;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.forensic-guide-cols strong {
+  color: var(--ink);
+}
+
+/* ---------- Indicator Pills Grid ---------- */
+.forensic-indicators {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.forensic-indicator-card {
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 5px;
+  align-content: start;
+}
+
+.forensic-indicator-card[data-status="elevated"] {
+  border-color: var(--v-warn-bd);
+}
+
+.forensic-indicator-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.forensic-indicator-name {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.forensic-indicator-summary {
+  font-size: 0.8rem;
+  color: var(--muted);
+  line-height: 1.42;
+}
+
+.forensic-indicator-metric {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+/* ---------- Collapsible Measurements & Limits ---------- */
+.forensic-limits-details {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+
+.forensic-limits-details > summary {
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.forensic-metrics-dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 14px;
+  margin: 10px 0 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.forensic-metrics-dl dt {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.forensic-metrics-dl dd {
+  margin: 2px 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--ink);
+}
+
+.forensic-limits-list {
+  margin: 0;
+  padding-left: 1.2rem;
+  display: grid;
+  gap: 4px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.forensic-honest-caveat {
+  font-size: 0.8rem;
+  color: var(--muted);
+  line-height: 1.45;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.forensic-honest-caveat strong {
+  color: var(--ink);
+}
+
+/* ---------- Responsive (320px -> desktop) ---------- */
+@media (max-width: 44rem) {
+  .forensic-lab {
+    padding: 14px;
+  }
+
+  .forensic-mode-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .forensic-slider-row {
+    grid-template-columns: 1fr;
+  }
+
+  .forensic-split-presets {
+    justify-content: flex-start;
+  }
+
+  .forensic-guide-cols,
+  .forensic-indicators {
+    grid-template-columns: 1fr;
+  }
+
+  .forensic-metrics-dl {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .forensic-legend {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+}
+
+@media (max-width: 26rem) {
+  .forensic-metrics-dl {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .forensic-mode-btn {
+    transition: none;
+  }
+}
+
+@media print {
+  .forensic-mode-bar,
+  .forensic-split-controls {
+    display: none !important;
+  }
+}
