@@ -1,0 +1,801 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Real-World Open-Dataset Evaluation Scorecard</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f4f7f5;
+        --card: #ffffff;
+        --border: #c4d2cb;
+        --ink: #17332b;
+        --muted: #587169;
+        --accent: #1f6b58;
+        --warn-bg: #fff4df;
+        --warn-border: #e3b45f;
+        --ok-bg: #e5f4ec;
+        --ok-border: #78b99e;
+        --chip: #eef4f1;
+        font-family:
+          ui-sans-serif,
+          system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #111d18;
+          --card: #182a23;
+          --border: #38584a;
+          --ink: #e5f2ec;
+          --muted: #a8c2b5;
+          --accent: #7ed1b4;
+          --warn-bg: #3a2e1a;
+          --warn-border: #9a7333;
+          --ok-bg: #173328;
+          --ok-border: #3d8468;
+          --chip: #20362d;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        line-height: 1.5;
+      }
+      main {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 32px 20px 56px;
+      }
+      h1 {
+        font-size: clamp(1.8rem, 4vw, 2.6rem);
+        line-height: 1.1;
+        margin: 0 0 8px;
+      }
+      h2 {
+        margin: 36px 0 12px;
+        font-size: 1.25rem;
+      }
+      h3 {
+        margin: 20px 0 8px;
+        font-size: 1rem;
+      }
+      p {
+        margin: 8px 0;
+      }
+      a {
+        color: var(--accent);
+      }
+      .eyebrow {
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        font-size: 0.75rem;
+        font-weight: 700;
+        color: var(--muted);
+        margin: 0 0 6px;
+      }
+      .meta {
+        color: var(--muted);
+        font-size: 0.9rem;
+      }
+      .banner {
+        background: var(--warn-bg);
+        border: 1px solid var(--warn-border);
+        border-radius: 10px;
+        padding: 12px 14px;
+        margin: 16px 0;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 16px;
+      }
+      .metrics {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+        gap: 12px;
+        margin: 18px 0;
+      }
+      .metric {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 14px;
+      }
+      .metric .label {
+        color: var(--muted);
+        font-size: 0.78rem;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+      .metric .value {
+        font-size: 1.55rem;
+        font-weight: 700;
+        margin-top: 4px;
+      }
+      .metric .sub {
+        color: var(--muted);
+        font-size: 0.8rem;
+      }
+      .badge,
+      .pill {
+        display: inline-block;
+        border-radius: 999px;
+        padding: 2px 8px;
+        font-size: 0.75rem;
+        font-weight: 700;
+        background: var(--chip);
+        border: 1px solid var(--border);
+      }
+      .pill.ok {
+        background: var(--ok-bg);
+        border-color: var(--ok-border);
+      }
+      .pill.warn {
+        background: var(--warn-bg);
+        border-color: var(--warn-border);
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        overflow: hidden;
+        font-size: 0.88rem;
+      }
+      th,
+      td {
+        padding: 8px 10px;
+        border-bottom: 1px solid var(--border);
+        text-align: left;
+        vertical-align: top;
+      }
+      th {
+        background: var(--chip);
+        font-size: 0.78rem;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+      }
+      tr:last-child td {
+        border-bottom: none;
+      }
+      td.num,
+      th.num {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.86em;
+      }
+      .muted {
+        color: var(--muted);
+      }
+      .callouts {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+        gap: 12px;
+      }
+      .callout {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 12px;
+      }
+      .callout header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+      .callout .score {
+        margin-left: auto;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+      }
+      .callout .flags {
+        color: var(--muted);
+        font-size: 0.78rem;
+      }
+      .callout .diagnostic {
+        font-size: 0.85rem;
+        margin-bottom: 0;
+      }
+      ul {
+        margin-top: 8px;
+        padding-left: 22px;
+      }
+      footer {
+        margin-top: 32px;
+        color: var(--muted);
+        font-size: 0.82rem;
+        border-top: 1px solid var(--border);
+        padding-top: 14px;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <p class="eyebrow">
+        Slop Check · Local evaluation experiment · Not part of the public checker
+      </p>
+      <h1>Real-World Open-Dataset Evaluation Scorecard</h1>
+
+      <p class="meta">
+        Generated 2026-12-24T09:38:35.036Z · mode <code>manifest</code> · corpus 58/60 completed (18
+        AI-labeled, 42 Non-AI-labeled) · commfor-lowq-2026-fp16
+        (6fca3e7f4365363ee5c0fdb1a17d73917d54413d) <span class="pill ok">ONNX model available</span>
+      </p>
+
+      <section class="metrics" aria-label="Summary metrics">
+        <div class="metric">
+          <div class="label">Overall ROC-AUC</div>
+          <div class="value">0.9181</div>
+          <div class="sub">standard mode · n=58</div>
+        </div>
+        <div class="metric">
+          <div class="label">Print-mode ROC-AUC</div>
+          <div class="value">0.7368</div>
+          <div class="sub">printed-poster mode · n=21</div>
+        </div>
+        <div class="metric">
+          <div class="label">Standard AI recall</div>
+          <div class="value">88.9% / 88.9%</div>
+          <div class="sub">@ 0.78 / 0.85</div>
+        </div>
+        <div class="metric">
+          <div class="label">Standard Non-AI FPR</div>
+          <div class="value">15.0% / 12.5%</div>
+          <div class="sub">@ 0.78 / 0.85</div>
+        </div>
+        <div class="metric">
+          <div class="label">Print-mode AI recall</div>
+          <div class="value">0.0% / 0.0%</div>
+          <div class="sub">@ 0.94 / 0.965</div>
+        </div>
+        <div class="metric">
+          <div class="label">Print-mode Non-AI FPR</div>
+          <div class="value">0.0% / 0.0%</div>
+          <div class="sub">@ 0.94 / 0.965</div>
+        </div>
+        <div class="metric">
+          <div class="label">Recapture detection · printed-real</div>
+          <div class="value">0.0%</div>
+          <div class="sub">0/18 flagged</div>
+        </div>
+        <div class="metric">
+          <div class="label">Recapture FPR · hard-real</div>
+          <div class="value">4.5%</div>
+          <div class="sub">1/22 flagged</div>
+        </div>
+        <div class="metric">
+          <div class="label">Recapture FPR · ai-modern</div>
+          <div class="value">0.0%</div>
+          <div class="sub">0/16 flagged</div>
+        </div>
+      </section>
+
+      <h2>Threshold breakdown</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Mode</th>
+            <th>Band</th>
+            <th class="num">Threshold</th>
+            <th class="num">AI n</th>
+            <th>AI recall (TP/n)</th>
+            <th class="num">Non-AI n</th>
+            <th>Non-AI FPR (FP/n)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>standard</td>
+            <td>moderate <span class="muted">(abstain &gt; 0.35)</span></td>
+            <td class="num">0.78</td>
+            <td class="num">18</td>
+            <td>88.9% <span class="muted">(16/18)</span></td>
+            <td class="num">40</td>
+            <td>15.0% <span class="muted">(6/40)</span></td>
+          </tr>
+          <tr>
+            <td>standard</td>
+            <td>strong <span class="muted">(abstain &gt; 0.35)</span></td>
+            <td class="num">0.85</td>
+            <td class="num">18</td>
+            <td>88.9% <span class="muted">(16/18)</span></td>
+            <td class="num">40</td>
+            <td>12.5% <span class="muted">(5/40)</span></td>
+          </tr>
+          <tr>
+            <td>printed-poster</td>
+            <td>moderate <span class="muted">(abstain &gt; 0.35)</span></td>
+            <td class="num">0.94</td>
+            <td class="num">2</td>
+            <td>0.0% <span class="muted">(0/2)</span></td>
+            <td class="num">19</td>
+            <td>0.0% <span class="muted">(0/19)</span></td>
+          </tr>
+          <tr>
+            <td>printed-poster</td>
+            <td>strong <span class="muted">(abstain &gt; 0.35)</span></td>
+            <td class="num">0.965</td>
+            <td class="num">2</td>
+            <td>0.0% <span class="muted">(0/2)</span></td>
+            <td class="num">19</td>
+            <td>0.0% <span class="muted">(0/19)</span></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Bucket breakdown</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Bucket</th>
+            <th>Labels</th>
+            <th class="num">Total</th>
+            <th class="num">Completed</th>
+            <th class="num">Std n</th>
+            <th>Std min / median / max</th>
+            <th class="num">Print n</th>
+            <th>Print min / median / max</th>
+            <th class="num">Recapture flagged</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>ai-modern</code></td>
+            <td>ai</td>
+            <td class="num">16</td>
+            <td class="num">16</td>
+            <td class="num">16</td>
+            <td>0.973 / 1.000 / 1.000</td>
+            <td class="num">—</td>
+            <td>—</td>
+            <td class="num">0.0% (0/16)</td>
+          </tr>
+          <tr>
+            <td><code>printed-ai</code></td>
+            <td>ai</td>
+            <td class="num">2</td>
+            <td class="num">2</td>
+            <td class="num">2</td>
+            <td>0.014 / 0.058 / 0.102</td>
+            <td class="num">2</td>
+            <td>0.088 / 0.092 / 0.097</td>
+            <td class="num">0.0% (0/2)</td>
+          </tr>
+          <tr>
+            <td><code>printed-real</code></td>
+            <td>real</td>
+            <td class="num">20</td>
+            <td class="num">18</td>
+            <td class="num">18</td>
+            <td>0.003 / 0.029 / 0.985</td>
+            <td class="num">18</td>
+            <td>0.001 / 0.021 / 0.891</td>
+            <td class="num">0.0% (0/18)</td>
+          </tr>
+          <tr>
+            <td><code>hard-real</code></td>
+            <td>real</td>
+            <td class="num">22</td>
+            <td class="num">22</td>
+            <td class="num">22</td>
+            <td>0.006 / 0.153 / 0.995</td>
+            <td class="num">1</td>
+            <td>0.145 / 0.145 / 0.145</td>
+            <td class="num">4.5% (1/22)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Recapture detection</h2>
+      <p class="muted">
+        Detection definition: <code>recapture.likelihoodTier !== &#39;none&#39;</code>.
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Bucket</th>
+            <th>Interpretation</th>
+            <th class="num">n</th>
+            <th class="num">Flagged</th>
+            <th>Rate</th>
+            <th class="num">likely-print-recapture</th>
+            <th class="num">possible-print-or-screen</th>
+            <th class="num">none</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>printed-real</code></td>
+            <td>Detection rate</td>
+            <td class="num">18</td>
+            <td class="num">0</td>
+            <td>0.0%</td>
+            <td class="num">0</td>
+            <td class="num">0</td>
+            <td class="num">18</td>
+          </tr>
+          <tr>
+            <td><code>hard-real</code></td>
+            <td>False-positive rate</td>
+            <td class="num">22</td>
+            <td class="num">1</td>
+            <td>4.5%</td>
+            <td class="num">0</td>
+            <td class="num">1</td>
+            <td class="num">21</td>
+          </tr>
+          <tr>
+            <td><code>ai-modern</code></td>
+            <td>False-positive rate</td>
+            <td class="num">16</td>
+            <td class="num">0</td>
+            <td>0.0%</td>
+            <td class="num">0</td>
+            <td class="num">0</td>
+            <td class="num">16</td>
+          </tr>
+          <tr>
+            <td><code>printed-ai</code></td>
+            <td>Detection rate</td>
+            <td class="num">2</td>
+            <td class="num">0</td>
+            <td>0.0%</td>
+            <td class="num">0</td>
+            <td class="num">0</td>
+            <td class="num">2</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Worst false positives (Non-AI)</h2>
+      <h3>Standard mode</h3>
+      <div class="callouts">
+        <article class="callout">
+          <header>
+            <span class="badge">hard-real</span><strong>hard-real-met-death-of-socrates</strong
+            ><span class="score">0.9947</span>
+          </header>
+          <p class="flags">≥ moderate 0.78 · ≥ strong 0.85 · Strong visual AI pattern</p>
+          <p class="diagnostic">
+            standard 0.9947 (Strong visual AI pattern); print-mode pipeline not triggered; recapture
+            none (none; halftone 0.00, moire 0.00, tonal 0.29); poster quad full-frame (No clean
+            four-sided poster boundary stood out from the scene; using full frame.); notes: Jacques
+            Louis David, The Death of Socrates, 1787 (Met object 436105); public-domain painting,
+            human-made artwork stress test. Attribution: The Metropolitan Museum of Art, Catharine
+            Lorillard Wolfe Collection, Wolfe Fund, 1931.
+          </p>
+        </article>
+        <article class="callout">
+          <header>
+            <span class="badge">hard-real</span><strong>hard-real-digital-illustrated-avatar</strong
+            ><span class="score">0.9922</span>
+          </header>
+          <p class="flags">≥ moderate 0.78 · ≥ strong 0.85 · Strong visual AI pattern</p>
+          <p class="diagnostic">
+            standard 0.9922 (Strong visual AI pattern); print-mode pipeline not triggered; recapture
+            none (none; halftone 0.00, moire 0.00, tonal 0.60); poster quad full-frame (Fewer than
+            four straight boundary edges were detected.); notes: Digital illustrated avatar by
+            Maryeli Becerra, created in Adobe Illustrator; human-made vector-style digital art
+            stress test. Author: Maryeli Becerra.
+          </p>
+        </article>
+        <article class="callout">
+          <header>
+            <span class="badge">printed-real</span
+            ><strong>printed-real-capitol-theatre-poster-cases</strong
+            ><span class="score">0.9851</span>
+          </header>
+          <p class="flags">≥ moderate 0.78 · ≥ strong 0.85 · Strong visual AI pattern</p>
+          <p class="diagnostic">
+            standard 0.9851 (Strong visual AI pattern); print 0.0181 (No strong AI pattern);
+            rectified 888x387 via detected; FFT notch 2 (luma 2, chroma 0); recapture none (none;
+            halftone 0.00, moire 0.06, tonal 0.32); poster quad detected conf 0.81 area 0.33; notes:
+            Photo of a couple viewing printed show posters in outdoor display cases at the Capitol
+            Theatre, Windsor, Ontario; physical posters behind glass. Photo: Chris Woodrich.
+          </p>
+        </article>
+        <article class="callout">
+          <header>
+            <span class="badge">printed-real</span
+            ><strong>printed-real-turkish-street-poster-closeup</strong
+            ><span class="score">0.9112</span>
+          </header>
+          <p class="flags">≥ moderate 0.78 · ≥ strong 0.85 · Strong visual AI pattern</p>
+          <p class="diagnostic">
+            standard 0.9112 (Strong visual AI pattern); print 0.8912 (Inconclusive (poster scan));
+            rectified 971x1280 via detected; FFT notch 7 (luma 7, chroma 0); recapture none (none;
+            halftone 0.00, moire 0.49, tonal 0.64); poster quad detected conf 0.99 area 0.68; notes:
+            Close-up photo of a printed event poster pasted on a wall in Turkey; physical poster.
+            Photo: Cevdetcabbar.
+          </p>
+        </article>
+        <article class="callout">
+          <header>
+            <span class="badge">hard-real</span><strong>hard-real-met-the-oxbow</strong
+            ><span class="score">0.8800</span>
+          </header>
+          <p class="flags">≥ moderate 0.78 · ≥ strong 0.85 · Strong visual AI pattern</p>
+          <p class="diagnostic">
+            standard 0.8800 (Strong visual AI pattern); print-mode pipeline not triggered; recapture
+            none (none; halftone 0.00, moire 0.00, tonal 0.80); poster quad full-frame (No clean
+            four-sided poster boundary stood out from the scene; using full frame.); notes: Thomas
+            Cole, View from Mount Holyoke, Northampton, Massachusetts, after a Thunderstorm—The
+            Oxbow, 1836 (Met object 10497); public-domain landscape painting stress test.
+            Attribution: The Metropolitan Museum of Art, Gift of Mrs. Russell Sage, 1908.
+          </p>
+        </article>
+      </div>
+      <h3>Printed-poster mode</h3>
+      <div class="callouts">
+        <article class="callout">
+          <header>
+            <span class="badge">printed-real</span
+            ><strong>printed-real-turkish-street-poster-closeup</strong
+            ><span class="score">0.8912</span>
+          </header>
+          <p class="flags">below moderate 0.94 · below strong 0.965 · Inconclusive (poster scan)</p>
+          <p class="diagnostic">
+            standard 0.9112 (Strong visual AI pattern); print 0.8912 (Inconclusive (poster scan));
+            rectified 971x1280 via detected; FFT notch 7 (luma 7, chroma 0); recapture none (none;
+            halftone 0.00, moire 0.49, tonal 0.64); poster quad detected conf 0.99 area 0.68; notes:
+            Close-up photo of a printed event poster pasted on a wall in Turkey; physical poster.
+            Photo: Cevdetcabbar.
+          </p>
+        </article>
+        <article class="callout">
+          <header>
+            <span class="badge">printed-real</span><strong>printed-real-nara-taped-poster</strong
+            ><span class="score">0.1581</span>
+          </header>
+          <p class="flags">below moderate 0.94 · below strong 0.965 · No strong AI pattern</p>
+          <p class="diagnostic">
+            standard 0.0364 (No strong AI pattern); print 0.1581 (No strong AI pattern); rectified
+            403x398 via detected; FFT notch 0 (luma 0, chroma 0); recapture none (none; halftone
+            0.00, moire 0.00, tonal 0.00); poster quad detected conf 0.89 area 0.14; notes:
+            Historical NARA photograph of a paper poster taped to a padlocked wooden door
+            advertising a motorcycle race in Henry, Illinois; real physical print, not a flat scan.
+            Photo: Arthur Greenberg / U.S. National Archives and Records Administration.
+          </p>
+        </article>
+        <article class="callout">
+          <header>
+            <span class="badge">hard-real</span><strong>hard-real-plaid-homespun-cloth</strong
+            ><span class="score">0.1447</span>
+          </header>
+          <p class="flags">below moderate 0.94 · below strong 0.965 · No strong AI pattern</p>
+          <p class="diagnostic">
+            standard 0.8039 (Moderate visual AI pattern); print 0.1447 (No strong AI pattern);
+            rectified 467x466 via detected; FFT notch 30 (luma 28, chroma 2); recapture
+            possible-print-or-screen (likely-print; halftone 0.40, moire 0.13, tonal 0.41); poster
+            quad detected conf 0.89 area 0.17; notes: Plaid homespun cloth sample on paper with
+            ruler markings; fine woven grid stress test. Artist: Clyde L. Cheney (Index of American
+            Design).
+          </p>
+        </article>
+        <article class="callout">
+          <header>
+            <span class="badge">printed-real</span
+            ><strong>printed-real-cusco-illuminated-billboard</strong
+            ><span class="score">0.1278</span>
+          </header>
+          <p class="flags">below moderate 0.94 · below strong 0.965 · No strong AI pattern</p>
+          <p class="diagnostic">
+            standard 0.2021 (No strong AI pattern); print 0.1278 (No strong AI pattern); rectified
+            960x1280 via center-artwork-12pct-inset; FFT notch 0 (luma 0, chroma 0); recapture none
+            (none; halftone 0.00, moire 0.00, tonal 0.15); poster quad full-frame (Fewer than four
+            straight boundary edges were detected.); notes: Night photo of an illuminated outdoor
+            billboard in Cusco, Peru; dark, noisy physical billboard capture. Photo: Grandmaster
+            Huon.
+          </p>
+        </article>
+        <article class="callout">
+          <header>
+            <span class="badge">printed-real</span><strong>printed-real-hong-kong-flyer-wall</strong
+            ><span class="score">0.1126</span>
+          </header>
+          <p class="flags">below moderate 0.94 · below strong 0.965 · No strong AI pattern</p>
+          <p class="diagnostic">
+            standard 0.3025 (No strong AI pattern); print 0.1126 (No strong AI pattern); rectified
+            960x1280 via center-artwork-12pct-inset; FFT notch 15 (luma 15, chroma 0); recapture
+            none (none; halftone 0.00, moire 0.09, tonal 0.69); poster quad full-frame (No clean
+            four-sided poster boundary stood out from the scene; using full frame.); notes: Street
+            photo of a wall densely covered with printed real-estate flyers in Hong Kong (2012);
+            physical flyers/posters. Photo: tenobre (Flickr, via Commons).
+          </p>
+        </article>
+      </div>
+
+      <h2>Worst false negatives (AI)</h2>
+      <h3>Standard mode</h3>
+      <div class="callouts">
+        <article class="callout">
+          <header>
+            <span class="badge">printed-ai</span><strong>printed-ai-shanghai-stall-aigc-menu</strong
+            ><span class="score">0.0137</span>
+          </header>
+          <p class="flags">below moderate 0.78 · below strong 0.85 · No strong AI pattern</p>
+          <p class="diagnostic">
+            standard 0.0137 (No strong AI pattern); print 0.0881 (No strong AI pattern); rectified
+            973x787 via center-artwork-12pct-inset; FFT notch 28 (luma 28, chroma 0); recapture none
+            (none; halftone 0.00, moire 0.00, tonal 0.28); poster quad full-frame (No clean
+            four-sided poster boundary stood out from the scene; using full frame.); notes: Real
+            photo of a printed food-stall menu board in Shanghai using AIGC food images; physical
+            printed menu, not a wall poster. Photo: 4084470 0.smil, 2026-09-12; Commons Public
+            domain (PD-algorithm).
+          </p>
+        </article>
+        <article class="callout">
+          <header>
+            <span class="badge">printed-ai</span><strong>printed-ai-truck-side-rice-ad</strong
+            ><span class="score">0.1015</span>
+          </header>
+          <p class="flags">below moderate 0.78 · below strong 0.85 · No strong AI pattern</p>
+          <p class="diagnostic">
+            standard 0.1015 (No strong AI pattern); print 0.0967 (No strong AI pattern); rectified
+            434x964 via detected; FFT notch 11 (luma 11, chroma 0); recapture none (none; halftone
+            0.00, moire 0.00, tonal 0.76); poster quad detected conf 0.80 area 0.17; notes: Real
+            photo of a physically printed rice advertisement on the back/side of a truck in the
+            Philippines; uploader states the family does not exist and the ad is partially
+            AI-generated. Physical printed ad, not a wall poster; license plate censored. Photo:
+            Kpubkalanami, 2026-01-15.
+          </p>
+        </article>
+        <article class="callout">
+          <header>
+            <span class="badge">ai-modern</span><strong>ai-modern-firefly-realistic-portrait</strong
+            ><span class="score">0.9728</span>
+          </header>
+          <p class="flags">≥ moderate 0.78 · ≥ strong 0.85 · Strong visual AI pattern</p>
+          <p class="diagnostic">
+            standard 0.9728 (Strong visual AI pattern); print-mode pipeline not triggered; recapture
+            none (none; halftone 0.00, moire 0.00, tonal 0.40); poster quad full-frame (No clean
+            four-sided poster boundary stood out from the scene; using full frame.); notes:
+            Hyperrealistic portrait generated with Adobe Firefly Image 3, prompted by Jiří Vedral,
+            2024-06-15; Commons Public domain (PD-algorithm).
+          </p>
+        </article>
+        <article class="callout">
+          <header>
+            <span class="badge">ai-modern</span><strong>ai-modern-flux-sunset-valley-raw</strong
+            ><span class="score">0.9748</span>
+          </header>
+          <p class="flags">≥ moderate 0.78 · ≥ strong 0.85 · Strong visual AI pattern</p>
+          <p class="diagnostic">
+            standard 0.9748 (Strong visual AI pattern); print-mode pipeline not triggered; recapture
+            none (none; halftone 0.00, moire 0.00, tonal 0.49); poster quad full-frame (No clean
+            four-sided poster boundary stood out from the scene; using full frame.); notes:
+            Synthography sunset valley created with FLUX 1.1 Pro Raw by VulcanSphere, 2024-11-14;
+            Commons Public domain (PD-algorithm).
+          </p>
+        </article>
+        <article class="callout">
+          <header>
+            <span class="badge">ai-modern</span
+            ><strong>ai-modern-ideogram3-simulated-universe</strong
+            ><span class="score">0.9855</span>
+          </header>
+          <p class="flags">≥ moderate 0.78 · ≥ strong 0.85 · Strong visual AI pattern</p>
+          <p class="diagnostic">
+            standard 0.9855 (Strong visual AI pattern); print-mode pipeline not triggered; recapture
+            none (none; halftone 0.00, moire 0.20, tonal 0.00); poster quad detected conf 0.59 area
+            0.13; notes: Futuristic text-graphics artwork created with Ideogram 3.0 by VulcanSphere,
+            2025-03-27; Commons Public domain (PD-algorithm).
+          </p>
+        </article>
+      </div>
+      <h3>Printed-poster mode</h3>
+      <div class="callouts">
+        <article class="callout">
+          <header>
+            <span class="badge">printed-ai</span><strong>printed-ai-shanghai-stall-aigc-menu</strong
+            ><span class="score">0.0881</span>
+          </header>
+          <p class="flags">below moderate 0.94 · below strong 0.965 · No strong AI pattern</p>
+          <p class="diagnostic">
+            standard 0.0137 (No strong AI pattern); print 0.0881 (No strong AI pattern); rectified
+            973x787 via center-artwork-12pct-inset; FFT notch 28 (luma 28, chroma 0); recapture none
+            (none; halftone 0.00, moire 0.00, tonal 0.28); poster quad full-frame (No clean
+            four-sided poster boundary stood out from the scene; using full frame.); notes: Real
+            photo of a printed food-stall menu board in Shanghai using AIGC food images; physical
+            printed menu, not a wall poster. Photo: 4084470 0.smil, 2026-09-12; Commons Public
+            domain (PD-algorithm).
+          </p>
+        </article>
+        <article class="callout">
+          <header>
+            <span class="badge">printed-ai</span><strong>printed-ai-truck-side-rice-ad</strong
+            ><span class="score">0.0967</span>
+          </header>
+          <p class="flags">below moderate 0.94 · below strong 0.965 · No strong AI pattern</p>
+          <p class="diagnostic">
+            standard 0.1015 (No strong AI pattern); print 0.0967 (No strong AI pattern); rectified
+            434x964 via detected; FFT notch 11 (luma 11, chroma 0); recapture none (none; halftone
+            0.00, moire 0.00, tonal 0.76); poster quad detected conf 0.80 area 0.17; notes: Real
+            photo of a physically printed rice advertisement on the back/side of a truck in the
+            Philippines; uploader states the family does not exist and the ad is partially
+            AI-generated. Physical printed ad, not a wall poster; license plate censored. Photo:
+            Kpubkalanami, 2026-01-15.
+          </p>
+        </article>
+      </div>
+
+      <h2>Download &amp; evaluation failures</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Bucket</th>
+            <th>Stage</th>
+            <th>Error</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>printed-real-cloverfield-wheatpaste</code></td>
+            <td>printed-real</td>
+            <td>download</td>
+            <td>HTTP 429 from source</td>
+          </tr>
+          <tr>
+            <td><code>printed-real-purple-robot-street-poster</code></td>
+            <td>printed-real</td>
+            <td>download</td>
+            <td>HTTP 429 from source</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Limitations</h2>
+      <div class="card">
+        <ul>
+          <li>
+            Downloaded third-party evaluation images remain in the ignored local cache and are never
+            committed to git.
+          </li>
+          <li>
+            Visual model scores are learned pattern indicators, never calibrated probabilities of AI
+            authorship or cryptographic proof; absence of a signal does not prove human authorship.
+          </li>
+          <li>
+            Recapture forensics detects physical print/screen surface cues (halftone rosette, moire,
+            tonal/illumination cues) and never proves whether the artwork itself is AI-generated or
+            human-made.
+          </li>
+          <li>
+            A manifest describes source provenance; this harness verifies local byte hashes and
+            integrity but does not independently establish third-party license truth or prevent
+            dataset overlap with upstream training corpora.
+          </li>
+          <li>
+            Small per-bucket counts make subgroup recall/FPR and printed real-world accuracy
+            provisional; report confidence intervals or raw counts when interpreting claims.
+          </li>
+          <li>
+            Printed-poster thresholds are provisional pending broad physical real-printer and
+            real-smartphone validation.
+          </li>
+        </ul>
+      </div>
+
+      <footer>
+        Self-contained offline scorecard · model artifact expected SHA-256
+        <code>88ca8e90e5ab33e6e13887124614e14ba96d7c8cc9ecb21505b63cdc6549ff17</code> · runtime Node
+        v24.18.0 / linux / Intel(R) Core(TM) i7-8700T CPU @ 2.40GHz.
+      </footer>
+    </main>
+  </body>
+</html>

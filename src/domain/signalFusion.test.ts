@@ -1099,6 +1099,14 @@ describe("fuseDetectionSignals", () => {
         tone: "info",
       });
 
+      const screenWithAnomaly = fuseDetectionSignals({
+        outcomes: cleanOutcomes,
+        pixelMetrics: notablePixelSplice,
+        recapture: possibleScreenRecapture,
+      });
+      expect(screenWithAnomaly.tier).toBe("no-signals");
+      expect(screenWithAnomaly.layers[2].status).not.toBe("anomaly");
+
       const html = renderToStaticMarkup(createElement(SignalBreakdown, { summary: printResult }));
       expect(html).toContain("Capture medium");
       expect(html).toContain("Likely print");

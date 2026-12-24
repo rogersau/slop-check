@@ -200,6 +200,14 @@ export function ResultView({
     }
   }, [handleOpenPosterDrawer, posterDrawerOpen, setPosterDrawerOpen]);
 
+  const defaultVisualRun = useCallback(() => {
+    if (recapture?.likelihoodTier === "likely-print-recapture") {
+      visualController.run({ scanMode: "printed-poster" });
+      return;
+    }
+    visualController.run();
+  }, [recapture?.likelihoodTier, visualController]);
+
   const handleScanRectifiedPoster = useCallback(
     (rectified: RasterBuffer, options: { descreen: boolean }) => {
       setPosterDrawerOpen(false);
@@ -777,7 +785,7 @@ export function ResultView({
                       <button
                         type="button"
                         className="button-primary sunny-ai-cta-btn"
-                        onClick={() => visualController.run()}
+                        onClick={defaultVisualRun}
                       >
                         Scan pixels with AI
                       </button>
@@ -958,7 +966,7 @@ export function ResultView({
             pixelRunning={pixelController.phase === "running"}
             visualRunning={visualController.status === "running"}
             onRunPixelForensics={pixelController.trigger}
-            onRunVisualModel={() => visualController.run()}
+            onRunVisualModel={defaultVisualRun}
             onInspectLayer={handleInspectLayer}
           />
         ) : null}

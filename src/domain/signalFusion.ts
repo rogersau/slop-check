@@ -1156,12 +1156,14 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
   const effectiveVisualScanMode: FusionVisualScanMode =
     input.visualScanMode ?? input.visualResult?.scanMode ?? "standard";
   const isLikelyPrintRecapture = recapture?.likelihoodTier === "likely-print-recapture";
+  const isLikelyScreenRecapture = recapture?.surfaceClassification === "likely-screen";
   const isPosterScanMode = effectiveVisualScanMode === "printed-poster";
-  // Invariant: when print recapture is likely or Poster Mode is active, Layer 3 pixel anomalies
-  // (halftone FFT spikes, poster-vs-wall ELA/noise contrast) are expected physical artifacts and
-  // MUST NOT trigger possible-ai-signals alone, double-count with Layer 4 into strong-ai-signals,
-  // or falsely conflict with a C2PA camera signature on a photographed human print.
-  const suppressPixelAnomalyForPrintContext = isLikelyPrintRecapture || isPosterScanMode;
+  // Invariant: when print/screen recapture is likely or Poster Mode is active, Layer 3 pixel
+  // anomalies (halftone/subpixel FFT spikes, poster-vs-wall ELA/noise contrast) are expected
+  // physical artifacts and MUST NOT trigger possible-ai-signals alone, double-count with Layer 4
+  // into strong-ai-signals, or falsely conflict with a C2PA camera signature on a photographed print.
+  const suppressPixelAnomalyForPrintContext =
+    isLikelyPrintRecapture || isLikelyScreenRecapture || isPosterScanMode;
 
   const layer1 = buildProvenanceLayer(input, s);
   const layer2 = buildMetadataLayer(input, s);
