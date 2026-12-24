@@ -34,14 +34,8 @@ import { cpus } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import {
-  preprocessRgbaToNchw,
-  resampleRgbaToRgb,
-} from "../../src/analysis/imageResample.ts";
-import {
-  ACTIVE_VISUAL_PROFILE,
-  scoreFromLogits,
-} from "../../src/analysis/visualModel.ts";
+import { preprocessRgbaToNchw, resampleRgbaToRgb } from "../../src/analysis/imageResample.ts";
+import { ACTIVE_VISUAL_PROFILE, scoreFromLogits } from "../../src/analysis/visualModel.ts";
 
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const DATA_ROOT = join(ROOT, ".cache/visual-clues-eval");
@@ -54,9 +48,7 @@ const SAMPLES_OUT_DIR = join(ROOT, ".cache/visual-clues-results/print-recapture-
 // Resolve onnxruntime-node & sharp cleanly (works in main repo & git worktrees)
 // ---------------------------------------------------------------------------
 function resolveTransformersPackageJson() {
-  const candidates = [
-    join(ROOT, "node_modules/@huggingface/transformers/package.json"),
-  ];
+  const candidates = [join(ROOT, "node_modules/@huggingface/transformers/package.json")];
   try {
     const commonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], {
       cwd: ROOT,
@@ -89,9 +81,7 @@ function getFlagValue(prefix) {
 }
 
 const filterModelsRaw = getFlagValue("--models=");
-const filterModelIds = filterModelsRaw
-  ? new Set(filterModelsRaw.split(",").filter(Boolean))
-  : null;
+const filterModelIds = filterModelsRaw ? new Set(filterModelsRaw.split(",").filter(Boolean)) : null;
 const fastOnly = argv.includes("--fast-only");
 const saveSamples = argv.includes("--save-samples");
 const verifyOnly = argv.includes("--verify-only");
@@ -327,9 +317,7 @@ function sampleBilinearRgba(rgba, w, h, x, y, out, outIdx) {
   const w01 = (1 - fx) * fy;
   const w11 = fx * fy;
 
-  out[outIdx] = clampByte(
-    rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11,
-  );
+  out[outIdx] = clampByte(rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11);
   out[outIdx + 1] = clampByte(
     rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11,
   );
@@ -722,8 +710,7 @@ function applyPrintAndLighting(sheetRgba, width, height, preset, screenMode = "a
 
       // Stage 3: Uneven directional room lighting + paper specular sheen + ISP highlight knee
       const uNorm = x / width;
-      const grad =
-        1.0 + lightSlope * ((uNorm - 0.5) * lightCos + (vNorm - 0.5) * lightSin);
+      const grad = 1.0 + lightSlope * ((uNorm - 0.5) * lightCos + (vNorm - 0.5) * lightSin);
       const dxSheen = uNorm - sheenX;
       const sheen = sheenAmp * Math.exp(-(dxSheen * dxSheen + dySheen * dySheen) * invTwoSheenVar);
 
@@ -814,9 +801,7 @@ function renderBackground(camW, camH, preset) {
         tex = nLow * 14 + nMid * 11 + gauss() * 6.5;
       }
 
-      const grad =
-        1.0 +
-        preset.lightSlope * 1.15 * ((u - 0.5) * lightCos + (v - 0.5) * lightSin);
+      const grad = 1.0 + preset.lightSlope * 1.15 * ((u - 0.5) * lightCos + (v - 0.5) * lightSin);
       const di = (y * camW + x) * 4;
       out[di] = clampByte((baseR + tex) * grad);
       out[di + 1] = clampByte((baseG + tex * 0.95) * grad);
@@ -2086,9 +2071,7 @@ function computeTprAtMaxFpr(posScores, negScores, maxFpr = 0.05) {
       if (
         tpr > best.tpr ||
         (tpr === best.tpr && fpr < best.fpr) ||
-        (tpr === best.tpr &&
-          fpr === best.fpr &&
-          Math.abs(t - 0.5) < Math.abs(best.threshold - 0.5))
+        (tpr === best.tpr && fpr === best.fpr && Math.abs(t - 0.5) < Math.abs(best.threshold - 0.5))
       ) {
         best = { tpr, fpr, threshold: t };
       }
@@ -2180,7 +2163,12 @@ function evaluateConditionRows(rows) {
   for (const [fam, d] of Object.entries(byGenerator)) {
     byGeneratorSummary[fam] = {
       total: d.total,
-      medianScore: Number(quantile([...d.scores].sort((a, b) => a - b), 0.5).toFixed(4)),
+      medianScore: Number(
+        quantile(
+          [...d.scores].sort((a, b) => a - b),
+          0.5,
+        ).toFixed(4),
+      ),
       detectedAt050: d.scores.filter((s) => s >= 0.5).length,
       detectedAt078: d.scores.filter((s) => s >= prod.moderateMin).length,
       detectedAt085: d.scores.filter((s) => s >= prod.strongMin).length,
@@ -2193,14 +2181,33 @@ function evaluateConditionRows(rows) {
     screenshot: summarizeDistribution(screenNeg.map((r) => r.score)),
   };
   const subgroupFprAt050 = {
-    photo: Number((photoNeg.filter((r) => r.score >= 0.5).length / Math.max(1, photoNeg.length)).toFixed(4)),
-    artwork: Number((artworkNeg.filter((r) => r.score >= 0.5).length / Math.max(1, artworkNeg.length)).toFixed(4)),
-    screenshot: Number((screenNeg.filter((r) => r.score >= 0.5).length / Math.max(1, screenNeg.length)).toFixed(4)),
+    photo: Number(
+      (photoNeg.filter((r) => r.score >= 0.5).length / Math.max(1, photoNeg.length)).toFixed(4),
+    ),
+    artwork: Number(
+      (artworkNeg.filter((r) => r.score >= 0.5).length / Math.max(1, artworkNeg.length)).toFixed(4),
+    ),
+    screenshot: Number(
+      (screenNeg.filter((r) => r.score >= 0.5).length / Math.max(1, screenNeg.length)).toFixed(4),
+    ),
   };
   const subgroupFprAt078 = {
-    photo: Number((photoNeg.filter((r) => r.score >= prod.moderateMin).length / Math.max(1, photoNeg.length)).toFixed(4)),
-    artwork: Number((artworkNeg.filter((r) => r.score >= prod.moderateMin).length / Math.max(1, artworkNeg.length)).toFixed(4)),
-    screenshot: Number((screenNeg.filter((r) => r.score >= prod.moderateMin).length / Math.max(1, screenNeg.length)).toFixed(4)),
+    photo: Number(
+      (
+        photoNeg.filter((r) => r.score >= prod.moderateMin).length / Math.max(1, photoNeg.length)
+      ).toFixed(4),
+    ),
+    artwork: Number(
+      (
+        artworkNeg.filter((r) => r.score >= prod.moderateMin).length /
+        Math.max(1, artworkNeg.length)
+      ).toFixed(4),
+    ),
+    screenshot: Number(
+      (
+        screenNeg.filter((r) => r.score >= prod.moderateMin).length / Math.max(1, screenNeg.length)
+      ).toFixed(4),
+    ),
   };
 
   return {
@@ -2311,7 +2318,8 @@ const ALL_CONDITIONS = [
     id: "cond-d-rectified-multicrop-max",
     group: "core-ablation",
     label: "Cond D (Max): Multi-Crop Rectified (5-Crop Max)",
-    description: "Same 5 rectified crops as Cond D, aggregated by maximum crop score (FP stress test).",
+    description:
+      "Same 5 rectified crops as Cond D, aggregated by maximum crop score (FP stress test).",
   },
   {
     id: "cond-e-fft-multicrop-mean",
@@ -2454,7 +2462,13 @@ async function generateVariantsForSample(sample, idx, neededSet = null) {
 
   // --- Primary AM CMYK Offset Print Pipeline ---
   if (needAm && sheet) {
-    const printedAm = applyPrintAndLighting(sheet.rgba, sheet.width, sheet.height, preset, "am-cmyk");
+    const printedAm = applyPrintAndLighting(
+      sheet.rgba,
+      sheet.width,
+      sheet.height,
+      preset,
+      "am-cmyk",
+    );
     const compAm = compositeTiltedPosterOnWall(printedAm, sheet.width, sheet.height, preset);
     const camAm = await applyCameraOpticsAndJpeg(compAm.rgba, compAm.width, compAm.height, preset);
 
@@ -2493,7 +2507,11 @@ async function generateVariantsForSample(sample, idx, neededSet = null) {
           meta: { notchesApplied: fftAm.notchesApplied },
         };
         if (need("cond-e-fft-multicrop-mean")) {
-          variants._condEQuads = extractInteriorFourQuadrants(fftAm.rgba, fftAm.width, fftAm.height);
+          variants._condEQuads = extractInteriorFourQuadrants(
+            fftAm.rgba,
+            fftAm.width,
+            fftAm.height,
+          );
         }
       }
 
@@ -2516,7 +2534,11 @@ async function generateVariantsForSample(sample, idx, neededSet = null) {
       }
 
       if (need("cond-d-rectified-multicrop-mean")) {
-        variants._condDQuads = extractInteriorFourQuadrants(rectAm.rgba, rectAm.width, rectAm.height);
+        variants._condDQuads = extractInteriorFourQuadrants(
+          rectAm.rgba,
+          rectAm.width,
+          rectAm.height,
+        );
       }
     }
   }
@@ -2732,7 +2754,9 @@ function buildMarkdownReport(report) {
   lines.push("");
   lines.push(`- **Evaluated at:** ${report.evaluatedAt}`);
   lines.push(`- **Runtime:** ${report.runtime}`);
-  lines.push(`- **Hardware:** ${report.cpu} (${report.platform}, ORT threads=${report.ortThreads})`);
+  lines.push(
+    `- **Hardware:** ${report.cpu} (${report.platform}, ORT threads=${report.ortThreads})`,
+  );
   lines.push(
     `- **Corpus:** ${report.corpus.total} SHA-256-verified public images (${report.corpus.generated} AI across ${Object.keys(report.corpus.byGenerator).length} generator families; ${report.corpus.nonGenerated} non-AI: ${report.corpus.byNegativeCategory.photo} photos, ${report.corpus.byNegativeCategory.artwork} historical artworks, ${report.corpus.byNegativeCategory.screenshot} UI/editorial screenshots).`,
   );
@@ -2758,8 +2782,51 @@ function buildMarkdownReport(report) {
     const condPostArtFft = active.conditions["cond-poster-artwork-fft"];
     const siglip = report.models.find((m) => m.id === "siglip-ai-vs-human-fp32");
     const swinv2 = report.models.find((m) => m.id === "swinv2-ai-detector-uint8");
-    const ensDeepfake = report.ensembles.find((e) => e.id === "ensemble-commfor-lowq+ai-vs-deepfake");
+    const ensDeepfake = report.ensembles.find(
+      (e) => e.id === "ensemble-commfor-lowq+ai-vs-deepfake",
+    );
     const ensSwin = report.ensembles.find((e) => e.id === "ensemble-commfor-lowq+swinv2");
+    const activeRows = report.rowsByModel?.["commfor-lowq-2026-fp16"] ?? {};
+
+    const evalThresholdDetail = (cid, t) => {
+      const rows = activeRows[cid] ?? [];
+      const pos = rows.filter((x) => x.label === "generated");
+      const neg = rows.filter((x) => x.label !== "generated");
+      const pho = neg.filter((x) => x.label === "photo");
+      const art = neg.filter((x) => x.label === "artwork");
+      const scr = neg.filter((x) => x.label === "screenshot");
+      const tp = pos.filter((x) => x.score >= t).length;
+      const fp = neg.filter((x) => x.score >= t).length;
+      const phoFp = pho.filter((x) => x.score >= t).length;
+      const artFp = art.filter((x) => x.score >= t).length;
+      const scrFp = scr.filter((x) => x.score >= t).length;
+      return {
+        tp,
+        posN: pos.length,
+        fp,
+        negN: neg.length,
+        aiRecall: tp / Math.max(1, pos.length),
+        nonAiFpr: fp / Math.max(1, neg.length),
+        phoFp,
+        phoN: pho.length,
+        artFp,
+        artN: art.length,
+        scrFp,
+        scrN: scr.length,
+      };
+    };
+
+    const fmtDetail = (d) =>
+      `${d.tp}/${d.posN} (${fmtPct(d.aiRecall)}) recall, ${d.fp}/${d.negN} (${fmtPct(d.nonAiFpr)}) FPR [${d.phoFp}/${d.phoN} photo, ${d.artFp}/${d.artN} artwork, ${d.scrFp}/${d.scrN} screenshot]`;
+
+    const dC1_94 = evalThresholdDetail("cond-c1-fft-descreen", 0.94);
+    const dPostArtFft_94 = evalThresholdDetail("cond-poster-artwork-fft", 0.94);
+    const dC1_965 = evalThresholdDetail("cond-c1-fft-descreen", 0.965);
+    const dB_965 = evalThresholdDetail("cond-b-rectified", 0.965);
+    const dFmR_965 = evalThresholdDetail("cond-fm-rectified", 0.965);
+    const dPostArt_965 = evalThresholdDetail("cond-poster-artwork-crop", 0.965);
+    const dPostArtFft_965 = evalThresholdDetail("cond-poster-artwork-fft", 0.965);
+    const dPostFull_965 = evalThresholdDetail("cond-poster-rectified", 0.965);
 
     lines.push("## Executive Summary & Honest Recommendations");
     lines.push("");
@@ -2772,49 +2839,51 @@ function buildMarkdownReport(report) {
       `   - Digital originals: **AUC ${fmtAuc(base.rocAuc)}**, @0.78 **${fmtPct(base.atProdModerate078.aiRecall)} recall / ${fmtPct(base.atProdModerate078.nonAiFpr)} FPR**, Non-AI median **${base.scoreDist.nonAi.median.toFixed(3)}**.`,
     );
     lines.push(
-      `   - Raw analog-hole photo (Cond A): **AUC ${fmtAuc(condA.rocAuc)}**, Non-AI median shifts up to **${condA.scoreDist.nonAi.median.toFixed(3)}**, @0.78 FPR jumps to **${fmtPct(condA.atProdModerate078.nonAiFpr)}** (${condA.atProdModerate078.fp}/18).`,
+      `   - Raw analog-hole photo (Cond A): **AUC ${fmtAuc(condA.rocAuc)}**, Non-AI median shifts up to **${condA.scoreDist.nonAi.median.toFixed(3)}**, @0.78 FPR jumps to **${fmtPct(condA.atProdModerate078.nonAiFpr)}** (${condA.atProdModerate078.fp}/18). At strict 0% FPR (0/18, strict ≤5%), recall is **${fmtPct(condA.tprAt0Fpr.tpr)}** (vs **${fmtPct(condA.tprAt5Fpr.tpr)}** at ≤5.6% FPR / ≤1/18).`,
     );
     lines.push(
-      `   - Straightened without de-screening (Cond B): **AUC ${fmtAuc(condB.rocAuc)}**, straightening makes halftone dots sharper & more uniform, pushing Non-AI median up to **${condB.scoreDist.nonAi.median.toFixed(3)}** and @0.78 FPR to **${fmtPct(condB.atProdModerate078.nonAiFpr)}** (${condB.atProdModerate078.fp}/18, including **${fmtPct(condB.subgroupFprAt078.artwork)}** historical artwork FPR).`,
+      `   - Straightened without de-screening (Cond B): **AUC ${fmtAuc(condB.rocAuc)}**, straightening makes halftone dots sharper & more uniform, pushing Non-AI median up to **${condB.scoreDist.nonAi.median.toFixed(3)}** and @0.78 FPR to **${fmtPct(condB.atProdModerate078.nonAiFpr)}** (${condB.atProdModerate078.fp}/18, including **${fmtPct(condB.subgroupFprAt078.artwork)}** historical artwork FPR). At strict 0% FPR (0/18), recall is **${fmtPct(condB.tprAt0Fpr.tpr)}** (t=${condB.tprAt0Fpr.threshold.toFixed(3)}); at ≤5.6% FPR (≤1/18), recall is **${fmtPct(condB.tprAt5Fpr.tpr)}** (t=${condB.tprAt5Fpr.threshold.toFixed(3)}).`,
     );
     lines.push(
-      `   - **Rectified + Selective 2D FFT Notch (Cond C1 — best single-model pipeline):** **AUC ${fmtAuc(condC1.rocAuc)}** (Natural-Poster AUC **${fmtAuc(condC1.naturalPosterRocAuc)}**), **TPR@≤5%FPR = ${fmtPct(condC1.tprAt5Fpr.tpr)}** (at t=${condC1.tprAt5Fpr.threshold.toFixed(3)}). Non-AI median drops from **${condB.scoreDist.nonAi.median.toFixed(3)} → ${condC1.scoreDist.nonAi.median.toFixed(3)}** (photos ${condB.scoreDist.photo.median.toFixed(3)} → ${condC1.scoreDist.photo.median.toFixed(3)}, artwork ${condB.scoreDist.artwork.median.toFixed(3)} → ${condC1.scoreDist.artwork.median.toFixed(3)}, artwork FPR@0.78 **${fmtPct(condB.subgroupFprAt078.artwork)} → ${fmtPct(condC1.subgroupFprAt078.artwork)}**).`,
+      `   - **Rectified + Selective 2D FFT Notch (Cond C1 — best overall AUC & median separation):** **AUC ${fmtAuc(condC1.rocAuc)}** (Natural-Poster AUC **${fmtAuc(condC1.naturalPosterRocAuc)}**), **TPR @ ≤5.6% FPR (≤1/18) = ${fmtPct(condC1.tprAt5Fpr.tpr)}** (t=${condC1.tprAt5Fpr.threshold.toFixed(3)}). Non-AI median drops from **${condB.scoreDist.nonAi.median.toFixed(3)} → ${condC1.scoreDist.nonAi.median.toFixed(3)}** (photos ${condB.scoreDist.photo.median.toFixed(3)} → ${condC1.scoreDist.photo.median.toFixed(3)}, artwork ${condB.scoreDist.artwork.median.toFixed(3)} → ${condC1.scoreDist.artwork.median.toFixed(3)}, artwork FPR@0.78 **${fmtPct(condB.subgroupFprAt078.artwork)} → ${fmtPct(condC1.subgroupFprAt078.artwork)}**). *Honest trade-off at strict 0% FPR (0/18, strict ≤5%):* Cond C1 recall is **${fmtPct(condC1.tprAt0Fpr.tpr)}** (below Cond B's **${fmtPct(condB.tprAt0Fpr.tpr)}**) because the single repeating-brick outlier \`skimage-brick\` rises slightly from \`0.987 → 0.993\` after FFT notching.`,
     );
     lines.push(
-      `   - **FM / Stochastic inkjet prints (no AM rosettes):** Rectified **AUC ${fmtAuc(condFmR.rocAuc)}** (Natural-Poster AUC **${fmtAuc(condFmR.naturalPosterRocAuc)}**), Non-AI median **${condFmR.scoreDist.nonAi.median.toFixed(3)}** — confirming \`commfor-lowq-2026-fp16\` holds up on inkjet/giclée posters too.`,
+      `   - **FM / Stochastic inkjet prints (no AM rosettes):** Rectified **AUC ${fmtAuc(condFmR.rocAuc)}** (Natural-Poster AUC **${fmtAuc(condFmR.naturalPosterRocAuc)}**), Non-AI median **${condFmR.scoreDist.nonAi.median.toFixed(3)}**, holding **${fmtPct(condFmR.tprAt0Fpr.tpr)}** recall at BOTH strict 0% FPR (0/18) and ≤5.6% FPR (≤1/18) — confirming \`commfor-lowq-2026-fp16\` holds up on inkjet/giclée posters too.`,
     );
     lines.push(
       `2. **Selective 2D FFT Notch beats Blanket Gaussian Blur (Cond C2):** Blanket blur (\`σ=0.9\`) drops AUC from **${fmtAuc(condC1.rocAuc)} → ${fmtAuc(condC2.rocAuc)}** and leaves Non-AI median higher (${condC2.scoreDist.nonAi.median.toFixed(3)} vs ${condC1.scoreDist.nonAi.median.toFixed(3)}).`,
     );
     lines.push(
-      `3. **DO NOT ship blind 5-crop multi-crop averaging (Cond D / E):** Zooming 1.56× into interior quadrants magnifies halftone dots and CMOS grain relative to ViT 16×16 patches while losing global scene context — AUC drops **${fmtAuc(condB.rocAuc)} → ${fmtAuc(condD.rocAuc)}** and **TPR@≤5%FPR collapses ${fmtPct(condB.tprAt5Fpr.tpr)} → ${fmtPct(condD.tprAt5Fpr.tpr)}** (5× slower for worse accuracy!).`,
+      `3. **DO NOT ship blind 5-crop multi-crop averaging (Cond D / E):** Zooming 1.56× into interior quadrants magnifies halftone dots and CMOS grain relative to ViT 16×16 patches while losing global scene context — AUC drops **${fmtAuc(condB.rocAuc)} → ${fmtAuc(condD.rocAuc)}** and **TPR @ ≤5.6% FPR (≤1/18) collapses ${fmtPct(condB.tprAt5Fpr.tpr)} → ${fmtPct(condD.tprAt5Fpr.tpr)}** (strict 0% FPR: **${fmtPct(condB.tprAt0Fpr.tpr)} → ${fmtPct(condD.tprAt0Fpr.tpr)}**, 5× slower for worse accuracy!).`,
     );
     lines.push(
       `4. **CRITICAL UX FINDING — Crisp Vector Poster Typography & Borders Cause ${fmtPct(condPostR.atProdStrong085.nonAiFpr)} FPR Unless Cropped to the Artwork:**`,
     );
     lines.push(
-      `   - On full rectified exhibition posters containing identical borders + crisp vector text (\`cond-poster-rectified\`), Non-AI median explodes to **${condPostR.scoreDist.nonAi.median.toFixed(3)}** and **${condPostR.atProdStrong085.fp}/18 (${fmtPct(condPostR.atProdStrong085.nonAiFpr)})** of real printed posters trigger Strong AI (≥0.85)!`,
+      `   - On full rectified exhibition posters containing identical borders + crisp vector text (\`cond-poster-rectified\`), Non-AI median explodes to **${condPostR.scoreDist.nonAi.median.toFixed(3)}** and **${condPostR.atProdStrong085.fp}/18 (${fmtPct(condPostR.atProdStrong085.nonAiFpr)})** of real printed posters trigger Strong AI (≥0.85)! Even at \`t = 0.965\`, uncropped full-sheet posters still incur **${dPostFull_965.fp}/${dPostFull_965.negN} (${fmtPct(dPostFull_965.nonAiFpr)})** FPR [${dPostFull_965.phoFp}/${dPostFull_965.phoN} photo, ${dPostFull_965.artFp}/${dPostFull_965.artN} artwork].`,
     );
     lines.push(
-      `   - Cropping tightly onto the inner artwork (\`cond-poster-artwork-crop\`) cuts Non-AI median **${condPostR.scoreDist.nonAi.median.toFixed(3)} → ${condPostArt.scoreDist.nonAi.median.toFixed(3)}** and @0.85 FPR **${fmtPct(condPostR.atProdStrong085.nonAiFpr)} → ${fmtPct(condPostArt.atProdStrong085.nonAiFpr)}** (Natural-Poster AUC **${fmtAuc(condPostArt.naturalPosterRocAuc)}**). Adding selective FFT notch (\`cond-poster-artwork-fft\`) drops Non-AI median all the way down to **${condPostArtFft.scoreDist.nonAi.median.toFixed(3)}** (0/4 artwork FPs).`,
+      `   - Cropping tightly onto the inner artwork (\`cond-poster-artwork-crop\`) cuts Non-AI median **${condPostR.scoreDist.nonAi.median.toFixed(3)} → ${condPostArt.scoreDist.nonAi.median.toFixed(3)}** and @0.85 FPR **${fmtPct(condPostR.atProdStrong085.nonAiFpr)} → ${fmtPct(condPostArt.atProdStrong085.nonAiFpr)}** (Natural-Poster AUC **${fmtAuc(condPostArt.naturalPosterRocAuc)}**). Adding selective FFT notch (\`cond-poster-artwork-fft\`) drops Non-AI median all the way down to **${condPostArtFft.scoreDist.nonAi.median.toFixed(3)}** (0/4 artwork FPs; strict 0% FPR recall **${fmtPct(condPostArtFft.tprAt0Fpr.tpr)}**, ≤5.6% FPR recall **${fmtPct(condPostArtFft.tprAt5Fpr.tpr)}**).`,
     );
     lines.push(
       `   - **Product implication:** The 4-corner Straighten UI must explicitly instruct users to drag corners around **the artwork area (excluding text/borders)** when possible.`,
     );
+    lines.push(`5. **De-screening Implementation Parity Note (Phase 2 Integration Requirement):**`);
     lines.push(
-      `5. **Cross-Architecture & Ensemble Findings:**`,
+      `   - Cond C1 & \`cond-poster-artwork-fft\` evaluated this script's inline 256×256 WOLA selective FFT notch filter (**no** chroma Gaussian blur and **no** planar illumination flattening), NOT \`src/analysis/perspectiveRectify.ts\`'s \`descreenHalftone()\` (128×128 COLA; default \`method="auto"\` adds \`sigma=0.65\` chroma blur and \`flattenIllumination=true\`). Because Cond C2 showed Gaussian blur + illumination flattening hurt \`commfor-lowq-2026-fp16\` (\`AUC 0.9475 → 0.9167\`), Phase 2 should call \`descreenHalftone(rectified, { method: "fft-notch", flattenIllumination: false })\` and run a direct parity check against \`perspectiveRectify.ts\` once both branches merge.`,
     );
+    lines.push(`6. **Cross-Architecture & Ensemble Findings:**`);
     lines.push(
       `   - **Keep single-model \`commfor-lowq-2026-fp16\` (41.8 MiB) as browser default.** Best browser-sized ensemble (\`0.70× commfor-lowq + 0.30× ai-vs-deepfake\`, 89.2 MiB) adds only ~+0.9 AUC pts (Cond C1 **${fmtAuc(condC1.rocAuc)} → ${fmtAuc(ensDeepfake?.conditions["cond-c1-fft-descreen"]?.rocAuc)}**) while doubling download size (+47.4 MiB).`,
     );
     if (siglip) {
       lines.push(
-        `   - **Generic SigLIP2 without low-quality augmentation (\`siglip-ai-vs-human-fp32\`, 327.5 MiB) collapses on prints:** Cond B AUC drops to **${fmtAuc(siglip.conditions["cond-b-rectified"]?.rocAuc)}** (TPR@≤5%FPR **${fmtPct(siglip.conditions["cond-b-rectified"]?.tprAt5Fpr?.tpr)}**) as Non-AI median explodes from **${siglip.conditions["baseline-digital"]?.scoreDist.nonAi.median.toFixed(3)} → ${siglip.conditions["cond-b-rectified"]?.scoreDist.nonAi.median.toFixed(3)}**.`,
+        `   - **Generic SigLIP2 without low-quality augmentation (\`siglip-ai-vs-human-fp32\`, 327.5 MiB) collapses on prints:** Cond B AUC drops to **${fmtAuc(siglip.conditions["cond-b-rectified"]?.rocAuc)}** (TPR @ ≤5.6% FPR **${fmtPct(siglip.conditions["cond-b-rectified"]?.tprAt5Fpr?.tpr)}**, strict 0% FPR **${fmtPct(siglip.conditions["cond-b-rectified"]?.tprAt0Fpr?.tpr)}**) as Non-AI median explodes from **${siglip.conditions["baseline-digital"]?.scoreDist.nonAi.median.toFixed(3)} → ${siglip.conditions["cond-b-rectified"]?.scoreDist.nonAi.median.toFixed(3)}**.`,
       );
     }
     if (swinv2 && ensSwin) {
       lines.push(
-        `   - **SwinV2 (\`swinv2-ai-detector-uint8\`, 189.7 MiB, non-browser ref) is surprisingly resistant to print FP drift:** Cond C1 AUC **${fmtAuc(swinv2.conditions["cond-c1-fft-descreen"]?.rocAuc)}**, FM Rectified AUC **${fmtAuc(swinv2.conditions["cond-fm-rectified"]?.rocAuc)}**, Non-AI median **${swinv2.conditions["cond-c1-fft-descreen"]?.scoreDist.nonAi.median.toFixed(4)}** (0/18 FPR @0.50). Its 50/50 reference blend with \`commfor-lowq-2026-fp16\` hits **Cond B AUC ${fmtAuc(ensSwin.conditions["cond-b-rectified"]?.rocAuc)}** and **Cond C1 AUC ${fmtAuc(ensSwin.conditions["cond-c1-fft-descreen"]?.rocAuc)} / ${fmtPct(ensSwin.conditions["cond-c1-fft-descreen"]?.tprAt5Fpr?.tpr)} TPR@≤5%FPR** — too large at 189.7 MiB UINT8 for default browser delivery today, but a strong Phase 3 quantization lead.`,
+        `   - **SwinV2 (\`swinv2-ai-detector-uint8\`, 189.7 MiB, non-browser ref) is surprisingly resistant to print FP drift:** Cond C1 AUC **${fmtAuc(swinv2.conditions["cond-c1-fft-descreen"]?.rocAuc)}**, FM Rectified AUC **${fmtAuc(swinv2.conditions["cond-fm-rectified"]?.rocAuc)}**, Non-AI median **${swinv2.conditions["cond-c1-fft-descreen"]?.scoreDist.nonAi.median.toFixed(4)}** (0/18 FPR @0.50). Its 50/50 reference blend with \`commfor-lowq-2026-fp16\` hits **Cond B AUC ${fmtAuc(ensSwin.conditions["cond-b-rectified"]?.rocAuc)}** and **Cond C1 AUC ${fmtAuc(ensSwin.conditions["cond-c1-fft-descreen"]?.rocAuc)} / ${fmtPct(ensSwin.conditions["cond-c1-fft-descreen"]?.tprAt5Fpr?.tpr)} TPR @ ≤5.6% FPR** (strict 0% FPR **${fmtPct(ensSwin.conditions["cond-c1-fft-descreen"]?.tprAt0Fpr?.tpr)}**) — too large at 189.7 MiB UINT8 for default browser delivery today, but a strong Phase 3 quantization lead.`,
       );
     }
     lines.push(
@@ -2822,21 +2891,33 @@ function buildMarkdownReport(report) {
     );
     lines.push("");
 
-    lines.push("### Verdict: Separate Printed-Poster Score Band (Provisional GO — Gated on Physical Print Validation)");
-    lines.push("");
     lines.push(
-      "Reusing digital thresholds (`0.78 / 0.85`) on photographed prints causes **16.7%–50.0% FPR**. When Print/Poster Mode is active (rectified artwork + selective FFT notch when halftone is detected), use a **stricter printed-poster score band** with a wider abstention zone:",
+      "### Verdict: Separate Printed-Poster Score Band (Provisional GO — Gated on Physical Print Validation)",
     );
     lines.push("");
-    lines.push("- **`noStrongMax = 0.35`** (unchanged — keeps `<=0.35` clean for most real prints)");
+    lines.push(
+      "Reusing digital thresholds (`0.78 / 0.85`) on photographed prints causes **16.7%–50.0% FPR**. When Print/Poster Mode is active (rectified artwork + selective FFT notch when halftone is detected), use a **stricter printed-poster score band** with a wider abstention zone (all counts below computed directly from `rowsByModel`):",
+    );
+    lines.push("");
+    lines.push(
+      "- **`noStrongMax = 0.35`** (unchanged — keeps `<=0.35` clean for most real prints)",
+    );
     lines.push(
       "- **Abstention / Inconclusive: `0.35 < score < 0.94`** (absorbs print halftone, grain, and border/typography upward drift)",
     );
     lines.push(
-      "- **`moderateMin = 0.94`** (Cond C1 FFT: `16/18 [88.9%]` recall, `2/18 [11.1%]` FPR, `0/4` artwork FPR; Poster Artwork+FFT: `14/18 [77.8%]` recall, `2/18 [11.1%]` FPR, `0/4` artwork FPR)",
+      `- **\`moderateMin = 0.94\`:** Cond C1 FFT: ${fmtDetail(dC1_94)}; Poster Artwork+FFT: ${fmtDetail(dPostArtFft_94)}.`,
+    );
+    lines.push(`- **\`strongMin = 0.965\`:**`);
+    lines.push(`  - Cond C1 (Rectified + FFT Notch): ${fmtDetail(dC1_965)}`);
+    lines.push(`  - Cond B (Rectified, no FFT): ${fmtDetail(dB_965)}`);
+    lines.push(`  - FM/Inkjet Rectified: ${fmtDetail(dFmR_965)}`);
+    lines.push(`  - Poster Artwork+FFT: ${fmtDetail(dPostArtFft_965)}`);
+    lines.push(
+      `  - Poster Artwork Crop (no FFT): ${fmtDetail(dPostArt_965)} *(1 screenshot FP: \`browser-chart\` = 0.973)*`,
     );
     lines.push(
-      "- **`strongMin = 0.965`** (Cond C1 FFT: `16/18 [88.9%]` recall, **`1/18 [5.6%]` FPR**; FM Rectified: `15/18 [83.3%]` recall, **`0/18 [0.0%]` FPR**; Poster Artwork+FFT: `14/18 [77.8%]` recall, **`1/18 [5.6%]` FPR**; **`0/4` artwork FPR** and **`0/3` screenshot FPR** across all rectified/FFT poster modes)",
+      `  - *Contrast — Uncropped Poster Full Sheet (+Vector Text):* ${fmtDetail(dPostFull_965)} *(proving artwork-interior framing is mandatory)*`,
     );
     lines.push(
       "- **Mandatory Release Gate:** These thresholds are empirically calibrated on synthetic print-and-recapture only. Before shipping publicly as calibrated poster bands, validate on **>=20 real physical printed posters (10 AI + 10 real photos/human graphic posters) photographed across >=2 real smartphones**.",
@@ -2849,20 +2930,20 @@ function buildMarkdownReport(report) {
     lines.push("## 1. Active Production Model (`commfor-lowq-2026-fp16`) Across All Conditions");
     lines.push("");
     lines.push(
-      "Active production thresholds: `noStrongMax = 0.35`, `moderateMin = 0.78`, `strongMin = 0.85`.",
+      "Active production thresholds: `noStrongMax = 0.35`, `moderateMin = 0.78`, `strongMin = 0.85`. On `N = 18` non-AI samples, strict `≤5%` FPR requires `0/18 (0.0%)` FP (`TPR @ 0% FPR`), while `1/18` FP equals `5.56%` (`TPR @ ≤5.6% FPR`); both operating points are shown side-by-side.",
     );
     lines.push("");
     lines.push(
-      "| Condition | ROC-AUC (95% CI) | Natural-Poster AUC (No Screenshots) | TPR @ ≤5% FPR (thr) | @0.78 Recall / FPR | @0.85 Recall / FPR | @0.50 Recall / FPR | Artwork FPR @0.78 | AI Median [p10–p90] | Non-AI Median [p10–p90] |",
+      "| Condition | ROC-AUC (95% CI) | Natural-Poster AUC (No Screenshots) | TPR @ 0% FPR (0/18, strict ≤5%) | TPR @ ≤5.6% FPR (≤1/18) | @0.78 Recall / FPR | @0.85 Recall / FPR | @0.50 Recall / FPR | Artwork FPR @0.78 | AI Median [p10–p90] | Non-AI Median [p10–p90] |",
     );
-    lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (const c of ALL_CONDITIONS) {
       const m = active.conditions[c.id];
       if (!m) continue;
       const aiD = m.scoreDist.ai;
       const negD = m.scoreDist.nonAi;
       lines.push(
-        `| **${c.label}** | **${fmtAuc(m.rocAuc)}** (${m.rocAucCi95[0].toFixed(3)}–${m.rocAucCi95[1].toFixed(3)}) | ${fmtAuc(m.naturalPosterRocAuc)} | ${fmtPct(m.tprAt5Fpr.tpr)} (t=${m.tprAt5Fpr.threshold.toFixed(3)}) | ${fmtPct(m.atProdModerate078.aiRecall)} / ${fmtPct(m.atProdModerate078.nonAiFpr)} | ${fmtPct(m.atProdStrong085.aiRecall)} / ${fmtPct(m.atProdStrong085.nonAiFpr)} | ${fmtPct(m.at050.aiRecall)} / ${fmtPct(m.at050.nonAiFpr)} | ${fmtPct(m.subgroupFprAt078.artwork)} | ${aiD.median.toFixed(3)} [${aiD.p10.toFixed(2)}–${aiD.p90.toFixed(2)}] | ${negD.median.toFixed(3)} [${negD.p10.toFixed(2)}–${negD.p90.toFixed(2)}] |`,
+        `| **${c.label}** | **${fmtAuc(m.rocAuc)}** (${m.rocAucCi95[0].toFixed(3)}–${m.rocAucCi95[1].toFixed(3)}) | ${fmtAuc(m.naturalPosterRocAuc)} | ${fmtPct(m.tprAt0Fpr.tpr)} (t=${m.tprAt0Fpr.threshold.toFixed(3)}) | ${fmtPct(m.tprAt5Fpr.tpr)} (t=${m.tprAt5Fpr.threshold.toFixed(3)}) | ${fmtPct(m.atProdModerate078.aiRecall)} / ${fmtPct(m.atProdModerate078.nonAiFpr)} | ${fmtPct(m.atProdStrong085.aiRecall)} / ${fmtPct(m.atProdStrong085.nonAiFpr)} | ${fmtPct(m.at050.aiRecall)} / ${fmtPct(m.at050.nonAiFpr)} | ${fmtPct(m.subgroupFprAt078.artwork)} | ${aiD.median.toFixed(3)} [${aiD.p10.toFixed(2)}–${aiD.p90.toFixed(2)}] | ${negD.median.toFixed(3)} [${negD.p10.toFixed(2)}–${negD.p90.toFixed(2)}] |`,
       );
     }
     lines.push("");
@@ -2906,14 +2987,14 @@ function buildMarkdownReport(report) {
   lines.push("## 2. Multi-Model Comparison Across Core Print-and-Recapture Conditions");
   lines.push("");
   lines.push(
-    "| Model | Size | Browser? | Baseline AUC | Cond A Raw AUC | Cond B Rectified AUC | Cond C1 FFT Notch AUC | Cond C2 Blur+Flat AUC | Cond D 5-Crop Mean AUC | FM Rectified AUC | Poster (+Text) Rectified AUC | Poster Artwork Crop AUC | Cond B TPR@≤5%FPR |",
+    "| Model | Size | Browser? | Baseline AUC | Cond A Raw AUC | Cond B Rectified AUC | Cond C1 FFT Notch AUC | Cond C2 Blur+Flat AUC | Cond D 5-Crop Mean AUC | FM Rectified AUC | Poster (+Text) Rectified AUC | Poster Artwork Crop AUC | Cond B TPR @ 0% FPR (0/18) | Cond B TPR @ ≤5.6% FPR (≤1/18) |",
   );
-  lines.push("|---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+  lines.push("|---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
   for (const m of report.models) {
     const c = m.conditions;
     const sz = `${(m.sizeBytes / 1048576).toFixed(1)} MiB`;
     lines.push(
-      `| **${m.id}** (${m.architecture}) | ${sz} | ${m.browserViable ? "Yes" : "No (Ref)"} | ${fmtAuc(c["baseline-digital"]?.rocAuc)} | ${fmtAuc(c["cond-a-raw-recapture"]?.rocAuc)} | ${fmtAuc(c["cond-b-rectified"]?.rocAuc)} | ${fmtAuc(c["cond-c1-fft-descreen"]?.rocAuc)} | ${fmtAuc(c["cond-c2-blur-flatten"]?.rocAuc)} | ${fmtAuc(c["cond-d-rectified-multicrop-mean"]?.rocAuc)} | ${fmtAuc(c["cond-fm-rectified"]?.rocAuc)} | ${fmtAuc(c["cond-poster-rectified"]?.rocAuc)} | ${fmtAuc(c["cond-poster-artwork-crop"]?.rocAuc)} | ${fmtPct(c["cond-b-rectified"]?.tprAt5Fpr?.tpr)} |`,
+      `| **${m.id}** (${m.architecture}) | ${sz} | ${m.browserViable ? "Yes" : "No (Ref)"} | ${fmtAuc(c["baseline-digital"]?.rocAuc)} | ${fmtAuc(c["cond-a-raw-recapture"]?.rocAuc)} | ${fmtAuc(c["cond-b-rectified"]?.rocAuc)} | ${fmtAuc(c["cond-c1-fft-descreen"]?.rocAuc)} | ${fmtAuc(c["cond-c2-blur-flatten"]?.rocAuc)} | ${fmtAuc(c["cond-d-rectified-multicrop-mean"]?.rocAuc)} | ${fmtAuc(c["cond-fm-rectified"]?.rocAuc)} | ${fmtAuc(c["cond-poster-rectified"]?.rocAuc)} | ${fmtAuc(c["cond-poster-artwork-crop"]?.rocAuc)} | ${fmtPct(c["cond-b-rectified"]?.tprAt0Fpr?.tpr)} | ${fmtPct(c["cond-b-rectified"]?.tprAt5Fpr?.tpr)} |`,
     );
   }
   lines.push("");
@@ -2923,13 +3004,13 @@ function buildMarkdownReport(report) {
     lines.push("## 3. Ensemble Evaluation");
     lines.push("");
     lines.push(
-      "| Ensemble | Browser? | Baseline AUC | Cond A Raw AUC | Cond B Rectified AUC | Cond C1 FFT AUC | Cond D 5-Crop AUC | Poster Artwork Crop AUC | Cond B TPR@≤5%FPR |",
+      "| Ensemble | Browser? | Baseline AUC | Cond A Raw AUC | Cond B Rectified AUC | Cond C1 FFT AUC | Cond D 5-Crop AUC | Poster Artwork Crop AUC | Cond B TPR @ 0% FPR (0/18) | Cond B TPR @ ≤5.6% FPR (≤1/18) |",
     );
-    lines.push("|---|:---:|---:|---:|---:|---:|---:|---:|---:|");
+    lines.push("|---|:---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (const e of report.ensembles) {
       const c = e.conditions;
       lines.push(
-        `| **${e.label}** | ${e.browserViable ? "Yes" : "No (Ref)"} | ${fmtAuc(c["baseline-digital"]?.rocAuc)} | ${fmtAuc(c["cond-a-raw-recapture"]?.rocAuc)} | ${fmtAuc(c["cond-b-rectified"]?.rocAuc)} | ${fmtAuc(c["cond-c1-fft-descreen"]?.rocAuc)} | ${fmtAuc(c["cond-d-rectified-multicrop-mean"]?.rocAuc)} | ${fmtAuc(c["cond-poster-artwork-crop"]?.rocAuc)} | ${fmtPct(c["cond-b-rectified"]?.tprAt5Fpr?.tpr)} |`,
+        `| **${e.label}** | ${e.browserViable ? "Yes" : "No (Ref)"} | ${fmtAuc(c["baseline-digital"]?.rocAuc)} | ${fmtAuc(c["cond-a-raw-recapture"]?.rocAuc)} | ${fmtAuc(c["cond-b-rectified"]?.rocAuc)} | ${fmtAuc(c["cond-c1-fft-descreen"]?.rocAuc)} | ${fmtAuc(c["cond-d-rectified-multicrop-mean"]?.rocAuc)} | ${fmtAuc(c["cond-poster-artwork-crop"]?.rocAuc)} | ${fmtPct(c["cond-b-rectified"]?.tprAt0Fpr?.tpr)} | ${fmtPct(c["cond-b-rectified"]?.tprAt5Fpr?.tpr)} |`,
       );
     }
     lines.push("");
@@ -3035,7 +3116,9 @@ function buildMarkdownReport(report) {
         .sort((a, b) => a.score - b.score)
         .map((x) => `\`${x.id}\` (${x.generatorFamily}, ${x.score.toFixed(3)})`)
         .join(", ");
-      lines.push(`- **${lbl}** — Non-AI ≥ 0.78: ${highNeg || "none"} | AI < 0.94: ${lowPos || "none"}`);
+      lines.push(
+        `- **${lbl}** — Non-AI ≥ 0.78: ${highNeg || "none"} | AI < 0.94: ${lowPos || "none"}`,
+      );
     }
     lines.push("");
   }
@@ -3045,6 +3128,9 @@ function buildMarkdownReport(report) {
   for (const lim of report.limitations) {
     lines.push(`- ${lim}`);
   }
+  lines.push(
+    '- **Inline FFT Notch vs. `perspectiveRectify.ts` `descreenHalftone` Parity Gap:** Cond C1 and `cond-poster-artwork-fft` ran this benchmark\'s standalone 256×256 WOLA selective FFT notch filter (no chroma Gaussian blur, no illumination flattening), NOT `src/analysis/perspectiveRectify.ts`\'s `descreenHalftone()` (128×128 COLA, where default `method="auto"` adds `sigma=0.65` chroma blur and `flattenIllumination=true`). Phase 2 integration must pass `{ method: "fft-notch", flattenIllumination: false }` and verify direct parity against `perspectiveRectify.ts` once branches merge.',
+  );
   lines.push("");
   return lines.join("\n");
 }
@@ -3193,15 +3279,12 @@ for (let mIdx = 0; mIdx < selectedModels.length; mIdx++) {
       condRows[cid] = rows;
       const ev = evaluateConditionRows(rows);
       console.log(
-        `  ${cid.padEnd(32)} AUC=${ev.rocAuc.toFixed(4)} | NatAUC=${ev.naturalPosterRocAuc.toFixed(4)} | TPR@5%FPR=${(ev.tprAt5Fpr.tpr * 100).toFixed(1)}% (t=${ev.tprAt5Fpr.threshold.toFixed(2)}) | AI med=${ev.scoreDist.ai.median.toFixed(3)} | NonAI med=${ev.scoreDist.nonAi.median.toFixed(3)} | medMs=${ev.medianInferenceMs}`,
+        `  ${cid.padEnd(32)} AUC=${ev.rocAuc.toFixed(4)} | NatAUC=${ev.naturalPosterRocAuc.toFixed(4)} | TPR@0%FPR=${(ev.tprAt0Fpr.tpr * 100).toFixed(1)}% | TPR@<=5.6%FPR=${(ev.tprAt5Fpr.tpr * 100).toFixed(1)}% (t=${ev.tprAt5Fpr.threshold.toFixed(3)}) | AI med=${ev.scoreDist.ai.median.toFixed(3)} | NonAI med=${ev.scoreDist.nonAi.median.toFixed(3)} | medMs=${ev.medianInferenceMs}`,
       );
     }
 
     // 2. Multi-crop Condition D (reuses cond-b-rectified full score + 4 interior quadrants)
-    if (
-      condRows["cond-b-rectified"] &&
-      allowedConds("cond-d-rectified-multicrop-mean")
-    ) {
+    if (condRows["cond-b-rectified"] && allowedConds("cond-d-rectified-multicrop-mean")) {
       const meanRows = [];
       const logitRows = [];
       const maxRows = [];
@@ -3243,16 +3326,13 @@ for (let mIdx = 0; mIdx < selectedModels.length; mIdx++) {
       ]) {
         const ev = evaluateConditionRows(condRows[cid]);
         console.log(
-          `  ${cid.padEnd(32)} AUC=${ev.rocAuc.toFixed(4)} | NatAUC=${ev.naturalPosterRocAuc.toFixed(4)} | TPR@5%FPR=${(ev.tprAt5Fpr.tpr * 100).toFixed(1)}% (t=${ev.tprAt5Fpr.threshold.toFixed(2)}) | AI med=${ev.scoreDist.ai.median.toFixed(3)} | NonAI med=${ev.scoreDist.nonAi.median.toFixed(3)}`,
+          `  ${cid.padEnd(32)} AUC=${ev.rocAuc.toFixed(4)} | NatAUC=${ev.naturalPosterRocAuc.toFixed(4)} | TPR@0%FPR=${(ev.tprAt0Fpr.tpr * 100).toFixed(1)}% | TPR@<=5.6%FPR=${(ev.tprAt5Fpr.tpr * 100).toFixed(1)}% (t=${ev.tprAt5Fpr.threshold.toFixed(3)}) | AI med=${ev.scoreDist.ai.median.toFixed(3)} | NonAI med=${ev.scoreDist.nonAi.median.toFixed(3)}`,
         );
       }
     }
 
     // 3. Multi-crop Condition E (reuses cond-c1-fft-descreen + 4 interior quadrants)
-    if (
-      condRows["cond-c1-fft-descreen"] &&
-      allowedConds("cond-e-fft-multicrop-mean")
-    ) {
+    if (condRows["cond-c1-fft-descreen"] && allowedConds("cond-e-fft-multicrop-mean")) {
       const rows = [];
       for (let i = 0; i < sampleVariants.length; i++) {
         const item = sampleVariants[i];
@@ -3280,15 +3360,12 @@ for (let mIdx = 0; mIdx < selectedModels.length; mIdx++) {
       condRows["cond-e-fft-multicrop-mean"] = rows;
       const ev = evaluateConditionRows(rows);
       console.log(
-        `  ${"cond-e-fft-multicrop-mean".padEnd(32)} AUC=${ev.rocAuc.toFixed(4)} | NatAUC=${ev.naturalPosterRocAuc.toFixed(4)} | TPR@5%FPR=${(ev.tprAt5Fpr.tpr * 100).toFixed(1)}% (t=${ev.tprAt5Fpr.threshold.toFixed(2)}) | AI med=${ev.scoreDist.ai.median.toFixed(3)} | NonAI med=${ev.scoreDist.nonAi.median.toFixed(3)}`,
+        `  ${"cond-e-fft-multicrop-mean".padEnd(32)} AUC=${ev.rocAuc.toFixed(4)} | NatAUC=${ev.naturalPosterRocAuc.toFixed(4)} | TPR@0%FPR=${(ev.tprAt0Fpr.tpr * 100).toFixed(1)}% | TPR@<=5.6%FPR=${(ev.tprAt5Fpr.tpr * 100).toFixed(1)}% (t=${ev.tprAt5Fpr.threshold.toFixed(3)}) | AI med=${ev.scoreDist.ai.median.toFixed(3)} | NonAI med=${ev.scoreDist.nonAi.median.toFixed(3)}`,
       );
     }
 
     // 4. Poster-Layout Artwork 5-Crop Mean
-    if (
-      condRows["cond-poster-artwork-crop"] &&
-      allowedConds("cond-poster-artwork-multicrop")
-    ) {
+    if (condRows["cond-poster-artwork-crop"] && allowedConds("cond-poster-artwork-multicrop")) {
       const rows = [];
       for (let i = 0; i < sampleVariants.length; i++) {
         const item = sampleVariants[i];
@@ -3316,7 +3393,7 @@ for (let mIdx = 0; mIdx < selectedModels.length; mIdx++) {
       condRows["cond-poster-artwork-multicrop"] = rows;
       const ev = evaluateConditionRows(rows);
       console.log(
-        `  ${"cond-poster-artwork-multicrop".padEnd(32)} AUC=${ev.rocAuc.toFixed(4)} | NatAUC=${ev.naturalPosterRocAuc.toFixed(4)} | TPR@5%FPR=${(ev.tprAt5Fpr.tpr * 100).toFixed(1)}% (t=${ev.tprAt5Fpr.threshold.toFixed(2)}) | AI med=${ev.scoreDist.ai.median.toFixed(3)} | NonAI med=${ev.scoreDist.nonAi.median.toFixed(3)}`,
+        `  ${"cond-poster-artwork-multicrop".padEnd(32)} AUC=${ev.rocAuc.toFixed(4)} | NatAUC=${ev.naturalPosterRocAuc.toFixed(4)} | TPR@0%FPR=${(ev.tprAt0Fpr.tpr * 100).toFixed(1)}% | TPR@<=5.6%FPR=${(ev.tprAt5Fpr.tpr * 100).toFixed(1)}% (t=${ev.tprAt5Fpr.threshold.toFixed(3)}) | AI med=${ev.scoreDist.ai.median.toFixed(3)} | NonAI med=${ev.scoreDist.nonAi.median.toFixed(3)}`,
       );
     }
   } finally {
