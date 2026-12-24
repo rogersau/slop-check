@@ -1,7 +1,20 @@
 import type { ForensicsWorkerRequest, ForensicsWorkerResponse } from "./forensics.worker";
-import type { PixelForensicsMetrics, PixelForensicsResult } from "./pixelForensics";
+import type {
+  PixelForensicsMetrics,
+  PixelForensicsResult,
+  PosterQuadResult,
+  PrintRecaptureResult,
+} from "./pixelForensics";
+import type { PosterQuadDetection, PrintRecaptureReport } from "./recaptureForensics";
 
-export type { PixelForensicsMetrics, PixelForensicsResult };
+export type {
+  PixelForensicsMetrics,
+  PixelForensicsResult,
+  PosterQuadDetection,
+  PosterQuadResult,
+  PrintRecaptureReport,
+  PrintRecaptureResult,
+};
 
 export type RunPixelForensicsOptions = {
   signal?: AbortSignal;
@@ -33,6 +46,10 @@ function makeTimeoutError(message = "Pixel forensics took too long and was stopp
 function toResultWithObjectUrls(
   metrics: PixelForensicsMetrics,
   blobs: { elaBlob: Blob | null; noiseBlob: Blob | null; fftBlob: Blob | null },
+  extras?: {
+    recapture?: PrintRecaptureReport | null;
+    posterQuad?: PosterQuadDetection | null;
+  },
 ): PixelForensicsResult {
   const elaUrl = blobs.elaBlob ? URL.createObjectURL(blobs.elaBlob) : null;
   const noiseUrl = blobs.noiseBlob ? URL.createObjectURL(blobs.noiseBlob) : null;
@@ -50,6 +67,8 @@ function toResultWithObjectUrls(
   return {
     metrics,
     maps: { elaUrl, noiseUrl, fftUrl },
+    recapture: extras?.recapture ?? metrics.recapture ?? null,
+    posterQuad: extras?.posterQuad ?? metrics.posterQuad ?? null,
     dispose,
   };
 }
@@ -110,11 +129,18 @@ export class ForensicsClient {
 
     if (response.type === "result") {
       try {
-        const result = toResultWithObjectUrls(response.metrics, {
-          elaBlob: response.elaBlob,
-          noiseBlob: response.noiseBlob,
-          fftBlob: response.fftBlob,
-        });
+        const result = toResultWithObjectUrls(
+          response.metrics,
+          {
+            elaBlob: response.elaBlob,
+            noiseBlob: response.noiseBlob,
+            fftBlob: response.fftBlob,
+          },
+          {
+            recapture: response.recapture,
+            posterQuad: response.posterQuad,
+          },
+        );
         pending.resolve(result);
       } catch {
         pending.reject(new Error("Could not prepare forensic visualization images."));

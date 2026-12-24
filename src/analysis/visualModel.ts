@@ -11,6 +11,8 @@ import type { PreprocessSpec } from "./imageResample";
 
 export type VisualBackend = "webgpu" | "wasm";
 
+export type VisualScanMode = "standard" | "printed-poster";
+
 export type VisualVerdict =
   | "strong-ai-visual"
   | "moderate-ai-visual"
@@ -85,6 +87,8 @@ export type VisualModelResult = {
   verdict: VisualVerdict;
   verdictLabel: string;
   summary: string;
+  scanMode?: VisualScanMode;
+  descreened?: boolean;
   perModel?: PerModelScore[];
   inferenceMs: number;
   loadMs: number;
@@ -110,6 +114,44 @@ export type VisualDetectorProfile = {
 export const VISUAL_MODEL_CACHE_NAME = "slop-check-visual-models-v1";
 export const MAX_VISUAL_SCAN_BYTES = 10 * 1024 * 1024;
 export const MAX_VISUAL_SCAN_PIXELS = 40_000_000;
+
+/**
+ * Empirically calibrated printed-poster ("analog hole") thresholds for
+ * `commfor-lowq-2026-fp16` with a wide abstention band (0.35–0.94) to absorb
+ * print halftone, paper grain, and border/typography drift.
+ *
+ * Provisional pending physical real-printer + real-smartphone validation.
+ */
+export const PRINT_POSTER_THRESHOLDS: VisualThresholds = {
+  noStrongMax: 0.35,
+  moderateMin: 0.94,
+  strongMin: 0.965,
+};
+
+/**
+ * Empirically measured synthetic print-and-recapture benchmark summary for
+ * `commfor-lowq-2026-fp16` on tuned Cond C1 (rectified + selective 2D FFT notch)
+ * at `@0.965` strongMin (16/18 AI recall, 1/18 non-AI FPR, 0.9475 ROC-AUC,
+ * 11/18 strict 0% FPR `tprAt5Fpr`). Provisional pending physical print validation.
+ */
+export const PRINT_POSTER_BENCHMARK_SUMMARY: VisualBenchmarkSummary = {
+  corpusSize: 36,
+  aiRecall: 0.8889,
+  nonAiFpr: 0.0556,
+  evaluatedAt: "2026-12-24T01:14:03.780Z",
+  rocAuc: 0.9475,
+  tprAt5Fpr: 0.6111,
+};
+
+export const PRINT_POSTER_ANALOG_HOLE_CAVEAT =
+  "Visual AI accuracy is lower on photographed prints than on original digital files — treat this as a screening clue, not proof. Print-mode thresholds are provisional pending real-printer and real-phone validation.";
+
+export const PRINT_POSTER_LIMITATIONS: readonly string[] = [
+  PRINT_POSTER_ANALOG_HOLE_CAVEAT,
+  "Crisp poster borders and vector typography can raise false positives — framing the artwork interior improves reliability.",
+  "Visual model scores are learned pattern indicators, not calibrated probabilities or cryptographic proof of authorship.",
+  "No strong visual AI signal does not prove a printed poster is human-made.",
+];
 
 /**
  * Empirically validated default browser detector profile.
@@ -269,43 +311,96 @@ export function combineEnsembleScores(
   return Math.min(1, Math.max(0, weightedSum / weightTotal));
 }
 
+/** Returns the calibrated threshold set for the active scan mode. */
+export function getVisualThresholdsForMode(
+  scanMode: VisualScanMode = "standard",
+  profile: VisualDetectorProfile = ACTIVE_VISUAL_PROFILE,
+): VisualThresholds {
+  return scanMode === "printed-poster" ? PRINT_POSTER_THRESHOLDS : profile.thresholds;
+}
+
+/** Returns the mode-appropriate measured benchmark summary (never showing 100%/0% digital stats for printed posters). */
+export function getVisualBenchmarkSummaryForMode(
+  scanMode: VisualScanMode = "standard",
+  profile: VisualDetectorProfile = ACTIVE_VISUAL_PROFILE,
+): VisualBenchmarkSummary {
+  return scanMode === "printed-poster"
+    ? { ...PRINT_POSTER_BENCHMARK_SUMMARY }
+    : { ...profile.benchmarkSummary };
+}
+
 /**
  * Converts a [0, 1] visual model score into a calibrated qualitative verdict
  * with an explicit abstention band and honest epistemic framing.
  */
 export function interpretVisualScore(
   score: number,
-  thresholds: VisualThresholds = ACTIVE_VISUAL_PROFILE.thresholds,
+  thresholds?: VisualThresholds,
+  scanMode: VisualScanMode = "standard",
 ): { verdict: VisualVerdict; verdictLabel: string; summary: string } {
+  const effectiveThresholds = thresholds ?? getVisualThresholdsForMode(scanMode);
   if (!Number.isFinite(score) || score < 0 || score > 1) {
     throw new RangeError(`Visual score must be finite and within [0, 1], got ${score}`);
   }
   if (
     !(
-      0 <= thresholds.noStrongMax &&
-      thresholds.noStrongMax <= thresholds.moderateMin &&
-      thresholds.moderateMin <= thresholds.strongMin &&
-      thresholds.strongMin <= 1
+      0 <= effectiveThresholds.noStrongMax &&
+      effectiveThresholds.noStrongMax <= effectiveThresholds.moderateMin &&
+      effectiveThresholds.moderateMin <= effectiveThresholds.strongMin &&
+      effectiveThresholds.strongMin <= 1
     )
   ) {
     throw new RangeError("Invalid threshold ordering");
   }
 
-  if (score >= thresholds.strongMin) {
+  if (scanMode === "printed-poster") {
+    if (score >= effectiveThresholds.strongMin) {
+      return {
+        verdict: "strong-ai-visual",
+        verdictLabel: "Strong visual AI pattern (poster scan)",
+        summary:
+          "Visual patterns in the straightened poster strongly match AI-generated images. Accuracy is lower on photographed prints than on original digital files — treat as a screening clue, not proof (provisional pending real-printer and real-phone validation).",
+      };
+    }
+    if (score >= effectiveThresholds.moderateMin) {
+      return {
+        verdict: "moderate-ai-visual",
+        verdictLabel: "Moderate visual AI pattern (poster scan)",
+        summary:
+          "Visual patterns in the straightened poster lean synthetic, but print dots and camera capture raise false positives. Accuracy is lower on photographed prints — treat as a screening clue, not proof (provisional pending real-printer and real-phone validation).",
+      };
+    }
+    if (score > effectiveThresholds.noStrongMax) {
+      return {
+        verdict: "inconclusive",
+        verdictLabel: "Inconclusive (poster scan)",
+        summary:
+          "Score is inside the wide printed-poster abstention band where photographed real and AI prints overlap. Accuracy is lower on photographed prints than on original digital files.",
+      };
+    }
+    return {
+      verdict: "no-strong-ai-visual",
+      verdictLabel: "No strong AI pattern",
+      summary:
+        "No strong AI visual patterns found in the straightened poster. Printing and camera capture can obscure AI cues — does not prove human authorship.",
+    };
+  }
+
+  if (score >= effectiveThresholds.strongMin) {
     return {
       verdict: "strong-ai-visual",
       verdictLabel: "Strong visual AI pattern",
       summary: "Visual patterns strongly match AI-generated images. Heuristic signal — not proof.",
     };
   }
-  if (score >= thresholds.moderateMin) {
+  if (score >= effectiveThresholds.moderateMin) {
     return {
       verdict: "moderate-ai-visual",
       verdictLabel: "Moderate visual AI pattern",
       summary: "Visual patterns lean synthetic. Check credentials or source context.",
     };
   }
-  if (score > thresholds.noStrongMax) {
+  if (score > effectiveThresholds.noStrongMax) {
     return {
       verdict: "inconclusive",
       verdictLabel: "Inconclusive",

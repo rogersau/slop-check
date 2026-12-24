@@ -1,14 +1,24 @@
-import type { VisualModelResult, VisualScanProgress } from "./visualModel";
+import type { RasterBuffer } from "./pixelForensics";
+import type { VisualModelResult, VisualScanMode, VisualScanProgress } from "./visualModel";
 import type { VisualWorkerRequest, VisualWorkerResponse } from "./visualModel.worker";
 
 export type VisualModelScanOptions = {
+  /** Threshold & reporting mode; defaults to "standard" (or "printed-poster" when `rectifiedBuffer` is supplied). */
+  scanMode?: VisualScanMode;
+  /** Optional derived straightened poster buffer to score instead of decoding `blob` (original `blob` stays untouched). */
+  rectifiedBuffer?: RasterBuffer;
+  /** When true alongside `rectifiedBuffer`, runs selective 2D FFT notch halftone de-screening before inference. */
+  descreen?: boolean;
   onProgress?: (progress: VisualScanProgress) => void;
   signal?: AbortSignal;
   timeoutMs?: number;
 };
 
 type WorkerLike = {
-  postMessage: (message: VisualWorkerRequest) => void;
+  postMessage: {
+    (message: VisualWorkerRequest): void;
+    (message: VisualWorkerRequest, transfer: Transferable[]): void;
+  };
   addEventListener: (type: "message" | "error" | "messageerror", listener: EventListener) => void;
   removeEventListener: (
     type: "message" | "error" | "messageerror",
@@ -161,7 +171,33 @@ export class VisualModelClient {
       options.signal?.addEventListener("abort", onAbort, { once: true });
 
       try {
-        worker.postMessage({ type: "scan", requestId, blob });
+        if (options.rectifiedBuffer) {
+          // Copy into a dedicated contiguous buffer before transferring so the caller's
+          // `rectifiedBuffer.data` is never detached or mutated.
+          const transferCopy = new Uint8ClampedArray(options.rectifiedBuffer.data);
+          const request: VisualWorkerRequest = {
+            type: "scan",
+            requestId,
+            blob,
+            ...(options.scanMode !== undefined ? { scanMode: options.scanMode } : {}),
+            rectifiedBuffer: {
+              width: options.rectifiedBuffer.width,
+              height: options.rectifiedBuffer.height,
+              data: transferCopy,
+            },
+            ...(options.descreen !== undefined ? { descreen: options.descreen } : {}),
+          };
+          worker.postMessage(request, [transferCopy.buffer]);
+        } else {
+          const request: VisualWorkerRequest = {
+            type: "scan",
+            requestId,
+            blob,
+            ...(options.scanMode !== undefined ? { scanMode: options.scanMode } : {}),
+            ...(options.descreen !== undefined ? { descreen: options.descreen } : {}),
+          };
+          worker.postMessage(request);
+        }
       } catch {
         this.#rejectPending(
           new Error("Could not transfer the image to the local visual AI worker."),

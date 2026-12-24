@@ -5,6 +5,11 @@
  * container bytes, never makes network requests, and never emits NaN/Infinity.
  */
 
+import type { PosterQuadDetection, PrintRecaptureReport } from "./recaptureForensics";
+
+export type PrintRecaptureResult = PrintRecaptureReport;
+export type PosterQuadResult = PosterQuadDetection;
+
 export type PixelSignalIndicatorId =
   | "ela-splice"
   | "noise-inconsistency"
@@ -51,6 +56,10 @@ export type PixelForensicsMetrics = {
   overallAnomalyLevel: "none" | "mild" | "notable";
   durationMs: number;
   limitations: string[];
+  /** Optional native-resolution print/screen recapture capture-context report. */
+  recapture?: PrintRecaptureReport;
+  /** Optional automatic framed-poster quadrilateral detection result. */
+  posterQuad?: PosterQuadDetection;
 };
 
 export type PixelForensicsResult = {
@@ -60,6 +69,8 @@ export type PixelForensicsResult = {
     noiseUrl: string | null;
     fftUrl: string | null;
   };
+  recapture?: PrintRecaptureReport | null;
+  posterQuad?: PosterQuadDetection | null;
   dispose: () => void;
 };
 

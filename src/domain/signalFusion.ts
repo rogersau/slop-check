@@ -33,9 +33,18 @@ export type FusionPixelIndicator = {
   summary: string;
 };
 
+export type FusionRecaptureContext = {
+  likelihoodTier: "none" | "possible-print-or-screen" | "likely-print-recapture";
+  surfaceClassification: "none" | "likely-print" | "likely-screen" | "ambiguous-print-or-screen";
+  summary: string;
+  screenVsPrintNote: string;
+};
+
 export type FusionPixelMetrics = {
   overallAnomalyLevel: "none" | "mild" | "notable";
   indicators: readonly FusionPixelIndicator[];
+  /** Optional embedded print/screen recapture context attached by the forensics worker. */
+  recapture?: FusionRecaptureContext | null;
 };
 
 export type FusionVisualBenchmarkSummary = {
@@ -43,6 +52,8 @@ export type FusionVisualBenchmarkSummary = {
   aiRecall: number;
   nonAiFpr: number;
 };
+
+export type FusionVisualScanMode = "standard" | "printed-poster";
 
 export type FusionVisualResult = {
   modelId: string;
@@ -52,6 +63,8 @@ export type FusionVisualResult = {
   verdict: "strong-ai-visual" | "moderate-ai-visual" | "inconclusive" | "no-strong-ai-visual";
   verdictLabel: string;
   summary: string;
+  scanMode?: FusionVisualScanMode;
+  descreened?: boolean;
   benchmarkSummary?: FusionVisualBenchmarkSummary;
 };
 
@@ -60,7 +73,11 @@ export type SignalFusionInput = {
   watermarks?: FusionWatermarkReport | null;
   jpegFingerprint?: FusionJpegFingerprint | null;
   pixelMetrics?: FusionPixelMetrics | null;
+  /** Optional print/screen recapture capture context (never an AI-generation trigger). */
+  recapture?: FusionRecaptureContext | null;
   visualResult?: FusionVisualResult | null;
+  /** Optional visual scan mode override (defaults to `visualResult?.scanMode ?? "standard"`). */
+  visualScanMode?: FusionVisualScanMode;
   /** Optional explicit errors from optional/async layers so failures never look clean. */
   watermarkError?: string | null;
   pixelError?: string | null;
@@ -143,8 +160,14 @@ const METADATA_CAVEAT =
 const PIXEL_CAVEAT =
   "Pixel forensics highlight editing, splicing, or upsampling. Resizing and filters can also trigger them.";
 
+const PIXEL_RECAPTURE_CAVEAT =
+  "Recapture cues describe the capture medium (a photo of a print or screen), never whether the artwork is AI-generated. Halftone dots and poster-on-wall edges can elevate pixel checks.";
+
 const VISUAL_CAVEAT =
   "Visual AI models produce heuristic scores with nonzero false positives and never override C2PA.";
+
+const VISUAL_POSTER_CAVEAT =
+  "Visual AI accuracy is lower on photographed prints than on original digital files — heuristic screening clue only, provisional pending physical print validation, and never overrides C2PA.";
 
 function isStealthTechnique(technique: string): boolean {
   return /stealth/i.test(technique);
@@ -782,7 +805,39 @@ function buildMetadataLayer(input: SignalFusionInput, s: ExtractedSignals): Fusi
   };
 }
 
-function buildPixelLayer(input: SignalFusionInput): FusionLayerSummary {
+function buildRecaptureDetailRow(recapture: FusionRecaptureContext): FusionDetailRow | null {
+  if (recapture.likelihoodTier === "none") return null;
+
+  if (recapture.likelihoodTier === "likely-print-recapture") {
+    return {
+      label: "Capture medium",
+      tech: "Print recapture",
+      status: "Likely print",
+      tone: "info",
+      note: "Photo of a printed surface (analog hole). Printing strips digital credentials and watermarks; halftone dots and poster-on-wall contrast can elevate pixel checks.",
+    };
+  }
+
+  const isScreen = recapture.surfaceClassification === "likely-screen";
+  const isPrint = recapture.surfaceClassification === "likely-print";
+  return {
+    label: "Capture medium",
+    tech: isScreen ? "Screen recapture" : isPrint ? "Print recapture" : "Recapture",
+    status: isScreen ? "Possible screen" : isPrint ? "Possible print" : "Print / screen",
+    tone: "info",
+    note: recapture.screenVsPrintNote || recapture.summary,
+  };
+}
+
+function buildPixelLayer(
+  input: SignalFusionInput,
+  recapture: FusionRecaptureContext | null,
+  suppressPixelAnomalyForPrintContext: boolean,
+): FusionLayerSummary {
+  const hasRecaptureSignal = recapture !== null && recapture.likelihoodTier !== "none";
+  const recaptureRow = recapture ? buildRecaptureDetailRow(recapture) : null;
+  const pixelCaveat = hasRecaptureSignal ? PIXEL_RECAPTURE_CAVEAT : PIXEL_CAVEAT;
+
   if (input.pixelError) {
     return {
       id: "pixel-forensics",
@@ -799,29 +854,37 @@ function buildPixelLayer(input: SignalFusionInput): FusionLayerSummary {
           note: input.pixelError,
         },
       ],
-      caveat: PIXEL_CAVEAT,
+      caveat: pixelCaveat,
     };
   }
 
   const metrics = input.pixelMetrics;
   if (!metrics) {
+    const details = ["Runs locally on a decoded copy without altering original bytes."];
+    const detailRows: FusionDetailRow[] = [];
+    if (recaptureRow && recapture) {
+      detailRows.push(recaptureRow);
+      details.unshift(
+        `Capture context (${recapture.likelihoodTier}, ${recapture.surfaceClassification}): ${recapture.summary}`,
+        `Screen vs. print: ${recapture.screenVsPrintNote}`,
+      );
+    }
+    detailRows.push({
+      label: "Local pixel checks",
+      tech: "ELA · Noise · 2D FFT · Bayer",
+      status: "Not run",
+      tone: "muted",
+      note: "Runs locally on a decoded copy without altering original bytes.",
+    });
     return {
       id: "pixel-forensics",
       title: LAYER_TITLES["pixel-forensics"],
       status: "not-run",
       badge: "Not run",
       summary: "ELA, noise, FFT, and Bayer checks haven't run yet.",
-      details: ["Runs locally on a decoded copy without altering original bytes."],
-      detailRows: [
-        {
-          label: "Local pixel checks",
-          tech: "ELA · Noise · 2D FFT · Bayer",
-          status: "Not run",
-          tone: "muted",
-          note: "Runs locally on a decoded copy without altering original bytes.",
-        },
-      ],
-      caveat: PIXEL_CAVEAT,
+      details,
+      detailRows,
+      caveat: pixelCaveat,
     };
   }
 
@@ -836,9 +899,15 @@ function buildPixelLayer(input: SignalFusionInput): FusionLayerSummary {
   if (details.length === 0) {
     details.push(`Overall pixel anomaly level: ${metrics.overallAnomalyLevel}.`);
   }
+  if (hasRecaptureSignal && recapture) {
+    details.unshift(
+      `Capture context (${recapture.likelihoodTier}, ${recapture.surfaceClassification}): ${recapture.summary}`,
+      `Screen vs. print: ${recapture.screenVsPrintNote}`,
+    );
+  }
 
   // Sort flagged checks first so users see what actually triggered immediately
-  const detailRows: FusionDetailRow[] = [...metrics.indicators]
+  const indicatorRows: FusionDetailRow[] = [...metrics.indicators]
     .sort((a, b) => pixelStatusMeta(a.status).order - pixelStatusMeta(b.status).order)
     .map((ind) => {
       const meta = pixelRowMeta(ind);
@@ -851,11 +920,21 @@ function buildPixelLayer(input: SignalFusionInput): FusionLayerSummary {
         note: ind.summary,
       };
     });
-  if (detailRows.length === 0) {
+
+  const detailRows: FusionDetailRow[] = [];
+  if (recaptureRow) {
+    detailRows.push(recaptureRow);
+  }
+  if (indicatorRows.length > 0) {
+    detailRows.push(...indicatorRows);
+  } else {
     detailRows.push({
       label: "Overall pixel check",
       status: metrics.overallAnomalyLevel,
-      tone: metrics.overallAnomalyLevel === "notable" ? "flagged" : "ok",
+      tone:
+        metrics.overallAnomalyLevel === "notable" && !suppressPixelAnomalyForPrintContext
+          ? "flagged"
+          : "ok",
       note: `Anomaly level: ${metrics.overallAnomalyLevel}.`,
     });
   }
@@ -864,7 +943,12 @@ function buildPixelLayer(input: SignalFusionInput): FusionLayerSummary {
   let badge: string;
   let summary: string;
 
-  if (metrics.overallAnomalyLevel === "notable") {
+  if (metrics.overallAnomalyLevel === "notable" && suppressPixelAnomalyForPrintContext) {
+    status = "inconclusive";
+    badge = "Print context";
+    summary =
+      "Pixel variations (such as halftone dots or poster-on-wall contrast) are expected on photographed prints and are not counted as AI-generation clues.";
+  } else if (metrics.overallAnomalyLevel === "notable") {
     status = "anomaly";
     badge = "Notable anomalies";
     const names = elevated.map((ind) => pixelRowMeta(ind).label.toLowerCase());
@@ -887,7 +971,9 @@ function buildPixelLayer(input: SignalFusionInput): FusionLayerSummary {
   } else {
     status = "clean";
     badge = "Typical";
-    summary = "No notable pixel or frequency anomalies.";
+    summary = hasRecaptureSignal
+      ? "No notable pixel anomalies; recapture cues reflect the photographed surface."
+      : "No notable pixel or frequency anomalies.";
   }
 
   return {
@@ -898,11 +984,17 @@ function buildPixelLayer(input: SignalFusionInput): FusionLayerSummary {
     summary,
     details,
     detailRows,
-    caveat: PIXEL_CAVEAT,
+    caveat: pixelCaveat,
   };
 }
 
-function buildVisualLayer(input: SignalFusionInput): FusionLayerSummary {
+function buildVisualLayer(
+  input: SignalFusionInput,
+  effectiveVisualScanMode: FusionVisualScanMode,
+): FusionLayerSummary {
+  const isPosterMode = effectiveVisualScanMode === "printed-poster";
+  const visualCaveat = isPosterMode ? VISUAL_POSTER_CAVEAT : VISUAL_CAVEAT;
+
   if (input.visualError) {
     return {
       id: "visual-model",
@@ -919,7 +1011,7 @@ function buildVisualLayer(input: SignalFusionInput): FusionLayerSummary {
           note: input.visualError,
         },
       ],
-      caveat: VISUAL_CAVEAT,
+      caveat: visualCaveat,
     };
   }
 
@@ -941,7 +1033,7 @@ function buildVisualLayer(input: SignalFusionInput): FusionLayerSummary {
           note: "Downloads weights once when you click Run Visual AI Scan.",
         },
       ],
-      caveat: VISUAL_CAVEAT,
+      caveat: visualCaveat,
     };
   }
 
@@ -950,6 +1042,11 @@ function buildVisualLayer(input: SignalFusionInput): FusionLayerSummary {
     `Model: ${visual.modelLabel} (${visual.modelId}) · Local ${backendLabel} runtime.`,
     `Raw model score: ${visual.aiScore.toFixed(3)} (uncalibrated statistical score, NOT an authorship probability).`,
   ];
+  if (isPosterMode) {
+    details.push(
+      `Printed-poster mode (${visual.descreened ? "rectified + selective 2D FFT halftone notch" : "rectified artwork"}): stricter provisional thresholds apply; accuracy is lower on photographed prints than on original digital files.`,
+    );
+  }
 
   const isAiVisual =
     visual.verdict === "strong-ai-visual" || visual.verdict === "moderate-ai-visual";
@@ -969,19 +1066,41 @@ function buildVisualLayer(input: SignalFusionInput): FusionLayerSummary {
       note: formatModelShortName(visual.modelLabel),
     },
   ];
+  if (isPosterMode) {
+    detailRows.push({
+      label: "Scan mode",
+      tech: visual.descreened ? "Poster · FFT notch" : "Poster",
+      status: "Print mode",
+      tone: "info",
+      note: "Stricter printed-poster band (provisional pending physical print validation); lower accuracy than original digital files.",
+    });
+  }
 
   if (visual.benchmarkSummary) {
     const { corpusSize, aiRecall, nonAiFpr } = visual.benchmarkSummary;
-    details.push(
-      `Measured benchmark (${corpusSize} images): ${formatRateAsPercent(aiRecall)} AI recall, ${formatRateAsPercent(nonAiFpr)} non-AI false-positive rate.`,
-    );
-    detailRows.push({
-      label: "Benchmark",
-      tech: `${corpusSize} images`,
-      status: `${formatRateAsPercent(aiRecall)} recall`,
-      tone: "info",
-      note: `${formatRateAsPercent(nonAiFpr)} false-positive rate on non-AI test images.`,
-    });
+    if (isPosterMode) {
+      details.push(
+        `Measured synthetic print benchmark (${corpusSize} images, provisional pending physical print validation): ${formatRateAsPercent(aiRecall)} AI recall, ${formatRateAsPercent(nonAiFpr)} non-AI false-positive rate.`,
+      );
+      detailRows.push({
+        label: "Benchmark",
+        tech: `${corpusSize} synthetic prints`,
+        status: `${formatRateAsPercent(aiRecall)} recall`,
+        tone: "info",
+        note: `${formatRateAsPercent(nonAiFpr)} false-positive rate on synthetic printed non-AI test images (provisional pending physical print validation).`,
+      });
+    } else {
+      details.push(
+        `Measured benchmark (${corpusSize} images): ${formatRateAsPercent(aiRecall)} AI recall, ${formatRateAsPercent(nonAiFpr)} non-AI false-positive rate.`,
+      );
+      detailRows.push({
+        label: "Benchmark",
+        tech: `${corpusSize} images`,
+        status: `${formatRateAsPercent(aiRecall)} recall`,
+        tone: "info",
+        note: `${formatRateAsPercent(nonAiFpr)} false-positive rate on non-AI test images.`,
+      });
+    }
   }
 
   let status: FusionLayerStatus;
@@ -1014,7 +1133,7 @@ function buildVisualLayer(input: SignalFusionInput): FusionLayerSummary {
     summary: visual.summary,
     details,
     detailRows,
-    caveat: VISUAL_CAVEAT,
+    caveat: visualCaveat,
   };
 }
 
@@ -1026,15 +1145,28 @@ function buildVisualLayer(input: SignalFusionInput): FusionLayerSummary {
  * 4. Local Visual AI Model
  *
  * Strictly enforces cryptographic precedence, honest conflict surfacing,
- * zero fabricated authorship percentages, and the negative-result caveat.
+ * zero fabricated authorship percentages, capture-context separation for
+ * print/screen recapture, and the negative-result caveat.
  */
 export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSummary {
   const s = extractSignals(input);
 
+  const recapture =
+    input.recapture !== undefined ? input.recapture : (input.pixelMetrics?.recapture ?? null);
+  const effectiveVisualScanMode: FusionVisualScanMode =
+    input.visualScanMode ?? input.visualResult?.scanMode ?? "standard";
+  const isLikelyPrintRecapture = recapture?.likelihoodTier === "likely-print-recapture";
+  const isPosterScanMode = effectiveVisualScanMode === "printed-poster";
+  // Invariant: when print recapture is likely or Poster Mode is active, Layer 3 pixel anomalies
+  // (halftone FFT spikes, poster-vs-wall ELA/noise contrast) are expected physical artifacts and
+  // MUST NOT trigger possible-ai-signals alone, double-count with Layer 4 into strong-ai-signals,
+  // or falsely conflict with a C2PA camera signature on a photographed human print.
+  const suppressPixelAnomalyForPrintContext = isLikelyPrintRecapture || isPosterScanMode;
+
   const layer1 = buildProvenanceLayer(input, s);
   const layer2 = buildMetadataLayer(input, s);
-  const layer3 = buildPixelLayer(input);
-  const layer4 = buildVisualLayer(input);
+  const layer3 = buildPixelLayer(input, recapture, suppressPixelAnomalyForPrintContext);
+  const layer4 = buildVisualLayer(input, effectiveVisualScanMode);
   const layers: [FusionLayerSummary, FusionLayerSummary, FusionLayerSummary, FusionLayerSummary] = [
     layer1,
     layer2,
@@ -1057,6 +1189,7 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
   const hasUnsignedAiMetadata = s.aiMetadataFindings.length > 0;
 
   const hasNotablePixelAnomaly = input.pixelMetrics?.overallAnomalyLevel === "notable";
+  const hasActionablePixelAnomaly = hasNotablePixelAnomaly && !suppressPixelAnomalyForPrintContext;
   const hasStrongVisualAi = input.visualResult?.verdict === "strong-ai-visual";
   const hasModerateVisualAi = input.visualResult?.verdict === "moderate-ai-visual";
 
@@ -1111,24 +1244,35 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
     };
   }
 
-  // Rule 4: Trusted camera capture C2PA contradicted by strong visual AI, notable pixel anomaly,
-  // open/stealth AI watermark, or unsigned AI metadata -> conflicting
+  // Rule 4: Trusted camera capture C2PA contradicted by strong visual AI, actionable notable pixel
+  // anomaly, open/stealth AI watermark, or unsigned AI metadata -> conflicting (never override C2PA!)
   if (hasTrustedCapture) {
     const nonCryptoConflicts: string[] = [];
     if (hasStrongOpenWatermark) nonCryptoConflicts.push("a strong open AI watermark");
     if (hasStealthWatermark) nonCryptoConflicts.push("stealth AI parameters");
     if (hasUnsignedAiMetadata) nonCryptoConflicts.push("unsigned AI metadata");
-    if (hasNotablePixelAnomaly) nonCryptoConflicts.push("a notable pixel-forensic anomaly");
-    if (hasStrongVisualAi) nonCryptoConflicts.push("a strong visual AI model signal");
+    if (hasActionablePixelAnomaly) nonCryptoConflicts.push("a notable pixel-forensic anomaly");
+    if (hasStrongVisualAi) {
+      nonCryptoConflicts.push(
+        isPosterScanMode || isLikelyPrintRecapture
+          ? "a strong Poster-Mode visual AI model clue"
+          : "a strong visual AI model signal",
+      );
+    }
 
     if (nonCryptoConflicts.length > 0) {
+      const isPosterCameraConflict =
+        hasStrongVisualAi && (isPosterScanMode || isLikelyPrintRecapture);
       return {
         tier: "conflicting",
         title: "Camera credential conflicts with other signals",
-        subtitle: `Trusted camera capture credential conflicts with ${formatList(nonCryptoConflicts)}. Both are shown below.`,
+        subtitle: isPosterCameraConflict
+          ? `A trusted camera signed the photo you took — not how the printed poster inside it was made. Trusted camera capture credential conflicts with ${formatList(nonCryptoConflicts)}. Both are shown below.`
+          : `Trusted camera capture credential conflicts with ${formatList(nonCryptoConflicts)}. Both are shown below.`,
         strengthLabel: "Conflicting signals",
-        caveat:
-          "Heuristic layers can false-positive and cannot invalidate a signature; signed photos can still capture screens or edits.",
+        caveat: isPosterCameraConflict
+          ? "A trusted camera signature is never overridden; visual AI scores on photographed prints are heuristic screening clues, not proof."
+          : "Heuristic layers can false-positive and cannot invalidate a signature; signed photos can still capture screens or edits.",
         layers,
       };
     }
@@ -1153,6 +1297,7 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
   }
 
   // Collect independent non-cryptographic AI layers for Rules 2 & 3
+  // (Recapture is strictly capture context and NEVER added here.)
   const nonCryptoLayerTriggers: { layerId: FusionLayerId; label: string }[] = [];
 
   if (hasStrongOpenWatermark) {
@@ -1184,7 +1329,7 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
     });
   }
 
-  if (hasNotablePixelAnomaly) {
+  if (hasActionablePixelAnomaly) {
     const elevatedLabels = (input.pixelMetrics?.indicators ?? [])
       .filter((i) => i.status === "elevated")
       .map((i) => i.label);
@@ -1200,12 +1345,16 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
   if (hasStrongVisualAi) {
     nonCryptoLayerTriggers.push({
       layerId: "visual-model",
-      label: "a strong local visual AI model signal",
+      label: isPosterScanMode
+        ? "a strong Poster-Mode visual AI model clue"
+        : "a strong local visual AI model signal",
     });
   } else if (hasModerateVisualAi) {
     nonCryptoLayerTriggers.push({
       layerId: "visual-model",
-      label: "a moderate local visual AI model signal",
+      label: isPosterScanMode
+        ? "a moderate Poster-Mode visual AI model clue"
+        : "a moderate local visual AI model signal",
     });
   }
 
