@@ -17,6 +17,7 @@ user-uploads/
 .cache/visual-clues*/
 .cache/validation-results/
 .cache/provenance-corpus/
+.cache/realworld-eval/
 
 # Vite+ / build output
 dist-ssr

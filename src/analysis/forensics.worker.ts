@@ -6,7 +6,7 @@ import {
   MAX_ANALYSIS_LONG_EDGE,
   type PixelForensicsMetrics,
   type RasterBuffer,
-} from "./pixelForensics";
+} from "./pixelForensics.ts";
 import {
   analyzePrintRecapture,
   detectPosterQuad,
@@ -15,7 +15,7 @@ import {
   type PreExtractedNativePatch,
   type PrintRecaptureReport,
   type RecapturePatchName,
-} from "./recaptureForensics";
+} from "./recaptureForensics.ts";
 
 export const RECAPTURE_NATIVE_PATCH_SIZE = 256;
 
