@@ -1068,6 +1068,22 @@ describe("fuseDetectionSignals", () => {
         tone: "info",
       });
 
+      const posterBenchmarkRow = printResult.layers[3].detailRows.find(
+        (row) => row.label === "Benchmark",
+      );
+      expect(posterBenchmarkRow).toMatchObject({
+        label: "Benchmark",
+        tech: "36 synthetic prints",
+        status: "88.9% recall",
+        tone: "info",
+      });
+      expect(posterBenchmarkRow?.note).toContain("5.6%");
+      expect(posterBenchmarkRow?.note.toLowerCase()).toContain("provisional");
+      expect(printResult.layers[3].details.join(" ")).toContain(
+        "Measured synthetic print benchmark (36 images, provisional pending physical print validation)",
+      );
+      expect(printResult.layers[3].details.join(" ")).not.toContain("100.0% AI recall");
+
       const screenResult = fuseDetectionSignals({
         outcomes: cleanOutcomes,
         pixelMetrics: cleanPixelMetrics,

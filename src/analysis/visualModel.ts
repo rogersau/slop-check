@@ -128,6 +128,21 @@ export const PRINT_POSTER_THRESHOLDS: VisualThresholds = {
   strongMin: 0.965,
 };
 
+/**
+ * Empirically measured synthetic print-and-recapture benchmark summary for
+ * `commfor-lowq-2026-fp16` on tuned Cond C1 (rectified + selective 2D FFT notch)
+ * at `@0.965` strongMin (16/18 AI recall, 1/18 non-AI FPR, 0.9475 ROC-AUC,
+ * 11/18 strict 0% FPR `tprAt5Fpr`). Provisional pending physical print validation.
+ */
+export const PRINT_POSTER_BENCHMARK_SUMMARY: VisualBenchmarkSummary = {
+  corpusSize: 36,
+  aiRecall: 0.8889,
+  nonAiFpr: 0.0556,
+  evaluatedAt: "2026-12-24T01:14:03.780Z",
+  rocAuc: 0.9475,
+  tprAt5Fpr: 0.6111,
+};
+
 export const PRINT_POSTER_ANALOG_HOLE_CAVEAT =
   "Visual AI accuracy is lower on photographed prints than on original digital files — treat this as a screening clue, not proof. Print-mode thresholds are provisional pending real-printer and real-phone validation.";
 
@@ -302,6 +317,16 @@ export function getVisualThresholdsForMode(
   profile: VisualDetectorProfile = ACTIVE_VISUAL_PROFILE,
 ): VisualThresholds {
   return scanMode === "printed-poster" ? PRINT_POSTER_THRESHOLDS : profile.thresholds;
+}
+
+/** Returns the mode-appropriate measured benchmark summary (never showing 100%/0% digital stats for printed posters). */
+export function getVisualBenchmarkSummaryForMode(
+  scanMode: VisualScanMode = "standard",
+  profile: VisualDetectorProfile = ACTIVE_VISUAL_PROFILE,
+): VisualBenchmarkSummary {
+  return scanMode === "printed-poster"
+    ? { ...PRINT_POSTER_BENCHMARK_SUMMARY }
+    : { ...profile.benchmarkSummary };
 }
 
 /**

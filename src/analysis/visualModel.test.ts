@@ -7,9 +7,11 @@ import {
   buildModelUrls,
   combineEnsembleScores,
   formatModelSize,
+  getVisualBenchmarkSummaryForMode,
   getVisualThresholdsForMode,
   interpretVisualScore,
   PRINT_POSTER_ANALOG_HOLE_CAVEAT,
+  PRINT_POSTER_BENCHMARK_SUMMARY,
   PRINT_POSTER_LIMITATIONS,
   PRINT_POSTER_THRESHOLDS,
   scoreFromLogits,
@@ -194,6 +196,23 @@ describe("visualModel math & calibration", () => {
     });
     expect(getVisualThresholdsForMode("standard")).toEqual(ACTIVE_VISUAL_PROFILE.thresholds);
     expect(getVisualThresholdsForMode("printed-poster")).toEqual(PRINT_POSTER_THRESHOLDS);
+    expect(getVisualBenchmarkSummaryForMode("standard")).toEqual(
+      ACTIVE_VISUAL_PROFILE.benchmarkSummary,
+    );
+    expect(getVisualBenchmarkSummaryForMode("printed-poster")).toEqual(
+      PRINT_POSTER_BENCHMARK_SUMMARY,
+    );
+    // Poster Mode must expose measured synthetic print stats rather than digital-original 100%/0% stats
+    expect(PRINT_POSTER_BENCHMARK_SUMMARY).toEqual({
+      corpusSize: 36,
+      aiRecall: 0.8889,
+      nonAiFpr: 0.0556,
+      evaluatedAt: "2026-12-24T01:14:03.780Z",
+      rocAuc: 0.9475,
+      tprAt5Fpr: 0.6111,
+    });
+    expect(PRINT_POSTER_BENCHMARK_SUMMARY.aiRecall).toBeLessThan(1.0);
+    expect(PRINT_POSTER_BENCHMARK_SUMMARY.nonAiFpr).toBeGreaterThan(0);
     expect(PRINT_POSTER_ANALOG_HOLE_CAVEAT.toLowerCase()).toContain("lower");
     expect(PRINT_POSTER_ANALOG_HOLE_CAVEAT.toLowerCase()).toContain("provisional");
     expect(PRINT_POSTER_LIMITATIONS.join(" ").toLowerCase()).toContain("real-printer");

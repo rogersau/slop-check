@@ -1078,16 +1078,29 @@ function buildVisualLayer(
 
   if (visual.benchmarkSummary) {
     const { corpusSize, aiRecall, nonAiFpr } = visual.benchmarkSummary;
-    details.push(
-      `Measured benchmark (${corpusSize} images): ${formatRateAsPercent(aiRecall)} AI recall, ${formatRateAsPercent(nonAiFpr)} non-AI false-positive rate.`,
-    );
-    detailRows.push({
-      label: "Benchmark",
-      tech: `${corpusSize} images`,
-      status: `${formatRateAsPercent(aiRecall)} recall`,
-      tone: "info",
-      note: `${formatRateAsPercent(nonAiFpr)} false-positive rate on non-AI test images.`,
-    });
+    if (isPosterMode) {
+      details.push(
+        `Measured synthetic print benchmark (${corpusSize} images, provisional pending physical print validation): ${formatRateAsPercent(aiRecall)} AI recall, ${formatRateAsPercent(nonAiFpr)} non-AI false-positive rate.`,
+      );
+      detailRows.push({
+        label: "Benchmark",
+        tech: `${corpusSize} synthetic prints`,
+        status: `${formatRateAsPercent(aiRecall)} recall`,
+        tone: "info",
+        note: `${formatRateAsPercent(nonAiFpr)} false-positive rate on synthetic printed non-AI test images (provisional pending physical print validation).`,
+      });
+    } else {
+      details.push(
+        `Measured benchmark (${corpusSize} images): ${formatRateAsPercent(aiRecall)} AI recall, ${formatRateAsPercent(nonAiFpr)} non-AI false-positive rate.`,
+      );
+      detailRows.push({
+        label: "Benchmark",
+        tech: `${corpusSize} images`,
+        status: `${formatRateAsPercent(aiRecall)} recall`,
+        tone: "info",
+        note: `${formatRateAsPercent(nonAiFpr)} false-positive rate on non-AI test images.`,
+      });
+    }
   }
 
   let status: FusionLayerStatus;

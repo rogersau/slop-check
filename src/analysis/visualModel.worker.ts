@@ -6,6 +6,7 @@ import {
   ACTIVE_VISUAL_PROFILE,
   buildModelUrls,
   combineEnsembleScores,
+  getVisualBenchmarkSummaryForMode,
   getVisualThresholdsForMode,
   interpretVisualScore,
   MAX_VISUAL_SCAN_BYTES,
@@ -631,7 +632,7 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
     inferenceMs: totalInferenceMs,
     loadMs: Number(loadMs.toFixed(1)),
     preprocessingParity,
-    benchmarkSummary: { ...profile.benchmarkSummary },
+    benchmarkSummary: getVisualBenchmarkSummaryForMode(scanMode, profile),
     limitations,
     inputSha256,
   };
