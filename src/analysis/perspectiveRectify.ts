@@ -1,0 +1,1756 @@
+/**
+ * Pure, dependency-free perspective rectification (8-DOF DLT homography +
+ * bilinear/bicubic inverse warping) and gentle halftone de-screening for
+ * photographed printed posters.
+ *
+ * Operates strictly on decoded RGBA `RasterBuffer` copies — never mutates
+ * caller-supplied buffers or original image bytes, never makes network
+ * requests, and never emits NaN/Infinity.
+ */
+
+import type { RasterBuffer } from "./pixelForensics.ts";
+
+export type Point2D = {
+  x: number;
+  y: number;
+};
+
+/** Ordered quad corners in screen coordinates (x right, y down): [TL, TR, BR, BL]. */
+export type PosterQuad = readonly [Point2D, Point2D, Point2D, Point2D];
+
+/** Row-major 3x3 projective homography matrix [h0..h8]. */
+export type HomographyMatrix = readonly [
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+  number,
+];
+
+export type HomographyResult = {
+  /** Forward 3x3 homography mapping source quad -> destination rectangle/quad. */
+  forward: HomographyMatrix;
+  /** Inverse 3x3 homography mapping destination rectangle/quad -> source quad. */
+  inverse: HomographyMatrix;
+  /** Smallest normalized pivot magnitude during Gaussian elimination (larger = better conditioned). */
+  minPivot: number;
+};
+
+export type QuadValidationResult =
+  | {
+      valid: true;
+      /** Unsigned polygon area in the quad's own coordinate units. */
+      area: number;
+      /** Screen-space winding orientation ("cw" is canonical [TL, TR, BR, BL]). */
+      orientation: "cw" | "ccw";
+    }
+  | {
+      valid: false;
+      reason: string;
+    };
+
+export type RectifyCoordinateMode = "auto" | "normalized" | "pixels";
+export type RectifyInterpolation = "bilinear" | "bicubic";
+
+export type RectifyPosterOptions = {
+  /** Output width in pixels. Auto-estimated from quad edges if omitted. */
+  outputWidth?: number;
+  /** Output height in pixels. Auto-estimated from quad edges if omitted. */
+  outputHeight?: number;
+  /** Upper bound for auto-estimated output dimensions (default 2048). */
+  maxDimension?: number;
+  /** How to interpret quad coordinates (default "auto"). */
+  coordinateMode?: RectifyCoordinateMode;
+  /** Resampling kernel for inverse warp (default "bilinear"). */
+  interpolation?: RectifyInterpolation;
+  /** Sampling policy outside source image bounds (default "clamp"). */
+  outOfBoundsMode?: "clamp" | "fill";
+  /** RGBA fill used when `outOfBoundsMode === "fill"` (default opaque black). */
+  fillColor?: readonly [number, number, number, number];
+};
+
+export type RectifyPosterResult = RasterBuffer & {
+  homography: HomographyResult;
+  srcQuadPx: PosterQuad;
+  interpolation: RectifyInterpolation;
+};
+
+export type DescreenMethod = "auto" | "fft-notch" | "lowpass";
+
+export type DescreenHalftoneOptions = {
+  /** Filtering strategy: "auto" (adaptive FFT notch + mild chroma polish), "fft-notch", or "lowpass". */
+  method?: DescreenMethod;
+  /** Notch attenuation depth in [0.1, 0.98] for FFT notch mode (default 0.93). */
+  notchDepth?: number;
+  /** Gaussian notch width in FFT frequency bins (default 2.0). */
+  notchSigmaBins?: number;
+  /** Minimum peak prominence ratio (amplitude / background) to notch (default 4.2). */
+  peakThreshold?: number;
+  /** Separable Gaussian sigma in pixels when using "lowpass" mode (default 0.9). */
+  lowpassSigma?: number;
+  /** Apply mild planar illumination flattening to suppress uneven room light (default true). */
+  flattenIllumination?: boolean;
+  /** Illumination flattening blend strength in [0, 1] (default 0.55). */
+  illuminationStrength?: number;
+};
+
+export type DescreenHalftoneResult = RasterBuffer & {
+  method: DescreenMethod;
+  appliedNotches: number;
+  lumaNotches: number;
+  chromaNotches: number;
+  peakAttenuationDb: number;
+  illuminationFlattened: boolean;
+};
+
+export const FULL_FRAME_QUAD: PosterQuad = [
+  { x: 0, y: 0 },
+  { x: 1, y: 0 },
+  { x: 1, y: 1 },
+  { x: 0, y: 1 },
+];
+
+export const DEFAULT_MAX_RECTIFY_DIMENSION = 1280;
+export const MAX_SAFE_RECTIFY_DIMENSION = 4096;
+
+const MIN_PIVOT_EPS = 1e-9;
+const MIN_DET_EPS = 1e-12;
+const MIN_EDGE_EPS = 1e-6;
+const MIN_TRIANGLE_RATIO = 0.015;
+/** Rejects near-collinear/needle corners (< ~10 deg or > ~170 deg). */
+const MAX_CORNER_COS_ABS = 0.985;
+
+function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  if (value < min) return min;
+  if (value > max) return max;
+  return value;
+}
+
+function clampByte(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  if (value >= 255) return 255;
+  return Math.floor(value + 0.5);
+}
+
+function roundMetric(value: number, decimals = 3): number {
+  if (!Number.isFinite(value)) return 0;
+  const f = 10 ** decimals;
+  return Math.round(value * f) / f;
+}
+
+function isValidRaster(buffer: RasterBuffer | null | undefined): buffer is RasterBuffer {
+  return (
+    buffer !== null &&
+    buffer !== undefined &&
+    Number.isInteger(buffer.width) &&
+    Number.isInteger(buffer.height) &&
+    buffer.width > 0 &&
+    buffer.height > 0 &&
+    buffer.data.length >= buffer.width * buffer.height * 4
+  );
+}
+
+function isFinitePoint(p: Point2D | null | undefined): p is Point2D {
+  return p !== null && p !== undefined && Number.isFinite(p.x) && Number.isFinite(p.y);
+}
+
+function cross2d(a: Point2D, b: Point2D, c: Point2D): number {
+  return (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+}
+
+/**
+ * Orders 4 arbitrary corner points into canonical screen-space `[TL, TR, BR, BL]`
+ * clockwise order.
+ */
+export function orderQuadCorners(
+  points: readonly [Point2D, Point2D, Point2D, Point2D],
+): PosterQuad {
+  const cx = 0.25 * (points[0].x + points[1].x + points[2].x + points[3].x);
+  const cy = 0.25 * (points[0].y + points[1].y + points[2].y + points[3].y);
+
+  // Sort clockwise around centroid in screen space (x right, y down -> increasing atan2(dy, dx))
+  const sorted = [...points].sort(
+    (a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx),
+  );
+
+  // Rotate so top-left (minimum x + y) sits at index 0
+  let tlIdx = 0;
+  let minSum = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < 4; i += 1) {
+    const p = sorted[i]!;
+    const s = p.x + p.y;
+    if (s < minSum) {
+      minSum = s;
+      tlIdx = i;
+    }
+  }
+
+  return [
+    sorted[tlIdx % 4]!,
+    sorted[(tlIdx + 1) % 4]!,
+    sorted[(tlIdx + 2) % 4]!,
+    sorted[(tlIdx + 3) % 4]!,
+  ];
+}
+
+/**
+ * Validates that a 4-point poster quad has finite coordinates, non-zero edges,
+ * no collinear triples, and forms a strictly convex simple quadrilateral.
+ */
+export function validatePosterQuad(quad: PosterQuad): QuadValidationResult {
+  if (!Array.isArray(quad) || quad.length !== 4) {
+    return { valid: false, reason: "Quad must contain exactly 4 corner points." };
+  }
+
+  for (let i = 0; i < 4; i += 1) {
+    if (!isFinitePoint(quad[i])) {
+      return { valid: false, reason: `Corner ${i} contains non-finite coordinates.` };
+    }
+  }
+
+  const [p0, p1, p2, p3] = quad;
+  const edgeLens = [
+    Math.hypot(p1.x - p0.x, p1.y - p0.y),
+    Math.hypot(p2.x - p1.x, p2.y - p1.y),
+    Math.hypot(p3.x - p2.x, p3.y - p2.y),
+    Math.hypot(p0.x - p3.x, p0.y - p3.y),
+  ];
+  const perimeter = edgeLens[0]! + edgeLens[1]! + edgeLens[2]! + edgeLens[3]!;
+  if (perimeter <= MIN_EDGE_EPS * 4) {
+    return { valid: false, reason: "Quad perimeter is degenerate (coincident corners)." };
+  }
+  const minEdge = Math.min(...edgeLens);
+  if (minEdge <= Math.max(MIN_EDGE_EPS, perimeter * 1e-4)) {
+    return { valid: false, reason: "Quad has a collapsed or coincident edge." };
+  }
+
+  const crosses = [
+    cross2d(p0, p1, p2),
+    cross2d(p1, p2, p3),
+    cross2d(p2, p3, p0),
+    cross2d(p3, p0, p1),
+  ];
+
+  // Signed shoelace area (positive = clockwise in screen coordinates x-right, y-down)
+  const signedArea =
+    0.5 *
+    (p0.x * p1.y -
+      p1.x * p0.y +
+      (p1.x * p2.y - p2.x * p1.y) +
+      (p2.x * p3.y - p3.x * p2.y) +
+      (p3.x * p0.y - p0.x * p3.y));
+  const area = Math.abs(signedArea);
+
+  // Bounding scale for collinearity guard
+  const scaleSq = (perimeter * perimeter) / 16;
+  if (area <= Math.max(MIN_DET_EPS, scaleSq * 1e-4)) {
+    return { valid: false, reason: "Quad area is near zero (collinear or collapsed)." };
+  }
+
+  const allPositive = crosses.every((c) => c > 0);
+  const allNegative = crosses.every((c) => c < 0);
+  if (!allPositive && !allNegative) {
+    return {
+      valid: false,
+      reason: "Quad is non-convex, self-intersecting, or has collinear vertices.",
+    };
+  }
+
+  // Every corner triangle must hold a non-trivial fraction of the quad's area
+  // and every interior corner angle must stay away from 0 / 180 deg.
+  for (let i = 0; i < 4; i += 1) {
+    const triArea = 0.5 * Math.abs(crosses[i]!);
+    if (triArea < area * MIN_TRIANGLE_RATIO) {
+      return { valid: false, reason: "Three quad corners are nearly collinear." };
+    }
+    const prev = quad[(i + 3) % 4]!;
+    const curr = quad[i]!;
+    const next = quad[(i + 1) % 4]!;
+    const v1x = prev.x - curr.x;
+    const v1y = prev.y - curr.y;
+    const v2x = next.x - curr.x;
+    const v2y = next.y - curr.y;
+    const denom = Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y);
+    const cosAngle = denom > MIN_DET_EPS ? (v1x * v2x + v1y * v2y) / denom : 1;
+    if (!Number.isFinite(cosAngle) || Math.abs(cosAngle) > MAX_CORNER_COS_ABS) {
+      return { valid: false, reason: "Quad contains a degenerate acute/reflex corner angle." };
+    }
+  }
+
+  return {
+    valid: true,
+    area,
+    orientation: allPositive ? "cw" : "ccw",
+  };
+}
+
+/* ==========================================================================
+   3x3 Homography Math & 8-DOF Normalized DLT Solver
+   ========================================================================== */
+
+function multiply3x3(a: HomographyMatrix, b: HomographyMatrix): HomographyMatrix {
+  return [
+    a[0] * b[0] + a[1] * b[3] + a[2] * b[6],
+    a[0] * b[1] + a[1] * b[4] + a[2] * b[7],
+    a[0] * b[2] + a[1] * b[5] + a[2] * b[8],
+    a[3] * b[0] + a[4] * b[3] + a[5] * b[6],
+    a[3] * b[1] + a[4] * b[4] + a[5] * b[7],
+    a[3] * b[2] + a[4] * b[5] + a[5] * b[8],
+    a[6] * b[0] + a[7] * b[3] + a[8] * b[6],
+    a[6] * b[1] + a[7] * b[4] + a[8] * b[7],
+    a[6] * b[2] + a[7] * b[5] + a[8] * b[8],
+  ];
+}
+
+function normalizeHomography(m: HomographyMatrix): HomographyMatrix | null {
+  for (let i = 0; i < 9; i += 1) {
+    if (!Number.isFinite(m[i]!)) return null;
+  }
+  const scale =
+    Math.abs(m[8]) > 1e-10
+      ? m[8]
+      : Math.hypot(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]);
+  if (!Number.isFinite(scale) || Math.abs(scale) < MIN_DET_EPS) {
+    return null;
+  }
+  const inv = 1 / scale;
+  return [
+    m[0] * inv,
+    m[1] * inv,
+    m[2] * inv,
+    m[3] * inv,
+    m[4] * inv,
+    m[5] * inv,
+    m[6] * inv,
+    m[7] * inv,
+    m[8] * inv,
+  ];
+}
+
+/**
+ * Inverts a 3x3 projective homography matrix via exact adjugate / determinant.
+ * Returns `null` if the matrix is singular or non-finite.
+ */
+export function invertHomography(m: HomographyMatrix): HomographyMatrix | null {
+  const [a, b, c, d, e, f, g, h, i] = m;
+  const c00 = e * i - f * h;
+  const c01 = -(d * i - f * g);
+  const c02 = d * h - e * g;
+  const c10 = -(b * i - c * h);
+  const c11 = a * i - c * g;
+  const c12 = -(a * h - b * g);
+  const c20 = b * f - c * e;
+  const c21 = -(a * f - c * d);
+  const c22 = a * e - b * d;
+
+  const det = a * c00 + b * c01 + c * c02;
+  if (!Number.isFinite(det) || Math.abs(det) < MIN_DET_EPS) {
+    return null;
+  }
+
+  const invDet = 1 / det;
+  // Adjugate is transpose of cofactor matrix
+  return normalizeHomography([
+    c00 * invDet,
+    c10 * invDet,
+    c20 * invDet,
+    c01 * invDet,
+    c11 * invDet,
+    c21 * invDet,
+    c02 * invDet,
+    c12 * invDet,
+    c22 * invDet,
+  ]);
+}
+
+/**
+ * Applies a 3x3 projective homography to point `(x, y)`.
+ * Returns `null` if the point maps to infinity (`|w| < 1e-12`).
+ */
+export function applyHomography(matrix: HomographyMatrix, x: number, y: number): Point2D | null {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const w = matrix[6] * x + matrix[7] * y + matrix[8];
+  if (!Number.isFinite(w) || Math.abs(w) < MIN_DET_EPS) return null;
+  const px = (matrix[0] * x + matrix[1] * y + matrix[2]) / w;
+  const py = (matrix[3] * x + matrix[4] * y + matrix[5]) / w;
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+  return { x: px, y: py };
+}
+
+type HartleyNormalization = {
+  points: [Point2D, Point2D, Point2D, Point2D];
+  transform: HomographyMatrix;
+  inverse: HomographyMatrix;
+  scale: number;
+};
+
+function hartleyNormalize(quad: PosterQuad): HartleyNormalization | null {
+  const cx = 0.25 * (quad[0].x + quad[1].x + quad[2].x + quad[3].x);
+  const cy = 0.25 * (quad[0].y + quad[1].y + quad[2].y + quad[3].y);
+
+  let meanDist = 0;
+  for (let i = 0; i < 4; i += 1) {
+    meanDist += Math.hypot(quad[i]!.x - cx, quad[i]!.y - cy);
+  }
+  meanDist *= 0.25;
+  if (!Number.isFinite(meanDist) || meanDist < MIN_EDGE_EPS) {
+    return null;
+  }
+
+  const s = Math.SQRT2 / meanDist;
+  const invS = 1 / s;
+  const points: [Point2D, Point2D, Point2D, Point2D] = [
+    { x: (quad[0].x - cx) * s, y: (quad[0].y - cy) * s },
+    { x: (quad[1].x - cx) * s, y: (quad[1].y - cy) * s },
+    { x: (quad[2].x - cx) * s, y: (quad[2].y - cy) * s },
+    { x: (quad[3].x - cx) * s, y: (quad[3].y - cy) * s },
+  ];
+
+  return {
+    points,
+    transform: [s, 0, -s * cx, 0, s, -s * cy, 0, 0, 1],
+    inverse: [invS, 0, cx, 0, invS, cy, 0, 0, 1],
+    scale: meanDist,
+  };
+}
+
+/**
+ * Solves an `8 x 8` linear system `A x = b` via Gaussian elimination with partial pivoting.
+ */
+function solveLinear8x8(aug: Float64Array[]): { solution: Float64Array; minPivot: number } | null {
+  const n = 8;
+  let minPivot = Number.POSITIVE_INFINITY;
+
+  for (let col = 0; col < n; col += 1) {
+    let pivotRow = col;
+    let pivotAbs = Math.abs(aug[col]![col]!);
+    for (let r = col + 1; r < n; r += 1) {
+      const candidate = Math.abs(aug[r]![col]!);
+      if (candidate > pivotAbs) {
+        pivotAbs = candidate;
+        pivotRow = r;
+      }
+    }
+
+    if (!Number.isFinite(pivotAbs) || pivotAbs < MIN_PIVOT_EPS) {
+      return null;
+    }
+    if (pivotAbs < minPivot) {
+      minPivot = pivotAbs;
+    }
+
+    if (pivotRow !== col) {
+      const tmp = aug[col]!;
+      aug[col] = aug[pivotRow]!;
+      aug[pivotRow] = tmp;
+    }
+
+    const rowCol = aug[col]!;
+    const pivotVal = rowCol[col]!;
+    for (let r = col + 1; r < n; r += 1) {
+      const rowR = aug[r]!;
+      const factor = rowR[col]! / pivotVal;
+      if (factor === 0) continue;
+      rowR[col] = 0;
+      for (let c = col + 1; c <= n; c += 1) {
+        rowR[c] = rowR[c]! - factor * rowCol[c]!;
+      }
+    }
+  }
+
+  const solution = new Float64Array(n);
+  for (let r = n - 1; r >= 0; r -= 1) {
+    const rowR = aug[r]!;
+    let rhs = rowR[n]!;
+    for (let c = r + 1; c < n; c += 1) {
+      rhs -= rowR[c]! * solution[c]!;
+    }
+    const diag = rowR[r]!;
+    if (!Number.isFinite(diag) || Math.abs(diag) < MIN_PIVOT_EPS) {
+      return null;
+    }
+    const val = rhs / diag;
+    if (!Number.isFinite(val)) return null;
+    solution[r] = val;
+  }
+
+  return { solution, minPivot };
+}
+
+function sameSignProjectiveDenominators(matrix: HomographyMatrix, quad: PosterQuad): boolean {
+  let refSign = 0;
+  for (let i = 0; i < 4; i += 1) {
+    const p = quad[i]!;
+    const w = matrix[6] * p.x + matrix[7] * p.y + matrix[8];
+    if (!Number.isFinite(w) || Math.abs(w) < 1e-8) return false;
+    const sign = w > 0 ? 1 : -1;
+    if (refSign === 0) {
+      refSign = sign;
+    } else if (sign !== refSign) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Computes an 8-DOF projective homography mapping `srcQuad` -> `dstQuad` using
+ * Hartley-normalized Direct Linear Transform (DLT) and partial-pivoting Gaussian
+ * elimination. Returns `null` if either quad is degenerate, non-convex,
+ * reversed-winding relative to the other, or numerically ill-conditioned.
+ */
+export function computeHomographyBetweenQuads(
+  srcQuad: PosterQuad,
+  dstQuad: PosterQuad,
+): HomographyResult | null {
+  const srcCheck = validatePosterQuad(srcQuad);
+  if (!srcCheck.valid) return null;
+  const dstCheck = validatePosterQuad(dstQuad);
+  if (!dstCheck.valid) return null;
+  if (srcCheck.orientation !== dstCheck.orientation) {
+    return null;
+  }
+
+  const srcNorm = hartleyNormalize(srcQuad);
+  const dstNorm = hartleyNormalize(dstQuad);
+  if (!srcNorm || !dstNorm) return null;
+
+  // Build 8x9 augmented matrix for normalized correspondences (x, y) -> (u, v)
+  const aug: Float64Array[] = [];
+  for (let i = 0; i < 4; i += 1) {
+    const { x, y } = srcNorm.points[i]!;
+    const { x: u, y: v } = dstNorm.points[i]!;
+    aug.push(new Float64Array([x, y, 1, 0, 0, 0, -u * x, -u * y, u]));
+    aug.push(new Float64Array([0, 0, 0, x, y, 1, -v * x, -v * y, v]));
+  }
+
+  const solved = solveLinear8x8(aug);
+  if (!solved) return null;
+
+  const h = solved.solution;
+  const hNorm: HomographyMatrix = [h[0]!, h[1]!, h[2]!, h[3]!, h[4]!, h[5]!, h[6]!, h[7]!, 1];
+
+  // Denormalize: H = T_dst^-1 * H_norm * T_src
+  const forwardRaw = multiply3x3(dstNorm.inverse, multiply3x3(hNorm, srcNorm.transform));
+  const forward = normalizeHomography(forwardRaw);
+  if (!forward) return null;
+
+  const inverse = invertHomography(forward);
+  if (!inverse) return null;
+
+  // Horizon line must never intersect either quadrilateral interior
+  if (!sameSignProjectiveDenominators(forward, srcQuad)) return null;
+  if (!sameSignProjectiveDenominators(inverse, dstQuad)) return null;
+
+  // Confirm round-trip corner residuals stay sub-pixel tight
+  const dstTol = Math.max(1e-3, dstNorm.scale * 1e-4);
+  const srcTol = Math.max(1e-3, srcNorm.scale * 1e-4);
+  for (let i = 0; i < 4; i += 1) {
+    const mapped = applyHomography(forward, srcQuad[i]!.x, srcQuad[i]!.y);
+    if (!mapped) return null;
+    if (Math.hypot(mapped.x - dstQuad[i]!.x, mapped.y - dstQuad[i]!.y) > dstTol) {
+      return null;
+    }
+    const back = applyHomography(inverse, dstQuad[i]!.x, dstQuad[i]!.y);
+    if (!back) return null;
+    if (Math.hypot(back.x - srcQuad[i]!.x, back.y - srcQuad[i]!.y) > srcTol) {
+      return null;
+    }
+  }
+
+  return {
+    forward,
+    inverse,
+    minPivot: roundMetric(solved.minPivot, 6),
+  };
+}
+
+/**
+ * Computes an 8-DOF projective homography mapping `srcQuad` (ordered `[TL, TR, BR, BL]`
+ * clockwise in screen space) onto a front-facing rectangle of size `dstWidth x dstHeight`
+ * with pixel-center corners `(0, 0), (dstWidth - 1, 0), (dstWidth - 1, dstHeight - 1), (0, dstHeight - 1)`.
+ *
+ * Returns `null` on degenerate, non-convex, reversed-winding, or singular quads.
+ */
+export function computeHomography(
+  srcQuad: PosterQuad,
+  dstWidth: number,
+  dstHeight: number,
+): HomographyResult | null {
+  if (
+    !Number.isInteger(dstWidth) ||
+    !Number.isInteger(dstHeight) ||
+    dstWidth < 2 ||
+    dstHeight < 2
+  ) {
+    return null;
+  }
+
+  const dstQuad: PosterQuad = [
+    { x: 0, y: 0 },
+    { x: dstWidth - 1, y: 0 },
+    { x: dstWidth - 1, y: dstHeight - 1 },
+    { x: 0, y: dstHeight - 1 },
+  ];
+
+  return computeHomographyBetweenQuads(srcQuad, dstQuad);
+}
+
+/* ==========================================================================
+   Perspective Rectification (Bilinear & Bicubic Inverse Warping)
+   ========================================================================== */
+
+function resolveQuadPixels(
+  quad: PosterQuad,
+  srcWidth: number,
+  srcHeight: number,
+  mode: RectifyCoordinateMode,
+): PosterQuad {
+  let useNormalized: boolean;
+  if (mode === "normalized") {
+    useNormalized = true;
+  } else if (mode === "pixels") {
+    useNormalized = false;
+  } else {
+    // Auto: treat as normalized [0..1] if all coords sit in [-0.05, 1.05] on a non-tiny image
+    useNormalized =
+      srcWidth > 2 &&
+      srcHeight > 2 &&
+      quad.every((p) => p.x >= -0.05 && p.x <= 1.05 && p.y >= -0.05 && p.y <= 1.05);
+  }
+
+  if (!useNormalized) {
+    return [
+      { x: quad[0].x, y: quad[0].y },
+      { x: quad[1].x, y: quad[1].y },
+      { x: quad[2].x, y: quad[2].y },
+      { x: quad[3].x, y: quad[3].y },
+    ];
+  }
+
+  const maxX = Math.max(1, srcWidth - 1);
+  const maxY = Math.max(1, srcHeight - 1);
+  return [
+    { x: quad[0].x * maxX, y: quad[0].y * maxY },
+    { x: quad[1].x * maxX, y: quad[1].y * maxY },
+    { x: quad[2].x * maxX, y: quad[2].y * maxY },
+    { x: quad[3].x * maxX, y: quad[3].y * maxY },
+  ];
+}
+
+function estimateOutputDimensions(
+  quadPx: PosterQuad,
+  options: RectifyPosterOptions,
+): { width: number; height: number } {
+  const maxDim =
+    options.maxDimension !== undefined &&
+    Number.isInteger(options.maxDimension) &&
+    options.maxDimension >= 2
+      ? Math.min(options.maxDimension, MAX_SAFE_RECTIFY_DIMENSION)
+      : DEFAULT_MAX_RECTIFY_DIMENSION;
+
+  if (options.outputWidth !== undefined && options.outputHeight !== undefined) {
+    if (
+      !Number.isInteger(options.outputWidth) ||
+      !Number.isInteger(options.outputHeight) ||
+      options.outputWidth < 2 ||
+      options.outputHeight < 2 ||
+      options.outputWidth > MAX_SAFE_RECTIFY_DIMENSION ||
+      options.outputHeight > MAX_SAFE_RECTIFY_DIMENSION
+    ) {
+      throw new RangeError(
+        `outputWidth and outputHeight must be integers in [2, ${MAX_SAFE_RECTIFY_DIMENSION}], got ${options.outputWidth}x${options.outputHeight}`,
+      );
+    }
+    return { width: options.outputWidth, height: options.outputHeight };
+  }
+
+  const topW = Math.hypot(quadPx[1].x - quadPx[0].x, quadPx[1].y - quadPx[0].y);
+  const botW = Math.hypot(quadPx[2].x - quadPx[3].x, quadPx[2].y - quadPx[3].y);
+  const leftH = Math.hypot(quadPx[3].x - quadPx[0].x, quadPx[3].y - quadPx[0].y);
+  const rightH = Math.hypot(quadPx[2].x - quadPx[1].x, quadPx[2].y - quadPx[1].y);
+
+  let estW = Math.max(2, Math.round(Math.max(topW, botW)) + 1);
+  let estH = Math.max(2, Math.round(Math.max(leftH, rightH)) + 1);
+
+  if (options.outputWidth !== undefined) {
+    if (!Number.isInteger(options.outputWidth) || options.outputWidth < 2) {
+      throw new RangeError(`outputWidth must be an integer >= 2, got ${options.outputWidth}`);
+    }
+    estH = Math.max(2, Math.round((estH * options.outputWidth) / estW));
+    estW = options.outputWidth;
+  } else if (options.outputHeight !== undefined) {
+    if (!Number.isInteger(options.outputHeight) || options.outputHeight < 2) {
+      throw new RangeError(`outputHeight must be an integer >= 2, got ${options.outputHeight}`);
+    }
+    estW = Math.max(2, Math.round((estW * options.outputHeight) / estH));
+    estH = options.outputHeight;
+  }
+
+  const longest = Math.max(estW, estH);
+  if (longest > maxDim) {
+    const scale = maxDim / longest;
+    estW = Math.max(2, Math.round(estW * scale));
+    estH = Math.max(2, Math.round(estH * scale));
+  }
+
+  return { width: estW, height: estH };
+}
+
+/** Keys cubic kernel (`a = -0.5`, matching Pillow bicubic). */
+function cubicWeight(t: number): number {
+  const x = Math.abs(t);
+  if (x < 1) {
+    return (1.5 * x - 2.5) * x * x + 1.0;
+  }
+  if (x < 2) {
+    return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
+  }
+  return 0;
+}
+
+/**
+ * Perspective-unwarps the quadrilateral `quad` from `buffer` into a newly allocated,
+ * front-facing `RasterBuffer` using bilinear or bicubic inverse warping.
+ * Never mutates `buffer.data`. Throws `RangeError` if `buffer` or `quad` is invalid/degenerate.
+ */
+export function rectifyPosterRegion(
+  buffer: RasterBuffer,
+  quad: PosterQuad,
+  options: RectifyPosterOptions = {},
+): RectifyPosterResult {
+  if (!isValidRaster(buffer)) {
+    throw new RangeError("Invalid source RasterBuffer for perspective rectification.");
+  }
+
+  const coordMode = options.coordinateMode ?? "auto";
+  const interpolation = options.interpolation ?? "bilinear";
+  const outOfBoundsMode = options.outOfBoundsMode ?? "clamp";
+  const fillColor = options.fillColor ?? [0, 0, 0, 255];
+
+  const srcQuadPx = resolveQuadPixels(quad, buffer.width, buffer.height, coordMode);
+  const quadCheck = validatePosterQuad(srcQuadPx);
+  if (!quadCheck.valid) {
+    throw new RangeError(`Degenerate poster quad: ${quadCheck.reason}`);
+  }
+  if (quadCheck.orientation !== "cw") {
+    throw new RangeError(
+      "Degenerate poster quad: corners must be ordered clockwise [TL, TR, BR, BL] in screen coordinates.",
+    );
+  }
+
+  const { width: dstW, height: dstH } = estimateOutputDimensions(srcQuadPx, options);
+  const homography = computeHomography(srcQuadPx, dstW, dstH);
+  if (!homography) {
+    throw new RangeError(
+      "Degenerate poster quad: projective homography solver could not find a well-conditioned solution.",
+    );
+  }
+
+  const srcW = buffer.width;
+  const srcH = buffer.height;
+  const srcData = buffer.data;
+  const dstData = new Uint8ClampedArray(dstW * dstH * 4);
+  const inv = homography.inverse;
+  const maxSrcX = srcW - 1;
+  const maxSrcY = srcH - 1;
+
+  const h0 = inv[0];
+  const h1 = inv[1];
+  const h2 = inv[2];
+  const h3 = inv[3];
+  const h4 = inv[4];
+  const h5 = inv[5];
+  const h6 = inv[6];
+  const h7 = inv[7];
+  const h8 = inv[8];
+
+  const wx = new Float64Array(4);
+  const wy = new Float64Array(4);
+
+  for (let v = 0; v < dstH; v += 1) {
+    let nx = h1 * v + h2;
+    let ny = h4 * v + h5;
+    let nw = h7 * v + h8;
+    const dstRow = v * dstW;
+
+    for (let u = 0; u < dstW; u += 1) {
+      const dstIdx = (dstRow + u) * 4;
+      if (Math.abs(nw) < MIN_DET_EPS) {
+        dstData[dstIdx] = fillColor[0];
+        dstData[dstIdx + 1] = fillColor[1];
+        dstData[dstIdx + 2] = fillColor[2];
+        dstData[dstIdx + 3] = fillColor[3];
+        nx += h0;
+        ny += h3;
+        nw += h6;
+        continue;
+      }
+
+      const rawX = nx / nw;
+      const rawY = ny / nw;
+      nx += h0;
+      ny += h3;
+      nw += h6;
+
+      if (
+        outOfBoundsMode === "fill" &&
+        (rawX < 0 || rawX > maxSrcX || rawY < 0 || rawY > maxSrcY)
+      ) {
+        dstData[dstIdx] = fillColor[0];
+        dstData[dstIdx + 1] = fillColor[1];
+        dstData[dstIdx + 2] = fillColor[2];
+        dstData[dstIdx + 3] = fillColor[3];
+        continue;
+      }
+
+      const sx = clamp(rawX, 0, maxSrcX);
+      const sy = clamp(rawY, 0, maxSrcY);
+
+      if (interpolation === "bilinear") {
+        const x0 = Math.floor(sx);
+        const y0 = Math.floor(sy);
+        const x1 = x0 < maxSrcX ? x0 + 1 : maxSrcX;
+        const y1 = y0 < maxSrcY ? y0 + 1 : maxSrcY;
+        const fx = sx - x0;
+        const fy = sy - y0;
+        const w00 = (1 - fx) * (1 - fy);
+        const w10 = fx * (1 - fy);
+        const w01 = (1 - fx) * fy;
+        const w11 = fx * fy;
+
+        const p00 = (y0 * srcW + x0) * 4;
+        const p10 = (y0 * srcW + x1) * 4;
+        const p01 = (y1 * srcW + x0) * 4;
+        const p11 = (y1 * srcW + x1) * 4;
+
+        dstData[dstIdx] = clampByte(
+          srcData[p00]! * w00 + srcData[p10]! * w10 + srcData[p01]! * w01 + srcData[p11]! * w11,
+        );
+        dstData[dstIdx + 1] = clampByte(
+          srcData[p00 + 1]! * w00 +
+            srcData[p10 + 1]! * w10 +
+            srcData[p01 + 1]! * w01 +
+            srcData[p11 + 1]! * w11,
+        );
+        dstData[dstIdx + 2] = clampByte(
+          srcData[p00 + 2]! * w00 +
+            srcData[p10 + 2]! * w10 +
+            srcData[p01 + 2]! * w01 +
+            srcData[p11 + 2]! * w11,
+        );
+        dstData[dstIdx + 3] = clampByte(
+          srcData[p00 + 3]! * w00 +
+            srcData[p10 + 3]! * w10 +
+            srcData[p01 + 3]! * w01 +
+            srcData[p11 + 3]! * w11,
+        );
+      } else {
+        const ix = Math.floor(sx);
+        const iy = Math.floor(sy);
+        const fx = sx - ix;
+        const fy = sy - iy;
+        wx[0] = cubicWeight(fx + 1);
+        wx[1] = cubicWeight(fx);
+        wx[2] = cubicWeight(1 - fx);
+        wx[3] = cubicWeight(2 - fx);
+        wy[0] = cubicWeight(fy + 1);
+        wy[1] = cubicWeight(fy);
+        wy[2] = cubicWeight(1 - fy);
+        wy[3] = cubicWeight(2 - fy);
+
+        let rAcc = 0;
+        let gAcc = 0;
+        let bAcc = 0;
+        let aAcc = 0;
+
+        for (let ky = 0; ky < 4; ky += 1) {
+          const cy = clamp(iy + ky - 1, 0, maxSrcY);
+          const wyVal = wy[ky]!;
+          const rowOff = cy * srcW;
+          for (let kx = 0; kx < 4; kx += 1) {
+            const cx = clamp(ix + kx - 1, 0, maxSrcX);
+            const w = wyVal * wx[kx]!;
+            const p = (rowOff + cx) * 4;
+            rAcc += srcData[p]! * w;
+            gAcc += srcData[p + 1]! * w;
+            bAcc += srcData[p + 2]! * w;
+            aAcc += srcData[p + 3]! * w;
+          }
+        }
+
+        dstData[dstIdx] = clampByte(rAcc);
+        dstData[dstIdx + 1] = clampByte(gAcc);
+        dstData[dstIdx + 2] = clampByte(bAcc);
+        dstData[dstIdx + 3] = clampByte(aAcc);
+      }
+    }
+  }
+
+  return {
+    width: dstW,
+    height: dstH,
+    data: dstData,
+    homography,
+    srcQuadPx,
+    interpolation,
+  };
+}
+
+/* ==========================================================================
+   Reusable Power-of-2 Radix-2 FFT (Forward & Inverse)
+   ========================================================================== */
+
+type FftTables = {
+  bitRev: Uint16Array;
+  cosFwd: Float64Array;
+  sinFwd: Float64Array;
+  cosInv: Float64Array;
+  sinInv: Float64Array;
+};
+
+const FFT_TABLE_CACHE = new Map<number, FftTables>();
+
+function getFftTables(n: number): FftTables {
+  const cached = FFT_TABLE_CACHE.get(n);
+  if (cached) return cached;
+
+  const bits = Math.round(Math.log2(n));
+  const bitRev = new Uint16Array(n);
+  for (let i = 0; i < n; i += 1) {
+    let rev = 0;
+    let x = i;
+    for (let b = 0; b < bits; b += 1) {
+      rev = (rev << 1) | (x & 1);
+      x >>= 1;
+    }
+    bitRev[i] = rev;
+  }
+
+  const half = n >> 1;
+  const cosFwd = new Float64Array(half);
+  const sinFwd = new Float64Array(half);
+  const cosInv = new Float64Array(half);
+  const sinInv = new Float64Array(half);
+  for (let k = 0; k < half; k += 1) {
+    const angle = (2 * Math.PI * k) / n;
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    cosFwd[k] = c;
+    sinFwd[k] = -s;
+    cosInv[k] = c;
+    sinInv[k] = s;
+  }
+
+  const tables: FftTables = { bitRev, cosFwd, sinFwd, cosInv, sinInv };
+  FFT_TABLE_CACHE.set(n, tables);
+  return tables;
+}
+
+/** In-place 1D radix-2 Cooley-Tukey FFT on a contiguous slice of length `n` (power of 2). */
+export function fft1dInPlace(
+  re: Float64Array,
+  im: Float64Array,
+  baseOffset: number,
+  n: number,
+  inverse = false,
+): void {
+  const { bitRev, cosFwd, sinFwd, cosInv, sinInv } = getFftTables(n);
+  const cosTable = inverse ? cosInv : cosFwd;
+  const sinTable = inverse ? sinInv : sinFwd;
+
+  for (let i = 0; i < n; i += 1) {
+    const j = bitRev[i]!;
+    if (j > i) {
+      const ai = baseOffset + i;
+      const aj = baseOffset + j;
+      const tr = re[ai]!;
+      re[ai] = re[aj]!;
+      re[aj] = tr;
+      const ti = im[ai]!;
+      im[ai] = im[aj]!;
+      im[aj] = ti;
+    }
+  }
+
+  for (let size = 2; size <= n; size <<= 1) {
+    const halfSize = size >> 1;
+    const tableStep = n / size;
+    for (let start = 0; start < n; start += size) {
+      const startOff = baseOffset + start;
+      for (let k = 0; k < halfSize; k += 1) {
+        const twIdx = k * tableStep;
+        const wr = cosTable[twIdx]!;
+        const wi = sinTable[twIdx]!;
+        const i0 = startOff + k;
+        const i1 = i0 + halfSize;
+        const r1 = re[i1]!;
+        const m1 = im[i1]!;
+        const tr = wr * r1 - wi * m1;
+        const ti = wr * m1 + wi * r1;
+        const r0 = re[i0]!;
+        const m0 = im[i0]!;
+        re[i0] = r0 + tr;
+        im[i0] = m0 + ti;
+        re[i1] = r0 - tr;
+        im[i1] = m0 - ti;
+      }
+    }
+  }
+
+  if (inverse) {
+    const invN = 1 / n;
+    for (let i = 0; i < n; i += 1) {
+      const idx = baseOffset + i;
+      re[idx] = re[idx]! * invN;
+      im[idx] = im[idx]! * invN;
+    }
+  }
+}
+
+/** In-place 2D radix-2 FFT (`n x n`, `n` power of 2) using caller-supplied scratch buffers. */
+export function fft2dInPlace(
+  re: Float64Array,
+  im: Float64Array,
+  n: number,
+  inverse: boolean,
+  scratchRe: Float64Array,
+  scratchIm: Float64Array,
+): void {
+  for (let row = 0; row < n; row += 1) {
+    fft1dInPlace(re, im, row * n, n, inverse);
+  }
+  for (let y = 0; y < n; y += 1) {
+    const rowOff = y * n;
+    for (let x = 0; x < n; x += 1) {
+      const dst = x * n + y;
+      scratchRe[dst] = re[rowOff + x]!;
+      scratchIm[dst] = im[rowOff + x]!;
+    }
+  }
+  for (let col = 0; col < n; col += 1) {
+    fft1dInPlace(scratchRe, scratchIm, col * n, n, inverse);
+  }
+  for (let x = 0; x < n; x += 1) {
+    const colOff = x * n;
+    for (let y = 0; y < n; y += 1) {
+      const dst = y * n + x;
+      re[dst] = scratchRe[colOff + y]!;
+      im[dst] = scratchIm[colOff + y]!;
+    }
+  }
+}
+
+/* ==========================================================================
+   Halftone De-Screening & Gentle Planar Illumination Flattening
+   ========================================================================== */
+
+function reflectIndex(i: number, size: number): number {
+  if (size <= 1) return 0;
+  let idx = i;
+  while (idx < 0 || idx >= size) {
+    if (idx < 0) idx = -idx;
+    if (idx >= size) idx = 2 * size - 2 - idx;
+  }
+  return clamp(idx, 0, size - 1);
+}
+
+/** Periodic Hann window satisfying exact 50% overlap-add (`w[k] + w[k + N/2] = 1`). */
+function makePeriodicHann(n: number): Float64Array {
+  const win = new Float64Array(n);
+  for (let k = 0; k < n; k += 1) {
+    win[k] = 0.5 * (1 - Math.cos((2 * Math.PI * k) / n));
+  }
+  return win;
+}
+
+type SpectralNotchPeak = {
+  /** Unshifted bin indices `(u, v)` in `[0, N-1]`. */
+  u: number;
+  v: number;
+  /** Signed frequency coordinates `(kx, ky)` in `[-N/2, N/2-1]`. */
+  kx: number;
+  ky: number;
+  ampRatio: number;
+  power: number;
+};
+
+function isNearJpeg8Harmonic(coord: number, n: number): boolean {
+  const scaled = (coord / n) * 8;
+  const nearest = Math.round(scaled);
+  if (nearest === 0) return false;
+  return Math.abs(scaled - nearest) <= ((n >= 256 ? 2.0 : 1.5) * 8) / n;
+}
+
+function findSpectralNotchPeaks(
+  avgPowerShifted: Float64Array,
+  n: number,
+  threshold: number,
+  maxPeaks = 12,
+): SpectralNotchPeak[] {
+  const half = n >> 1;
+  const mask = n - 1;
+  const minRad = Math.max(5, Math.round(n * 0.06));
+  const maxRad = Math.round(n * 0.46);
+  const step = n >= 128 ? 3 : 2;
+
+  // Radial median power background
+  const radialBuckets: number[][] = Array.from({ length: half }, () => []);
+  for (let sy = 0; sy < n; sy += 1) {
+    const ky = sy - half;
+    const rowOff = sy * n;
+    for (let sx = 0; sx < n; sx += 1) {
+      const kx = sx - half;
+      const r = Math.round(Math.hypot(kx, ky));
+      if (r < half) {
+        radialBuckets[r]!.push(avgPowerShifted[rowOff + sx]!);
+      }
+    }
+  }
+
+  const radialMedian = new Float64Array(half);
+  const ringMedians: number[] = [];
+  for (let r = 0; r < half; r += 1) {
+    const arr = radialBuckets[r]!;
+    if (arr.length > 0) {
+      arr.sort((a, b) => a - b);
+      const med = arr[arr.length >> 1]!;
+      radialMedian[r] = med;
+      if (r >= minRad) ringMedians.push(med);
+    }
+  }
+  ringMedians.sort((a, b) => a - b);
+  const globalRingMedian = ringMedians.length > 0 ? ringMedians[ringMedians.length >> 1]! : 0;
+
+  // Minimum coherent sinusoidal amplitude (~0.25 grey levels across windowed tile)
+  const minAmp = 0.25 * ((n * n) / 8);
+  const minFloor = minAmp * minAmp;
+
+  const rawCandidates: Array<SpectralNotchPeak & { isJpegGrid: boolean }> = [];
+  let jpegAxialMaxRatio = 1;
+
+  for (let sy = 0; sy < n; sy += 1) {
+    const ky = sy - half;
+    // Upper half-plane only (conjugate pair added symmetrically)
+    if (ky < 0) continue;
+    const rowOff = sy * n;
+    const yUp = (sy - step) & mask;
+    const yDn = (sy + step) & mask;
+
+    for (let sx = 0; sx < n; sx += 1) {
+      const kx = sx - half;
+      if (ky === 0 && kx <= 0) continue;
+
+      const rad = Math.hypot(kx, ky);
+      if (rad < minRad || rad > maxRad) continue;
+
+      const pwr = avgPowerShifted[rowOff + sx]!;
+      if (pwr <= minFloor) continue;
+
+      // Local 3x3 maximum check
+      let isMax = true;
+      for (let dy = -1; dy <= 1 && isMax; dy += 1) {
+        const ny = ((sy + dy) & mask) * n;
+        for (let dx = -1; dx <= 1; dx += 1) {
+          if (dx === 0 && dy === 0) continue;
+          if (avgPowerShifted[ny + ((sx + dx) & mask)]! > pwr) {
+            isMax = false;
+            break;
+          }
+        }
+      }
+      if (!isMax) continue;
+
+      const xLt = (sx - step) & mask;
+      const xRt = (sx + step) & mask;
+      const ridgeH = Math.min(avgPowerShifted[rowOff + xLt]!, avgPowerShifted[rowOff + xRt]!);
+      const ridgeV = Math.min(avgPowerShifted[yUp * n + sx]!, avgPowerShifted[yDn * n + sx]!);
+      const ridgeD1 = Math.min(avgPowerShifted[yUp * n + xLt]!, avgPowerShifted[yDn * n + xRt]!);
+      const ridgeD2 = Math.min(avgPowerShifted[yUp * n + xRt]!, avgPowerShifted[yDn * n + xLt]!);
+      const ridgeBg = Math.max(ridgeH, ridgeV, ridgeD1, ridgeD2);
+
+      const radIdx = Math.min(half - 1, Math.round(rad));
+      const bg = Math.max(radialMedian[radIdx]!, ridgeBg, globalRingMedian * 0.25, minFloor);
+      const ampRatio = Math.sqrt(pwr / bg);
+      if (ampRatio < threshold) continue;
+
+      const isAxialX = Math.abs(ky) <= 2;
+      const isAxialY = Math.abs(kx) <= 2;
+      const nearJpegX = isNearJpeg8Harmonic(kx, n);
+      const nearJpegY = isNearJpeg8Harmonic(ky, n);
+
+      if (isAxialX || isAxialY) {
+        if ((isAxialX && nearJpegX) || (isAxialY && nearJpegY)) {
+          if (ampRatio > jpegAxialMaxRatio) jpegAxialMaxRatio = ampRatio;
+        }
+        // Skip strictly axial bins (preserve crisp horizontal/vertical text & borders)
+        continue;
+      }
+
+      const u = (kx + n) & mask;
+      const v = (ky + n) & mask;
+      rawCandidates.push({
+        u,
+        v,
+        kx,
+        ky,
+        ampRatio,
+        power: pwr,
+        isJpegGrid: nearJpegX && nearJpegY,
+      });
+    }
+  }
+
+  // Avoid notching JPEG 8x8 cross-harmonics when strong axial JPEG block spikes dominate
+  const candidates: SpectralNotchPeak[] = rawCandidates.filter(
+    (c) => !c.isJpegGrid || jpegAxialMaxRatio < c.ampRatio * 0.72,
+  );
+
+  candidates.sort((a, b) => b.ampRatio - a.ampRatio);
+
+  // Deduplicate closely spaced candidate peaks (within 4 bins)
+  const selected: SpectralNotchPeak[] = [];
+  for (const cand of candidates) {
+    if (selected.length >= maxPeaks) break;
+    const tooClose = selected.some((s) => Math.hypot(s.kx - cand.kx, s.ky - cand.ky) < 4);
+    if (!tooClose) {
+      selected.push(cand);
+    }
+  }
+  return selected;
+}
+
+/** Builds an even-symmetric unshifted 2D Gaussian notch transfer function `H(v, u) in [1 - depth, 1]`. */
+function buildNotchMask(
+  peaks: readonly SpectralNotchPeak[],
+  n: number,
+  depth: number,
+  sigmaBins: number,
+): Float64Array {
+  const mask = new Float64Array(n * n);
+  mask.fill(1);
+  if (peaks.length === 0) return mask;
+
+  const half = n >> 1;
+  const invTwoSigmaSq = 1 / (2 * sigmaBins * sigmaBins);
+  const cutoff = Math.ceil(sigmaBins * 3.5);
+  const bitMask = n - 1;
+
+  for (const peak of peaks) {
+    const centers: readonly [number, number][] = [
+      [peak.kx, peak.ky],
+      [-peak.kx, -peak.ky],
+    ];
+    for (const [ckx, cky] of centers) {
+      for (let dy = -cutoff; dy <= cutoff; dy += 1) {
+        const ky = cky + dy;
+        if (ky < -half || ky >= half) continue;
+        const v = (ky + n) & bitMask;
+        const rowOff = v * n;
+        for (let dx = -cutoff; dx <= cutoff; dx += 1) {
+          const kx = ckx + dx;
+          if (kx < -half || kx >= half) continue;
+          // Never attenuate near DC
+          if (kx * kx + ky * ky < 16) continue;
+          const u = (kx + n) & bitMask;
+          const distSq = dx * dx + dy * dy;
+          const gain = 1 - depth * Math.exp(-distSq * invTwoSigmaSq);
+          const idx = rowOff + u;
+          if (gain < mask[idx]!) {
+            mask[idx] = gain;
+          }
+        }
+      }
+    }
+  }
+
+  return mask;
+}
+
+function accumulateAverageTileSpectrum(
+  plane: Float32Array,
+  width: number,
+  height: number,
+  tileN: number,
+  win1d: Float64Array,
+): Float64Array {
+  const half = tileN >> 1;
+  const mask = tileN - 1;
+  const total = tileN * tileN;
+  const avgPower = new Float64Array(total);
+  const re = new Float64Array(total);
+  const im = new Float64Array(total);
+  const scRe = new Float64Array(total);
+  const scIm = new Float64Array(total);
+
+  // Sample up to 9 evenly distributed tile origins (fast O(1) peak discovery)
+  const positions: Array<[number, number]> = [];
+  const xs =
+    width <= tileN
+      ? [Math.floor((width - tileN) / 2)]
+      : [0, Math.floor((width - tileN) / 2), width - tileN];
+  const ys =
+    height <= tileN
+      ? [Math.floor((height - tileN) / 2)]
+      : [0, Math.floor((height - tileN) / 2), height - tileN];
+
+  for (const ty of ys) {
+    for (const tx of xs) {
+      positions.push([tx, ty]);
+    }
+  }
+
+  for (const [tx, ty] of positions) {
+    let mean = 0;
+    for (let y = 0; y < tileN; y += 1) {
+      const sy = reflectIndex(ty + y, height);
+      const rowOff = sy * width;
+      for (let x = 0; x < tileN; x += 1) {
+        mean += plane[rowOff + reflectIndex(tx + x, width)]!;
+      }
+    }
+    mean /= total;
+
+    im.fill(0);
+    for (let y = 0; y < tileN; y += 1) {
+      const sy = reflectIndex(ty + y, height);
+      const wy = win1d[y]!;
+      const srcRow = sy * width;
+      const dstRow = y * tileN;
+      for (let x = 0; x < tileN; x += 1) {
+        const val = plane[srcRow + reflectIndex(tx + x, width)]! - mean;
+        re[dstRow + x] = val * wy * win1d[x]!;
+      }
+    }
+
+    fft2dInPlace(re, im, tileN, false, scRe, scIm);
+
+    for (let v = 0; v < tileN; v += 1) {
+      const sy = (v + half) & mask;
+      const srcRow = v * tileN;
+      const dstRow = sy * tileN;
+      for (let u = 0; u < tileN; u += 1) {
+        const sx = (u + half) & mask;
+        const rVal = re[srcRow + u]!;
+        const iVal = im[srcRow + u]!;
+        avgPower[dstRow + sx] = avgPower[dstRow + sx]! + (rVal * rVal + iVal * iVal);
+      }
+    }
+  }
+
+  const invCount = 1 / Math.max(1, positions.length);
+  for (let i = 0; i < total; i += 1) {
+    avgPower[i] = avgPower[i]! * invCount;
+  }
+  return avgPower;
+}
+
+/**
+ * Overlap-add 2D FFT notch filtering on one real channel (or two real channels packed
+ * into `re`/`im` when sharing an even-symmetric notch mask). Uses exact 50%-overlap
+ * periodic Hann windowing with mirror border padding for zero seam artifacts.
+ */
+function applyOverlapAddNotch(
+  planeA: Float32Array,
+  planeB: Float32Array | null,
+  width: number,
+  height: number,
+  tileN: number,
+  notchMask: Float64Array,
+  win1d: Float64Array,
+): { outA: Float32Array; outB: Float32Array | null } {
+  const step = tileN >> 1;
+  const total = tileN * tileN;
+  const outA = new Float32Array(width * height);
+  const outB = planeB ? new Float32Array(width * height) : null;
+  const weightAcc = new Float32Array(width * height);
+
+  const re = new Float64Array(total);
+  const im = new Float64Array(total);
+  const scRe = new Float64Array(total);
+  const scIm = new Float64Array(total);
+
+  // Start at -step so every interior & boundary pixel receives full 4-tile COLA coverage
+  for (let ty = -step; ty < height; ty += step) {
+    for (let tx = -step; tx < width; tx += step) {
+      for (let y = 0; y < tileN; y += 1) {
+        const sy = reflectIndex(ty + y, height);
+        const srcRow = sy * width;
+        const dstRow = y * tileN;
+        for (let x = 0; x < tileN; x += 1) {
+          const sx = reflectIndex(tx + x, width);
+          re[dstRow + x] = planeA[srcRow + sx]!;
+          im[dstRow + x] = planeB ? planeB[srcRow + sx]! : 0;
+        }
+      }
+
+      fft2dInPlace(re, im, tileN, false, scRe, scIm);
+
+      for (let i = 0; i < total; i += 1) {
+        const g = notchMask[i]!;
+        re[i] = re[i]! * g;
+        im[i] = im[i]! * g;
+      }
+
+      fft2dInPlace(re, im, tileN, true, scRe, scIm);
+
+      for (let y = 0; y < tileN; y += 1) {
+        const oy = ty + y;
+        if (oy < 0 || oy >= height) continue;
+        const wy = win1d[y]!;
+        const dstRow = oy * width;
+        const srcRow = y * tileN;
+        for (let x = 0; x < tileN; x += 1) {
+          const ox = tx + x;
+          if (ox < 0 || ox >= width) continue;
+          const w = wy * win1d[x]!;
+          const outIdx = dstRow + ox;
+          outA[outIdx] = outA[outIdx]! + re[srcRow + x]! * w;
+          if (outB) {
+            outB[outIdx] = outB[outIdx]! + im[srcRow + x]! * w;
+          }
+          weightAcc[outIdx] = weightAcc[outIdx]! + w;
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < width * height; i += 1) {
+    const w = weightAcc[i]!;
+    if (w > 1e-6) {
+      const invW = 1 / w;
+      outA[i] = outA[i]! * invW;
+      if (outB) {
+        outB[i] = outB[i]! * invW;
+      }
+    } else {
+      outA[i] = planeA[i]!;
+      if (outB && planeB) {
+        outB[i] = planeB[i]!;
+      }
+    }
+  }
+
+  return { outA, outB };
+}
+
+function separableGaussianPlane(
+  plane: Float32Array,
+  width: number,
+  height: number,
+  sigma: number,
+): Float32Array {
+  if (sigma <= 0.15) return new Float32Array(plane);
+  const radius = Math.min(8, Math.max(1, Math.ceil(sigma * 2.5)));
+  const kernel = new Float64Array(radius * 2 + 1);
+  let sum = 0;
+  for (let k = -radius; k <= radius; k += 1) {
+    const w = Math.exp(-(k * k) / (2 * sigma * sigma));
+    kernel[k + radius] = w;
+    sum += w;
+  }
+  for (let k = 0; k < kernel.length; k += 1) {
+    kernel[k] = kernel[k]! / sum;
+  }
+
+  const horiz = new Float32Array(width * height);
+  for (let y = 0; y < height; y += 1) {
+    const rowOff = y * width;
+    for (let x = 0; x < width; x += 1) {
+      let acc = 0;
+      for (let k = -radius; k <= radius; k += 1) {
+        acc += plane[rowOff + reflectIndex(x + k, width)]! * kernel[k + radius]!;
+      }
+      horiz[rowOff + x] = acc;
+    }
+  }
+
+  const out = new Float32Array(width * height);
+  for (let y = 0; y < height; y += 1) {
+    const rowOff = y * width;
+    for (let x = 0; x < width; x += 1) {
+      let acc = 0;
+      for (let k = -radius; k <= radius; k += 1) {
+        acc += horiz[reflectIndex(y + k, height) * width + x]! * kernel[k + radius]!;
+      }
+      out[rowOff + x] = acc;
+    }
+  }
+  return out;
+}
+
+/**
+ * Fits a smooth 2D planar illumination ramp `L(u, v) = c0 + cx*u + cy*v` via
+ * coarse cell medians and applies mild multiplicative gain correction to reduce
+ * uneven room light across a photographed poster without flattening artwork contrast.
+ */
+function flattenPlanarIllumination(
+  luma: Float32Array,
+  width: number,
+  height: number,
+  strength: number,
+): boolean {
+  if (width < 32 || height < 32 || strength <= 0) return false;
+
+  const gridCols = Math.min(12, Math.max(4, Math.floor(width / 16)));
+  const gridRows = Math.min(12, Math.max(4, Math.floor(height / 16)));
+  const samples: Array<{ u: number; v: number; lum: number }> = [];
+  const cellVals: number[] = [];
+
+  for (let gy = 0; gy < gridRows; gy += 1) {
+    const y0 = Math.floor((gy * height) / gridRows);
+    const y1 = Math.floor(((gy + 1) * height) / gridRows);
+    const strideY = Math.max(1, Math.floor((y1 - y0) / 8));
+    for (let gx = 0; gx < gridCols; gx += 1) {
+      const x0 = Math.floor((gx * width) / gridCols);
+      const x1 = Math.floor(((gx + 1) * width) / gridCols);
+      const strideX = Math.max(1, Math.floor((x1 - x0) / 8));
+      cellVals.length = 0;
+      for (let y = y0; y < y1; y += strideY) {
+        const rowOff = y * width;
+        for (let x = x0; x < x1; x += strideX) {
+          cellVals.push(luma[rowOff + x]!);
+        }
+      }
+      if (cellVals.length === 0) continue;
+      cellVals.sort((a, b) => a - b);
+      // Use 65th percentile so dark ink/text strokes don't bias the paper illumination estimate
+      const lum = cellVals[Math.min(cellVals.length - 1, Math.floor(cellVals.length * 0.65))]!;
+      const u = ((gx + 0.5) / gridCols) * 2 - 1;
+      const v = ((gy + 0.5) / gridRows) * 2 - 1;
+      samples.push({ u, v, lum });
+    }
+  }
+
+  if (samples.length < 9) return false;
+
+  // Least-squares fit for c0 + cx*u + cy*v on symmetric grid (sums of u, v, u*v are ~0)
+  let sum1 = 0;
+  let sumU2 = 0;
+  let sumV2 = 0;
+  let sumL = 0;
+  let sumUL = 0;
+  let sumVL = 0;
+  for (const s of samples) {
+    sum1 += 1;
+    sumU2 += s.u * s.u;
+    sumV2 += s.v * s.v;
+    sumL += s.lum;
+    sumUL += s.u * s.lum;
+    sumVL += s.v * s.lum;
+  }
+
+  const c0 = sumL / sum1;
+  if (c0 < 20) return false;
+  const cx = sumU2 > 1e-6 ? sumUL / sumU2 : 0;
+  const cy = sumV2 > 1e-6 ? sumVL / sumV2 : 0;
+  const gradientSpan = 2 * Math.hypot(cx, cy);
+
+  // Only correct if there is a meaningful illumination ramp (>= 8 grey levels across poster)
+  if (gradientSpan < 8) return false;
+
+  const invW = width > 1 ? 2 / (width - 1) : 0;
+  const invH = height > 1 ? 2 / (height - 1) : 0;
+  const clampedStrength = clamp(strength, 0, 1);
+
+  for (let y = 0; y < height; y += 1) {
+    const v = y * invH - 1;
+    const rowOff = y * width;
+    for (let x = 0; x < width; x += 1) {
+      const u = x * invW - 1;
+      const localPlane = Math.max(18, c0 + cx * u + cy * v);
+      const rawGain = c0 / localPlane;
+      const gain = clamp(1 + (rawGain - 1) * clampedStrength, 0.8, 1.25);
+      const idx = rowOff + x;
+      luma[idx] = clamp(luma[idx]! * gain, 0, 255);
+    }
+  }
+  return true;
+}
+
+/**
+ * Gentle halftone de-screening and optional planar illumination flattening filter
+ * designed to attenuate printer dot periodicity before running the Visual AI Model.
+ *
+ * Operates on a freshly allocated output `RasterBuffer` and NEVER mutates `buffer.data`.
+ */
+export function descreenHalftone(
+  buffer: RasterBuffer,
+  options: DescreenHalftoneOptions = {},
+): DescreenHalftoneResult {
+  if (!isValidRaster(buffer)) {
+    throw new RangeError("Invalid RasterBuffer for halftone de-screening.");
+  }
+
+  const { width, height, data } = buffer;
+  const pixelCount = width * height;
+  const method = options.method ?? "auto";
+  const notchDepth = clamp(options.notchDepth ?? 0.93, 0.1, 0.98);
+  const notchSigmaBins = clamp(options.notchSigmaBins ?? 2.0, 0.8, 6.0);
+  const peakThreshold = clamp(options.peakThreshold ?? 4.2, 2.5, 15.0);
+  const lowpassSigma = clamp(options.lowpassSigma ?? 0.9, 0.25, 3.0);
+  const shouldFlatten = options.flattenIllumination ?? true;
+  const illuminationStrength = clamp(options.illuminationStrength ?? 0.55, 0, 1);
+
+  // Separate YCbCr planes (never mutating input buffer)
+  let luma: Float32Array = new Float32Array(pixelCount);
+  let cb: Float32Array = new Float32Array(pixelCount);
+  let cr: Float32Array = new Float32Array(pixelCount);
+
+  for (let i = 0; i < pixelCount; i += 1) {
+    const p = i * 4;
+    const r = data[p]!;
+    const g = data[p + 1]!;
+    const b = data[p + 2]!;
+    luma[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    cb[i] = -0.168736 * r - 0.331264 * g + 0.5 * b;
+    cr[i] = 0.5 * r - 0.418688 * g - 0.081312 * b;
+  }
+
+  let lumaNotches = 0;
+  let chromaNotches = 0;
+  let peakAttenuationDb = 0;
+
+  const minSide = Math.min(width, height);
+  const tileN = minSide >= 128 ? 128 : minSide >= 64 ? 64 : 0;
+
+  if (method === "lowpass" || tileN === 0) {
+    // Measure pre-filter halftone peak power if image is large enough
+    let prePeakPwr = 0;
+    let trackedPeaks: SpectralNotchPeak[] = [];
+    const winMeasure = tileN > 0 ? makePeriodicHann(tileN) : null;
+    if (tileN > 0 && winMeasure) {
+      const preSpec = accumulateAverageTileSpectrum(luma, width, height, tileN, winMeasure);
+      trackedPeaks = findSpectralNotchPeaks(preSpec, tileN, peakThreshold, 8);
+      for (const pk of trackedPeaks) {
+        const sy = (pk.ky + (tileN >> 1)) & (tileN - 1);
+        const sx = (pk.kx + (tileN >> 1)) & (tileN - 1);
+        prePeakPwr += preSpec[sy * tileN + sx]!;
+      }
+    }
+
+    luma = separableGaussianPlane(luma, width, height, lowpassSigma);
+    cb = separableGaussianPlane(cb, width, height, lowpassSigma * 1.25);
+    cr = separableGaussianPlane(cr, width, height, lowpassSigma * 1.25);
+
+    if (tileN > 0 && winMeasure && trackedPeaks.length > 0 && prePeakPwr > 0) {
+      const postSpec = accumulateAverageTileSpectrum(luma, width, height, tileN, winMeasure);
+      let postPeakPwr = 0;
+      for (const pk of trackedPeaks) {
+        const sy = (pk.ky + (tileN >> 1)) & (tileN - 1);
+        const sx = (pk.kx + (tileN >> 1)) & (tileN - 1);
+        postPeakPwr += postSpec[sy * tileN + sx]!;
+      }
+      peakAttenuationDb = Math.max(0, 10 * Math.log10(prePeakPwr / Math.max(postPeakPwr, 1e-12)));
+    }
+  } else {
+    const win1d = makePeriodicHann(tileN);
+    const lumaSpec = accumulateAverageTileSpectrum(luma, width, height, tileN, win1d);
+    const cbSpec = accumulateAverageTileSpectrum(cb, width, height, tileN, win1d);
+    const crSpec = accumulateAverageTileSpectrum(cr, width, height, tileN, win1d);
+
+    const lumaPeaks = findSpectralNotchPeaks(lumaSpec, tileN, peakThreshold, 12);
+    const cbPeaks = findSpectralNotchPeaks(cbSpec, tileN, peakThreshold, 8);
+    const crPeaks = findSpectralNotchPeaks(crSpec, tileN, peakThreshold, 8);
+
+    // Combine Cb & Cr peaks into a single even-symmetric chroma notch mask
+    const chromaPeaks: SpectralNotchPeak[] = [...cbPeaks];
+    for (const pk of crPeaks) {
+      if (
+        !chromaPeaks.some((existing) => Math.hypot(existing.kx - pk.kx, existing.ky - pk.ky) < 4)
+      ) {
+        chromaPeaks.push(pk);
+      }
+    }
+    chromaPeaks.sort((a, b) => b.ampRatio - a.ampRatio);
+    const cappedChromaPeaks = chromaPeaks.slice(0, 12);
+
+    lumaNotches = lumaPeaks.length;
+    chromaNotches = cappedChromaPeaks.length;
+
+    let prePeakPwr = 0;
+    const half = tileN >> 1;
+    const bitMask = tileN - 1;
+    for (const pk of lumaPeaks) {
+      prePeakPwr += lumaSpec[((pk.ky + half) & bitMask) * tileN + ((pk.kx + half) & bitMask)]!;
+    }
+    for (const pk of cappedChromaPeaks) {
+      const idx = ((pk.ky + half) & bitMask) * tileN + ((pk.kx + half) & bitMask);
+      prePeakPwr += 0.5 * (cbSpec[idx]! + crSpec[idx]!);
+    }
+
+    if (lumaPeaks.length > 0) {
+      const lumaMask = buildNotchMask(lumaPeaks, tileN, notchDepth, notchSigmaBins);
+      const filteredLuma = applyOverlapAddNotch(luma, null, width, height, tileN, lumaMask, win1d);
+      luma = filteredLuma.outA;
+    }
+
+    if (cappedChromaPeaks.length > 0) {
+      const chromaMask = buildNotchMask(cappedChromaPeaks, tileN, notchDepth, notchSigmaBins);
+      const filteredChroma = applyOverlapAddNotch(cb, cr, width, height, tileN, chromaMask, win1d);
+      cb = filteredChroma.outA;
+      cr = filteredChroma.outB!;
+    }
+
+    // In "auto" mode, if halftone peaks were notched, apply a very gentle chroma-only dot polish
+    if (method === "auto" && (lumaPeaks.length > 0 || cappedChromaPeaks.length > 0)) {
+      cb = separableGaussianPlane(cb, width, height, 0.65);
+      cr = separableGaussianPlane(cr, width, height, 0.65);
+    }
+
+    // Measure actual post-filter peak attenuation
+    if (prePeakPwr > 0) {
+      let postPeakPwr = 0;
+      if (lumaPeaks.length > 0) {
+        const postLumaSpec = accumulateAverageTileSpectrum(luma, width, height, tileN, win1d);
+        for (const pk of lumaPeaks) {
+          postPeakPwr +=
+            postLumaSpec[((pk.ky + half) & bitMask) * tileN + ((pk.kx + half) & bitMask)]!;
+        }
+      }
+      if (cappedChromaPeaks.length > 0) {
+        const postCbSpec = accumulateAverageTileSpectrum(cb, width, height, tileN, win1d);
+        const postCrSpec = accumulateAverageTileSpectrum(cr, width, height, tileN, win1d);
+        for (const pk of cappedChromaPeaks) {
+          const idx = ((pk.ky + half) & bitMask) * tileN + ((pk.kx + half) & bitMask);
+          postPeakPwr += 0.5 * (postCbSpec[idx]! + postCrSpec[idx]!);
+        }
+      }
+      peakAttenuationDb = Math.max(0, 10 * Math.log10(prePeakPwr / Math.max(postPeakPwr, 1e-12)));
+    }
+  }
+
+  const illuminationFlattened = shouldFlatten
+    ? flattenPlanarIllumination(luma, width, height, illuminationStrength)
+    : false;
+
+  // Recombine YCbCr -> RGBA (preserving original alpha channel)
+  const outData = new Uint8ClampedArray(pixelCount * 4);
+  for (let i = 0; i < pixelCount; i += 1) {
+    const yVal = luma[i]!;
+    const cbVal = cb[i]!;
+    const crVal = cr[i]!;
+    const p = i * 4;
+    outData[p] = clampByte(yVal + 1.402 * crVal);
+    outData[p + 1] = clampByte(yVal - 0.344136 * cbVal - 0.714136 * crVal);
+    outData[p + 2] = clampByte(yVal + 1.772 * cbVal);
+    outData[p + 3] = data[p + 3]!;
+  }
+
+  return {
+    width,
+    height,
+    data: outData,
+    method,
+    appliedNotches: lumaNotches + chromaNotches,
+    lumaNotches,
+    chromaNotches,
+    peakAttenuationDb: roundMetric(peakAttenuationDb, 2),
+    illuminationFlattened,
+  };
+}
