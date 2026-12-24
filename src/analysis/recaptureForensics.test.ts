@@ -238,6 +238,43 @@ describe("analyzePrintRecapture — print & moire detection", () => {
     expect(report.metrics.patchSize).toBe(256);
     expect(report.metrics.activePatches).toBe(3);
     expect(report.likelihoodTier).toBe("likely-print-recapture");
+    expect(report.limitations.some((l) => l.includes("128×128"))).toBe(false);
+  });
+
+  it("samples tonal floor and planar illumination inside options.regionQuad when poster sits off-center on a dark wall", () => {
+    const w = 400;
+    const h = 320;
+    const gauss = makeGaussianRng(755);
+    // Poster sits on the right half (x >= 0.52) with lifted matte blacks (~24) & warm lighting ramp;
+    // left half is pitch-black unlit wall (0, 0, 0)
+    const offCenterScene = makeRaster(w, h, (x, y) => {
+      const nx = x / (w - 1);
+      const ny = y / (h - 1);
+      if (nx >= 0.52 && nx <= 0.96 && ny >= 0.1 && ny <= 0.9) {
+        const px = (nx - 0.52) / 0.44;
+        const py = (ny - 0.1) / 0.8;
+        const shadow = px < 0.25 ? 24 : 182;
+        const lum = shadow + 26 * px + 14 * py + gauss() * 2;
+        return [lum, lum, lum, 255];
+      }
+      return [0, 0, 0, 255];
+    });
+
+    const withoutQuad = analyzePrintRecapture(offCenterScene);
+    expect(withoutQuad.metrics.tonalIllumination.blackFloorP02).toBeLessThanOrEqual(4);
+    expect(withoutQuad.metrics.tonalIllumination.clippedBlackFraction).toBeGreaterThan(0.4);
+
+    const posterRegion: PosterQuad = [
+      { x: 0.52, y: 0.1 },
+      { x: 0.96, y: 0.1 },
+      { x: 0.96, y: 0.9 },
+      { x: 0.52, y: 0.9 },
+    ];
+    const withQuad = analyzePrintRecapture(offCenterScene, { regionQuad: posterRegion });
+    assertReportFinite(withQuad);
+    expect(withQuad.metrics.tonalIllumination.blackFloorP02).toBeGreaterThanOrEqual(18);
+    expect(withQuad.metrics.tonalIllumination.clippedBlackFraction).toBeLessThan(0.02);
+    expect(withQuad.metrics.tonalIllumination.score).toBeGreaterThan(0.5);
   });
 
   it("detects localized chroma moire beats relative to luma", () => {
@@ -327,6 +364,55 @@ describe("analyzePrintRecapture — print & moire detection", () => {
     expect(report.likelihoodTier).toBe("possible-print-or-screen");
     expect(report.surfaceClassification).toBe("ambiguous-print-or-screen");
   });
+
+  it("caps 2-axis zero-offset surfaces (tilted woven oil canvas & matte anti-glare equal-RGB LCD) below 'likely-print-recapture'", () => {
+    const w = 384;
+    const h = 384;
+    const gauss = makeGaussianRng(911);
+
+    // Repro A: painted oil canvas tilted 12 deg under matte gallery lighting (2-axis weave, offsetDeg = 0)
+    const canvasPainting = makeRaster(w, h, (x, y) => {
+      const nx = x / w;
+      const ny = y / h;
+      const shadow = nx < 0.28 ? 26 : 165;
+      const ramp = 24 * nx + 16 * ny;
+      const weave = dotLattice(x, y, 12, 0.2) * 18;
+      const n = gauss() * 2;
+      return [
+        shadow + ramp + weave * 1.15 + n,
+        shadow + ramp * 0.9 + weave * 0.75 + n,
+        shadow + ramp * 0.85 - weave * 0.35 + n,
+        255,
+      ];
+    });
+    const canvasReport = analyzePrintRecapture(canvasPainting);
+    assertReportFinite(canvasReport);
+    expect(canvasReport.likelihoodTier).not.toBe("likely-print-recapture");
+    expect(canvasReport.surfaceClassification).not.toBe("likely-print");
+
+    // Repro B: tilted 15 deg matte anti-glare LCD with equal-amplitude RGB subpixels + mild backlight ramp
+    const rad = (15 * Math.PI) / 180;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    const f = 0.21;
+    const matteLcd = makeRaster(w, h, (x, y) => {
+      const nx = x / w;
+      const ny = y / h;
+      const base = (nx < 0.25 ? 24 : 185) + 22 * nx + 14 * ny;
+      const u = x * c + y * s;
+      const v = -x * s + y * c;
+      const rowMask = Math.cos(2 * Math.PI * f * v) * 14;
+      const rSub = Math.cos(2 * Math.PI * f * u) * 16;
+      const gSub = Math.cos(2 * Math.PI * f * (u - 1.5)) * 16;
+      const bSub = Math.cos(2 * Math.PI * f * (u - 3.0)) * 16;
+      const n = gauss() * 1.5;
+      return [base + rSub + rowMask + n, base + gSub + rowMask + n, base + bSub + rowMask + n, 255];
+    });
+    const lcdReport = analyzePrintRecapture(matteLcd);
+    assertReportFinite(lcdReport);
+    expect(lcdReport.likelihoodTier).toBe("possible-print-or-screen");
+    expect(lcdReport.surfaceClassification).toBe("ambiguous-print-or-screen");
+  });
 });
 
 describe("analyzePrintRecapture — false-positive guards", () => {
@@ -372,6 +458,25 @@ describe("analyzePrintRecapture — false-positive guards", () => {
     assertReportFinite(report);
     expect(report.metrics.halftone.maxDistinctAngles).toBeLessThanOrEqual(1);
     expect(report.metrics.halftone.rosetteScore).toBe(0);
+    expect(report.likelihoodTier).toBe("none");
+  });
+
+  it("rejects 1D diagonal colored striped shirts (e.g. red/cyan stripes) without false chroma moire", () => {
+    const gauss = makeGaussianRng(1008);
+    const angleRad = (32 * Math.PI) / 180;
+    const coloredStripedShirt = makeRaster(384, 384, (x, y) => {
+      const u = x * Math.cos(angleRad) + y * Math.sin(angleRad);
+      const stripe = Math.cos(2 * Math.PI * 0.19 * u);
+      const base = 128 + (x / 384) * 28 + gauss() * 2;
+      // Vivid red/cyan 1D stripes carrying both luma and chroma periodicity along one angle
+      return [base + stripe * 42, base - stripe * 28, base - stripe * 32, 255];
+    });
+
+    const report = analyzePrintRecapture(coloredStripedShirt);
+    assertReportFinite(report);
+    expect(report.metrics.halftone.maxDistinctAngles).toBeLessThanOrEqual(1);
+    expect(report.metrics.halftone.rosetteScore).toBe(0);
+    expect(report.metrics.moire.score).toBeLessThan(0.2);
     expect(report.likelihoodTier).toBe("none");
   });
 

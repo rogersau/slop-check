@@ -659,7 +659,27 @@ function computeTrimmedHighPassRms(plane: Float64Array, n: number): number {
    2. Ink-on-Paper Tonal Compression & Planar Illumination Profile
    ========================================================================== */
 
-function analyzeTonalAndIllumination(buffer: RasterBuffer): {
+function isPointInQuad(x: number, y: number, quad: PosterQuad): boolean {
+  let sign = 0;
+  for (let i = 0; i < 4; i += 1) {
+    const a = quad[i]!;
+    const b = quad[(i + 1) % 4]!;
+    const cross = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+    if (Math.abs(cross) < 1e-9) continue;
+    const s = cross > 0 ? 1 : -1;
+    if (sign === 0) {
+      sign = s;
+    } else if (s !== sign) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function analyzeTonalAndIllumination(
+  buffer: RasterBuffer,
+  regionQuad?: PosterQuad,
+): {
   metrics: PrintRecaptureMetrics["tonalIllumination"];
   indicator: RecaptureIndicator;
 } {
@@ -686,11 +706,59 @@ function analyzeTonalAndIllumination(buffer: RasterBuffer): {
     };
   }
 
-  // Analyze central 70% interior (avoids dark room wall or bright bezel margins)
-  const x0 = Math.floor(width * 0.15);
-  const x1 = Math.max(x0 + 1, Math.floor(width * 0.85));
-  const y0 = Math.floor(height * 0.15);
-  const y1 = Math.max(y0 + 1, Math.floor(height * 0.85));
+  // Analyze inside `regionQuad` (slightly inset by 10% toward its centroid to exclude surrounding wall)
+  // when supplied and valid; otherwise analyze the central 70% interior.
+  let x0 = Math.floor(width * 0.15);
+  let x1 = Math.max(x0 + 1, Math.floor(width * 0.85));
+  let y0 = Math.floor(height * 0.15);
+  let y1 = Math.max(y0 + 1, Math.floor(height * 0.85));
+  let insetQuadPx: PosterQuad | null = null;
+
+  if (regionQuad) {
+    const quadPx: PosterQuad = [
+      {
+        x: clamp(regionQuad[0].x, 0, 1) * (width - 1),
+        y: clamp(regionQuad[0].y, 0, 1) * (height - 1),
+      },
+      {
+        x: clamp(regionQuad[1].x, 0, 1) * (width - 1),
+        y: clamp(regionQuad[1].y, 0, 1) * (height - 1),
+      },
+      {
+        x: clamp(regionQuad[2].x, 0, 1) * (width - 1),
+        y: clamp(regionQuad[2].y, 0, 1) * (height - 1),
+      },
+      {
+        x: clamp(regionQuad[3].x, 0, 1) * (width - 1),
+        y: clamp(regionQuad[3].y, 0, 1) * (height - 1),
+      },
+    ];
+    const check = validatePosterQuad(quadPx);
+    if (check.valid && check.area >= 32 * 32) {
+      const cx = 0.25 * (quadPx[0].x + quadPx[1].x + quadPx[2].x + quadPx[3].x);
+      const cy = 0.25 * (quadPx[0].y + quadPx[1].y + quadPx[2].y + quadPx[3].y);
+      const inset = 0.9;
+      insetQuadPx = [
+        { x: cx + (quadPx[0].x - cx) * inset, y: cy + (quadPx[0].y - cy) * inset },
+        { x: cx + (quadPx[1].x - cx) * inset, y: cy + (quadPx[1].y - cy) * inset },
+        { x: cx + (quadPx[2].x - cx) * inset, y: cy + (quadPx[2].y - cy) * inset },
+        { x: cx + (quadPx[3].x - cx) * inset, y: cy + (quadPx[3].y - cy) * inset },
+      ];
+      const qx0 = Math.max(0, Math.floor(Math.min(...insetQuadPx.map((p) => p.x))));
+      const qx1 = Math.min(width, Math.ceil(Math.max(...insetQuadPx.map((p) => p.x))) + 1);
+      const qy0 = Math.max(0, Math.floor(Math.min(...insetQuadPx.map((p) => p.y))));
+      const qy1 = Math.min(height, Math.ceil(Math.max(...insetQuadPx.map((p) => p.y))) + 1);
+      if (qx1 - qx0 >= 24 && qy1 - qy0 >= 24) {
+        x0 = qx0;
+        x1 = qx1;
+        y0 = qy0;
+        y1 = qy1;
+      } else {
+        insetQuadPx = null;
+      }
+    }
+  }
+
   const roiW = x1 - x0;
   const roiH = y1 - y0;
 
@@ -704,6 +772,7 @@ function analyzeTonalAndIllumination(buffer: RasterBuffer): {
   for (let y = y0; y < y1; y += stride) {
     const rowOff = y * width;
     for (let x = x0; x < x1; x += stride) {
+      if (insetQuadPx && !isPointInQuad(x, y, insetQuadPx)) continue;
       const p = (rowOff + x) * 4;
       const lum = 0.299 * data[p]! + 0.587 * data[p + 1]! + 0.114 * data[p + 2]!;
       const bin = clamp(Math.round(lum), 0, 255);
@@ -747,6 +816,7 @@ function analyzeTonalAndIllumination(buffer: RasterBuffer): {
       for (let y = cy0; y < cy1; y += syStep) {
         const rowOff = y * width;
         for (let x = cx0; x < cx1; x += sxStep) {
+          if (insetQuadPx && !isPointInQuad(x, y, insetQuadPx)) continue;
           const p = (rowOff + x) * 4;
           cellVals.push(0.299 * data[p]! + 0.587 * data[p + 1]! + 0.114 * data[p + 2]!);
         }
@@ -958,7 +1028,7 @@ export function analyzePrintRecapture(
   }
 
   const { width, height } = buffer;
-  const tonal = analyzeTonalAndIllumination(buffer);
+  const tonal = analyzeTonalAndIllumination(buffer, options.regionQuad);
 
   // Support either pre-cropped native patches (for 12-40MP workers) or direct native cropping from `buffer`
   type PatchSource = {
@@ -973,12 +1043,14 @@ export function analyzePrintRecapture(
 
   let patchSize: number;
   let patchSources: PatchSource[];
+  let usedPreExtractedNativePatches = false;
 
   if (options.nativePatches && options.nativePatches.length > 0) {
     const validPre = options.nativePatches.filter(
       (p) => isValidRaster(p.buffer) && Math.min(p.buffer.width, p.buffer.height) >= MIN_PATCH_SIZE,
     );
     if (validPre.length > 0) {
+      usedPreExtractedNativePatches = true;
       const minPre = Math.min(...validPre.map((p) => Math.min(p.buffer.width, p.buffer.height)));
       patchSize = minPre >= 256 ? 256 : minPre >= 128 ? 128 : MIN_PATCH_SIZE;
       patchSources = validPre.map((p) => ({
@@ -1174,6 +1246,7 @@ export function analyzePrintRecapture(
       if (patchAxialGrid >= 6.5) patchesWithAxialGrid += 1;
 
       // Measure angular offset between strongest chroma peak and luma peaks (CMYK screen offset!)
+      let patchChromaLumaOffsetDeg = 0;
       if (lumaSpec.dominantAnglesDeg.length > 0 && chromaCombinedClusters.length > 0) {
         let bestOffset = 0;
         for (const ch of chromaCombinedClusters.slice(0, 3)) {
@@ -1184,6 +1257,7 @@ export function analyzePrintRecapture(
           }
           if (minDistToLuma > bestOffset) bestOffset = minDistToLuma;
         }
+        patchChromaLumaOffsetDeg = bestOffset;
         if (bestOffset > maxChromaLumaAngleOffsetDeg) {
           maxChromaLumaAngleOffsetDeg = bestOffset;
         }
@@ -1196,37 +1270,49 @@ export function analyzePrintRecapture(
         if (domFreq > 0) patchRosetteFreqs.push(domFreq);
       }
 
-      // Chroma moire beat: check peak prominence AND whether chroma peaks beat luma at same frequency
-      const patchChromaBeat = Math.max(
-        patchChromaPeak,
-        cbSpec.axialNonJpegMaxRatio,
-        crSpec.axialNonJpegMaxRatio,
-      );
-      if (patchChromaBeat > maxChromaBeatPeak) maxChromaBeatPeak = patchChromaBeat;
+      // Guard against 1D colored striped textures (e.g. diagonal red/cyan striped shirt):
+      // when only a single orientation exists and luma shares that exact stripe angle, do not
+      // count the collinear 1D stripe as camera-vs-halftone color moire. Multi-orientation beats
+      // and isoluminant chroma moire (where luma lacks the stripe) remain fully detected.
+      const is1dCollinearStripe =
+        combinedDistinctAngles <= 1 &&
+        lumaSpec.distinctAngles >= 1 &&
+        patchChromaLumaOffsetDeg < 10 &&
+        patchAxialGrid < PEAK_PROMINENCE_MIN;
 
-      // Compute excess chroma peak relative to luma power at each chroma peak bin
-      for (const chSpec of [cbSpec, crSpec]) {
-        for (const pk of chSpec.offAxisPeaks.slice(0, 4)) {
-          const half = patchSize >> 1;
-          const idx = (pk.ky + half) * patchSize + (pk.kx + half);
-          const chPwr = chSpec.powerShifted[idx]!;
-          const yPwr = lumaSpec.powerShifted[idx]!;
-          // In natural photos, luma spectral power at any spatial structure is >> chroma power.
-          // Strong chroma moire beats can approach or exceed luma power at the beat frequency.
-          const relRatio = Math.sqrt(chPwr / Math.max(yPwr, 1e-6)) * (pk.ampRatio / 6);
-          if (relRatio > maxChromaExcessPeak) {
-            maxChromaExcessPeak = relRatio;
+      if (!is1dCollinearStripe) {
+        // Chroma moire beat: check peak prominence AND whether chroma peaks beat luma at same frequency
+        const patchChromaBeat = Math.max(
+          patchChromaPeak,
+          cbSpec.axialNonJpegMaxRatio,
+          crSpec.axialNonJpegMaxRatio,
+        );
+        if (patchChromaBeat > maxChromaBeatPeak) maxChromaBeatPeak = patchChromaBeat;
+
+        // Compute excess chroma peak relative to luma power at each chroma peak bin
+        for (const chSpec of [cbSpec, crSpec]) {
+          for (const pk of chSpec.offAxisPeaks.slice(0, 4)) {
+            const half = patchSize >> 1;
+            const idx = (pk.ky + half) * patchSize + (pk.kx + half);
+            const chPwr = chSpec.powerShifted[idx]!;
+            const yPwr = lumaSpec.powerShifted[idx]!;
+            // In natural photos, luma spectral power at any spatial structure is >> chroma power.
+            // Strong chroma moire beats can approach or exceed luma power at the beat frequency.
+            const relRatio = Math.sqrt(chPwr / Math.max(yPwr, 1e-6)) * (pk.ampRatio / 6);
+            if (relRatio > maxChromaExcessPeak) {
+              maxChromaExcessPeak = relRatio;
+            }
           }
         }
-      }
 
-      // High-frequency interior chroma-to-luma ripple (75%-trimmed SRM residual)
-      const hfY = computeTrimmedHighPassRms(yPlane, patchSize);
-      const hfCb = computeTrimmedHighPassRms(cbPlane, patchSize);
-      const hfCr = computeTrimmedHighPassRms(crPlane, patchSize);
-      const hfChroma = Math.sqrt(0.5 * (hfCb * hfCb + hfCr * hfCr));
-      if (hfY >= 0.8) {
-        chromaLumaRipples.push(hfChroma / hfY);
+        // High-frequency interior chroma-to-luma ripple (75%-trimmed isotropic Laplacian)
+        const hfY = computeTrimmedHighPassRms(yPlane, patchSize);
+        const hfCb = computeTrimmedHighPassRms(cbPlane, patchSize);
+        const hfCr = computeTrimmedHighPassRms(crPlane, patchSize);
+        const hfChroma = Math.sqrt(0.5 * (hfCb * hfCb + hfCr * hfCr));
+        if (hfY >= 0.8) {
+          chromaLumaRipples.push(hfChroma / hfY);
+        }
       }
 
       // Blue-channel subpixel high-frequency ratio vs green (RGB LCD subpixels often spike B/R relative to G)
@@ -1359,15 +1445,11 @@ export function analyzePrintRecapture(
     activePatches >= 3 ? patchesWithRosette >= 2 : patchesWithRosette >= 1;
   const hasCmykChromaRosette =
     maxDistinctAngles >= 3 && (maxChromaPeak >= 4.5 || maxChromaLumaAngleOffsetDeg >= 12);
-  // A tilted 2-axis RGB LCD screen shares the exact same 2 orthogonal angles across Y/Cb/Cr
-  // (chromaLumaAngleOffsetDeg < 12) and often exhibits elevated blue-subpixel HF ripple or
-  // emissive contrast; require either multi-angle CMYK angular offset OR a matte ink-on-paper
-  // tonal floor without RGB blue-subpixel dominance before calling `likely-print-recapture`.
-  const hasRgbSubpixelBias = blueSubpixelRatio >= 1.35 && maxDistinctAngles <= 2;
+  // Require genuine multi-angle print separation (3+ rosette orientations OR >=12 deg chroma-vs-luma
+  // screen offset) to distinguish offset CMYK prints from 2-axis zero-offset grids such as woven oil
+  // canvas, plaid fabric, or tilted matte anti-glare LCD screens (which cap at possible-print-or-screen).
   const hasPrintSurfaceDistinction =
-    hasCmykChromaRosette ||
-    maxChromaLumaAngleOffsetDeg >= 12 ||
-    (tonal.metrics.score >= 0.48 && !hasRgbSubpixelBias);
+    hasCmykChromaRosette || maxDistinctAngles >= 3 || maxChromaLumaAngleOffsetDeg >= 12;
   const strongPrintRosette =
     hasMultiPatchSupport &&
     halftoneScore >= 0.58 &&
@@ -1517,7 +1599,7 @@ export function analyzePrintRecapture(
       "Strong JPEG 8×8 block harmonics were detected and excluded from halftone scoring; heavy JPEG recompression can also mask fine print dots.",
     );
   }
-  if (width < 512 || height < 512) {
+  if (!usedPreExtractedNativePatches && (width < 512 || height < 512)) {
     limitations.push(
       `Analyzed at ${width}×${height} px; downscaled or low-resolution photos often lose camera-resolved halftone dot detail.`,
     );
@@ -2067,14 +2149,15 @@ export function detectPosterQuad(
       // Opposite sides of a perspective-tilted poster can converge by up to ~32 deg
       if (angularDiffMod180Deg(la1.thetaDeg, la2.thetaDeg) > 32) continue;
 
-      for (let k = 0; k < nLines; k += 1) {
-        if (k === i || k === j) continue;
+      // Start k = i + 1 so each unordered pair of opposite-edge pairs {{la1,la2},{lb1,lb2}} is evaluated once.
+      for (let k = i + 1; k < nLines; k += 1) {
+        if (k === j) continue;
         const lb1 = candidateLines[k]!;
         const crossAngle1 = angularDiffMod180Deg(la1.thetaDeg, lb1.thetaDeg);
         if (crossAngle1 < 42 || crossAngle1 > 138) continue;
 
         for (let m = k + 1; m < nLines; m += 1) {
-          if (m === i || m === j) continue;
+          if (m === j) continue;
           const lb2 = candidateLines[m]!;
           if (angularDiffMod180Deg(lb1.thetaDeg, lb2.thetaDeg) > 32) continue;
           const crossAngle2 = angularDiffMod180Deg(la2.thetaDeg, lb2.thetaDeg);

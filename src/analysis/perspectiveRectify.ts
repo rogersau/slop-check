@@ -61,7 +61,7 @@ export type RectifyPosterOptions = {
   outputWidth?: number;
   /** Output height in pixels. Auto-estimated from quad edges if omitted. */
   outputHeight?: number;
-  /** Upper bound for auto-estimated output dimensions (default 2048). */
+  /** Upper bound for auto-estimated output dimensions (default 1280, matching DEFAULT_MAX_RECTIFY_DIMENSION). */
   maxDimension?: number;
   /** How to interpret quad coordinates (default "auto"). */
   coordinateMode?: RectifyCoordinateMode;
@@ -116,6 +116,8 @@ export const FULL_FRAME_QUAD: PosterQuad = [
 
 export const DEFAULT_MAX_RECTIFY_DIMENSION = 1280;
 export const MAX_SAFE_RECTIFY_DIMENSION = 4096;
+export const MAX_SAFE_DESCREEN_DIMENSION = 2048;
+export const MAX_SAFE_DESCREEN_PIXELS = 4_194_304;
 
 const MIN_PIVOT_EPS = 1e-9;
 const MIN_DET_EPS = 1e-12;
@@ -647,12 +649,12 @@ function estimateOutputDimensions(
   quadPx: PosterQuad,
   options: RectifyPosterOptions,
 ): { width: number; height: number } {
-  const maxDim =
+  const explicitMaxDim =
     options.maxDimension !== undefined &&
     Number.isInteger(options.maxDimension) &&
     options.maxDimension >= 2
       ? Math.min(options.maxDimension, MAX_SAFE_RECTIFY_DIMENSION)
-      : DEFAULT_MAX_RECTIFY_DIMENSION;
+      : null;
 
   if (options.outputWidth !== undefined && options.outputHeight !== undefined) {
     if (
@@ -678,23 +680,43 @@ function estimateOutputDimensions(
   let estW = Math.max(2, Math.round(Math.max(topW, botW)) + 1);
   let estH = Math.max(2, Math.round(Math.max(leftH, rightH)) + 1);
 
+  const hasSingleExplicitAxis =
+    options.outputWidth !== undefined || options.outputHeight !== undefined;
+
   if (options.outputWidth !== undefined) {
-    if (!Number.isInteger(options.outputWidth) || options.outputWidth < 2) {
-      throw new RangeError(`outputWidth must be an integer >= 2, got ${options.outputWidth}`);
+    if (
+      !Number.isInteger(options.outputWidth) ||
+      options.outputWidth < 2 ||
+      options.outputWidth > MAX_SAFE_RECTIFY_DIMENSION
+    ) {
+      throw new RangeError(
+        `outputWidth must be an integer in [2, ${MAX_SAFE_RECTIFY_DIMENSION}], got ${options.outputWidth}`,
+      );
     }
     estH = Math.max(2, Math.round((estH * options.outputWidth) / estW));
     estW = options.outputWidth;
   } else if (options.outputHeight !== undefined) {
-    if (!Number.isInteger(options.outputHeight) || options.outputHeight < 2) {
-      throw new RangeError(`outputHeight must be an integer >= 2, got ${options.outputHeight}`);
+    if (
+      !Number.isInteger(options.outputHeight) ||
+      options.outputHeight < 2 ||
+      options.outputHeight > MAX_SAFE_RECTIFY_DIMENSION
+    ) {
+      throw new RangeError(
+        `outputHeight must be an integer in [2, ${MAX_SAFE_RECTIFY_DIMENSION}], got ${options.outputHeight}`,
+      );
     }
     estW = Math.max(2, Math.round((estW * options.outputHeight) / estH));
     estH = options.outputHeight;
   }
 
+  // Honor explicit single-axis dimensions up to MAX_SAFE_RECTIFY_DIMENSION (unless maxDimension was
+  // explicitly passed), while capping fully auto-estimated dimensions to DEFAULT_MAX_RECTIFY_DIMENSION.
+  const cap =
+    explicitMaxDim ??
+    (hasSingleExplicitAxis ? MAX_SAFE_RECTIFY_DIMENSION : DEFAULT_MAX_RECTIFY_DIMENSION);
   const longest = Math.max(estW, estH);
-  if (longest > maxDim) {
-    const scale = maxDim / longest;
+  if (longest > cap) {
+    const scale = cap / longest;
     estW = Math.max(2, Math.round(estW * scale));
     estH = Math.max(2, Math.round(estH * scale));
   }
@@ -1589,6 +1611,15 @@ export function descreenHalftone(
 
   const { width, height, data } = buffer;
   const pixelCount = width * height;
+  if (
+    width > MAX_SAFE_DESCREEN_DIMENSION ||
+    height > MAX_SAFE_DESCREEN_DIMENSION ||
+    pixelCount > MAX_SAFE_DESCREEN_PIXELS
+  ) {
+    throw new RangeError(
+      `Buffer ${width}x${height} exceeds safe descreenHalftone limit (${MAX_SAFE_DESCREEN_DIMENSION}px edge / ${MAX_SAFE_DESCREEN_PIXELS} pixels). Rectify or resize the poster region first.`,
+    );
+  }
   const method = options.method ?? "auto";
   const notchDepth = clamp(options.notchDepth ?? 0.93, 0.1, 0.98);
   const notchSigmaBins = clamp(options.notchSigmaBins ?? 2.0, 0.8, 6.0);

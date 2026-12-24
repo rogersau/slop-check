@@ -7,6 +7,7 @@ import {
   descreenHalftone,
   FULL_FRAME_QUAD,
   invertHomography,
+  MAX_SAFE_DESCREEN_DIMENSION,
   orderQuadCorners,
   rectifyPosterRegion,
   validatePosterQuad,
@@ -394,10 +395,18 @@ describe("rectifyPosterRegion", () => {
     expect(capped.width).toBe(80);
     expect(capped.height).toBe(60);
 
+    // Explicit single-axis outputWidth above DEFAULT_MAX_RECTIFY_DIMENSION is honored up to MAX_SAFE_RECTIFY_DIMENSION
+    const explicitWide = rectifyPosterRegion(src, FULL_FRAME_QUAD, { outputWidth: 1600 });
+    expect(explicitWide.width).toBe(1600);
+    expect(explicitWide.height).toBe(1200);
+
     // Oversized explicit dimensions are safely rejected
     expect(() =>
       rectifyPosterRegion(src, FULL_FRAME_QUAD, { outputWidth: 8000, outputHeight: 8000 }),
     ).toThrow(RangeError);
+    expect(() => rectifyPosterRegion(src, FULL_FRAME_QUAD, { outputWidth: 8000 })).toThrow(
+      RangeError,
+    );
     expect(DEFAULT_MAX_RECTIFY_DIMENSION).toBe(1280);
   });
 
@@ -524,5 +533,14 @@ describe("descreenHalftone", () => {
     });
     const out = descreenHalftone(blocky, { method: "fft-notch", flattenIllumination: false });
     expect(out.appliedNotches).toBe(0);
+  });
+
+  it("enforces safe dimension/pixel limits so raw multi-megapixel photos cannot OOM workers", () => {
+    const oversizedEdge: RasterBuffer = {
+      width: MAX_SAFE_DESCREEN_DIMENSION + 1,
+      height: 64,
+      data: new Uint8ClampedArray((MAX_SAFE_DESCREEN_DIMENSION + 1) * 64 * 4),
+    };
+    expect(() => descreenHalftone(oversizedEdge)).toThrow(RangeError);
   });
 });
