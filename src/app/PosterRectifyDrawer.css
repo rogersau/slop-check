@@ -1,0 +1,599 @@
+/* ==========================================================================
+   Poster Straighten & Scan Drawer — Sunny Design System (Light & Dark)
+   Responsive down to 320px with zero horizontal overflow
+   ========================================================================== */
+
+.poster-drawer {
+  display: grid;
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: var(--radius-md);
+  background: var(--bubble);
+  border: 1.5px solid var(--line-strong);
+  box-shadow: var(--shadow-soft);
+  overflow-x: clip;
+  min-width: 0;
+}
+
+.poster-drawer-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.poster-drawer-title-group {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.poster-drawer-eyebrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--coral);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.poster-context-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: none;
+  letter-spacing: 0;
+  background: var(--v-unk-bg);
+  color: var(--v-unk-fg);
+  border: 1px solid var(--v-unk-bd);
+}
+
+.poster-drawer-head h4 {
+  font-family: var(--font-serif);
+  font-size: 1.24rem;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.2;
+}
+
+.poster-close-btn {
+  flex: none;
+}
+
+.poster-drawer-subtitle {
+  padding: 10px 13px;
+  border-radius: 12px;
+  background: var(--v-caution-bg);
+  border: 1px solid var(--v-caution-bd);
+  color: var(--v-caution-fg);
+  font-size: 0.875rem;
+  font-weight: 700;
+  line-height: 1.45;
+}
+
+/* ---------- Main Two-Column Workspace ---------- */
+.poster-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.95fr);
+  align-items: start;
+  gap: 16px;
+  min-width: 0;
+}
+
+.poster-editor-col,
+.poster-sidebar-col {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+/* ---------- Preset Controls ---------- */
+.poster-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.poster-preset-btn {
+  appearance: none;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  cursor: pointer;
+  font: 700 0.8rem / 1.1 var(--font-sans);
+  transition:
+    background-color 0.15s,
+    color 0.15s,
+    border-color 0.15s;
+}
+
+.poster-preset-btn:hover {
+  border-color: var(--ink);
+  background: var(--paper);
+}
+
+.poster-preset-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on);
+  border-color: var(--accent);
+}
+
+/* ---------- Interactive Corner-Drag Stage ---------- */
+.poster-stage-outer {
+  padding: 22px;
+  border-radius: 13px;
+  background: #191411;
+  border: 1.5px solid var(--line-strong);
+  display: grid;
+  place-items: center;
+  min-width: 0;
+}
+
+.poster-stage {
+  position: relative;
+  width: 100%;
+  margin-inline: auto;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.poster-stage.is-dragging {
+  cursor: grabbing;
+}
+
+.poster-stage-media {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #100d0b;
+}
+
+.poster-stage-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  pointer-events: none;
+}
+
+.poster-stage-placeholder {
+  min-height: 180px;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  text-align: center;
+  color: #e6d7be;
+  font-size: 0.85rem;
+}
+
+.poster-stage-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.poster-svg-mask {
+  fill: rgb(20 17 15 / 54%);
+}
+
+.poster-svg-guide {
+  stroke: rgb(255 249 235 / 45%);
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+}
+
+.poster-svg-outline-shadow {
+  fill: none;
+  stroke: rgb(20 17 15 / 88%);
+  stroke-width: 4;
+  stroke-linejoin: round;
+}
+
+.poster-svg-outline {
+  fill: none;
+  stroke: var(--sun);
+  stroke-width: 2.2;
+  stroke-linejoin: round;
+}
+
+/* Touch-friendly 44x44 corner handles (touch-action: none prevents mobile scroll hijack) */
+.poster-handle {
+  appearance: none;
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  transform: translate(-50%, -50%);
+  cursor: grab;
+  touch-action: none;
+  display: grid;
+  place-items: center;
+  z-index: 2;
+}
+
+.poster-handle:active,
+.poster-handle.is-active {
+  cursor: grabbing;
+  z-index: 3;
+}
+
+.poster-handle-dot {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: #ffcf3e;
+  color: #322419;
+  border: 2.5px solid #322419;
+  box-shadow:
+    0 0 0 2px rgb(255 249 235 / 88%),
+    0 3px 10px rgb(0 0 0 / 50%);
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  transition:
+    transform 0.12s ease,
+    background-color 0.12s ease;
+}
+
+.poster-handle:hover .poster-handle-dot,
+.poster-handle:focus-visible .poster-handle-dot,
+.poster-handle.is-active .poster-handle-dot {
+  transform: scale(1.14);
+  background: var(--coral);
+  color: #322419;
+  border-color: #fff9eb;
+  box-shadow:
+    0 0 0 2px #322419,
+    0 3px 12px rgb(0 0 0 / 55%);
+}
+
+.poster-handle:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 0;
+}
+
+.poster-keyboard-hint {
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.poster-keyboard-hint kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+}
+
+.poster-quad-feedback {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--v-warn-bg);
+  border: 1px solid var(--v-warn-bd);
+  color: var(--v-warn-fg);
+  font-size: 0.81rem;
+  line-height: 1.42;
+}
+
+.poster-quad-feedback svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-top: 2px;
+}
+
+/* ---------- Live Flattened Preview Card ---------- */
+.poster-preview-card {
+  display: grid;
+  gap: 9px;
+  padding: 12px 13px;
+  border-radius: 13px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+
+.poster-preview-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+
+.poster-preview-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.poster-preview-dims {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.poster-preview-frame {
+  position: relative;
+  min-height: 140px;
+  padding: 8px;
+  border-radius: 10px;
+  background: #191411;
+  border: 1px solid var(--line-strong);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+}
+
+.poster-preview-canvas {
+  display: none;
+  max-width: 100%;
+  max-height: 220px;
+  width: auto;
+  height: auto;
+  border-radius: 4px;
+}
+
+.poster-preview-canvas.is-ready {
+  display: block;
+}
+
+.poster-preview-status {
+  font-size: 0.8rem;
+  color: #e6d7be;
+  text-align: center;
+  padding: 8px;
+}
+
+.poster-preview-caption,
+.poster-preview-inline-note {
+  font-size: 0.77rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.poster-preview-inline-note {
+  color: var(--v-warn-fg);
+}
+
+/* ---------- Halftone De-screen Option ---------- */
+.poster-option-card {
+  display: grid;
+  gap: 5px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+}
+
+.poster-checkbox-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--ink);
+  cursor: pointer;
+  line-height: 1.35;
+}
+
+.poster-checkbox-label input {
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  flex: none;
+  accent-color: var(--coral);
+  cursor: pointer;
+}
+
+.poster-option-help {
+  padding-left: 27px;
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.42;
+}
+
+.poster-error-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--v-warn-bg);
+  border: 1px solid var(--v-warn-bd);
+  color: var(--v-warn-fg);
+  font-size: 0.82rem;
+  line-height: 1.42;
+}
+
+.poster-error-box svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-top: 2px;
+}
+
+/* ---------- Primary Actions ---------- */
+.poster-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.poster-scan-btn {
+  flex: 1 1 13rem;
+}
+
+.poster-cancel-btn {
+  flex: 0 1 auto;
+}
+
+/* ---------- Collapsible Human Visual Checklist ---------- */
+.poster-checklist {
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.poster-checklist summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--ink);
+  list-style: none;
+}
+
+.poster-checklist summary::-webkit-details-marker {
+  display: none;
+}
+
+.poster-checklist-summary-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.poster-checklist summary svg {
+  width: 16px;
+  height: 16px;
+  color: var(--coral);
+  flex: none;
+}
+
+.poster-checklist-toggle {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  display: inline-grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 800;
+}
+
+.poster-checklist-toggle::before {
+  content: "+";
+}
+
+.poster-checklist[open] .poster-checklist-toggle::before {
+  content: "−";
+}
+
+.poster-checklist-body {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+  font-size: 0.83rem;
+  color: var(--muted);
+  line-height: 1.48;
+}
+
+.poster-checklist-body ul {
+  margin: 0;
+  padding-left: 1.2rem;
+  display: grid;
+  gap: 6px;
+}
+
+.poster-checklist-body strong {
+  color: var(--ink);
+}
+
+.poster-checklist-reminder {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+/* ---------- Mandatory Analog-Hole Honesty Caveat ---------- */
+.poster-honest-caveat {
+  font-size: 0.8rem;
+  color: var(--muted);
+  line-height: 1.45;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+/* ---------- Responsive (320px -> desktop) ---------- */
+@media (max-width: 44rem) {
+  .poster-drawer {
+    padding: 14px;
+  }
+
+  .poster-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .poster-stage-outer {
+    padding: 20px;
+  }
+
+  .poster-actions {
+    flex-direction: column;
+  }
+
+  .poster-scan-btn,
+  .poster-cancel-btn {
+    width: 100%;
+    flex: none;
+  }
+}
+
+@media (max-width: 24rem) {
+  .poster-drawer {
+    padding: 12px;
+    gap: 12px;
+  }
+
+  .poster-stage-outer {
+    padding: 18px;
+  }
+
+  .poster-option-help {
+    padding-left: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .poster-preset-btn,
+  .poster-handle-dot {
+    transition: none;
+  }
+}
