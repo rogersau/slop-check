@@ -180,6 +180,31 @@
   gap: 8px 12px;
 }
 
+.visual-result-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.visual-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 0.74rem;
+  font-weight: 700;
+  background: var(--v-unk-bg);
+  color: var(--v-unk-fg);
+  border: 1px solid var(--v-unk-bd);
+}
+
+.visual-mode-badge-subtle {
+  background: var(--surface);
+  color: var(--muted);
+  border-color: var(--line-strong);
+}
+
 .visual-verdict-badge {
   display: inline-flex;
   align-items: center;

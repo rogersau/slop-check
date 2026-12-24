@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { RasterBuffer } from "../analysis/pixelForensics";
 import { TRUST_SNAPSHOT } from "../analysis/trust/snapshot";
 import type { RemoteCapabilities } from "../../shared/remote";
 import type { CredentialValidation, Detection, Finding, FindingScope } from "../domain/analysis";
@@ -16,6 +17,7 @@ import { ForensicLab } from "./ForensicLab";
 import { ForensicLedger, toForensicSummaryView } from "./ForensicLedger";
 import { ImagePreview } from "./ImagePreview";
 import { ImageFingerprint } from "./ImageFingerprint";
+import { PosterRectifyDrawer } from "./PosterRectifyDrawer";
 import { RecordedHistory } from "./RecordedHistory";
 import { SignalBreakdown } from "./SignalBreakdown";
 import { TurnstileWidget } from "./TurnstileWidget";
@@ -146,10 +148,15 @@ export function ResultView({
   const [findingPage, setFindingPage] = useState(0);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [turnstileResetNonce, setTurnstileResetNonce] = useState(0);
+  const [posterDrawerState, setPosterDrawerState] = useState<{
+    scanId: string | null;
+    open: boolean;
+  }>({ scanId: state.scanId, open: false });
 
   const evidenceHeading = useRef<HTMLHeadingElement>(null);
   const forensicLabRef = useRef<HTMLDivElement>(null);
   const visualPanelRef = useRef<HTMLDivElement>(null);
+  const posterDrawerRef = useRef<HTMLDivElement>(null);
   const pendingScrollRef = useRef<FusionLayerId | null>(null);
 
   const { info, localCheck } = state;
@@ -157,6 +164,53 @@ export function ResultView({
   // Lift Layer 3 & Layer 4 controllers so Simple/Technical view switches stay instant & synchronized.
   const pixelController = usePixelForensicsController(state.bytes, info, state.scanId, offline);
   const visualController = useVisualScanController(state.bytes, state.scanId);
+
+  const recapture = pixelController.result?.recapture ?? null;
+  const posterQuad = pixelController.result?.posterQuad ?? null;
+  const posterDrawerOpen = posterDrawerState.scanId === state.scanId && posterDrawerState.open;
+
+  const setPosterDrawerOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      setPosterDrawerState((prev) => {
+        const currentOpen = prev.scanId === state.scanId ? prev.open : false;
+        const resolved = typeof next === "function" ? next(currentOpen) : next;
+        return { scanId: state.scanId, open: resolved };
+      });
+    },
+    [state.scanId],
+  );
+
+  const handleOpenPosterDrawer = useCallback(() => {
+    setPosterDrawerOpen(true);
+    requestAnimationFrame(() => {
+      const behavior: ScrollBehavior =
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+          ? "auto"
+          : "smooth";
+      posterDrawerRef.current?.scrollIntoView({ behavior, block: "nearest" });
+    });
+  }, [setPosterDrawerOpen]);
+
+  const handleTogglePosterDrawer = useCallback(() => {
+    if (posterDrawerOpen) {
+      setPosterDrawerOpen(false);
+    } else {
+      handleOpenPosterDrawer();
+    }
+  }, [handleOpenPosterDrawer, posterDrawerOpen, setPosterDrawerOpen]);
+
+  const handleScanRectifiedPoster = useCallback(
+    (rectified: RasterBuffer, options: { descreen: boolean }) => {
+      setPosterDrawerOpen(false);
+      visualController.run({
+        scanMode: "printed-poster",
+        rectifiedBuffer: rectified,
+        descreen: options.descreen,
+      });
+    },
+    [setPosterDrawerOpen, visualController],
+  );
 
   const scrollToLayer = useCallback((layerId: FusionLayerId) => {
     const behavior: ScrollBehavior =
@@ -294,6 +348,7 @@ export function ResultView({
             watermarks: local?.watermarks ?? null,
             jpegFingerprint: local?.forensics?.jpegFingerprint ?? null,
             pixelMetrics: pixelController.result?.metrics ?? null,
+            recapture,
             pixelError: pixelController.errorMessage,
             visualResult: visualController.result,
             visualError: visualController.errorMessage,
@@ -305,6 +360,7 @@ export function ResultView({
       local?.watermarks,
       local?.forensics?.jpegFingerprint,
       pixelController.result?.metrics,
+      recapture,
       pixelController.errorMessage,
       visualController.result,
       visualController.errorMessage,
@@ -316,9 +372,11 @@ export function ResultView({
   // statistics (which also trigger on bokeh, smooth skies, or graphics) false-alarm clean photos.
   const unifiedVerdict = useMemo(() => {
     if (!headline) return null;
+    const visualResult = visualController.result;
+    const isPosterScan = visualResult?.scanMode === "printed-poster";
     const visualFoundAi =
-      visualController.result?.verdict === "strong-ai-visual" ||
-      visualController.result?.verdict === "moderate-ai-visual";
+      visualResult?.verdict === "strong-ai-visual" ||
+      visualResult?.verdict === "moderate-ai-visual";
 
     if (
       visualFoundAi &&
@@ -329,15 +387,18 @@ export function ResultView({
       return {
         kind: "ai-related" as const,
         title: fusion.title,
-        detail: fusion.subtitle,
+        detail: isPosterScan
+          ? `${fusion.subtitle} Scanned the straightened printed artwork — accuracy is lower on photographed prints than on original digital files.`
+          : fusion.subtitle,
         strength: "limited" as const,
-        pillLabel: fusion.strengthLabel,
-        nextStep:
-          "Visual and pixel checks are clues, not cryptographic proof. Look for the original source file if it matters.",
+        pillLabel: isPosterScan ? `${fusion.strengthLabel} · Poster scan` : fusion.strengthLabel,
+        nextStep: isPosterScan
+          ? "This scanned the straightened printed artwork. Visual checks on photographed prints are screening clues with lower accuracy than on original digital files — look for the original digital source if it matters."
+          : "Visual and pixel checks are clues, not cryptographic proof. Look for the original source file if it matters.",
       };
     }
     if (
-      visualController.result?.verdict === "strong-ai-visual" &&
+      visualResult?.verdict === "strong-ai-visual" &&
       fusion &&
       headline.kind === "credentials" &&
       fusion.tier === "conflicting"
@@ -345,11 +406,32 @@ export function ResultView({
       return {
         kind: "review" as const,
         title: fusion.title,
-        detail: fusion.subtitle,
+        detail: isPosterScan
+          ? `${fusion.subtitle} Accuracy is lower on photographed prints than on original digital files.`
+          : fusion.subtitle,
         strength: "conflicting" as const,
-        pillLabel: "Conflicting signals",
-        nextStep:
-          "A verified camera record disagrees with the Visual AI scan. Switch to Technical view to compare both.",
+        pillLabel: isPosterScan ? "Conflicting signals · Poster scan" : "Conflicting signals",
+        nextStep: isPosterScan
+          ? "Your camera signed the photo you took, while the straightened-artwork scan flagged visual AI clues (lower accuracy on photographed prints than on original digital files). Switch to Technical view to compare both."
+          : "A verified camera record disagrees with the Visual AI scan. Switch to Technical view to compare both.",
+      };
+    }
+    if (
+      isPosterScan &&
+      visualResult &&
+      (headline.kind === "no-signals" || headline.kind === "credentials")
+    ) {
+      const posterSuffix =
+        visualResult.verdict === "inconclusive"
+          ? " The straightened printed artwork scan was inconclusive — scores in this band overlap between photographed real and AI prints, and accuracy is lower than on original digital files."
+          : " No strong AI visual patterns were found in the straightened printed artwork — accuracy is lower on photographed prints than on original digital files, and this does not prove human authorship.";
+      return {
+        kind: headline.kind,
+        title: headline.title,
+        detail: `${headline.detail}${posterSuffix}`,
+        strength: guide?.strength ?? "none",
+        pillLabel: guide?.label ?? null,
+        nextStep: guide?.nextStep ?? null,
       };
     }
     return {
@@ -474,10 +556,37 @@ export function ResultView({
     visualController.result === null &&
     fusion?.tier !== "verified-ai";
 
+  const showRecaptureBanner =
+    !checking &&
+    Boolean(state.bytes && state.scanId) &&
+    recapture !== null &&
+    (recapture.likelihoodTier === "likely-print-recapture" ||
+      recapture.likelihoodTier === "possible-print-or-screen");
+
+  const halftoneDetected = Boolean(recapture && recapture.metrics.halftone.rosetteScore >= 0.45);
+
+  const recaptureBannerChip =
+    recapture?.surfaceClassification === "likely-screen"
+      ? "Possible screen photo"
+      : recapture?.likelihoodTier === "likely-print-recapture"
+        ? "Printed surface detected"
+        : recapture?.surfaceClassification === "likely-print"
+          ? "Possible printed poster"
+          : "Possible print or screen photo";
+
+  const recaptureBannerCopy =
+    recapture?.surfaceClassification === "likely-screen"
+      ? "This looks like a photo of a screen. Photographing a display strips digital signatures and watermarks, so missing tags are expected — if it’s a printed poster instead, you can straighten and scan the artwork."
+      : recapture?.surfaceClassification === "likely-print"
+        ? "This looks like a photo of a printed poster. Printing strips digital signatures and watermarks, so missing tags are expected."
+        : "This looks like a photo of a printed poster or screen. Printing strips digital signatures and watermarks, so missing tags are expected.";
+
   const showCompactVisualCard =
     detailMode === "simple" &&
     Boolean(state.bytes && state.scanId) &&
-    (visualController.result !== null || visualController.status === "error");
+    (visualController.result !== null ||
+      visualController.status === "error" ||
+      (visualController.status === "running" && !showTopVisualPrompt));
 
   const remoteCheckSection =
     local && !checking && remoteChecker && remoteProvider ? (
@@ -664,20 +773,87 @@ export function ResultView({
                         ? "No tags left in this file — scan the pixels directly with our on-device AI model."
                         : "Want a second check? Scan the pixels directly with our on-device AI model."}
                     </p>
-                    <button
-                      type="button"
-                      className="button-primary sunny-ai-cta-btn"
-                      onClick={visualController.run}
-                    >
-                      Scan pixels with AI
-                    </button>
+                    <div className="sunny-ai-cta-actions">
+                      <button
+                        type="button"
+                        className="button-primary sunny-ai-cta-btn"
+                        onClick={() => visualController.run()}
+                      >
+                        Scan pixels with AI
+                      </button>
+                      {!showRecaptureBanner ? (
+                        <button
+                          type="button"
+                          className="button-quiet sunny-poster-link"
+                          aria-expanded={posterDrawerOpen}
+                          onClick={handleTogglePosterDrawer}
+                        >
+                          Photo of a printed poster?
+                        </button>
+                      ) : null}
+                    </div>
                   </>
                 )}
+              </div>
+            ) : !checking && Boolean(state.bytes && state.scanId) && !showRecaptureBanner ? (
+              <div className="sunny-poster-entry">
+                <button
+                  type="button"
+                  className="button-quiet sunny-poster-link"
+                  aria-expanded={posterDrawerOpen}
+                  onClick={handleTogglePosterDrawer}
+                >
+                  {visualController.result?.scanMode === "printed-poster"
+                    ? "Photo of a printed poster? Adjust corners & re-scan"
+                    : "Photo of a printed poster?"}
+                </button>
               </div>
             ) : null}
           </div>
         ) : null}
       </div>
+
+      {showRecaptureBanner ? (
+        <aside
+          className="recapture-banner"
+          aria-label="Printed poster or screen capture notice"
+          data-recapture-tier={recapture.likelihoodTier}
+          data-surface={recapture.surfaceClassification}
+        >
+          <div className="recapture-banner-body">
+            <span className="recapture-banner-chip">{recaptureBannerChip}</span>
+            <p className="recapture-banner-copy">{recaptureBannerCopy}</p>
+          </div>
+          <button
+            type="button"
+            className={
+              posterDrawerOpen
+                ? "button button-small recapture-banner-btn"
+                : "button-primary recapture-banner-btn"
+            }
+            aria-expanded={posterDrawerOpen}
+            onClick={handleTogglePosterDrawer}
+          >
+            {posterDrawerOpen ? "Hide poster tool" : "Straighten poster & scan artwork"}
+          </button>
+        </aside>
+      ) : null}
+
+      {posterDrawerOpen && state.bytes ? (
+        <div ref={posterDrawerRef} className="poster-drawer-slot">
+          <PosterRectifyDrawer
+            originalUrl={state.previewUrl}
+            blob={state.bytes}
+            initialQuad={posterQuad?.quad ?? null}
+            quadDetected={posterQuad?.detected ?? false}
+            recaptureLikelihood={recapture?.likelihoodTier ?? "none"}
+            halftoneDetected={halftoneDetected}
+            scanning={visualController.status === "running"}
+            onScanRectified={handleScanRectifiedPoster}
+            onClose={() => setPosterDrawerOpen(false)}
+          />
+        </div>
+      ) : null}
 
       {state.source?.kind === "example" ? (
         <p className="sample-notice">
@@ -782,7 +958,7 @@ export function ResultView({
             pixelRunning={pixelController.phase === "running"}
             visualRunning={visualController.status === "running"}
             onRunPixelForensics={pixelController.trigger}
-            onRunVisualModel={visualController.run}
+            onRunVisualModel={() => visualController.run()}
             onInspectLayer={handleInspectLayer}
           />
         ) : null}

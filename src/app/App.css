@@ -1073,6 +1073,96 @@ input::placeholder {
   font-size: 0.84rem;
 }
 
+.sunny-ai-cta-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.sunny-poster-link {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--muted);
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  text-align: left;
+}
+
+.sunny-poster-link:hover {
+  color: var(--ink);
+}
+
+.sunny-poster-entry {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+/* Auto Recapture Context Banner & Inline Poster Straighten Slot */
+.recapture-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  margin: 0 0 18px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--v-caution-bg);
+  border: 1.5px solid var(--v-caution-bd);
+  color: var(--ink);
+  box-shadow: var(--shadow-soft);
+}
+
+.recapture-banner-body {
+  flex: 1 1 15rem;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.recapture-banner-chip {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 0.74rem;
+  font-weight: 700;
+  background: var(--bubble);
+  color: var(--v-caution-fg);
+  border: 1px solid var(--v-caution-bd);
+}
+
+.recapture-banner-copy {
+  font-size: 0.875rem;
+  line-height: 1.48;
+  color: var(--ink);
+}
+
+.recapture-banner-btn {
+  flex: 0 1 auto;
+  min-height: 44px;
+  padding: 8px 16px;
+  font-size: 0.875rem;
+}
+
+.poster-drawer-slot {
+  margin: 0 0 20px;
+  scroll-margin-top: 16px;
+}
+
+.poster-drawer-slot .poster-drawer-title-group {
+  flex: 1 1 0;
+}
+
+.poster-drawer-slot .poster-checklist > summary::before {
+  display: none;
+}
+
 .sunny-ai-progress {
   width: 100%;
   display: grid;
@@ -2159,6 +2249,12 @@ dialog::backdrop {
     top: -10px;
     transform: rotate(135deg);
   }
+  .recapture-banner {
+    padding: 13px 14px;
+  }
+  .recapture-banner-btn {
+    width: 100%;
+  }
   .evidence-guide {
     grid-template-columns: 1fr;
   }
@@ -2252,6 +2348,7 @@ dialog::backdrop {
   .intake,
   .session-queue,
   .actions,
+  .poster-drawer-slot,
   .export-details,
   .remote-check {
     display: none !important;

@@ -455,4 +455,61 @@ describe("VisualModelPanel markup", () => {
     expect(html).toContain("not a calibrated probability");
     expect(html).not.toContain("100% authentic");
   });
+
+  it("renders Poster-Mode meter zones (35% / 94% / 96.5%), mode badges, and provisional synthetic print corpus label", () => {
+    const posterUncertain = interpretVisualScore(0.88, undefined, "printed-poster");
+    const posterUncertainResult: VisualModelResult = {
+      ...SAMPLE_RESULT,
+      aiScore: 0.88,
+      verdict: posterUncertain.verdict,
+      verdictLabel: posterUncertain.verdictLabel,
+      summary: posterUncertain.summary,
+      scanMode: "printed-poster",
+      descreened: true,
+      benchmarkSummary: { ...PRINT_POSTER_BENCHMARK_SUMMARY },
+      limitations: [...PRINT_POSTER_LIMITATIONS],
+    };
+    const uncertainHtml = renderToStaticMarkup(
+      createElement(VisualModelPanel, {
+        blob: new Blob([new Uint8Array([1, 2, 3])]),
+        scanId: "scan-poster-1",
+        result: posterUncertainResult,
+      }),
+    );
+
+    // Wide Poster-Mode meter bands: 0..35% clean, 35..94% (59% wide) abstain, 94..96.5% (2.5%) moderate, 96.5..100% (3.5%) strong
+    expect(uncertainHtml).toContain('style="left:0%;width:35%"');
+    expect(uncertainHtml).toContain('style="left:35%;width:59%"');
+    expect(uncertainHtml).toContain('style="left:94%;width:2.5%"');
+    expect(uncertainHtml).toContain('style="left:96.5%;width:3.5%"');
+    // Score 0.88 sits at 88% inside the wide 35..94% Uncertain band, NOT Strong AI
+    expect(uncertainHtml).toContain('aria-valuenow="88"');
+    expect(uncertainHtml).toContain("Inconclusive (poster scan)");
+    expect(uncertainHtml).toContain("Printed poster scan");
+    expect(uncertainHtml).toContain("Halftone de-screened");
+    expect(uncertainHtml).toContain("Measured synthetic print corpus (36 images, provisional)");
+    expect(uncertainHtml).not.toContain("Measured corpus (36 public images)");
+
+    // Score 0.968 -> 97% marker lands cleanly inside the >=96.5% Strong AI zone
+    const posterStrong = interpretVisualScore(0.968, undefined, "printed-poster");
+    const posterStrongResult: VisualModelResult = {
+      ...posterUncertainResult,
+      aiScore: 0.968,
+      verdict: posterStrong.verdict,
+      verdictLabel: posterStrong.verdictLabel,
+      summary: posterStrong.summary,
+      descreened: false,
+    };
+    const strongHtml = renderToStaticMarkup(
+      createElement(VisualModelPanel, {
+        blob: new Blob([new Uint8Array([1, 2, 3])]),
+        scanId: "scan-poster-2",
+        result: posterStrongResult,
+      }),
+    );
+    expect(strongHtml).toContain('aria-valuenow="97"');
+    expect(strongHtml).toContain("Strong visual AI pattern (poster scan)");
+    expect(strongHtml).toContain("Printed poster scan");
+    expect(strongHtml).not.toContain("Halftone de-screened");
+  });
 });

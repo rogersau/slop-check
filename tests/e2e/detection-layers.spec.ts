@@ -5,6 +5,11 @@ import {
   buildStandardQuantTable,
   JPEG_ZIGZAG_TO_NATURAL,
 } from "../../src/analysis/jpegFingerprint";
+import {
+  applyHomography,
+  computeHomographyBetweenQuads,
+  type PosterQuad,
+} from "../../src/analysis/perspectiveRectify";
 import { embedSdDwtDctWatermarkForTest } from "../../src/analysis/watermarks";
 
 const BASE_URL = "http://127.0.0.1:4173";
@@ -111,6 +116,111 @@ function buildAnnexKJpegQ85(): Buffer {
   ]);
 
   return Buffer.concat([Buffer.from([0xff, 0xd8]), dqt, sof0, dhtDc, dhtAc, sosAndData]);
+}
+
+/** Builds a synthetic tilted CMYK-halftoned framed poster on a gallery wall (triggers both auto-recapture & quad detection). */
+function buildTiltedHalftonePosterPng(): Buffer {
+  const width = 640;
+  const height = 540;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+
+  const truePxQuad: PosterQuad = [
+    { x: 0.14 * (width - 1), y: 0.11 * (height - 1) },
+    { x: 0.85 * (width - 1), y: 0.16 * (height - 1) },
+    { x: 0.89 * (width - 1), y: 0.87 * (height - 1) },
+    { x: 0.1 * (width - 1), y: 0.82 * (height - 1) },
+  ];
+  const unitQuad: PosterQuad = [
+    { x: 0, y: 0 },
+    { x: 1, y: 0 },
+    { x: 1, y: 1 },
+    { x: 0, y: 1 },
+  ];
+  const homography = computeHomographyBetweenQuads(truePxQuad, unitQuad);
+  if (!homography) throw new Error("Failed to build poster test homography");
+
+  const dotLattice = (x: number, y: number, angleDeg: number, freq: number): number => {
+    const rad = (angleDeg * Math.PI) / 180;
+    const u = x * Math.cos(rad) + y * Math.sin(rad);
+    const v = -x * Math.sin(rad) + y * Math.cos(rad);
+    return 0.5 * (Math.cos(2 * Math.PI * freq * u) + Math.cos(2 * Math.PI * freq * v));
+  };
+
+  let rng = 0x51a7_2026;
+  const nextNoise = (): number => {
+    rng = (rng + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(rng ^ (rng >>> 15), 1 | rng);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (((t ^ (t >>> 14)) >>> 0) / 0x1_0000_0000 - 0.5) * 4;
+  };
+
+  const clampByte = (v: number): number => (v <= 0 ? 0 : v >= 255 ? 255 : Math.round(v));
+  const freq = 0.21;
+
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const pt = applyHomography(homography.forward, x, y);
+      const noise = nextNoise();
+      const idx = (y * width + x) * 4;
+
+      if (pt && pt.x >= 0 && pt.x <= 1 && pt.y >= 0 && pt.y <= 1) {
+        const lamp = 0.88 + 0.2 * (0.65 * pt.x + 0.35 * pt.y);
+        let r: number;
+        let g: number;
+        let b: number;
+
+        // Crisp paper border around colorful sunset-and-ridge artwork interior
+        if (pt.x < 0.08 || pt.x > 0.92 || pt.y < 0.08 || pt.y > 0.92) {
+          r = 228;
+          g = 220;
+          b = 205;
+        } else {
+          const ax = (pt.x - 0.08) / 0.84;
+          const ay = (pt.y - 0.08) / 0.84;
+          const sunDist = Math.hypot(ax - 0.52, ay - 0.36);
+          const ridgeY = 0.62 + 0.09 * Math.sin(ax * Math.PI * 2.4);
+          if (ay > ridgeY) {
+            r = 56 + 38 * ax;
+            g = 72 + 28 * (1 - ay);
+            b = 98 + 32 * (1 - ax);
+          } else if (sunDist < 0.16) {
+            r = 222;
+            g = 152;
+            b = 84;
+          } else {
+            r = 198 - 44 * ay + 24 * ax;
+            g = 144 + 42 * (1 - ay);
+            b = 118 + 68 * (1 - ay);
+          }
+        }
+
+        // Angled CMYK halftone rosette (15°, 75°, 45°) on matte paper tonal floor
+        const cDot = dotLattice(x, y, 15, freq) * 18;
+        const mDot = dotLattice(x, y, 75, freq) * 18;
+        const kDot = dotLattice(x, y, 45, freq) * 15;
+
+        rgba[idx] = clampByte(
+          Math.max(20, Math.min(242, r * lamp - cDot + mDot * 0.35 + kDot + noise)),
+        );
+        rgba[idx + 1] = clampByte(
+          Math.max(20, Math.min(242, g * lamp - mDot + cDot * 0.25 + kDot + noise)),
+        );
+        rgba[idx + 2] = clampByte(
+          Math.max(20, Math.min(242, b * lamp + cDot * 0.3 + mDot * 0.3 + kDot + noise)),
+        );
+        rgba[idx + 3] = 255;
+      } else {
+        // Darker warm-charcoal gallery wall so poster edges stand out cleanly
+        const wall = 54 + 6 * Math.sin(x * 0.09) + 5 * Math.cos(y * 0.11) + noise;
+        rgba[idx] = clampByte(wall + 4);
+        rgba[idx + 1] = clampByte(wall);
+        rgba[idx + 2] = clampByte(wall - 4);
+        rgba[idx + 3] = 255;
+      }
+    }
+  }
+
+  return encodeRgbaToPng(rgba, width, height);
 }
 
 async function setupLocalOnlyPage(page: Page, context: BrowserContext) {
@@ -345,6 +455,99 @@ test.describe("4-layer AI detection integration", () => {
       expect(overflow.visualOverflow).toBe(false);
     }
 
+    expect(externalRequests).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("opens PosterRectifyDrawer manually at 320px light/dark and auto-surfaces recapture banner on tilted CMYK halftone posters with zero external requests", async ({
+    page,
+    context,
+  }) => {
+    const { consoleErrors, externalRequests, localRequests } = await setupLocalOnlyPage(
+      page,
+      context,
+    );
+
+    const article = page.locator("article[data-scan-id]");
+
+    // 1. Manual entry point ("Photo of a printed poster?") on a normal fixture + 320px light/dark zero overflow
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.setViewportSize({ width: 320, height: 900 });
+      await page.emulateMedia({ colorScheme });
+      await page.setInputFiles("#image-input", join(FIXTURES, "no-manifest.png"));
+      await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
+
+      const manualPosterBtn = page.getByRole("button", { name: "Photo of a printed poster?" });
+      await expect(manualPosterBtn).toBeVisible();
+      await manualPosterBtn.click();
+
+      const drawer = page.locator(".poster-drawer");
+      await expect(drawer).toBeVisible();
+      await expect(drawer).toContainText(
+        "Drag the 4 corners onto the artwork itself — leave out poster borders and text.",
+      );
+      await expect(drawer.locator(".poster-handle")).toHaveCount(4);
+      await expect(
+        drawer.getByRole("checkbox", { name: /Remove printer halftone dots/i }),
+      ).toBeVisible();
+      await expect(drawer.locator(".poster-preview-canvas.is-ready")).toBeVisible({
+        timeout: 15_000,
+      });
+
+      const overflow = await page.evaluate(() => ({
+        viewport: window.innerWidth,
+        docScroll: document.documentElement.scrollWidth,
+        bodyScroll: document.body.scrollWidth,
+        drawerOverflow:
+          (document.querySelector(".poster-drawer")?.scrollWidth ?? 0) >
+          (document.querySelector(".poster-drawer")?.clientWidth ?? 0),
+      }));
+      expect(overflow.docScroll).toBeLessThanOrEqual(overflow.viewport);
+      expect(overflow.bodyScroll).toBeLessThanOrEqual(overflow.viewport);
+      expect(overflow.drawerOverflow).toBe(false);
+    }
+
+    // 2. Upload a synthetic tilted CMYK-halftoned poster PNG -> drawer resets closed & auto recapture banner appears locally
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.emulateMedia({ colorScheme: "light" });
+    const posterPng = buildTiltedHalftonePosterPng();
+    await page.setInputFiles("#image-input", {
+      name: "tilted-cmyk-poster.png",
+      mimeType: "image/png",
+      buffer: posterPng,
+    });
+    await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
+    await expect(page.locator(".poster-drawer")).toHaveCount(0);
+
+    const recaptureBanner = page.locator(".recapture-banner");
+    await expect(recaptureBanner).toBeVisible({ timeout: 30_000 });
+    await expect(recaptureBanner).toHaveAttribute("data-recapture-tier", "likely-print-recapture");
+    await expect(recaptureBanner).toHaveAttribute("data-surface", "likely-print");
+    await expect(recaptureBanner).toContainText(
+      "Printing strips digital signatures and watermarks",
+    );
+
+    const openFromBannerBtn = recaptureBanner.getByRole("button", {
+      name: "Straighten poster & scan artwork",
+    });
+    await expect(openFromBannerBtn).toBeVisible();
+    await openFromBannerBtn.click();
+
+    const posterDrawer = page.locator(".poster-drawer");
+    await expect(posterDrawer).toBeVisible();
+    await expect(posterDrawer.locator(".poster-handle")).toHaveCount(4);
+    await expect(
+      posterDrawer.getByRole("button", { name: "Auto-detect", exact: true }),
+    ).toHaveAttribute("aria-pressed", "true");
+    await expect(
+      posterDrawer.getByRole("checkbox", { name: /Remove printer halftone dots/i }),
+    ).toBeChecked();
+    await expect(posterDrawer.locator(".poster-preview-canvas.is-ready")).toBeVisible({
+      timeout: 15_000,
+    });
+
+    // Zero external network requests and zero visual model worker fetches before clicking scan
+    expect(localRequests.some((url) => url.includes("visualModel.worker"))).toBe(false);
     expect(externalRequests).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });

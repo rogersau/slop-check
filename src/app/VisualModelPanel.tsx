@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   ACTIVE_VISUAL_PROFILE,
   formatModelSize,
+  getVisualThresholdsForMode,
   verdictMeterPercent,
   type VisualModelResult,
   type VisualScanProgress,
@@ -188,10 +189,15 @@ export function VisualModelPanel({
   }
 
   const profile = ACTIVE_VISUAL_PROFILE;
+  const isPosterScan = activeResult?.scanMode === "printed-poster";
+  const thresholds = getVisualThresholdsForMode(activeResult?.scanMode, profile);
   const meterPercent = activeResult ? verdictMeterPercent(activeResult.aiScore) : 0;
-  const lowBandPct = Math.round(profile.thresholds.noStrongMax * 100);
-  const modBandPct = Math.round(profile.thresholds.moderateMin * 100);
-  const strongBandPct = Math.round(profile.thresholds.strongMin * 100);
+  const lowBandPct = Math.round(thresholds.noStrongMax * 1000) / 10;
+  const modBandPct = Math.round(thresholds.moderateMin * 1000) / 10;
+  const strongBandPct = Math.round(thresholds.strongMin * 1000) / 10;
+  const abstainWidthPct = Math.round((modBandPct - lowBandPct) * 10) / 10;
+  const moderateWidthPct = Math.round((strongBandPct - modBandPct) * 10) / 10;
+  const strongWidthPct = Math.round((100 - strongBandPct) * 10) / 10;
 
   return (
     <section
@@ -278,9 +284,21 @@ export function VisualModelPanel({
           aria-label="Visual AI scan result"
         >
           <div className="visual-result-top">
-            <span className="visual-verdict-badge" data-tone={VERDICT_TONE[activeResult.verdict]}>
-              {activeResult.verdictLabel}
-            </span>
+            <div className="visual-result-badges">
+              <span className="visual-verdict-badge" data-tone={VERDICT_TONE[activeResult.verdict]}>
+                {activeResult.verdictLabel}
+              </span>
+              {isPosterScan ? (
+                <>
+                  <span className="visual-mode-badge">Printed poster scan</span>
+                  {activeResult.descreened ? (
+                    <span className="visual-mode-badge visual-mode-badge-subtle">
+                      Halftone de-screened
+                    </span>
+                  ) : null}
+                </>
+              ) : null}
+            </div>
             {!compact ? (
               <span className="visual-timing-meta">
                 {activeResult.backend.toUpperCase()} · {Math.round(activeResult.inferenceMs)} ms
@@ -315,15 +333,15 @@ export function VisualModelPanel({
               />
               <span
                 className="visual-meter-zone visual-meter-zone-abstain"
-                style={{ left: `${lowBandPct}%`, width: `${modBandPct - lowBandPct}%` }}
+                style={{ left: `${lowBandPct}%`, width: `${abstainWidthPct}%` }}
               />
               <span
                 className="visual-meter-zone visual-meter-zone-moderate"
-                style={{ left: `${modBandPct}%`, width: `${strongBandPct - modBandPct}%` }}
+                style={{ left: `${modBandPct}%`, width: `${moderateWidthPct}%` }}
               />
               <span
                 className="visual-meter-zone visual-meter-zone-strong"
-                style={{ left: `${strongBandPct}%`, width: `${100 - strongBandPct}%` }}
+                style={{ left: `${strongBandPct}%`, width: `${strongWidthPct}%` }}
               />
               <span
                 className="visual-meter-marker"
@@ -375,7 +393,9 @@ export function VisualModelPanel({
                 </div>
                 <div>
                   <dt>
-                    Measured corpus ({activeResult.benchmarkSummary.corpusSize} public images)
+                    {isPosterScan
+                      ? `Measured synthetic print corpus (${activeResult.benchmarkSummary.corpusSize} images, provisional)`
+                      : `Measured corpus (${activeResult.benchmarkSummary.corpusSize} public images)`}
                   </dt>
                   <dd>
                     AI recall {formatPercent(activeResult.benchmarkSummary.aiRecall)} · Non-AI false
