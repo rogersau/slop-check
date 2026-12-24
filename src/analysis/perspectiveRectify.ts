@@ -84,11 +84,11 @@ export type DescreenMethod = "auto" | "fft-notch" | "lowpass";
 export type DescreenHalftoneOptions = {
   /** Filtering strategy: "auto" (adaptive FFT notch + mild chroma polish), "fft-notch", or "lowpass". */
   method?: DescreenMethod;
-  /** Notch attenuation depth in [0.1, 0.98] for FFT notch mode (default 0.93). */
+  /** Notch attenuation depth in [0.1, 0.98] for FFT notch mode (default 0.92). */
   notchDepth?: number;
   /** Gaussian notch width in FFT frequency bins (default 2.0). */
   notchSigmaBins?: number;
-  /** Minimum peak prominence ratio (amplitude / background) to notch (default 4.2). */
+  /** Minimum spectral peak prominence threshold to notch (default 3.6 SNR for per-tile FFT notch, 4.2 ratio for lowpass metering). */
   peakThreshold?: number;
   /** Separable Gaussian sigma in pixels when using "lowpass" mode (default 0.9). */
   lowpassSigma?: number;
@@ -1082,11 +1082,11 @@ function reflectIndex(i: number, size: number): number {
   return clamp(idx, 0, size - 1);
 }
 
-/** Periodic Hann window satisfying exact 50% overlap-add (`w[k] + w[k + N/2] = 1`). */
-function makePeriodicHann(n: number): Float64Array {
+/** Half-sample-shifted Hann window for exact 50%-overlap WOLA reconstruction. */
+function makeWolaHann(n: number): Float64Array {
   const win = new Float64Array(n);
   for (let k = 0; k < n; k += 1) {
-    win[k] = 0.5 * (1 - Math.cos((2 * Math.PI * k) / n));
+    win[k] = 0.5 * (1 - Math.cos((2 * Math.PI * (k + 0.5)) / n));
   }
   return win;
 }
@@ -1247,51 +1247,339 @@ function findSpectralNotchPeaks(
   return selected;
 }
 
-/** Builds an even-symmetric unshifted 2D Gaussian notch transfer function `H(v, u) in [1 - depth, 1]`. */
-function buildNotchMask(
-  peaks: readonly SpectralNotchPeak[],
-  n: number,
-  depth: number,
-  sigmaBins: number,
-): Float64Array {
-  const mask = new Float64Array(n * n);
-  mask.fill(1);
-  if (peaks.length === 0) return mask;
+type PerTileWolaNotchResult = {
+  plane: Float32Array;
+  notchesApplied: number;
+  preNotchPower: number;
+  postNotchPower: number;
+};
 
-  const half = n >> 1;
-  const invTwoSigmaSq = 1 / (2 * sigmaBins * sigmaBins);
-  const cutoff = Math.ceil(sigmaBins * 3.5);
-  const bitMask = n - 1;
+/**
+ * Per-tile 50%-overlap Weighted Overlap-Add (WOLA) selective 2D FFT notch filter
+ * on a single Y/Cb/Cr plane.
+ *
+ * Uses tile-mean subtraction + analysis & synthesis Hann windows (zero border
+ * leakage and zero circular ringing), protects DC, low frequencies (`r < 0.109 * N`),
+ * horizontal/vertical axes (text/borders), continuous radial ridges, and JPEG 8x8
+ * DCT harmonics, and enforces a coherent sinusoidal amplitude floor so clean
+ * non-halftone images receive zero notches and remain bit-identical.
+ */
+function applyPerTileWolaNotch(
+  srcPlane: Float32Array,
+  width: number,
+  height: number,
+  tileN: number,
+  options: {
+    notchDepth: number;
+    notchSigmaBins: number;
+    snrThreshold: number;
+    maxPeaksPerTile: number;
+  },
+): PerTileWolaNotchResult {
+  const nPix = width * height;
+  const total = tileN * tileN;
+  const half = tileN >> 1;
+  const mask = tileN - 1;
+  const stride = tileN >> 1;
+  const startOff = -(stride >> 1);
+  const win = makeWolaHann(tileN);
 
-  for (const peak of peaks) {
-    const centers: readonly [number, number][] = [
-      [peak.kx, peak.ky],
-      [-peak.kx, -peak.ky],
-    ];
-    for (const [ckx, cky] of centers) {
-      for (let dy = -cutoff; dy <= cutoff; dy += 1) {
-        const ky = cky + dy;
-        if (ky < -half || ky >= half) continue;
-        const v = (ky + n) & bitMask;
-        const rowOff = v * n;
-        for (let dx = -cutoff; dx <= cutoff; dx += 1) {
-          const kx = ckx + dx;
-          if (kx < -half || kx >= half) continue;
-          // Never attenuate near DC
-          if (kx * kx + ky * ky < 16) continue;
-          const u = (kx + n) & bitMask;
-          const distSq = dx * dx + dy * dy;
-          const gain = 1 - depth * Math.exp(-distSq * invTwoSigmaSq);
-          const idx = rowOff + u;
-          if (gain < mask[idx]!) {
-            mask[idx] = gain;
-          }
-        }
-      }
+  const re = new Float64Array(total);
+  const im = new Float64Array(total);
+  const scRe = new Float64Array(total);
+  const scIm = new Float64Array(total);
+  const logMag = new Float64Array(total);
+  const gain = new Float64Array(total);
+  const tileRaw = new Float64Array(total);
+
+  const acc = new Float64Array(nPix);
+  const wAcc = new Float64Array(nPix);
+
+  const minRad = Math.max(5, Math.round(tileN * 0.109));
+  const maxRad = Math.round(tileN * 0.461);
+  const axialTol = tileN >= 256 ? 3 : 2;
+  const ringStep = tileN >= 256 ? 4 : 3;
+  // Minimum coherent sinusoidal amplitude (~0.75 grey levels across windowed tile)
+  // stays well above 8-bit smooth-gradient quantization staircases (~0.32 levels)
+  // while catching all visible halftone dot screens.
+  const minAmp = 0.75 * (total / 8);
+  const minLogMag = Math.log1p(minAmp);
+
+  const inv2s2 = 1 / (2 * options.notchSigmaBins * options.notchSigmaBins);
+  const notchRad = Math.ceil(options.notchSigmaBins * 3.0);
+
+  let totalNotches = 0;
+  let preNotchPower = 0;
+  let postNotchPower = 0;
+
+  // Process strictly interior (unreflected) tiles first so boundary tiles — where
+  // mirror padding across image borders splits halftone waves — can inherit consensus
+  // interior halftone frequencies cleanly without adding false notches on clean images.
+  const interiorTiles: Array<{ tx: number; ty: number }> = [];
+  const boundaryTiles: Array<{ tx: number; ty: number }> = [];
+  for (let ty = startOff; ty < height; ty += stride) {
+    for (let tx = startOff; tx < width; tx += stride) {
+      const isInterior = tx >= 0 && ty >= 0 && tx + tileN <= width && ty + tileN <= height;
+      if (isInterior) interiorTiles.push({ tx, ty });
+      else boundaryTiles.push({ tx, ty });
     }
   }
 
-  return mask;
+  const interiorPeakMap = new Map<
+    number,
+    { u: number; v: number; count: number; maxSnr: number }
+  >();
+
+  const processTile = (
+    tx: number,
+    ty: number,
+    isInterior: boolean,
+    fallbackPeaks: readonly { u: number; v: number; snr: number }[],
+  ): void => {
+    let tileMean = 0;
+    for (let y = 0; y < tileN; y += 1) {
+      const srcRow = reflectIndex(ty + y, height) * width;
+      const dstRow = y * tileN;
+      for (let x = 0; x < tileN; x += 1) {
+        const val = srcPlane[srcRow + reflectIndex(tx + x, width)]!;
+        tileRaw[dstRow + x] = val;
+        tileMean += val;
+      }
+    }
+    tileMean /= total;
+
+    for (let y = 0; y < tileN; y += 1) {
+      const wy = win[y]!;
+      const rowOff = y * tileN;
+      for (let x = 0; x < tileN; x += 1) {
+        re[rowOff + x] = (tileRaw[rowOff + x]! - tileMean) * wy * win[x]!;
+        im[rowOff + x] = 0;
+      }
+    }
+
+    fft2dInPlace(re, im, tileN, false, scRe, scIm);
+
+    for (let i = 0; i < total; i += 1) {
+      const rVal = re[i]!;
+      const iVal = im[i]!;
+      logMag[i] = Math.log1p(Math.sqrt(rVal * rVal + iVal * iVal));
+    }
+
+    const peaks: Array<{ u: number; v: number; snr: number }> = [];
+    for (let v = 0; v < tileN; v += 1) {
+      const sv = v <= half ? v : v - tileN;
+      if (sv < 0) continue; // Upper half-plane (conjugate symmetry handled in mask)
+      if (Math.abs(sv) <= axialTol) continue; // Protect horizontal axes (text/borders)
+      const vRow = v * tileN;
+
+      for (let u = 0; u < tileN; u += 1) {
+        const su = u <= half ? u : u - tileN;
+        if (sv === 0 && su <= 0) continue;
+        if (Math.abs(su) <= axialTol) continue; // Protect vertical axes
+
+        const r = Math.hypot(su, sv);
+        if (r < minRad || r > maxRad) continue;
+
+        const val = logMag[vRow + u]!;
+        if (val < minLogMag) continue;
+
+        // Protect JPEG 8x8 DCT block cross-harmonics
+        if (isNearJpeg8Harmonic(su, tileN) && isNearJpeg8Harmonic(sv, tileN)) continue;
+
+        // Local 3x3 maximum check
+        let isMax = true;
+        for (let dv = -1; dv <= 1 && isMax; dv += 1) {
+          const vv = ((v + dv + tileN) & mask) * tileN;
+          for (let du = -1; du <= 1; du += 1) {
+            if (dv === 0 && du === 0) continue;
+            if (logMag[vv + ((u + du + tileN) & mask)]! > val) {
+              isMax = false;
+              break;
+            }
+          }
+        }
+        if (!isMax) continue;
+
+        // Local excluded ring (Chebyshev radius `ringStep`) mean & std
+        let sum = 0;
+        let sumSq = 0;
+        let cnt = 0;
+        const vTop = ((v - ringStep + tileN) & mask) * tileN;
+        const vBot = ((v + ringStep + tileN) & mask) * tileN;
+        const uLft = (u - ringStep + tileN) & mask;
+        const uRgt = (u + ringStep + tileN) & mask;
+        for (let d = -ringStep; d <= ringStep; d += 2) {
+          const ud = (u + d + tileN) & mask;
+          const vdRow = ((v + d + tileN) & mask) * tileN;
+          const m0 = logMag[vTop + ud]!;
+          const m1 = logMag[vBot + ud]!;
+          const m2 = logMag[vdRow + uLft]!;
+          const m3 = logMag[vdRow + uRgt]!;
+          sum += m0 + m1 + m2 + m3;
+          sumSq += m0 * m0 + m1 * m1 + m2 * m2 + m3 * m3;
+          cnt += 4;
+        }
+        const mean = sum / cnt;
+        const std = Math.sqrt(Math.max(0, sumSq / cnt - mean * mean));
+        const snr = (val - mean) / Math.max(std, 0.25);
+        if (snr < options.snrThreshold) continue;
+
+        // Radial-ridge guard: isolated halftone peaks drop along the radial ray; edges stay bright
+        const ux = su / r;
+        const uy = sv / r;
+        const rayStep = tileN >= 256 ? 5 : 4;
+        const inVal =
+          logMag[
+            ((Math.round(v - uy * rayStep) + tileN) & mask) * tileN +
+              ((Math.round(u - ux * rayStep) + tileN) & mask)
+          ]!;
+        const outVal =
+          logMag[
+            ((Math.round(v + uy * rayStep) + tileN) & mask) * tileN +
+              ((Math.round(u + ux * rayStep) + tileN) & mask)
+          ]!;
+        if (inVal > mean + 2.0 * Math.max(std, 0.25) && outVal > mean + 2.0 * Math.max(std, 0.25)) {
+          continue;
+        }
+
+        peaks.push({ u, v, snr });
+      }
+    }
+
+    peaks.sort((a, b) => b.snr - a.snr);
+    let topPeaks = peaks.slice(0, options.maxPeaksPerTile);
+
+    if (isInterior) {
+      for (const pk of topPeaks) {
+        const key = pk.v * tileN + pk.u;
+        const prev = interiorPeakMap.get(key);
+        if (prev) {
+          prev.count += 1;
+          if (pk.snr > prev.maxSnr) prev.maxSnr = pk.snr;
+        } else {
+          interiorPeakMap.set(key, { u: pk.u, v: pk.v, count: 1, maxSnr: pk.snr });
+        }
+      }
+    } else if (fallbackPeaks.length > 0) {
+      const merged = [...topPeaks];
+      for (const fb of fallbackPeaks) {
+        if (merged.length >= options.maxPeaksPerTile) break;
+        const dup = merged.some((p) => {
+          const du = Math.min(Math.abs(p.u - fb.u), tileN - Math.abs(p.u - fb.u));
+          const dv = Math.min(Math.abs(p.v - fb.v), tileN - Math.abs(p.v - fb.v));
+          return du * du + dv * dv <= 9;
+        });
+        if (!dup) merged.push(fb);
+      }
+      topPeaks = merged;
+    }
+
+    if (topPeaks.length > 0) {
+      totalNotches += topPeaks.length;
+      gain.fill(1);
+      for (const pk of topPeaks) {
+        const pairs: readonly [number, number][] = [
+          [pk.u, pk.v],
+          [(tileN - pk.u) & mask, (tileN - pk.v) & mask],
+        ];
+        for (const [pu, pv] of pairs) {
+          for (let dv = -notchRad; dv <= notchRad; dv += 1) {
+            const vv = ((pv + dv + tileN) & mask) * tileN;
+            for (let du = -notchRad; du <= notchRad; du += 1) {
+              const uu = (pu + du + tileN) & mask;
+              const g = 1 - options.notchDepth * Math.exp(-(du * du + dv * dv) * inv2s2);
+              const idx = vv + uu;
+              if (g < gain[idx]!) gain[idx] = g;
+            }
+          }
+        }
+        const pkIdx = pk.v * tileN + pk.u;
+        const pkPwr = re[pkIdx]! * re[pkIdx]! + im[pkIdx]! * im[pkIdx]!;
+        const pkGain = gain[pkIdx]!;
+        preNotchPower += pkPwr;
+        postNotchPower += pkPwr * pkGain * pkGain;
+      }
+
+      for (let i = 0; i < total; i += 1) {
+        const g = gain[i]!;
+        if (g < 1) {
+          re[i] = re[i]! * g;
+          im[i] = im[i]! * g;
+        }
+      }
+
+      fft2dInPlace(re, im, tileN, true, scRe, scIm);
+
+      for (let y = 0; y < tileN; y += 1) {
+        const oy = ty + y;
+        if (oy < 0 || oy >= height) continue;
+        const wy = win[y]!;
+        const dstRow = oy * width;
+        const srcRow = y * tileN;
+        for (let x = 0; x < tileN; x += 1) {
+          const ox = tx + x;
+          if (ox < 0 || ox >= width) continue;
+          const w = wy * win[x]!;
+          const w2 = w * w;
+          acc[dstRow + ox] = acc[dstRow + ox]! + re[srcRow + x]! * w + tileMean * w2;
+          wAcc[dstRow + ox] = wAcc[dstRow + ox]! + w2;
+        }
+      }
+    } else {
+      // Fast path: un-notched tile needs no inverse FFT (exact identity contribution)
+      for (let y = 0; y < tileN; y += 1) {
+        const oy = ty + y;
+        if (oy < 0 || oy >= height) continue;
+        const wy = win[y]!;
+        const dstRow = oy * width;
+        const srcRow = y * tileN;
+        for (let x = 0; x < tileN; x += 1) {
+          const ox = tx + x;
+          if (ox < 0 || ox >= width) continue;
+          const w = wy * win[x]!;
+          const w2 = w * w;
+          acc[dstRow + ox] = acc[dstRow + ox]! + tileRaw[srcRow + x]! * w2;
+          wAcc[dstRow + ox] = wAcc[dstRow + ox]! + w2;
+        }
+      }
+    }
+  };
+
+  for (const tile of interiorTiles) {
+    processTile(tile.tx, tile.ty, true, []);
+  }
+
+  const minConsensusCount = interiorTiles.length >= 3 ? 2 : 1;
+  const interiorFallbackPeaks = [...interiorPeakMap.values()]
+    .filter((entry) => entry.count >= minConsensusCount)
+    .sort((a, b) => b.count * b.maxSnr - a.count * a.maxSnr)
+    .slice(0, options.maxPeaksPerTile)
+    .map((entry) => ({ u: entry.u, v: entry.v, snr: entry.maxSnr }));
+
+  for (const tile of boundaryTiles) {
+    processTile(tile.tx, tile.ty, false, interiorFallbackPeaks);
+  }
+
+  if (totalNotches === 0) {
+    return {
+      plane: srcPlane,
+      notchesApplied: 0,
+      preNotchPower: 0,
+      postNotchPower: 0,
+    };
+  }
+
+  const outPlane = new Float32Array(nPix);
+  for (let i = 0; i < nPix; i += 1) {
+    const w = wAcc[i]!;
+    outPlane[i] = w > 1e-9 ? acc[i]! / w : srcPlane[i]!;
+  }
+  return {
+    plane: outPlane,
+    notchesApplied: totalNotches,
+    preNotchPower,
+    postNotchPower,
+  };
 }
 
 function accumulateAverageTileSpectrum(
@@ -1370,95 +1658,6 @@ function accumulateAverageTileSpectrum(
     avgPower[i] = avgPower[i]! * invCount;
   }
   return avgPower;
-}
-
-/**
- * Overlap-add 2D FFT notch filtering on one real channel (or two real channels packed
- * into `re`/`im` when sharing an even-symmetric notch mask). Uses exact 50%-overlap
- * periodic Hann windowing with mirror border padding for zero seam artifacts.
- */
-function applyOverlapAddNotch(
-  planeA: Float32Array,
-  planeB: Float32Array | null,
-  width: number,
-  height: number,
-  tileN: number,
-  notchMask: Float64Array,
-  win1d: Float64Array,
-): { outA: Float32Array; outB: Float32Array | null } {
-  const step = tileN >> 1;
-  const total = tileN * tileN;
-  const outA = new Float32Array(width * height);
-  const outB = planeB ? new Float32Array(width * height) : null;
-  const weightAcc = new Float32Array(width * height);
-
-  const re = new Float64Array(total);
-  const im = new Float64Array(total);
-  const scRe = new Float64Array(total);
-  const scIm = new Float64Array(total);
-
-  // Start at -step so every interior & boundary pixel receives full 4-tile COLA coverage
-  for (let ty = -step; ty < height; ty += step) {
-    for (let tx = -step; tx < width; tx += step) {
-      for (let y = 0; y < tileN; y += 1) {
-        const sy = reflectIndex(ty + y, height);
-        const srcRow = sy * width;
-        const dstRow = y * tileN;
-        for (let x = 0; x < tileN; x += 1) {
-          const sx = reflectIndex(tx + x, width);
-          re[dstRow + x] = planeA[srcRow + sx]!;
-          im[dstRow + x] = planeB ? planeB[srcRow + sx]! : 0;
-        }
-      }
-
-      fft2dInPlace(re, im, tileN, false, scRe, scIm);
-
-      for (let i = 0; i < total; i += 1) {
-        const g = notchMask[i]!;
-        re[i] = re[i]! * g;
-        im[i] = im[i]! * g;
-      }
-
-      fft2dInPlace(re, im, tileN, true, scRe, scIm);
-
-      for (let y = 0; y < tileN; y += 1) {
-        const oy = ty + y;
-        if (oy < 0 || oy >= height) continue;
-        const wy = win1d[y]!;
-        const dstRow = oy * width;
-        const srcRow = y * tileN;
-        for (let x = 0; x < tileN; x += 1) {
-          const ox = tx + x;
-          if (ox < 0 || ox >= width) continue;
-          const w = wy * win1d[x]!;
-          const outIdx = dstRow + ox;
-          outA[outIdx] = outA[outIdx]! + re[srcRow + x]! * w;
-          if (outB) {
-            outB[outIdx] = outB[outIdx]! + im[srcRow + x]! * w;
-          }
-          weightAcc[outIdx] = weightAcc[outIdx]! + w;
-        }
-      }
-    }
-  }
-
-  for (let i = 0; i < width * height; i += 1) {
-    const w = weightAcc[i]!;
-    if (w > 1e-6) {
-      const invW = 1 / w;
-      outA[i] = outA[i]! * invW;
-      if (outB) {
-        outB[i] = outB[i]! * invW;
-      }
-    } else {
-      outA[i] = planeA[i]!;
-      if (outB && planeB) {
-        outB[i] = planeB[i]!;
-      }
-    }
-  }
-
-  return { outA, outB };
 }
 
 function separableGaussianPlane(
@@ -1621,9 +1820,10 @@ export function descreenHalftone(
     );
   }
   const method = options.method ?? "auto";
-  const notchDepth = clamp(options.notchDepth ?? 0.93, 0.1, 0.98);
+  const notchDepth = clamp(options.notchDepth ?? 0.92, 0.1, 0.98);
   const notchSigmaBins = clamp(options.notchSigmaBins ?? 2.0, 0.8, 6.0);
-  const peakThreshold = clamp(options.peakThreshold ?? 4.2, 2.5, 15.0);
+  const snrThreshold = clamp(options.peakThreshold ?? 3.6, 2.5, 15.0);
+  const lowpassPeakThreshold = clamp(options.peakThreshold ?? 4.2, 2.5, 15.0);
   const lowpassSigma = clamp(options.lowpassSigma ?? 0.9, 0.25, 3.0);
   const shouldFlatten = options.flattenIllumination ?? true;
   const illuminationStrength = clamp(options.illuminationStrength ?? 0.55, 0, 1);
@@ -1648,20 +1848,21 @@ export function descreenHalftone(
   let peakAttenuationDb = 0;
 
   const minSide = Math.min(width, height);
-  const tileN = minSide >= 128 ? 128 : minSide >= 64 ? 64 : 0;
+  const tileN = minSide >= 384 ? 256 : minSide >= 128 ? 128 : minSide >= 64 ? 64 : 0;
 
   if (method === "lowpass" || tileN === 0) {
     // Measure pre-filter halftone peak power if image is large enough
+    const lowpassTileN = minSide >= 128 ? 128 : minSide >= 64 ? 64 : 0;
     let prePeakPwr = 0;
     let trackedPeaks: SpectralNotchPeak[] = [];
-    const winMeasure = tileN > 0 ? makePeriodicHann(tileN) : null;
-    if (tileN > 0 && winMeasure) {
-      const preSpec = accumulateAverageTileSpectrum(luma, width, height, tileN, winMeasure);
-      trackedPeaks = findSpectralNotchPeaks(preSpec, tileN, peakThreshold, 8);
+    const winMeasure = lowpassTileN > 0 ? makeWolaHann(lowpassTileN) : null;
+    if (lowpassTileN > 0 && winMeasure) {
+      const preSpec = accumulateAverageTileSpectrum(luma, width, height, lowpassTileN, winMeasure);
+      trackedPeaks = findSpectralNotchPeaks(preSpec, lowpassTileN, lowpassPeakThreshold, 8);
       for (const pk of trackedPeaks) {
-        const sy = (pk.ky + (tileN >> 1)) & (tileN - 1);
-        const sx = (pk.kx + (tileN >> 1)) & (tileN - 1);
-        prePeakPwr += preSpec[sy * tileN + sx]!;
+        const sy = (pk.ky + (lowpassTileN >> 1)) & (lowpassTileN - 1);
+        const sx = (pk.kx + (lowpassTileN >> 1)) & (lowpassTileN - 1);
+        prePeakPwr += preSpec[sy * lowpassTileN + sx]!;
       }
     }
 
@@ -1669,96 +1870,70 @@ export function descreenHalftone(
     cb = separableGaussianPlane(cb, width, height, lowpassSigma * 1.25);
     cr = separableGaussianPlane(cr, width, height, lowpassSigma * 1.25);
 
-    if (tileN > 0 && winMeasure && trackedPeaks.length > 0 && prePeakPwr > 0) {
-      const postSpec = accumulateAverageTileSpectrum(luma, width, height, tileN, winMeasure);
+    if (lowpassTileN > 0 && winMeasure && trackedPeaks.length > 0 && prePeakPwr > 0) {
+      const postSpec = accumulateAverageTileSpectrum(luma, width, height, lowpassTileN, winMeasure);
       let postPeakPwr = 0;
       for (const pk of trackedPeaks) {
-        const sy = (pk.ky + (tileN >> 1)) & (tileN - 1);
-        const sx = (pk.kx + (tileN >> 1)) & (tileN - 1);
-        postPeakPwr += postSpec[sy * tileN + sx]!;
+        const sy = (pk.ky + (lowpassTileN >> 1)) & (lowpassTileN - 1);
+        const sx = (pk.kx + (lowpassTileN >> 1)) & (lowpassTileN - 1);
+        postPeakPwr += postSpec[sy * lowpassTileN + sx]!;
       }
       peakAttenuationDb = Math.max(0, 10 * Math.log10(prePeakPwr / Math.max(postPeakPwr, 1e-12)));
     }
   } else {
-    const win1d = makePeriodicHann(tileN);
-    const lumaSpec = accumulateAverageTileSpectrum(luma, width, height, tileN, win1d);
-    const cbSpec = accumulateAverageTileSpectrum(cb, width, height, tileN, win1d);
-    const crSpec = accumulateAverageTileSpectrum(cr, width, height, tileN, win1d);
+    const notchOpts = {
+      notchDepth,
+      notchSigmaBins,
+      snrThreshold,
+      maxPeaksPerTile: 16,
+    };
+    const lumaRes = applyPerTileWolaNotch(luma, width, height, tileN, notchOpts);
+    const cbRes = applyPerTileWolaNotch(cb, width, height, tileN, notchOpts);
+    const crRes = applyPerTileWolaNotch(cr, width, height, tileN, notchOpts);
 
-    const lumaPeaks = findSpectralNotchPeaks(lumaSpec, tileN, peakThreshold, 12);
-    const cbPeaks = findSpectralNotchPeaks(cbSpec, tileN, peakThreshold, 8);
-    const crPeaks = findSpectralNotchPeaks(crSpec, tileN, peakThreshold, 8);
-
-    // Combine Cb & Cr peaks into a single even-symmetric chroma notch mask
-    const chromaPeaks: SpectralNotchPeak[] = [...cbPeaks];
-    for (const pk of crPeaks) {
-      if (
-        !chromaPeaks.some((existing) => Math.hypot(existing.kx - pk.kx, existing.ky - pk.ky) < 4)
-      ) {
-        chromaPeaks.push(pk);
-      }
-    }
-    chromaPeaks.sort((a, b) => b.ampRatio - a.ampRatio);
-    const cappedChromaPeaks = chromaPeaks.slice(0, 12);
-
-    lumaNotches = lumaPeaks.length;
-    chromaNotches = cappedChromaPeaks.length;
-
-    let prePeakPwr = 0;
-    const half = tileN >> 1;
-    const bitMask = tileN - 1;
-    for (const pk of lumaPeaks) {
-      prePeakPwr += lumaSpec[((pk.ky + half) & bitMask) * tileN + ((pk.kx + half) & bitMask)]!;
-    }
-    for (const pk of cappedChromaPeaks) {
-      const idx = ((pk.ky + half) & bitMask) * tileN + ((pk.kx + half) & bitMask);
-      prePeakPwr += 0.5 * (cbSpec[idx]! + crSpec[idx]!);
-    }
-
-    if (lumaPeaks.length > 0) {
-      const lumaMask = buildNotchMask(lumaPeaks, tileN, notchDepth, notchSigmaBins);
-      const filteredLuma = applyOverlapAddNotch(luma, null, width, height, tileN, lumaMask, win1d);
-      luma = filteredLuma.outA;
-    }
-
-    if (cappedChromaPeaks.length > 0) {
-      const chromaMask = buildNotchMask(cappedChromaPeaks, tileN, notchDepth, notchSigmaBins);
-      const filteredChroma = applyOverlapAddNotch(cb, cr, width, height, tileN, chromaMask, win1d);
-      cb = filteredChroma.outA;
-      cr = filteredChroma.outB!;
-    }
+    luma = lumaRes.plane;
+    cb = cbRes.plane;
+    cr = crRes.plane;
+    lumaNotches = lumaRes.notchesApplied;
+    chromaNotches = cbRes.notchesApplied + crRes.notchesApplied;
 
     // In "auto" mode, if halftone peaks were notched, apply a very gentle chroma-only dot polish
-    if (method === "auto" && (lumaPeaks.length > 0 || cappedChromaPeaks.length > 0)) {
+    if (method === "auto" && (lumaNotches > 0 || chromaNotches > 0)) {
       cb = separableGaussianPlane(cb, width, height, 0.65);
       cr = separableGaussianPlane(cr, width, height, 0.65);
     }
 
-    // Measure actual post-filter peak attenuation
-    if (prePeakPwr > 0) {
-      let postPeakPwr = 0;
-      if (lumaPeaks.length > 0) {
-        const postLumaSpec = accumulateAverageTileSpectrum(luma, width, height, tileN, win1d);
-        for (const pk of lumaPeaks) {
-          postPeakPwr +=
-            postLumaSpec[((pk.ky + half) & bitMask) * tileN + ((pk.kx + half) & bitMask)]!;
-        }
-      }
-      if (cappedChromaPeaks.length > 0) {
-        const postCbSpec = accumulateAverageTileSpectrum(cb, width, height, tileN, win1d);
-        const postCrSpec = accumulateAverageTileSpectrum(cr, width, height, tileN, win1d);
-        for (const pk of cappedChromaPeaks) {
-          const idx = ((pk.ky + half) & bitMask) * tileN + ((pk.kx + half) & bitMask);
-          postPeakPwr += 0.5 * (postCbSpec[idx]! + postCrSpec[idx]!);
-        }
-      }
-      peakAttenuationDb = Math.max(0, 10 * Math.log10(prePeakPwr / Math.max(postPeakPwr, 1e-12)));
+    const totalPrePwr = lumaRes.preNotchPower + cbRes.preNotchPower + crRes.preNotchPower;
+    const totalPostPwr = lumaRes.postNotchPower + cbRes.postNotchPower + crRes.postNotchPower;
+    if (totalPrePwr > 0) {
+      peakAttenuationDb = Math.max(0, 10 * Math.log10(totalPrePwr / Math.max(totalPostPwr, 1e-12)));
     }
   }
 
   const illuminationFlattened = shouldFlatten
     ? flattenPlanarIllumination(luma, width, height, illuminationStrength)
     : false;
+
+  // If no notches, chroma polish, or illumination flattening modified any plane, return an exact copy.
+  const modified =
+    method === "lowpass" ||
+    tileN === 0 ||
+    lumaNotches > 0 ||
+    chromaNotches > 0 ||
+    illuminationFlattened;
+  if (!modified) {
+    return {
+      width,
+      height,
+      data: data.slice(),
+      method,
+      appliedNotches: 0,
+      lumaNotches: 0,
+      chromaNotches: 0,
+      peakAttenuationDb: 0,
+      illuminationFlattened: false,
+    };
+  }
 
   // Recombine YCbCr -> RGBA (preserving original alpha channel)
   const outData = new Uint8ClampedArray(pixelCount * 4);

@@ -7,6 +7,24 @@ import {
   type PixelForensicsMetrics,
   type RasterBuffer,
 } from "./pixelForensics";
+import {
+  analyzePrintRecapture,
+  detectPosterQuad,
+  type PosterQuad,
+  type PosterQuadDetection,
+  type PreExtractedNativePatch,
+  type PrintRecaptureReport,
+  type RecapturePatchName,
+} from "./recaptureForensics";
+
+export const RECAPTURE_NATIVE_PATCH_SIZE = 256;
+
+export type NativePatchCropRect = {
+  name: RecapturePatchName;
+  sx: number;
+  sy: number;
+  size: number;
+};
 
 export type ForensicsWorkerRequest = {
   type: "analyze";
@@ -18,6 +36,8 @@ export type ForensicsWorkerResultMessage = {
   type: "result";
   requestId: number;
   metrics: PixelForensicsMetrics;
+  recapture?: PrintRecaptureReport | null;
+  posterQuad?: PosterQuadDetection | null;
   elaBlob: Blob | null;
   noiseBlob: Blob | null;
   fftBlob: Blob | null;
@@ -32,13 +52,132 @@ export type ForensicsWorkerErrorMessage = {
 
 export type ForensicsWorkerResponse = ForensicsWorkerResultMessage | ForensicsWorkerErrorMessage;
 
-const workerScope = self as unknown as {
+type WorkerGlobalScopeLike = {
   postMessage(message: unknown, transfer?: Transferable[]): void;
   addEventListener(type: "message", listener: (event: MessageEvent) => void): void;
 };
 
 function respond(message: ForensicsWorkerResponse): void {
-  workerScope.postMessage(message);
+  const scope = (typeof self !== "undefined" ? self : undefined) as unknown as
+    | WorkerGlobalScopeLike
+    | undefined;
+  scope?.postMessage(message);
+}
+
+function clampInt(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  if (value < min) return min;
+  if (value > max) return max;
+  return Math.round(value);
+}
+
+/**
+ * Plans up to 5 unscaled 1:1 native-resolution square patches (center + 4 inner
+ * quadrants at 27%/73% of the ROI) directly in native `ImageBitmap` coordinates.
+ * Uses 256x256 when native ROI >= 384px, 128x128 when >= 128px, or 64x64 when >= 64px.
+ */
+export function planNativeRecapturePatches(
+  sourceWidth: number,
+  sourceHeight: number,
+  regionQuad?: PosterQuad,
+): NativePatchCropRect[] {
+  if (
+    !Number.isInteger(sourceWidth) ||
+    !Number.isInteger(sourceHeight) ||
+    sourceWidth < 64 ||
+    sourceHeight < 64
+  ) {
+    return [];
+  }
+
+  let minX = 0;
+  let maxX = sourceWidth;
+  let minY = 0;
+  let maxY = sourceHeight;
+
+  if (regionQuad) {
+    const xs = regionQuad.map((pt) => Math.min(1, Math.max(0, pt.x)) * sourceWidth);
+    const ys = regionQuad.map((pt) => Math.min(1, Math.max(0, pt.y)) * sourceHeight);
+    const qMinX = Math.max(0, Math.floor(Math.min(...xs)));
+    const qMaxX = Math.min(sourceWidth, Math.ceil(Math.max(...xs)));
+    const qMinY = Math.max(0, Math.floor(Math.min(...ys)));
+    const qMaxY = Math.min(sourceHeight, Math.ceil(Math.max(...ys)));
+    if (qMaxX - qMinX >= 128 && qMaxY - qMinY >= 128) {
+      minX = qMinX;
+      maxX = qMaxX;
+      minY = qMinY;
+      maxY = qMaxY;
+    }
+  }
+
+  const roiW = maxX - minX;
+  const roiH = maxY - minY;
+  const minSide = Math.min(roiW, roiH);
+  const patchSize =
+    minSide >= 384 ? RECAPTURE_NATIVE_PATCH_SIZE : minSide >= 128 ? 128 : minSide >= 64 ? 64 : 0;
+
+  if (patchSize === 0 || minSide < patchSize) {
+    return [];
+  }
+
+  const placeCentered = (cx: number, cy: number): { sx: number; sy: number } => ({
+    sx: clampInt(cx - patchSize / 2, minX, maxX - patchSize),
+    sy: clampInt(cy - patchSize / 2, minY, maxY - patchSize),
+  });
+
+  const center = placeCentered(minX + roiW * 0.5, minY + roiH * 0.5);
+  if (roiW < patchSize * 1.4 || roiH < patchSize * 1.4) {
+    return [{ name: "center", sx: center.sx, sy: center.sy, size: patchSize }];
+  }
+
+  const tl = placeCentered(minX + roiW * 0.27, minY + roiH * 0.27);
+  const tr = placeCentered(minX + roiW * 0.73, minY + roiH * 0.27);
+  const bl = placeCentered(minX + roiW * 0.27, minY + roiH * 0.73);
+  const br = placeCentered(minX + roiW * 0.73, minY + roiH * 0.73);
+
+  return [
+    { name: "center", sx: center.sx, sy: center.sy, size: patchSize },
+    { name: "top-left", sx: tl.sx, sy: tl.sy, size: patchSize },
+    { name: "top-right", sx: tr.sx, sy: tr.sy, size: patchSize },
+    { name: "bottom-left", sx: bl.sx, sy: bl.sy, size: patchSize },
+    { name: "bottom-right", sx: br.sx, sy: br.sy, size: patchSize },
+  ];
+}
+
+/**
+ * Extracts 1:1 unscaled native-resolution patches directly from the full-size
+ * `ImageBitmap` (reusing a single bounded patch canvas for O(1) memory even on 40MP photos).
+ */
+function extractNativeRecapturePatches(
+  bitmap: ImageBitmap,
+  regionQuad?: PosterQuad,
+): PreExtractedNativePatch[] {
+  const rects = planNativeRecapturePatches(bitmap.width, bitmap.height, regionQuad);
+  if (rects.length === 0) return [];
+
+  const patchSize = rects[0]!.size;
+  const canvas = new OffscreenCanvas(patchSize, patchSize);
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return [];
+
+  const patches: PreExtractedNativePatch[] = [];
+  for (const rect of rects) {
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(0, 0, rect.size, rect.size);
+    ctx.drawImage(bitmap, rect.sx, rect.sy, rect.size, rect.size, 0, 0, rect.size, rect.size);
+    const imgData = ctx.getImageData(0, 0, rect.size, rect.size);
+    patches.push({
+      name: rect.name,
+      x: rect.sx,
+      y: rect.sy,
+      buffer: {
+        width: rect.size,
+        height: rect.size,
+        data: imgData.data,
+      },
+    });
+  }
+  return patches;
 }
 
 async function encodeRasterToPngBlob(raster: RasterBuffer | null): Promise<Blob | null> {
@@ -129,6 +268,17 @@ async function handleAnalyze(request: ForensicsWorkerRequest): Promise<void> {
     // Preserve a 1:1 native-resolution crop for Bayer CFA checks whenever the working buffer was downscaled.
     const nativeCrop = scaled ? extractNativeCenterCrop(bitmap) : null;
 
+    // Detect framed poster boundary on the downscaled raster, then extract up to 5 unscaled
+    // 1:1 native-resolution patches directly from `bitmap` (preserving AM halftone frequencies
+    // that alias/vanish after 1024px downscaling) before running print-recapture forensics.
+    const posterQuad = detectPosterQuad(originalRaster);
+    const regionQuad = posterQuad.detected ? posterQuad.quad : undefined;
+    const nativePatches = extractNativeRecapturePatches(bitmap, regionQuad);
+    const recapture = analyzePrintRecapture(originalRaster, {
+      nativePatches: nativePatches.length > 0 ? nativePatches : undefined,
+      regionQuad,
+    });
+
     // ELA reference: re-encode the working buffer at JPEG quality 0.90 and decode back to RGBA.
     let recompressedRaster: RasterBuffer | null = null;
     try {
@@ -178,7 +328,9 @@ async function handleAnalyze(request: ForensicsWorkerRequest): Promise<void> {
     respond({
       type: "result",
       requestId: request.requestId,
-      metrics: { ...output.metrics, durationMs: totalMs },
+      metrics: { ...output.metrics, durationMs: totalMs, recapture, posterQuad },
+      recapture,
+      posterQuad,
       elaBlob,
       noiseBlob,
       fftBlob,
@@ -195,9 +347,12 @@ async function handleAnalyze(request: ForensicsWorkerRequest): Promise<void> {
   }
 }
 
-workerScope.addEventListener("message", (event: MessageEvent<ForensicsWorkerRequest>) => {
-  const request = event.data;
-  if (request && request.type === "analyze") {
-    void handleAnalyze(request);
-  }
-});
+if (typeof self !== "undefined" && typeof self.addEventListener === "function") {
+  const scope = self as unknown as WorkerGlobalScopeLike;
+  scope.addEventListener("message", (event: MessageEvent<ForensicsWorkerRequest>) => {
+    const request = event.data;
+    if (request && request.type === "analyze") {
+      void handleAnalyze(request);
+    }
+  });
+}

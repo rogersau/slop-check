@@ -7,7 +7,11 @@ import {
   buildModelUrls,
   combineEnsembleScores,
   formatModelSize,
+  getVisualThresholdsForMode,
   interpretVisualScore,
+  PRINT_POSTER_ANALOG_HOLE_CAVEAT,
+  PRINT_POSTER_LIMITATIONS,
+  PRINT_POSTER_THRESHOLDS,
   scoreFromLogits,
   sigmoid,
   softmax,
@@ -20,6 +24,7 @@ import type { VisualWorkerRequest, VisualWorkerResponse } from "./visualModel.wo
 
 class FakeVisualWorker {
   readonly sent: VisualWorkerRequest[] = [];
+  readonly transfers: Array<Transferable[] | undefined> = [];
   terminated = false;
   #listeners = new Map<string, Set<EventListener>>();
 
@@ -36,8 +41,9 @@ class FakeVisualWorker {
     this.#listeners.get(type)?.delete(listener);
   }
 
-  postMessage(message: VisualWorkerRequest): void {
+  postMessage(message: VisualWorkerRequest, transfer?: Transferable[]): void {
     this.sent.push(message);
+    this.transfers.push(transfer);
   }
 
   emitMessage(data: VisualWorkerResponse): void {
@@ -179,6 +185,51 @@ describe("visualModel math & calibration", () => {
     expect(formatModelSize(512_000)).toBe("500 KB");
     expect(verdictMeterPercent(0.846)).toBe(85);
   });
+
+  it("enforces PRINT_POSTER_THRESHOLDS with wide 0.35–0.94 abstention, strong at >=0.965, honest caveats, and zero fake probabilities", () => {
+    expect(PRINT_POSTER_THRESHOLDS).toEqual({
+      noStrongMax: 0.35,
+      moderateMin: 0.94,
+      strongMin: 0.965,
+    });
+    expect(getVisualThresholdsForMode("standard")).toEqual(ACTIVE_VISUAL_PROFILE.thresholds);
+    expect(getVisualThresholdsForMode("printed-poster")).toEqual(PRINT_POSTER_THRESHOLDS);
+    expect(PRINT_POSTER_ANALOG_HOLE_CAVEAT.toLowerCase()).toContain("lower");
+    expect(PRINT_POSTER_ANALOG_HOLE_CAVEAT.toLowerCase()).toContain("provisional");
+    expect(PRINT_POSTER_LIMITATIONS.join(" ").toLowerCase()).toContain("real-printer");
+
+    const fakeProbRe = /\b\d+(?:\.\d+)?%\s*(?:human|real|authentic|likely\s+ai|ai-generated)\b/i;
+
+    const clean = interpretVisualScore(0.35, undefined, "printed-poster");
+    expect(clean.verdict).toBe("no-strong-ai-visual");
+    expect(clean.summary.toLowerCase()).toContain("does not prove");
+    expect(clean.summary).not.toMatch(fakeProbRe);
+
+    // Scores that would trigger moderate/strong in standard mode (0.78 / 0.85 / 0.93) abstain in poster mode!
+    for (const s of [0.36, 0.78, 0.85, 0.939]) {
+      const abstained = interpretVisualScore(s, undefined, "printed-poster");
+      expect(abstained.verdict, `score=${s}`).toBe("inconclusive");
+      expect(abstained.summary.toLowerCase()).toContain("abstention");
+      expect(abstained.summary.toLowerCase()).toContain("lower");
+      expect(abstained.summary).not.toMatch(fakeProbRe);
+    }
+
+    const moderate = interpretVisualScore(0.94, undefined, "printed-poster");
+    expect(moderate.verdict).toBe("moderate-ai-visual");
+    expect(moderate.summary.toLowerCase()).toContain("provisional");
+    expect(moderate.summary.toLowerCase()).toContain("not proof");
+    expect(moderate.summary).not.toMatch(fakeProbRe);
+
+    const stillModerate = interpretVisualScore(0.964, undefined, "printed-poster");
+    expect(stillModerate.verdict).toBe("moderate-ai-visual");
+
+    const strong = interpretVisualScore(0.965, undefined, "printed-poster");
+    expect(strong.verdict).toBe("strong-ai-visual");
+    expect(strong.summary.toLowerCase()).toContain("lower");
+    expect(strong.summary.toLowerCase()).toContain("provisional");
+    expect(strong.summary.toLowerCase()).toContain("not proof");
+    expect(strong.summary).not.toMatch(fakeProbRe);
+  });
 });
 
 describe("VisualModelClient worker lifecycle", () => {
@@ -277,6 +328,58 @@ describe("VisualModelClient worker lifecycle", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("transfers a copy of rectifiedBuffer for printed-poster scans without mutating caller buffer or original Blob", async () => {
+    const workers: FakeVisualWorker[] = [];
+    const client = new VisualModelClient(() => {
+      const w = new FakeVisualWorker();
+      workers.push(w);
+      return w;
+    });
+
+    const originalBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+    const blob = new Blob([originalBytes], { type: "image/jpeg" });
+    const callerData = new Uint8ClampedArray(4 * 4 * 4).fill(123);
+    const rectifiedBuffer = { width: 4, height: 4, data: callerData };
+
+    const promise = client.scan(blob, {
+      scanMode: "printed-poster",
+      rectifiedBuffer,
+      descreen: true,
+    });
+
+    const w = workers[0]!;
+    expect(w.sent).toHaveLength(1);
+    const req = w.sent[0]!;
+    if (req.type !== "scan") throw new Error("Expected scan request");
+    expect(req.blob).toBe(blob);
+    expect(req.scanMode).toBe("printed-poster");
+    expect(req.descreen).toBe(true);
+    expect(req.rectifiedBuffer?.width).toBe(4);
+    expect(req.rectifiedBuffer?.height).toBe(4);
+    // Dedicated copy was transferred so caller buffer stays intact & unshared
+    expect(req.rectifiedBuffer?.data).not.toBe(callerData);
+    expect(req.rectifiedBuffer?.data.buffer).not.toBe(callerData.buffer);
+    expect(w.transfers[0]).toEqual([req.rectifiedBuffer!.data.buffer]);
+    expect(callerData[0]).toBe(123);
+
+    w.emitMessage({
+      type: "result",
+      requestId: req.requestId,
+      result: {
+        ...SAMPLE_RESULT,
+        aiScore: 0.972,
+        scanMode: "printed-poster",
+        descreened: true,
+      },
+    });
+
+    const res = await promise;
+    expect(res.scanMode).toBe("printed-poster");
+    expect(res.descreened).toBe(true);
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(originalBytes);
+    client.dispose();
   });
 });
 

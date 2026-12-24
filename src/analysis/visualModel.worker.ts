@@ -1,12 +1,16 @@
 import { validateImageBytes } from "../../shared/imageInfo";
 import { preprocessRgbaToNchw } from "./imageResample";
+import { descreenHalftone } from "./perspectiveRectify";
+import type { RasterBuffer } from "./pixelForensics";
 import {
   ACTIVE_VISUAL_PROFILE,
   buildModelUrls,
   combineEnsembleScores,
+  getVisualThresholdsForMode,
   interpretVisualScore,
   MAX_VISUAL_SCAN_BYTES,
   MAX_VISUAL_SCAN_PIXELS,
+  PRINT_POSTER_LIMITATIONS,
   scoreFromLogits,
   VISUAL_MODEL_CACHE_NAME,
   type PerModelScore,
@@ -14,11 +18,19 @@ import {
   type VisualDetectorProfile,
   type VisualModelResult,
   type VisualModelSpec,
+  type VisualScanMode,
   type VisualScanProgress,
 } from "./visualModel";
 
 export type VisualWorkerRequest =
-  | { type: "scan"; requestId: number; blob: Blob }
+  | {
+      type: "scan";
+      requestId: number;
+      blob: Blob;
+      scanMode?: VisualScanMode;
+      rectifiedBuffer?: RasterBuffer;
+      descreen?: boolean;
+    }
   | { type: "dispose" };
 
 export type VisualWorkerResponse =
@@ -436,7 +448,25 @@ async function decodeOriginalRgba(
   }
 }
 
-async function handleScan(requestId: number, blob: Blob): Promise<void> {
+type VisualScanRequest = Extract<VisualWorkerRequest, { type: "scan" }>;
+
+function isValidDerivedBuffer(buffer: RasterBuffer): boolean {
+  return (
+    Number.isInteger(buffer.width) &&
+    Number.isInteger(buffer.height) &&
+    buffer.width >= 2 &&
+    buffer.height >= 2 &&
+    buffer.width * buffer.height <= MAX_VISUAL_SCAN_PIXELS &&
+    buffer.data instanceof Uint8ClampedArray &&
+    buffer.data.length >= buffer.width * buffer.height * 4
+  );
+}
+
+async function handleScan(request: VisualScanRequest): Promise<void> {
+  const { requestId, blob, rectifiedBuffer, descreen } = request;
+  const scanMode: VisualScanMode =
+    request.scanMode ?? (rectifiedBuffer ? "printed-poster" : "standard");
+
   const emitProgress = (progress: VisualScanProgress) => {
     post({ type: "progress", requestId, progress });
   };
@@ -460,6 +490,17 @@ async function handleScan(requestId: number, blob: Blob): Promise<void> {
     return;
   }
 
+  if (rectifiedBuffer !== undefined && !isValidDerivedBuffer(rectifiedBuffer)) {
+    post({
+      type: "error",
+      requestId,
+      code: "invalid_rectified_buffer",
+      message: "The straightened poster image buffer is invalid.",
+    });
+    return;
+  }
+
+  // Always validate and hash the exact untouched original Blob bytes.
   const bytes = await blob.arrayBuffer();
   const validation = validateImageBytes(bytes, blob.type);
   if (!validation.ok) {
@@ -486,16 +527,46 @@ async function handleScan(requestId: number, blob: Blob): Promise<void> {
   const { runtimes, backend, loadMs } = await ensureLoaded(profile, emitProgress);
   const transformers = await loadTransformers();
 
+  const shouldDescreen = Boolean(rectifiedBuffer && descreen === true);
   emitProgress({
     phase: "inferring",
     percent: 15,
     bytesLoaded: profile.totalSizeBytes,
     bytesTotal: profile.totalSizeBytes,
-    detail: "Running Pillow-parity resampling and local neural inference…",
+    detail: shouldDescreen
+      ? "Applying selective 2D FFT halftone de-screen and running local neural inference…"
+      : rectifiedBuffer
+        ? "Scoring straightened poster artwork with local neural inference…"
+        : "Running Pillow-parity resampling and local neural inference…",
   });
 
   const inferStart = performance.now();
-  const { rgba, width, height } = await decodeOriginalRgba(bytes, validation.info.mime);
+  let rgba: Uint8ClampedArray;
+  let width: number;
+  let height: number;
+  let descreened = false;
+
+  if (rectifiedBuffer) {
+    if (shouldDescreen) {
+      const cleaned = descreenHalftone(rectifiedBuffer, {
+        method: "fft-notch",
+        flattenIllumination: false,
+      });
+      rgba = cleaned.data;
+      width = cleaned.width;
+      height = cleaned.height;
+      descreened = true;
+    } else {
+      rgba = rectifiedBuffer.data;
+      width = rectifiedBuffer.width;
+      height = rectifiedBuffer.height;
+    }
+  } else {
+    const decoded = await decodeOriginalRgba(bytes, validation.info.mime);
+    rgba = decoded.rgba;
+    width = decoded.width;
+    height = decoded.height;
+  }
 
   const perModel: PerModelScore[] = [];
   for (let i = 0; i < runtimes.length; i++) {
@@ -530,8 +601,20 @@ async function handleScan(requestId: number, blob: Blob): Promise<void> {
   const aiScore = combineEnsembleScores(
     perModel.map((m) => ({ score: m.rawScore, weight: m.weight })),
   );
-  const interpreted = interpretVisualScore(aiScore, profile.thresholds);
+  const thresholds = getVisualThresholdsForMode(scanMode, profile);
+  const interpreted = interpretVisualScore(aiScore, thresholds, scanMode);
   const totalInferenceMs = Number((performance.now() - inferStart).toFixed(1));
+
+  const preprocessingParity = rectifiedBuffer
+    ? descreened
+      ? `${profile.preprocessingParity} · Straightened poster crop + selective 2D FFT halftone notch`
+      : `${profile.preprocessingParity} · Straightened poster crop`
+    : scanMode === "printed-poster"
+      ? `${profile.preprocessingParity} · Printed-poster thresholds`
+      : profile.preprocessingParity;
+
+  const limitations =
+    scanMode === "printed-poster" ? [...PRINT_POSTER_LIMITATIONS] : [...profile.limitations];
 
   const result: VisualModelResult = {
     modelId: profile.id,
@@ -542,12 +625,14 @@ async function handleScan(requestId: number, blob: Blob): Promise<void> {
     verdict: interpreted.verdict,
     verdictLabel: interpreted.verdictLabel,
     summary: interpreted.summary,
+    scanMode,
+    descreened,
     ...(perModel.length > 1 ? { perModel } : {}),
     inferenceMs: totalInferenceMs,
     loadMs: Number(loadMs.toFixed(1)),
-    preprocessingParity: profile.preprocessingParity,
+    preprocessingParity,
     benchmarkSummary: { ...profile.benchmarkSummary },
-    limitations: [...profile.limitations],
+    limitations,
     inputSha256,
   };
 
@@ -565,19 +650,21 @@ async function disposeAll(): Promise<void> {
   post({ type: "disposed" });
 }
 
-self.addEventListener("message", (event: MessageEvent<VisualWorkerRequest>) => {
-  const msg = event.data;
-  if (msg.type === "dispose") {
-    void disposeAll();
-    return;
-  }
-  if (msg.type === "scan") {
-    void handleScan(msg.requestId, msg.blob).catch((error: unknown) => {
-      const message =
-        error instanceof Error && error.message
-          ? error.message
-          : "The local visual AI scan could not complete.";
-      post({ type: "error", requestId: msg.requestId, code: "visual_scan_failed", message });
-    });
-  }
-});
+if (typeof self !== "undefined" && typeof self.addEventListener === "function") {
+  self.addEventListener("message", (event: MessageEvent<VisualWorkerRequest>) => {
+    const msg = event.data;
+    if (msg.type === "dispose") {
+      void disposeAll();
+      return;
+    }
+    if (msg.type === "scan") {
+      void handleScan(msg).catch((error: unknown) => {
+        const message =
+          error instanceof Error && error.message
+            ? error.message
+            : "The local visual AI scan could not complete.";
+        post({ type: "error", requestId: msg.requestId, code: "visual_scan_failed", message });
+      });
+    }
+  });
+}

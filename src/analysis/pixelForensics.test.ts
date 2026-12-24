@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { ForensicsClient } from "./forensicsClient";
-import type { ForensicsWorkerRequest, ForensicsWorkerResponse } from "./forensics.worker";
+import {
+  planNativeRecapturePatches,
+  RECAPTURE_NATIVE_PATCH_SIZE,
+  type ForensicsWorkerRequest,
+  type ForensicsWorkerResponse,
+} from "./forensics.worker";
+import { FULL_FRAME_QUAD, type PosterQuad } from "./perspectiveRectify";
+import type { PosterQuadDetection, PrintRecaptureReport } from "./recaptureForensics";
 import {
   analyzePixelForensics,
   computeAnalysisDimensions,
@@ -666,5 +673,146 @@ describe("ForensicsClient lifecycle", () => {
     done.dispose();
     client.dispose();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("exposes recapture and posterQuad on PixelForensicsResult while staying backward-compatible", async () => {
+    const sampleQuad: PosterQuadDetection = {
+      detected: true,
+      quad: [
+        { x: 0.15, y: 0.1 },
+        { x: 0.85, y: 0.12 },
+        { x: 0.88, y: 0.88 },
+        { x: 0.12, y: 0.86 },
+      ],
+      confidence: 0.84,
+      areaFraction: 0.56,
+      sideSupport: [0.85, 0.82, 0.86, 0.81],
+      fallbackReason: null,
+    };
+    const sampleRecapture: PrintRecaptureReport = {
+      likelihoodTier: "likely-print-recapture",
+      surfaceClassification: "likely-print",
+      screenVsPrintNote: "Angled CMYK halftone periodicity favors a printed surface.",
+      summary: "Likely photograph of a printed surface.",
+      metrics: {
+        width: 1024,
+        height: 768,
+        patchSize: 256,
+        activePatches: 5,
+        halftone: {
+          rosetteScore: 0.78,
+          lumaPeakRatio: 8.4,
+          chromaPeakRatio: 7.9,
+          maxDistinctAngles: 4,
+          patchesWithRosette: 5,
+          chromaLumaAngleOffsetDeg: 30,
+          frequencyConsistency: 0.96,
+          jpegAxialSuppressionRatio: 1.2,
+        },
+        moire: {
+          score: 0.52,
+          chromaBeatPeakRatio: 6.4,
+          chromaToLumaRipple: 0.62,
+          chromaExcessPeakRatio: 1.1,
+        },
+        tonalIllumination: {
+          score: 0.64,
+          blackFloorP02: 18,
+          highlightCeilingP98: 238,
+          dynamicRange: 220,
+          clippedBlackFraction: 0,
+          clippedWhiteFraction: 0.002,
+          planarGradientSpan: 24,
+          planarFitR2: 0.76,
+        },
+        screenVsPrint: {
+          screenScore: 0.05,
+          printScore: 0.72,
+          axialGridPeakRatio: 1.3,
+          blueSubpixelRatio: 1.02,
+          classification: "likely-print",
+        },
+        patches: [],
+        durationMs: 28,
+      },
+      indicators: [],
+      limitations: [],
+    };
+
+    const client = new ForensicsClient();
+    const promise = client.run(new Blob(["poster"], { type: "image/jpeg" }));
+    const worker = MockForensicsWorker.instances[0]!;
+    const req = worker.requests[0]!;
+    worker.emit({
+      type: "result",
+      requestId: req.requestId,
+      metrics: { ...SAMPLE_METRICS, recapture: sampleRecapture, posterQuad: sampleQuad },
+      recapture: sampleRecapture,
+      posterQuad: sampleQuad,
+      elaBlob: null,
+      noiseBlob: null,
+      fftBlob: null,
+    });
+
+    const result = await promise;
+    expect(result.recapture).toEqual(sampleRecapture);
+    expect(result.posterQuad).toEqual(sampleQuad);
+    expect(result.metrics.recapture).toEqual(sampleRecapture);
+    expect(result.metrics.posterQuad).toEqual(sampleQuad);
+    result.dispose();
+    client.dispose();
+  });
+});
+
+describe("planNativeRecapturePatches", () => {
+  it("plans 5 unscaled 256x256 patches (center + 4 inner quadrants) for full-resolution photos", () => {
+    const patches = planNativeRecapturePatches(4000, 3000);
+    expect(patches).toHaveLength(5);
+    expect(patches.map((p) => p.name)).toEqual([
+      "center",
+      "top-left",
+      "top-right",
+      "bottom-left",
+      "bottom-right",
+    ]);
+    for (const p of patches) {
+      expect(p.size).toBe(RECAPTURE_NATIVE_PATCH_SIZE);
+      expect(p.sx).toBeGreaterThanOrEqual(0);
+      expect(p.sy).toBeGreaterThanOrEqual(0);
+      expect(p.sx + p.size).toBeLessThanOrEqual(4000);
+      expect(p.sy + p.size).toBeLessThanOrEqual(3000);
+    }
+    expect(patches[0]).toMatchObject({ sx: 1872, sy: 1372, size: 256 });
+  });
+
+  it("scopes 5 unscaled 256x256 native patches inside a detected off-center poster regionQuad", () => {
+    const rightHalfQuad: PosterQuad = [
+      { x: 0.45, y: 0.1 },
+      { x: 0.95, y: 0.12 },
+      { x: 0.96, y: 0.9 },
+      { x: 0.44, y: 0.88 },
+    ];
+    const patches = planNativeRecapturePatches(4000, 3000, rightHalfQuad);
+    expect(patches).toHaveLength(5);
+    for (const p of patches) {
+      expect(p.size).toBe(256);
+      // Every patch must lie inside the right-half poster ROI [1760..3840] x [300..2700]
+      expect(p.sx).toBeGreaterThanOrEqual(1760);
+      expect(p.sx + p.size).toBeLessThanOrEqual(3840);
+      expect(p.sy).toBeGreaterThanOrEqual(300);
+      expect(p.sy + p.size).toBeLessThanOrEqual(2700);
+    }
+  });
+
+  it("adapts cleanly for smaller dimensions and full-frame quads", () => {
+    const med = planNativeRecapturePatches(300, 300, FULL_FRAME_QUAD);
+    expect(med).toHaveLength(5);
+    expect(med.every((p) => p.size === 128)).toBe(true);
+
+    const small = planNativeRecapturePatches(140, 140);
+    expect(small).toHaveLength(1);
+    expect(small[0]).toMatchObject({ name: "center", size: 128 });
+
+    expect(planNativeRecapturePatches(48, 48)).toEqual([]);
   });
 });

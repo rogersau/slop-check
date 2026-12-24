@@ -8,6 +8,7 @@ import {
   fuseDetectionSignals,
   type FusionJpegFingerprint,
   type FusionPixelMetrics,
+  type FusionRecaptureContext,
   type FusionVisualResult,
   type FusionWatermarkReport,
   type SignalFusionSummary,
@@ -308,6 +309,49 @@ const doubleCompressedJpeg: FusionJpegFingerprint = {
   encoderHint: "recompressed-low-quality",
   doubleCompressionSuspected: true,
   notes: ["Quantization step pattern suggests re-encoding."],
+};
+
+const likelyPrintRecapture: FusionRecaptureContext = {
+  likelihoodTier: "likely-print-recapture",
+  surfaceClassification: "likely-print",
+  summary:
+    "Likely photograph of a printed surface: angled halftone screen periodicity and corroborating print cues were detected.",
+  screenVsPrintNote:
+    "Angled multi-axis halftone periodicity and ink tonal cues favor a printed paper surface over an electronic display.",
+};
+
+const possibleScreenRecapture: FusionRecaptureContext = {
+  likelihoodTier: "possible-print-or-screen",
+  surfaceClassification: "likely-screen",
+  summary: "Possible photograph of an electronic display: axis-aligned pixel-grid periodicity.",
+  screenVsPrintNote:
+    "Strong axis-aligned pixel-grid spikes favor a photographed electronic screen (LCD/OLED).",
+};
+
+const strongPosterVisualAi: FusionVisualResult = {
+  modelId: "commfor-lowq-2026-fp16",
+  modelLabel: "CommunityForensics Low-Quality 2026",
+  backend: "webgpu",
+  aiScore: 0.978,
+  verdict: "strong-ai-visual",
+  verdictLabel: "Strong visual AI pattern (poster scan)",
+  summary:
+    "Visual patterns in the straightened poster strongly match AI-generated images. Accuracy is lower on photographed prints — treat as a screening clue, not proof.",
+  scanMode: "printed-poster",
+  descreened: true,
+  benchmarkSummary: { corpusSize: 36, aiRecall: 0.889, nonAiFpr: 0.056 },
+};
+
+const cleanPosterVisual: FusionVisualResult = {
+  modelId: "commfor-lowq-2026-fp16",
+  modelLabel: "CommunityForensics Low-Quality 2026",
+  backend: "wasm",
+  aiScore: 0.09,
+  verdict: "no-strong-ai-visual",
+  verdictLabel: "No strong AI pattern",
+  summary: "No strong AI visual patterns found in the straightened poster.",
+  scanMode: "printed-poster",
+  descreened: true,
 };
 
 const FAKE_PROBABILITY_RE =
@@ -871,6 +915,179 @@ describe("fuseDetectionSignals", () => {
       expect(html).toContain('data-tone="flagged"');
       expect(html).toContain("Grain consistency");
       assertNoFakeProbabilities(result);
+    });
+  });
+
+  describe("Invariant 7: Print/screen recapture capture context & Poster-Mode fusion guards", () => {
+    it("treats recapture strictly as capture context and NEVER triggers Rules 2/3 AI alerts", () => {
+      const printOnly = fuseDetectionSignals({
+        outcomes: cleanOutcomes,
+        pixelMetrics: cleanPixelMetrics,
+        recapture: likelyPrintRecapture,
+      });
+      expect(printOnly.tier).toBe("no-signals");
+      expect(printOnly.caveat).toBe(NEGATIVE_CAVEAT);
+      expect(printOnly.layers[2].status).toBe("clean");
+      assertNoFakeProbabilities(printOnly);
+
+      const screenOnly = fuseDetectionSignals({
+        outcomes: cleanOutcomes,
+        pixelMetrics: cleanPixelMetrics,
+        recapture: possibleScreenRecapture,
+      });
+      expect(screenOnly.tier).toBe("no-signals");
+      expect(screenOnly.caveat).toBe(NEGATIVE_CAVEAT);
+      assertNoFakeProbabilities(screenOnly);
+    });
+
+    it("guards Rules 2 & 3 so notable Layer 3 pixel anomalies on likely-print-recapture do NOT fire possible-ai-signals or double-count with Layer 4", () => {
+      // Human-designed printed poster on a wall: halftone FFT spikes + wall-vs-poster ELA contrast -> notable pixelMetrics
+      const humanPosterAlone = fuseDetectionSignals({
+        outcomes: cleanOutcomes,
+        pixelMetrics: notablePixelSplice,
+        recapture: likelyPrintRecapture,
+        visualResult: cleanPosterVisual,
+      });
+      expect(humanPosterAlone.tier).toBe("no-signals");
+      expect(humanPosterAlone.caveat).toBe(NEGATIVE_CAVEAT);
+      expect(humanPosterAlone.layers[2].status).toBe("inconclusive");
+      expect(humanPosterAlone.layers[2].badge).toBe("Print context");
+      assertNoFakeProbabilities(humanPosterAlone);
+
+      // Same guard applies when recapture is nested inside pixelMetrics
+      const nestedRecapture = fuseDetectionSignals({
+        outcomes: cleanOutcomes,
+        pixelMetrics: { ...notablePixelSplice, recapture: likelyPrintRecapture },
+      });
+      expect(nestedRecapture.tier).toBe("no-signals");
+      expect(nestedRecapture.caveat).toBe(NEGATIVE_CAVEAT);
+
+      // Same guard applies when visualScanMode === "printed-poster" (e.g. FM/inkjet print without AM rosettes)
+      const posterModeGuardAlone = fuseDetectionSignals({
+        outcomes: cleanOutcomes,
+        pixelMetrics: notablePixelSplice,
+        visualScanMode: "printed-poster",
+      });
+      expect(posterModeGuardAlone.tier).toBe("no-signals");
+      expect(posterModeGuardAlone.caveat).toBe(NEGATIVE_CAVEAT);
+
+      // MUST NOT double-count Layer 3 notable pixel anomaly + Layer 4 strong visual clue into strong-ai-signals!
+      const posterVisualPlusPixel = fuseDetectionSignals({
+        outcomes: cleanOutcomes,
+        pixelMetrics: notablePixelSplice,
+        recapture: likelyPrintRecapture,
+        visualResult: strongPosterVisualAi,
+      });
+      expect(posterVisualPlusPixel.tier).toBe("possible-ai-signals");
+      expect(posterVisualPlusPixel.layers[2].status).toBe("inconclusive");
+      expect(posterVisualPlusPixel.layers[3].status).toBe("ai-clue");
+      assertNoFakeProbabilities(posterVisualPlusPixel);
+
+      // Same non-double-counting guard via visualResult.scanMode === "printed-poster" even without AM recapture
+      const fmPosterVisualPlusPixel = fuseDetectionSignals({
+        outcomes: cleanOutcomes,
+        pixelMetrics: notablePixelSplice,
+        visualResult: strongPosterVisualAi,
+      });
+      expect(fmPosterVisualPlusPixel.tier).toBe("possible-ai-signals");
+      assertNoFakeProbabilities(fmPosterVisualPlusPixel);
+
+      // Independent non-pixel layers (e.g., Layer 2 unsigned AI metadata + Layer 4 visual) still corroborate into strong-ai-signals
+      const metaPlusPosterVisual = fuseDetectionSignals({
+        outcomes: [
+          makeOutcome("local-c2pa", "completed", []),
+          makeOutcome("local-metadata", "completed", [aiMetadata]),
+        ],
+        pixelMetrics: notablePixelSplice,
+        recapture: likelyPrintRecapture,
+        visualResult: strongPosterVisualAi,
+      });
+      expect(metaPlusPosterVisual.tier).toBe("strong-ai-signals");
+      assertNoFakeProbabilities(metaPlusPosterVisual);
+    });
+
+    it("keeps tier 'conflicting' without overriding trusted camera C2PA on a strong Poster-Mode visual AI clue and explains camera vs poster cleanly", () => {
+      const result = fuseDetectionSignals({
+        outcomes: [
+          makeOutcome("local-c2pa", "completed", [trustedCapture]),
+          makeOutcome("local-metadata", "completed", []),
+        ],
+        pixelMetrics: notablePixelSplice,
+        recapture: likelyPrintRecapture,
+        visualResult: strongPosterVisualAi,
+      });
+      expect(result.tier).toBe("conflicting");
+      expect(result.layers[0].status).toBe("authentic-signal");
+      expect(result.layers[3].status).toBe("ai-clue");
+      expect(result.subtitle).toContain(
+        "A trusted camera signed the photo you took — not how the printed poster inside it was made.",
+      );
+      expect(result.caveat.toLowerCase()).toContain("never overridden");
+      assertNoFakeProbabilities(result);
+
+      // Trusted camera photo of a real human printed poster (halftone pixel anomaly, clean visual scan) -> stays verified-camera!
+      const realHumanPosterCamera = fuseDetectionSignals({
+        outcomes: [
+          makeOutcome("local-c2pa", "completed", [trustedCapture]),
+          makeOutcome("local-metadata", "completed", []),
+        ],
+        pixelMetrics: notablePixelSplice,
+        recapture: likelyPrintRecapture,
+        visualResult: cleanPosterVisual,
+      });
+      expect(realHumanPosterCamera.tier).toBe("verified-camera");
+      expect(realHumanPosterCamera.layers[0].status).toBe("authentic-signal");
+      assertNoFakeProbabilities(realHumanPosterCamera);
+    });
+
+    it("adds structured capture-medium detailRows and context info on Layer 3 and Poster-Mode row on Layer 4", () => {
+      const printResult = fuseDetectionSignals({
+        outcomes: cleanOutcomes,
+        pixelMetrics: cleanPixelMetrics,
+        recapture: likelyPrintRecapture,
+        visualResult: strongPosterVisualAi,
+      });
+      const captureRow = printResult.layers[2].detailRows.find(
+        (row) => row.label === "Capture medium",
+      );
+      expect(captureRow).toMatchObject({
+        label: "Capture medium",
+        tech: "Print recapture",
+        status: "Likely print",
+        tone: "info",
+      });
+      expect(captureRow?.note.toLowerCase()).toContain("printed surface");
+      expect(printResult.layers[2].details.join(" ")).toContain("likely-print-recapture");
+      expect(printResult.layers[2].caveat.toLowerCase()).toContain("capture medium");
+
+      const scanModeRow = printResult.layers[3].detailRows.find((row) => row.label === "Scan mode");
+      expect(scanModeRow).toMatchObject({
+        label: "Scan mode",
+        tech: "Poster · FFT notch",
+        status: "Print mode",
+        tone: "info",
+      });
+
+      const screenResult = fuseDetectionSignals({
+        outcomes: cleanOutcomes,
+        pixelMetrics: cleanPixelMetrics,
+        recapture: possibleScreenRecapture,
+      });
+      const screenRow = screenResult.layers[2].detailRows.find(
+        (row) => row.label === "Capture medium",
+      );
+      expect(screenRow).toMatchObject({
+        label: "Capture medium",
+        tech: "Screen recapture",
+        status: "Possible screen",
+        tone: "info",
+      });
+
+      const html = renderToStaticMarkup(createElement(SignalBreakdown, { summary: printResult }));
+      expect(html).toContain("Capture medium");
+      expect(html).toContain("Likely print");
+      expect(html).toContain("Print mode");
+      expect(html).not.toMatch(FAKE_PROBABILITY_RE);
     });
   });
 });
