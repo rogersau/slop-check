@@ -223,6 +223,64 @@ function buildTiltedHalftonePosterPng(): Buffer {
   return encodeRgbaToPng(rgba, width, height);
 }
 
+/** Builds a synthetic 9:19.5 Light-mode social-feed phone screenshot PNG (status bar + header + 4:5 photo + captions + nav bar). */
+function buildPhoneScreenshotPng(): Buffer {
+  const width = 450;
+  const height = 974;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  rgba.fill(255);
+
+  const fillRect = (
+    x0: number,
+    y0: number,
+    w: number,
+    h: number,
+    r: number,
+    g: number,
+    b: number,
+  ) => {
+    for (let y = Math.max(0, Math.floor(y0)); y < Math.min(height, Math.ceil(y0 + h)); y += 1) {
+      const row = y * width;
+      for (let x = Math.max(0, Math.floor(x0)); x < Math.min(width, Math.ceil(x0 + w)); x += 1) {
+        const p = (row + x) * 4;
+        rgba[p] = r;
+        rgba[p + 1] = g;
+        rgba[p + 2] = b;
+        rgba[p + 3] = 255;
+      }
+    }
+  };
+
+  const drawText = (xStart: number, yStart: number, xEnd: number, h: number) => {
+    for (let x = Math.floor(xStart); x + 5 < xEnd; x += 12) {
+      fillRect(x, yStart, 4, h, 28, 28, 30);
+    }
+  };
+
+  // Top status bar + Instagram-style author header
+  drawText(30, 18, 100, 8);
+  drawText(334, 18, 418, 8);
+  fillRect(16, 86, 32, 32, 214, 88, 120);
+  drawText(58, 96, 230, 10);
+  fillRect(0, 134, width, 1, 232, 232, 232);
+
+  // Embedded 4:5 photographic region (y = 136..698)
+  const photoY = 136;
+  const photoH = 562;
+  const photo = makePhotographicGradientRgba(width, photoH);
+  rgba.set(photo, photoY * width * 4);
+
+  // Action icons + captions + grey comment input pill + bottom nav + home indicator
+  drawText(16, 714, 160, 14);
+  drawText(16, 744, 380, 10);
+  drawText(16, 768, 310, 10);
+  fillRect(16, 810, width - 32, 34, 239, 239, 239);
+  drawText(24, 906, width - 24, 14);
+  fillRect(148, 954, 154, 5, 28, 28, 30);
+
+  return encodeRgbaToPng(rgba, width, height);
+}
+
 async function setupLocalOnlyPage(page: Page, context: BrowserContext) {
   const consoleErrors: string[] = [];
   const externalRequests: string[] = [];
@@ -547,6 +605,81 @@ test.describe("4-layer AI detection integration", () => {
     });
 
     // Zero external network requests and zero visual model worker fetches before clicking scan
+    expect(localRequests.some((url) => url.includes("visualModel.worker"))).toBe(false);
+    expect(externalRequests).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("auto-detects phone screenshots, opens ScreenshotCropDrawer cleanly at 320px light/dark, and keeps zero external requests", async ({
+    page,
+    context,
+  }) => {
+    const { consoleErrors, externalRequests, localRequests } = await setupLocalOnlyPage(
+      page,
+      context,
+    );
+
+    const article = page.locator("article[data-scan-id]");
+    const screenshotPng = buildPhoneScreenshotPng();
+
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.setViewportSize({ width: 320, height: 900 });
+      await page.emulateMedia({ colorScheme });
+      await page.setInputFiles("#image-input", {
+        name: "instagram-phone-screenshot.png",
+        mimeType: "image/png",
+        buffer: screenshotPng,
+      });
+      await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
+
+      // Auto-detected screenshot banner & auto-crop primary CTA
+      const banner = page.locator(".screenshot-banner");
+      await expect(banner).toBeVisible({ timeout: 30_000 });
+      await expect(banner).toContainText("Phone screenshot detected");
+      await expect(page.locator(".sunny-ai-cta-btn")).toHaveText("Auto-crop & scan with AI");
+
+      // Open interactive ScreenshotCropDrawer from banner
+      await banner.getByRole("button", { name: "Adjust crop" }).click();
+      const drawer = page.locator(".screenshot-drawer");
+      await expect(drawer).toBeVisible();
+      await expect(drawer).toHaveAttribute("data-auto-detected", "true");
+      await expect(drawer.getByRole("button", { name: "Auto-crop", exact: true })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      await expect(drawer.locator(".screenshot-handle")).toHaveCount(4);
+      await expect(drawer.locator(".screenshot-preview-canvas.is-ready")).toBeVisible({
+        timeout: 15_000,
+      });
+
+      // Zero horizontal overflow at 320px in both light & dark modes
+      const overflow = await page.evaluate(() => ({
+        viewport: window.innerWidth,
+        docScroll: document.documentElement.scrollWidth,
+        bodyScroll: document.body.scrollWidth,
+        drawerOverflow:
+          (document.querySelector(".screenshot-drawer")?.scrollWidth ?? 0) >
+          (document.querySelector(".screenshot-drawer")?.clientWidth ?? 0),
+      }));
+      expect(overflow.docScroll).toBeLessThanOrEqual(overflow.viewport);
+      expect(overflow.bodyScroll).toBeLessThanOrEqual(overflow.viewport);
+      expect(overflow.drawerOverflow).toBe(false);
+    }
+
+    // Manual entry point ("Crop screenshot?") works on a regular non-screenshot image
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.setInputFiles("#image-input", join(FIXTURES, "no-manifest.png"));
+    await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
+    await expect(page.locator(".screenshot-banner")).toHaveCount(0);
+    await expect(page.locator(".screenshot-drawer")).toHaveCount(0);
+
+    const manualBtn = page.getByRole("button", { name: "Crop screenshot?" });
+    await expect(manualBtn).toBeVisible();
+    await manualBtn.click();
+    await expect(page.locator(".screenshot-drawer")).toBeVisible();
+    await expect(page.locator(".screenshot-drawer")).toHaveAttribute("data-auto-detected", "false");
+
     expect(localRequests.some((url) => url.includes("visualModel.worker"))).toBe(false);
     expect(externalRequests).toEqual([]);
     expect(consoleErrors).toEqual([]);

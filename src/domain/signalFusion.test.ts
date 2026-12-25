@@ -1113,6 +1113,64 @@ describe("fuseDetectionSignals", () => {
       expect(html).toContain("Print mode");
       expect(html).not.toMatch(FAKE_PROBABILITY_RE);
     });
+
+    it("suppresses Layer 3 UI-chrome pixel anomalies on detected phone screenshots and discloses auto-cropped visual scan metadata", () => {
+      const screenshotContext = {
+        detected: true,
+        layoutKind: "social-feed" as const,
+        removedAreaFraction: 0.44,
+        summary: "Detected phone screenshot UI around the image (44% app bars/chrome trimmed).",
+      };
+
+      // Real photo inside a phone screenshot where UI text/bars trigger notable ELA/Noise anomalies -> stays no-signals!
+      const cleanScreenshot = fuseDetectionSignals({
+        outcomes: cleanOutcomes,
+        pixelMetrics: notablePixelSplice,
+        screenshotContext,
+      });
+      expect(cleanScreenshot.tier).toBe("no-signals");
+      expect(cleanScreenshot.caveat).toBe(NEGATIVE_CAVEAT);
+      expect(cleanScreenshot.layers[2].status).toBe("inconclusive");
+      expect(cleanScreenshot.layers[2].badge).toBe("Screenshot context");
+      expect(
+        cleanScreenshot.layers[2].detailRows.find((r) => r.label === "Capture medium"),
+      ).toMatchObject({
+        label: "Capture medium",
+        tech: "Phone screenshot",
+        status: "44% UI bars",
+        tone: "info",
+      });
+      assertNoFakeProbabilities(cleanScreenshot);
+
+      // Must NOT double-count Layer 3 screenshot UI anomaly with Layer 4 visual AI into strong-ai-signals
+      const aiScreenshot = fuseDetectionSignals({
+        outcomes: cleanOutcomes,
+        pixelMetrics: notablePixelSplice,
+        screenshotContext,
+        visualResult: {
+          ...strongVisualAi,
+          croppedRegion: {
+            source: "auto-screenshot",
+            croppedWidth: 1170,
+            croppedHeight: 1418,
+            originalWidth: 1170,
+            originalHeight: 2532,
+          },
+        },
+      });
+      expect(aiScreenshot.tier).toBe("possible-ai-signals");
+      expect(aiScreenshot.layers[2].status).toBe("inconclusive");
+      expect(aiScreenshot.layers[3].status).toBe("ai-clue");
+      expect(
+        aiScreenshot.layers[3].detailRows.find((r) => r.label === "Cropped region"),
+      ).toMatchObject({
+        label: "Cropped region",
+        tech: "Auto crop",
+        status: "1170×1418",
+        tone: "info",
+      });
+      assertNoFakeProbabilities(aiScreenshot);
+    });
   });
 });
 

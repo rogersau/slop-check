@@ -16,6 +16,7 @@ import {
   type PrintRecaptureReport,
   type RecapturePatchName,
 } from "./recaptureForensics.ts";
+import { detectPhoneScreenshotCrop, type ScreenshotCropDetection } from "./screenshotCrop.ts";
 
 export const RECAPTURE_NATIVE_PATCH_SIZE = 256;
 
@@ -38,6 +39,7 @@ export type ForensicsWorkerResultMessage = {
   metrics: PixelForensicsMetrics;
   recapture?: PrintRecaptureReport | null;
   posterQuad?: PosterQuadDetection | null;
+  screenshotCrop?: ScreenshotCropDetection | null;
   elaBlob: Blob | null;
   noiseBlob: Blob | null;
   fftBlob: Blob | null;
@@ -278,6 +280,11 @@ async function handleAnalyze(request: ForensicsWorkerRequest): Promise<void> {
       nativePatches: nativePatches.length > 0 ? nativePatches : undefined,
       regionQuad,
     });
+    const screenshotCrop = detectPhoneScreenshotCrop(originalRaster, {
+      sourceWidth,
+      sourceHeight,
+      recaptureLikelyPrint: recapture.likelihoodTier === "likely-print-recapture",
+    });
 
     // ELA reference: re-encode the working buffer at JPEG quality 0.90 and decode back to RGBA.
     let recompressedRaster: RasterBuffer | null = null;
@@ -328,9 +335,10 @@ async function handleAnalyze(request: ForensicsWorkerRequest): Promise<void> {
     respond({
       type: "result",
       requestId: request.requestId,
-      metrics: { ...output.metrics, durationMs: totalMs, recapture, posterQuad },
+      metrics: { ...output.metrics, durationMs: totalMs, recapture, posterQuad, screenshotCrop },
       recapture,
       posterQuad,
+      screenshotCrop,
       elaBlob,
       noiseBlob,
       fftBlob,

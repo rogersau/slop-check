@@ -4,8 +4,10 @@ import type {
   PixelForensicsResult,
   PosterQuadResult,
   PrintRecaptureResult,
+  ScreenshotCropResult,
 } from "./pixelForensics";
 import type { PosterQuadDetection, PrintRecaptureReport } from "./recaptureForensics";
+import type { ScreenshotCropDetection } from "./screenshotCrop";
 
 export type {
   PixelForensicsMetrics,
@@ -14,6 +16,8 @@ export type {
   PosterQuadResult,
   PrintRecaptureReport,
   PrintRecaptureResult,
+  ScreenshotCropDetection,
+  ScreenshotCropResult,
 };
 
 export type RunPixelForensicsOptions = {
@@ -49,6 +53,7 @@ function toResultWithObjectUrls(
   extras?: {
     recapture?: PrintRecaptureReport | null;
     posterQuad?: PosterQuadDetection | null;
+    screenshotCrop?: ScreenshotCropDetection | null;
   },
 ): PixelForensicsResult {
   const elaUrl = blobs.elaBlob ? URL.createObjectURL(blobs.elaBlob) : null;
@@ -69,6 +74,7 @@ function toResultWithObjectUrls(
     maps: { elaUrl, noiseUrl, fftUrl },
     recapture: extras?.recapture ?? metrics.recapture ?? null,
     posterQuad: extras?.posterQuad ?? metrics.posterQuad ?? null,
+    screenshotCrop: extras?.screenshotCrop ?? metrics.screenshotCrop ?? null,
     dispose,
   };
 }
@@ -139,6 +145,7 @@ export class ForensicsClient {
           {
             recapture: response.recapture,
             posterQuad: response.posterQuad,
+            screenshotCrop: response.screenshotCrop,
           },
         );
         pending.resolve(result);

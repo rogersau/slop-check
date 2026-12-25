@@ -18,6 +18,8 @@ export type VisualModelPanelProps = {
   disabled?: boolean;
   compact?: boolean;
   controller?: VisualScanController;
+  /** Optional custom run handler (e.g. to preserve printed-poster or auto-screenshot crop routing). */
+  onRun?: () => void;
   result?: VisualModelResult | null;
   onResult?: (result: VisualModelResult | null) => void;
 };
@@ -53,6 +55,7 @@ export function VisualModelPanel({
   disabled = false,
   compact = false,
   controller: externalController,
+  onRun,
   result: controlledResult,
   onResult,
 }: VisualModelPanelProps) {
@@ -101,6 +104,10 @@ export function VisualModelPanel({
       : null;
 
   async function handleRun() {
+    if (onRun) {
+      if (!disabled) onRun();
+      return;
+    }
     if (externalController) {
       if (!disabled) externalController.run();
       return;
@@ -297,6 +304,12 @@ export function VisualModelPanel({
                     </span>
                   ) : null}
                 </>
+              ) : activeResult.croppedRegion ? (
+                <span className="visual-mode-badge">
+                  {activeResult.croppedRegion.source === "auto-screenshot"
+                    ? "Screenshot auto-cropped"
+                    : "Cropped region scanned"}
+                </span>
               ) : null}
             </div>
             {!compact ? (

@@ -2,6 +2,7 @@ import { validateImageBytes } from "../../shared/imageInfo";
 import { preprocessRgbaToNchw } from "./imageResample";
 import { descreenHalftone } from "./perspectiveRectify";
 import type { RasterBuffer } from "./pixelForensics";
+import { cropRasterBuffer, validateCropRect, type NormalizedCropRect } from "./screenshotCrop";
 import {
   ACTIVE_VISUAL_PROFILE,
   buildModelUrls,
@@ -16,6 +17,8 @@ import {
   VISUAL_MODEL_CACHE_NAME,
   type PerModelScore,
   type VisualBackend,
+  type VisualCroppedRegion,
+  type VisualCropSource,
   type VisualDetectorProfile,
   type VisualModelResult,
   type VisualModelSpec,
@@ -31,6 +34,8 @@ export type VisualWorkerRequest =
       scanMode?: VisualScanMode;
       rectifiedBuffer?: RasterBuffer;
       descreen?: boolean;
+      cropRect?: NormalizedCropRect;
+      cropSource?: VisualCropSource;
     }
   | { type: "dispose" };
 
@@ -464,7 +469,7 @@ function isValidDerivedBuffer(buffer: RasterBuffer): boolean {
 }
 
 async function handleScan(request: VisualScanRequest): Promise<void> {
-  const { requestId, blob, rectifiedBuffer, descreen } = request;
+  const { requestId, blob, rectifiedBuffer, descreen, cropRect, cropSource } = request;
   const scanMode: VisualScanMode =
     request.scanMode ?? (rectifiedBuffer ? "printed-poster" : "standard");
 
@@ -501,6 +506,19 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
     return;
   }
 
+  if (!rectifiedBuffer && cropRect !== undefined) {
+    const cropCheck = validateCropRect(cropRect);
+    if (!cropCheck.valid) {
+      post({
+        type: "error",
+        requestId,
+        code: "invalid_crop_rect",
+        message: cropCheck.reason,
+      });
+      return;
+    }
+  }
+
   // Always validate and hash the exact untouched original Blob bytes.
   const bytes = await blob.arrayBuffer();
   const validation = validateImageBytes(bytes, blob.type);
@@ -529,6 +547,7 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
   const transformers = await loadTransformers();
 
   const shouldDescreen = Boolean(rectifiedBuffer && descreen === true);
+  const shouldCropScreenshot = Boolean(!rectifiedBuffer && cropRect);
   emitProgress({
     phase: "inferring",
     percent: 15,
@@ -538,7 +557,9 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
       ? "Applying selective 2D FFT halftone de-screen and running local neural inference…"
       : rectifiedBuffer
         ? "Scoring straightened poster artwork with local neural inference…"
-        : "Running Pillow-parity resampling and local neural inference…",
+        : shouldCropScreenshot
+          ? "Cropping phone screenshot UI and running local neural inference…"
+          : "Running Pillow-parity resampling and local neural inference…",
   });
 
   const inferStart = performance.now();
@@ -546,6 +567,7 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
   let width: number;
   let height: number;
   let descreened = false;
+  let croppedRegion: VisualCroppedRegion | undefined;
 
   if (rectifiedBuffer) {
     if (shouldDescreen) {
@@ -564,9 +586,27 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
     }
   } else {
     const decoded = await decodeOriginalRgba(bytes, validation.info.mime);
-    rgba = decoded.rgba;
-    width = decoded.width;
-    height = decoded.height;
+    if (cropRect) {
+      const cropped = cropRasterBuffer(
+        { width: decoded.width, height: decoded.height, data: decoded.rgba },
+        cropRect,
+      );
+      rgba = cropped.data;
+      width = cropped.width;
+      height = cropped.height;
+      croppedRegion = {
+        rect: { ...cropRect },
+        source: cropSource ?? "auto-screenshot",
+        croppedWidth: cropped.width,
+        croppedHeight: cropped.height,
+        originalWidth: decoded.width,
+        originalHeight: decoded.height,
+      };
+    } else {
+      rgba = decoded.rgba;
+      width = decoded.width;
+      height = decoded.height;
+    }
   }
 
   const perModel: PerModelScore[] = [];
@@ -610,9 +650,11 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
     ? descreened
       ? `${profile.preprocessingParity} · Straightened poster crop + selective 2D FFT halftone notch`
       : `${profile.preprocessingParity} · Straightened poster crop`
-    : scanMode === "printed-poster"
-      ? `${profile.preprocessingParity} · Printed-poster thresholds`
-      : profile.preprocessingParity;
+    : croppedRegion
+      ? `${profile.preprocessingParity} · ${croppedRegion.source === "auto-screenshot" ? "Auto-cropped" : "Cropped"} screenshot region (${croppedRegion.croppedWidth}×${croppedRegion.croppedHeight} from ${croppedRegion.originalWidth}×${croppedRegion.originalHeight})`
+      : scanMode === "printed-poster"
+        ? `${profile.preprocessingParity} · Printed-poster thresholds`
+        : profile.preprocessingParity;
 
   const limitations =
     scanMode === "printed-poster" ? [...PRINT_POSTER_LIMITATIONS] : [...profile.limitations];
@@ -628,6 +670,7 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
     summary: interpreted.summary,
     scanMode,
     descreened,
+    ...(croppedRegion ? { croppedRegion } : {}),
     ...(perModel.length > 1 ? { perModel } : {}),
     inferenceMs: totalInferenceMs,
     loadMs: Number(loadMs.toFixed(1)),

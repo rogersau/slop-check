@@ -400,6 +400,55 @@ describe("VisualModelClient worker lifecycle", () => {
     expect(new Uint8Array(await blob.arrayBuffer())).toEqual(originalBytes);
     client.dispose();
   });
+
+  it("forwards normalized cropRect and cropSource for screenshot auto-cropping without mutating original Blob", async () => {
+    const workers: FakeVisualWorker[] = [];
+    const client = new VisualModelClient(() => {
+      const w = new FakeVisualWorker();
+      workers.push(w);
+      return w;
+    });
+
+    const originalBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const blob = new Blob([originalBytes], { type: "image/png" });
+    const cropRect = { x: 0, y: 0.14, width: 1, height: 0.56 };
+
+    const promise = client.scan(blob, {
+      cropRect,
+      cropSource: "auto-screenshot",
+    });
+
+    const w = workers[0]!;
+    const req = w.sent[0]!;
+    if (req.type !== "scan") throw new Error("Expected scan request");
+    expect(req.blob).toBe(blob);
+    expect(req.cropRect).toEqual(cropRect);
+    expect(req.cropRect).not.toBe(cropRect);
+    expect(req.cropSource).toBe("auto-screenshot");
+    expect(w.transfers[0]).toBeUndefined();
+
+    w.emitMessage({
+      type: "result",
+      requestId: req.requestId,
+      result: {
+        ...SAMPLE_RESULT,
+        croppedRegion: {
+          rect: cropRect,
+          source: "auto-screenshot",
+          croppedWidth: 1170,
+          croppedHeight: 1418,
+          originalWidth: 1170,
+          originalHeight: 2532,
+        },
+      },
+    });
+
+    const res = await promise;
+    expect(res.croppedRegion?.croppedWidth).toBe(1170);
+    expect(res.croppedRegion?.source).toBe("auto-screenshot");
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(originalBytes);
+    client.dispose();
+  });
 });
 
 describe("VisualModelPanel markup", () => {
@@ -511,5 +560,46 @@ describe("VisualModelPanel markup", () => {
     expect(strongHtml).toContain("Strong visual AI pattern (poster scan)");
     expect(strongHtml).toContain("Printed poster scan");
     expect(strongHtml).not.toContain("Halftone de-screened");
+  });
+
+  it("renders Screenshot auto-cropped and Cropped region scanned badges when croppedRegion is present", () => {
+    const autoHtml = renderToStaticMarkup(
+      createElement(VisualModelPanel, {
+        blob: new Blob([new Uint8Array([1, 2, 3])]),
+        scanId: "scan-ss-auto",
+        result: {
+          ...SAMPLE_RESULT,
+          croppedRegion: {
+            rect: { x: 0, y: 0.14, width: 1, height: 0.56 },
+            source: "auto-screenshot",
+            croppedWidth: 1170,
+            croppedHeight: 1418,
+            originalWidth: 1170,
+            originalHeight: 2532,
+          },
+        },
+      }),
+    );
+    expect(autoHtml).toContain("Screenshot auto-cropped");
+    expect(autoHtml).not.toContain("Printed poster scan");
+
+    const manualHtml = renderToStaticMarkup(
+      createElement(VisualModelPanel, {
+        blob: new Blob([new Uint8Array([1, 2, 3])]),
+        scanId: "scan-ss-manual",
+        result: {
+          ...SAMPLE_RESULT,
+          croppedRegion: {
+            rect: { x: 0.05, y: 0.2, width: 0.9, height: 0.5 },
+            source: "manual-screenshot",
+            croppedWidth: 1053,
+            croppedHeight: 1266,
+            originalWidth: 1170,
+            originalHeight: 2532,
+          },
+        },
+      }),
+    );
+    expect(manualHtml).toContain("Cropped region scanned");
   });
 });

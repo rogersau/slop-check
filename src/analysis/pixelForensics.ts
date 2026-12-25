@@ -6,9 +6,11 @@
  */
 
 import type { PosterQuadDetection, PrintRecaptureReport } from "./recaptureForensics";
+import type { ScreenshotCropDetection } from "./screenshotCrop";
 
 export type PrintRecaptureResult = PrintRecaptureReport;
 export type PosterQuadResult = PosterQuadDetection;
+export type ScreenshotCropResult = ScreenshotCropDetection;
 
 export type PixelSignalIndicatorId =
   | "ela-splice"
@@ -60,6 +62,8 @@ export type PixelForensicsMetrics = {
   recapture?: PrintRecaptureReport;
   /** Optional automatic framed-poster quadrilateral detection result. */
   posterQuad?: PosterQuadDetection;
+  /** Optional automatic phone screenshot UI/letterbox auto-crop detection result. */
+  screenshotCrop?: ScreenshotCropDetection;
 };
 
 export type PixelForensicsResult = {
@@ -71,6 +75,7 @@ export type PixelForensicsResult = {
   };
   recapture?: PrintRecaptureReport | null;
   posterQuad?: PosterQuadDetection | null;
+  screenshotCrop?: ScreenshotCropDetection | null;
   dispose: () => void;
 };
 

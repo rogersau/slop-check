@@ -13,6 +13,17 @@ export type VisualBackend = "webgpu" | "wasm";
 
 export type VisualScanMode = "standard" | "printed-poster";
 
+export type VisualCropSource = "auto-screenshot" | "manual-screenshot";
+
+export type VisualCroppedRegion = {
+  rect: { x: number; y: number; width: number; height: number };
+  source: VisualCropSource;
+  croppedWidth: number;
+  croppedHeight: number;
+  originalWidth: number;
+  originalHeight: number;
+};
+
 export type VisualVerdict =
   | "strong-ai-visual"
   | "moderate-ai-visual"
@@ -89,6 +100,7 @@ export type VisualModelResult = {
   summary: string;
   scanMode?: VisualScanMode;
   descreened?: boolean;
+  croppedRegion?: VisualCroppedRegion;
   perModel?: PerModelScore[];
   inferenceMs: number;
   loadMs: number;

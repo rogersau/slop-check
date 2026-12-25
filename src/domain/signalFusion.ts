@@ -40,11 +40,20 @@ export type FusionRecaptureContext = {
   screenVsPrintNote: string;
 };
 
+export type FusionScreenshotContext = {
+  detected: boolean;
+  layoutKind: "none" | "letterbox" | "social-feed" | "mixed-chrome";
+  removedAreaFraction: number;
+  summary: string;
+};
+
 export type FusionPixelMetrics = {
   overallAnomalyLevel: "none" | "mild" | "notable";
   indicators: readonly FusionPixelIndicator[];
   /** Optional embedded print/screen recapture context attached by the forensics worker. */
   recapture?: FusionRecaptureContext | null;
+  /** Optional phone screenshot UI/letterbox capture context attached by the forensics worker. */
+  screenshotCrop?: FusionScreenshotContext | null;
 };
 
 export type FusionVisualBenchmarkSummary = {
@@ -54,6 +63,14 @@ export type FusionVisualBenchmarkSummary = {
 };
 
 export type FusionVisualScanMode = "standard" | "printed-poster";
+
+export type FusionVisualCroppedRegion = {
+  source: "auto-screenshot" | "manual-screenshot";
+  croppedWidth: number;
+  croppedHeight: number;
+  originalWidth: number;
+  originalHeight: number;
+};
 
 export type FusionVisualResult = {
   modelId: string;
@@ -65,6 +82,7 @@ export type FusionVisualResult = {
   summary: string;
   scanMode?: FusionVisualScanMode;
   descreened?: boolean;
+  croppedRegion?: FusionVisualCroppedRegion;
   benchmarkSummary?: FusionVisualBenchmarkSummary;
 };
 
@@ -75,6 +93,8 @@ export type SignalFusionInput = {
   pixelMetrics?: FusionPixelMetrics | null;
   /** Optional print/screen recapture capture context (never an AI-generation trigger). */
   recapture?: FusionRecaptureContext | null;
+  /** Optional phone screenshot capture context (never an AI-generation trigger). */
+  screenshotContext?: FusionScreenshotContext | null;
   visualResult?: FusionVisualResult | null;
   /** Optional visual scan mode override (defaults to `visualResult?.scanMode ?? "standard"`). */
   visualScanMode?: FusionVisualScanMode;
@@ -162,6 +182,9 @@ const PIXEL_CAVEAT =
 
 const PIXEL_RECAPTURE_CAVEAT =
   "Recapture cues describe the capture medium (a photo of a print or screen), never whether the artwork is AI-generated. Halftone dots and poster-on-wall edges can elevate pixel checks.";
+
+const PIXEL_SCREENSHOT_CAVEAT =
+  "Phone screenshots strip digital history and add flat app bars or crisp UI text that can elevate compression, grain, and sharpness checks without indicating AI generation.";
 
 const VISUAL_CAVEAT =
   "Visual AI models produce heuristic scores with nonzero false positives and never override C2PA.";
@@ -829,14 +852,37 @@ function buildRecaptureDetailRow(recapture: FusionRecaptureContext): FusionDetai
   };
 }
 
+function buildScreenshotDetailRow(screenshot: FusionScreenshotContext): FusionDetailRow | null {
+  if (!screenshot.detected) return null;
+  const trimmedPct = Math.round(Math.max(0, Math.min(1, screenshot.removedAreaFraction)) * 100);
+  return {
+    label: "Capture medium",
+    tech: screenshot.layoutKind === "letterbox" ? "Letterbox" : "Phone screenshot",
+    status: trimmedPct > 0 ? `${trimmedPct}% UI bars` : "Screenshot",
+    tone: "info",
+    note: "Phone screenshot UI/letterbox bars detected. Screenshots strip history tags and can elevate compression, grain, and sharpness checks.",
+  };
+}
+
 function buildPixelLayer(
   input: SignalFusionInput,
   recapture: FusionRecaptureContext | null,
+  screenshotContext: FusionScreenshotContext | null,
   suppressPixelAnomalyForPrintContext: boolean,
+  suppressPixelAnomalyForScreenshot: boolean,
 ): FusionLayerSummary {
   const hasRecaptureSignal = recapture !== null && recapture.likelihoodTier !== "none";
+  const hasScreenshotSignal = Boolean(screenshotContext?.detected);
+  const suppressPixelAnomaly =
+    suppressPixelAnomalyForPrintContext || suppressPixelAnomalyForScreenshot;
   const recaptureRow = recapture ? buildRecaptureDetailRow(recapture) : null;
-  const pixelCaveat = hasRecaptureSignal ? PIXEL_RECAPTURE_CAVEAT : PIXEL_CAVEAT;
+  const screenshotRow =
+    !recaptureRow && screenshotContext ? buildScreenshotDetailRow(screenshotContext) : null;
+  const pixelCaveat = hasRecaptureSignal
+    ? PIXEL_RECAPTURE_CAVEAT
+    : hasScreenshotSignal
+      ? PIXEL_SCREENSHOT_CAVEAT
+      : PIXEL_CAVEAT;
 
   if (input.pixelError) {
     return {
@@ -868,6 +914,9 @@ function buildPixelLayer(
         `Capture context (${recapture.likelihoodTier}, ${recapture.surfaceClassification}): ${recapture.summary}`,
         `Screen vs. print: ${recapture.screenVsPrintNote}`,
       );
+    } else if (screenshotRow && screenshotContext) {
+      detailRows.push(screenshotRow);
+      details.unshift(`Capture context (phone screenshot): ${screenshotContext.summary}`);
     }
     detailRows.push({
       label: "Local pixel checks",
@@ -904,6 +953,8 @@ function buildPixelLayer(
       `Capture context (${recapture.likelihoodTier}, ${recapture.surfaceClassification}): ${recapture.summary}`,
       `Screen vs. print: ${recapture.screenVsPrintNote}`,
     );
+  } else if (hasScreenshotSignal && screenshotContext) {
+    details.unshift(`Capture context (phone screenshot): ${screenshotContext.summary}`);
   }
 
   // Sort flagged checks first so users see what actually triggered immediately
@@ -924,6 +975,8 @@ function buildPixelLayer(
   const detailRows: FusionDetailRow[] = [];
   if (recaptureRow) {
     detailRows.push(recaptureRow);
+  } else if (screenshotRow) {
+    detailRows.push(screenshotRow);
   }
   if (indicatorRows.length > 0) {
     detailRows.push(...indicatorRows);
@@ -931,10 +984,7 @@ function buildPixelLayer(
     detailRows.push({
       label: "Overall pixel check",
       status: metrics.overallAnomalyLevel,
-      tone:
-        metrics.overallAnomalyLevel === "notable" && !suppressPixelAnomalyForPrintContext
-          ? "flagged"
-          : "ok",
+      tone: metrics.overallAnomalyLevel === "notable" && !suppressPixelAnomaly ? "flagged" : "ok",
       note: `Anomaly level: ${metrics.overallAnomalyLevel}.`,
     });
   }
@@ -948,6 +998,11 @@ function buildPixelLayer(
     badge = "Print context";
     summary =
       "Pixel variations (such as halftone dots or poster-on-wall contrast) are expected on photographed prints and are not counted as AI-generation clues.";
+  } else if (metrics.overallAnomalyLevel === "notable" && suppressPixelAnomalyForScreenshot) {
+    status = "inconclusive";
+    badge = "Screenshot context";
+    summary =
+      "Pixel variations (from flat app bars and crisp UI text) are expected on phone screenshots and are not counted as AI-generation clues.";
   } else if (metrics.overallAnomalyLevel === "notable") {
     status = "anomaly";
     badge = "Notable anomalies";
@@ -1046,6 +1101,11 @@ function buildVisualLayer(
     details.push(
       `Printed-poster mode (${visual.descreened ? "rectified + selective 2D FFT halftone notch" : "rectified artwork"}): stricter provisional thresholds apply; accuracy is lower on photographed prints than on original digital files.`,
     );
+  } else if (visual.croppedRegion) {
+    const cr = visual.croppedRegion;
+    details.push(
+      `${cr.source === "auto-screenshot" ? "Auto-cropped" : "Manually cropped"} screenshot region (${cr.croppedWidth}×${cr.croppedHeight} from ${cr.originalWidth}×${cr.originalHeight}) from a decoded copy; original file bytes stayed untouched.`,
+    );
   }
 
   const isAiVisual =
@@ -1073,6 +1133,15 @@ function buildVisualLayer(
       status: "Print mode",
       tone: "info",
       note: "Stricter printed-poster band (provisional pending physical print validation); lower accuracy than original digital files.",
+    });
+  } else if (visual.croppedRegion) {
+    const cr = visual.croppedRegion;
+    detailRows.push({
+      label: "Cropped region",
+      tech: cr.source === "auto-screenshot" ? "Auto crop" : "Manual crop",
+      status: `${cr.croppedWidth}×${cr.croppedHeight}`,
+      tone: "info",
+      note: "Trimmed screenshot UI/letterbox bars from a decoded copy before scanning; original file bytes stayed untouched.",
     });
   }
 
@@ -1153,21 +1222,34 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
 
   const recapture =
     input.recapture !== undefined ? input.recapture : (input.pixelMetrics?.recapture ?? null);
+  const screenshotContext =
+    input.screenshotContext !== undefined
+      ? input.screenshotContext
+      : (input.pixelMetrics?.screenshotCrop ?? null);
   const effectiveVisualScanMode: FusionVisualScanMode =
     input.visualScanMode ?? input.visualResult?.scanMode ?? "standard";
   const isLikelyPrintRecapture = recapture?.likelihoodTier === "likely-print-recapture";
   const isLikelyScreenRecapture = recapture?.surfaceClassification === "likely-screen";
   const isPosterScanMode = effectiveVisualScanMode === "printed-poster";
-  // Invariant: when print/screen recapture is likely or Poster Mode is active, Layer 3 pixel
-  // anomalies (halftone/subpixel FFT spikes, poster-vs-wall ELA/noise contrast) are expected
-  // physical artifacts and MUST NOT trigger possible-ai-signals alone, double-count with Layer 4
-  // into strong-ai-signals, or falsely conflict with a C2PA camera signature on a photographed print.
+  const isPhoneScreenshot = Boolean(screenshotContext?.detected);
+  // Invariant: when print/screen recapture is likely, Poster Mode is active, or a phone
+  // screenshot with UI chrome/letterbox bars is detected, Layer 3 pixel anomalies are expected
+  // capture artifacts and MUST NOT trigger possible-ai-signals alone, double-count with Layer 4
+  // into strong-ai-signals, or falsely conflict with a C2PA camera signature.
   const suppressPixelAnomalyForPrintContext =
     isLikelyPrintRecapture || isLikelyScreenRecapture || isPosterScanMode;
+  const suppressPixelAnomalyForScreenshot =
+    isPhoneScreenshot && !suppressPixelAnomalyForPrintContext;
 
   const layer1 = buildProvenanceLayer(input, s);
   const layer2 = buildMetadataLayer(input, s);
-  const layer3 = buildPixelLayer(input, recapture, suppressPixelAnomalyForPrintContext);
+  const layer3 = buildPixelLayer(
+    input,
+    recapture,
+    screenshotContext,
+    suppressPixelAnomalyForPrintContext,
+    suppressPixelAnomalyForScreenshot,
+  );
   const layer4 = buildVisualLayer(input, effectiveVisualScanMode);
   const layers: [FusionLayerSummary, FusionLayerSummary, FusionLayerSummary, FusionLayerSummary] = [
     layer1,
@@ -1191,7 +1273,10 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
   const hasUnsignedAiMetadata = s.aiMetadataFindings.length > 0;
 
   const hasNotablePixelAnomaly = input.pixelMetrics?.overallAnomalyLevel === "notable";
-  const hasActionablePixelAnomaly = hasNotablePixelAnomaly && !suppressPixelAnomalyForPrintContext;
+  const hasActionablePixelAnomaly =
+    hasNotablePixelAnomaly &&
+    !suppressPixelAnomalyForPrintContext &&
+    !suppressPixelAnomalyForScreenshot;
   const hasStrongVisualAi = input.visualResult?.verdict === "strong-ai-visual";
   const hasModerateVisualAi = input.visualResult?.verdict === "moderate-ai-visual";
 

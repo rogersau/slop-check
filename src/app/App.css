@@ -1099,10 +1099,12 @@ input::placeholder {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  gap: 6px 14px;
 }
 
-/* Auto Recapture Context Banner & Inline Poster Straighten Slot */
-.recapture-banner {
+/* Auto Recapture & Phone Screenshot Context Banners */
+.recapture-banner,
+.screenshot-banner {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1117,14 +1119,21 @@ input::placeholder {
   box-shadow: var(--shadow-soft);
 }
 
-.recapture-banner-body {
+.screenshot-banner {
+  background: var(--v-unk-bg);
+  border-color: var(--v-unk-bd);
+}
+
+.recapture-banner-body,
+.screenshot-banner-body {
   flex: 1 1 15rem;
   display: grid;
   gap: 6px;
   min-width: 0;
 }
 
-.recapture-banner-chip {
+.recapture-banner-chip,
+.screenshot-banner-chip {
   justify-self: start;
   display: inline-flex;
   align-items: center;
@@ -1137,13 +1146,20 @@ input::placeholder {
   border: 1px solid var(--v-caution-bd);
 }
 
-.recapture-banner-copy {
+.screenshot-banner-chip {
+  color: var(--v-unk-fg);
+  border-color: var(--v-unk-bd);
+}
+
+.recapture-banner-copy,
+.screenshot-banner-copy {
   font-size: 0.875rem;
   line-height: 1.48;
   color: var(--ink);
 }
 
-.recapture-banner-btn {
+.recapture-banner-btn,
+.screenshot-banner-btn {
   flex: 0 1 auto;
   min-height: 44px;
   padding: 8px 16px;

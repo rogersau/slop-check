@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RasterBuffer } from "../analysis/pixelForensics";
+import type { NormalizedCropRect } from "../analysis/screenshotCrop";
 import { TRUST_SNAPSHOT } from "../analysis/trust/snapshot";
+import type { VisualCropSource } from "../analysis/visualModel";
 import type { RemoteCapabilities } from "../../shared/remote";
 import type { CredentialValidation, Detection, Finding, FindingScope } from "../domain/analysis";
 import { buildMarkdownSummary } from "../domain/compare";
@@ -19,6 +21,7 @@ import { ImagePreview } from "./ImagePreview";
 import { ImageFingerprint } from "./ImageFingerprint";
 import { PosterRectifyDrawer } from "./PosterRectifyDrawer";
 import { RecordedHistory } from "./RecordedHistory";
+import { ScreenshotCropDrawer } from "./ScreenshotCropDrawer";
 import { SignalBreakdown } from "./SignalBreakdown";
 import { TurnstileWidget } from "./TurnstileWidget";
 import { VisualModelPanel } from "./VisualModelPanel";
@@ -152,11 +155,16 @@ export function ResultView({
     scanId: string | null;
     open: boolean;
   }>({ scanId: state.scanId, open: false });
+  const [screenshotDrawerState, setScreenshotDrawerState] = useState<{
+    scanId: string | null;
+    open: boolean;
+  }>({ scanId: state.scanId, open: false });
 
   const evidenceHeading = useRef<HTMLHeadingElement>(null);
   const forensicLabRef = useRef<HTMLDivElement>(null);
   const visualPanelRef = useRef<HTMLDivElement>(null);
   const posterDrawerRef = useRef<HTMLDivElement>(null);
+  const screenshotDrawerRef = useRef<HTMLDivElement>(null);
   const pendingScrollRef = useRef<FusionLayerId | null>(null);
 
   const { info, localCheck } = state;
@@ -165,9 +173,22 @@ export function ResultView({
   const pixelController = usePixelForensicsController(state.bytes, info, state.scanId, offline);
   const visualController = useVisualScanController(state.bytes, state.scanId);
 
+  const local =
+    (localCheck && "local" in localCheck ? localCheck.local : null) ?? state.localProgress;
   const recapture = pixelController.result?.recapture ?? null;
   const posterQuad = pixelController.result?.posterQuad ?? null;
+  const rawScreenshotCrop = pixelController.result?.screenshotCrop ?? null;
+  const hasCameraExif = Boolean(local?.forensics?.camera);
+  const screenshotCrop =
+    rawScreenshotCrop?.detected &&
+    !hasCameraExif &&
+    recapture?.likelihoodTier !== "likely-print-recapture"
+      ? rawScreenshotCrop
+      : null;
+
   const posterDrawerOpen = posterDrawerState.scanId === state.scanId && posterDrawerState.open;
+  const screenshotDrawerOpen =
+    screenshotDrawerState.scanId === state.scanId && screenshotDrawerState.open;
 
   const setPosterDrawerOpen = useCallback(
     (next: boolean | ((prev: boolean) => boolean)) => {
@@ -180,7 +201,19 @@ export function ResultView({
     [state.scanId],
   );
 
+  const setScreenshotDrawerOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      setScreenshotDrawerState((prev) => {
+        const currentOpen = prev.scanId === state.scanId ? prev.open : false;
+        const resolved = typeof next === "function" ? next(currentOpen) : next;
+        return { scanId: state.scanId, open: resolved };
+      });
+    },
+    [state.scanId],
+  );
+
   const handleOpenPosterDrawer = useCallback(() => {
+    setScreenshotDrawerOpen(false);
     setPosterDrawerOpen(true);
     requestAnimationFrame(() => {
       const behavior: ScrollBehavior =
@@ -190,7 +223,7 @@ export function ResultView({
           : "smooth";
       posterDrawerRef.current?.scrollIntoView({ behavior, block: "nearest" });
     });
-  }, [setPosterDrawerOpen]);
+  }, [setPosterDrawerOpen, setScreenshotDrawerOpen]);
 
   const handleTogglePosterDrawer = useCallback(() => {
     if (posterDrawerOpen) {
@@ -200,13 +233,41 @@ export function ResultView({
     }
   }, [handleOpenPosterDrawer, posterDrawerOpen, setPosterDrawerOpen]);
 
+  const handleOpenScreenshotDrawer = useCallback(() => {
+    setPosterDrawerOpen(false);
+    setScreenshotDrawerOpen(true);
+    requestAnimationFrame(() => {
+      const behavior: ScrollBehavior =
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+          ? "auto"
+          : "smooth";
+      screenshotDrawerRef.current?.scrollIntoView({ behavior, block: "nearest" });
+    });
+  }, [setPosterDrawerOpen, setScreenshotDrawerOpen]);
+
+  const handleToggleScreenshotDrawer = useCallback(() => {
+    if (screenshotDrawerOpen) {
+      setScreenshotDrawerOpen(false);
+    } else {
+      handleOpenScreenshotDrawer();
+    }
+  }, [handleOpenScreenshotDrawer, screenshotDrawerOpen, setScreenshotDrawerOpen]);
+
   const defaultVisualRun = useCallback(() => {
     if (recapture?.likelihoodTier === "likely-print-recapture") {
       visualController.run({ scanMode: "printed-poster" });
       return;
     }
+    if (screenshotCrop) {
+      visualController.run({
+        cropRect: screenshotCrop.cropRect,
+        cropSource: "auto-screenshot",
+      });
+      return;
+    }
     visualController.run();
-  }, [recapture?.likelihoodTier, visualController]);
+  }, [recapture?.likelihoodTier, screenshotCrop, visualController]);
 
   const handleScanRectifiedPoster = useCallback(
     (rectified: RasterBuffer, options: { descreen: boolean }) => {
@@ -219,6 +280,22 @@ export function ResultView({
     },
     [setPosterDrawerOpen, visualController],
   );
+
+  const handleScanCroppedScreenshot = useCallback(
+    (cropRect: NormalizedCropRect, source: VisualCropSource) => {
+      setScreenshotDrawerOpen(false);
+      visualController.run({
+        cropRect,
+        cropSource: source,
+      });
+    },
+    [setScreenshotDrawerOpen, visualController],
+  );
+
+  const handleScanFullScreenshot = useCallback(() => {
+    setScreenshotDrawerOpen(false);
+    visualController.run();
+  }, [setScreenshotDrawerOpen, visualController]);
 
   const scrollToLayer = useCallback((layerId: FusionLayerId) => {
     const behavior: ScrollBehavior =
@@ -261,8 +338,6 @@ export function ResultView({
     [detailMode, scrollToLayer],
   );
 
-  const local =
-    (localCheck && "local" in localCheck ? localCheck.local : null) ?? state.localProgress;
   const checking = state.status === "analyzing";
   const technical = useMemo(
     () =>
@@ -357,6 +432,7 @@ export function ResultView({
             jpegFingerprint: local?.forensics?.jpegFingerprint ?? null,
             pixelMetrics: pixelController.result?.metrics ?? null,
             recapture,
+            screenshotContext: screenshotCrop,
             pixelError: pixelController.errorMessage,
             visualResult: visualController.result,
             visualError: visualController.errorMessage,
@@ -369,6 +445,7 @@ export function ResultView({
       local?.forensics?.jpegFingerprint,
       pixelController.result?.metrics,
       recapture,
+      screenshotCrop,
       pixelController.errorMessage,
       visualController.result,
       visualController.errorMessage,
@@ -570,6 +647,24 @@ export function ResultView({
     recapture !== null &&
     (recapture.likelihoodTier === "likely-print-recapture" ||
       recapture.likelihoodTier === "possible-print-or-screen");
+
+  const showScreenshotBanner =
+    !checking &&
+    Boolean(state.bytes && state.scanId) &&
+    !showRecaptureBanner &&
+    screenshotCrop !== null;
+
+  const screenshotTrimmedPct = screenshotCrop
+    ? Math.round(screenshotCrop.removedAreaFraction * 100)
+    : 0;
+  const screenshotBannerChip =
+    screenshotCrop?.layoutKind === "letterbox"
+      ? "Letterbox bars detected"
+      : "Phone screenshot detected";
+  const screenshotBannerCopy =
+    screenshotCrop?.layoutKind === "letterbox"
+      ? `Found the image inside letterbox bars (${screenshotTrimmedPct}% border trimmed for the AI scan). Original bytes stay untouched.`
+      : `Found the image inside your screenshot (${screenshotTrimmedPct}% app bars trimmed for the AI scan). Original bytes stay untouched.`;
 
   const halftoneDetected = Boolean(recapture && recapture.metrics.halftone.rosetteScore >= 0.45);
 
@@ -777,9 +872,11 @@ export function ResultView({
                 ) : (
                   <>
                     <p className="sunny-ai-cta-copy">
-                      {unifiedVerdict.kind === "no-signals"
-                        ? "No tags left in this file — scan the pixels directly with our on-device AI model."
-                        : "Want a second check? Scan the pixels directly with our on-device AI model."}
+                      {showScreenshotBanner
+                        ? "Phone screenshot detected — we’ll automatically crop out the app bars before scanning pixels on your device."
+                        : unifiedVerdict.kind === "no-signals"
+                          ? "No tags left in this file — scan the pixels directly with our on-device AI model."
+                          : "Want a second check? Scan the pixels directly with our on-device AI model."}
                     </p>
                     <div className="sunny-ai-cta-actions">
                       <button
@@ -787,7 +884,7 @@ export function ResultView({
                         className="button-primary sunny-ai-cta-btn"
                         onClick={defaultVisualRun}
                       >
-                        Scan pixels with AI
+                        {showScreenshotBanner ? "Auto-crop & scan with AI" : "Scan pixels with AI"}
                       </button>
                       {!showRecaptureBanner ? (
                         <button
@@ -797,6 +894,16 @@ export function ResultView({
                           onClick={handleTogglePosterDrawer}
                         >
                           Photo of a printed poster?
+                        </button>
+                      ) : null}
+                      {!showScreenshotBanner ? (
+                        <button
+                          type="button"
+                          className="button-quiet sunny-poster-link"
+                          aria-expanded={screenshotDrawerOpen}
+                          onClick={handleToggleScreenshotDrawer}
+                        >
+                          Crop screenshot?
                         </button>
                       ) : null}
                     </div>
@@ -815,6 +922,18 @@ export function ResultView({
                     ? "Photo of a printed poster? Adjust corners & re-scan"
                     : "Photo of a printed poster?"}
                 </button>
+                {!showScreenshotBanner ? (
+                  <button
+                    type="button"
+                    className="button-quiet sunny-poster-link"
+                    aria-expanded={screenshotDrawerOpen}
+                    onClick={handleToggleScreenshotDrawer}
+                  >
+                    {visualController.result?.croppedRegion
+                      ? "Adjust screenshot crop & re-scan"
+                      : "Crop screenshot?"}
+                  </button>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -845,6 +964,44 @@ export function ResultView({
             {posterDrawerOpen ? "Hide poster tool" : "Straighten poster & scan artwork"}
           </button>
         </aside>
+      ) : null}
+
+      {showScreenshotBanner && screenshotCrop ? (
+        <aside
+          className="screenshot-banner"
+          aria-label="Phone screenshot auto-crop notice"
+          data-layout-kind={screenshotCrop.layoutKind}
+          data-chrome-theme={screenshotCrop.chromeTheme}
+        >
+          <div className="screenshot-banner-body">
+            <span className="screenshot-banner-chip">{screenshotBannerChip}</span>
+            <p className="screenshot-banner-copy">{screenshotBannerCopy}</p>
+          </div>
+          <button
+            type="button"
+            className="button button-small screenshot-banner-btn"
+            aria-expanded={screenshotDrawerOpen}
+            onClick={handleToggleScreenshotDrawer}
+          >
+            {screenshotDrawerOpen ? "Hide crop tool" : "Adjust crop"}
+          </button>
+        </aside>
+      ) : null}
+
+      {screenshotDrawerOpen && state.bytes ? (
+        <div ref={screenshotDrawerRef} className="poster-drawer-slot">
+          <ScreenshotCropDrawer
+            originalUrl={state.previewUrl}
+            blob={state.bytes}
+            imageWidth={info?.width}
+            imageHeight={info?.height}
+            detection={screenshotCrop}
+            scanning={visualController.status === "running"}
+            onScanCropped={handleScanCroppedScreenshot}
+            onScanFullImage={handleScanFullScreenshot}
+            onClose={() => setScreenshotDrawerOpen(false)}
+          />
+        </div>
       ) : null}
 
       {posterDrawerOpen && state.bytes ? (
@@ -960,6 +1117,7 @@ export function ResultView({
                   scanId={state.scanId}
                   compact
                   controller={visualController}
+                  onRun={defaultVisualRun}
                 />
               ) : null
             }
@@ -1025,6 +1183,7 @@ export function ResultView({
                   blob={state.bytes}
                   scanId={state.scanId}
                   controller={visualController}
+                  onRun={defaultVisualRun}
                 />
               </div>
             ) : null}

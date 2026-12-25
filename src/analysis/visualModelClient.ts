@@ -1,5 +1,11 @@
 import type { RasterBuffer } from "./pixelForensics";
-import type { VisualModelResult, VisualScanMode, VisualScanProgress } from "./visualModel";
+import type { NormalizedCropRect } from "./screenshotCrop";
+import type {
+  VisualCropSource,
+  VisualModelResult,
+  VisualScanMode,
+  VisualScanProgress,
+} from "./visualModel";
 import type { VisualWorkerRequest, VisualWorkerResponse } from "./visualModel.worker";
 
 export type VisualModelScanOptions = {
@@ -9,6 +15,10 @@ export type VisualModelScanOptions = {
   rectifiedBuffer?: RasterBuffer;
   /** When true alongside `rectifiedBuffer`, runs selective 2D FFT notch halftone de-screening before inference. */
   descreen?: boolean;
+  /** Optional normalized [0, 1] crop rect sliced from a full-resolution decoded copy (e.g. phone screenshot auto-crop). */
+  cropRect?: NormalizedCropRect;
+  /** Provenance label for `cropRect` ("auto-screenshot" or "manual-screenshot"). */
+  cropSource?: VisualCropSource;
   onProgress?: (progress: VisualScanProgress) => void;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -195,6 +205,8 @@ export class VisualModelClient {
             blob,
             ...(options.scanMode !== undefined ? { scanMode: options.scanMode } : {}),
             ...(options.descreen !== undefined ? { descreen: options.descreen } : {}),
+            ...(options.cropRect !== undefined ? { cropRect: { ...options.cropRect } } : {}),
+            ...(options.cropSource !== undefined ? { cropSource: options.cropSource } : {}),
           };
           worker.postMessage(request);
         }

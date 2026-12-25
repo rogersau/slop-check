@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { PREVIEW_PIXEL_LIMIT, type ImageInfo } from "../../shared/imageInfo";
 import { runPixelForensics, type PixelForensicsResult } from "../analysis/forensicsClient";
 import type { RasterBuffer } from "../analysis/pixelForensics";
+import type { NormalizedCropRect } from "../analysis/screenshotCrop";
 import {
   ACTIVE_VISUAL_PROFILE,
+  type VisualCropSource,
   type VisualModelResult,
   type VisualScanMode,
   type VisualScanProgress,
@@ -115,6 +117,8 @@ export type VisualScanRunOptions = {
   scanMode?: VisualScanMode;
   rectifiedBuffer?: RasterBuffer;
   descreen?: boolean;
+  cropRect?: NormalizedCropRect;
+  cropSource?: VisualCropSource;
 };
 
 export type VisualScanController = {
@@ -170,7 +174,10 @@ export function useVisualScanController(
       const scanMode = options?.scanMode;
       const rectifiedBuffer = options?.rectifiedBuffer;
       const descreen = options?.descreen;
+      const cropRect = options?.cropRect;
+      const cropSource = options?.cropSource;
       const isPosterScan = scanMode === "printed-poster" || Boolean(rectifiedBuffer);
+      const isScreenshotCropScan = Boolean(!rectifiedBuffer && cropRect);
 
       setState({
         targetKey,
@@ -183,7 +190,9 @@ export function useVisualScanController(
           bytesTotal: ACTIVE_VISUAL_PROFILE.totalSizeBytes,
           detail: isPosterScan
             ? "Preparing straightened poster scan on your device…"
-            : "Checking device cache for AI model…",
+            : isScreenshotCropScan
+              ? "Preparing cropped screenshot scan on your device…"
+              : "Checking device cache for AI model…",
         },
         errorMessage: null,
       });
@@ -192,6 +201,8 @@ export function useVisualScanController(
         ...(scanMode !== undefined ? { scanMode } : {}),
         ...(rectifiedBuffer !== undefined ? { rectifiedBuffer } : {}),
         ...(descreen !== undefined ? { descreen } : {}),
+        ...(cropRect !== undefined ? { cropRect } : {}),
+        ...(cropSource !== undefined ? { cropSource } : {}),
         signal: controller.signal,
         onProgress: (next) => {
           if (!controller.signal.aborted) {
