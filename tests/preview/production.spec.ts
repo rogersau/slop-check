@@ -52,3 +52,66 @@ test("built Worker serves the app, security headers and fail-closed API", async 
   expect(consoleErrors).toEqual([]);
   expect(external).toEqual([]);
 });
+
+test("built Worker serves sharded same-origin visual model and runs real on-device ONNX scan with zero Hugging Face requests", async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  page.on("console", (message) => {
+    if (message.type() === "error") consoleErrors.push(message.text());
+  });
+  page.on("pageerror", (error) => consoleErrors.push(error.message));
+
+  const modelPartResponses: Array<{ url: string; status: number; cacheControl: string }> = [];
+  const huggingFaceRequests: string[] = [];
+  page.on("request", (req) => {
+    const url = req.url();
+    if (/huggingface\.co|hf\.co/i.test(url)) huggingFaceRequests.push(url);
+  });
+  page.on("response", (resp) => {
+    const url = resp.url();
+    if (url.includes("/models/slop-check-vit384-v2-fp16/")) {
+      modelPartResponses.push({
+        url,
+        status: resp.status(),
+        cacheControl: resp.headers()["cache-control"] ?? "",
+      });
+    }
+  });
+
+  await page.goto("/");
+  await page.setInputFiles("#image-input", join(FIXTURES, "no-manifest.png"));
+  const article = page.locator("article[data-scan-id]");
+  await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
+
+  // Switch to Technical view so the full VisualModelPanel controls are visible
+  const techBtn = page
+    .getByRole("tab", { name: /technical/i })
+    .or(page.getByRole("button", { name: /technical/i }));
+  if ((await techBtn.count()) > 0) {
+    await techBtn.first().click();
+  }
+
+  const runBtn = page
+    .locator("#visual-model-panel")
+    .getByRole("button", { name: /run visual ai scan/i });
+  await expect(runBtn).toBeVisible({ timeout: 15_000 });
+  await runBtn.click();
+
+  const resultCard = page.locator("#visual-model-panel .visual-result-card");
+  await expect(resultCard).toBeVisible({ timeout: 90_000 });
+  await expect(resultCard.locator(".visual-meter-caption code")).toHaveText(/0\.\d{3}|1\.000/);
+
+  // Open details and verify our newly trained model label & revision rendered
+  await resultCard.locator("details.visual-details summary").click();
+  await expect(resultCard.locator("details.visual-details")).toContainText(
+    "Slop Check ViT-384 v2 (WiSE-FT · FP16)",
+  );
+  await expect(resultCard.locator("details.visual-details")).toContainText("396f3fef4ea4");
+
+  expect(modelPartResponses.map((r) => r.status)).toEqual([200, 200]);
+  expect(modelPartResponses.some((r) => r.url.endsWith(".part0"))).toBe(true);
+  expect(modelPartResponses.some((r) => r.url.endsWith(".part1"))).toBe(true);
+  expect(huggingFaceRequests).toEqual([]);
+  expect(consoleErrors).toEqual([]);
+});

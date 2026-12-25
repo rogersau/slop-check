@@ -243,7 +243,7 @@ describe("detectPhoneScreenshotCrop positive screenshot layouts", () => {
     const before = new Uint8ClampedArray(buf.data);
     const res = detectPhoneScreenshotCrop(buf, { sourceWidth: 1170, sourceHeight: 2532 });
 
-    expect(buf.data).toEqual(before);
+    expect(buf.data.every((v, i) => v === before[i])).toBe(true);
     expect(res.detected).toBe(true);
     expect(res.layoutKind).toBe("social-feed");
     expect(res.chromeTheme).toBe("light");

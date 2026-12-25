@@ -18,6 +18,8 @@ user-uploads/
 .cache/validation-results/
 .cache/provenance-corpus/
 .cache/realworld-eval/
+public/models/
+__pycache__/
 
 # Vite+ / build output
 dist-ssr

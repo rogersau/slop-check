@@ -55,6 +55,12 @@ export type VisualModelSpec = {
   subfolder: string;
   modelFileName: string;
   onnxPath: string;
+  /** Number of equal same-origin static shards (`.part0`..`.partN-1`) when > 1 (keeps each file < 25 MiB for Workers Static Assets). */
+  shardCount?: number;
+  /** Optional pinned archival URL used by build-time staging scripts (`scripts/stage-visual-model.mjs`). */
+  releaseAssetUrl?: string;
+  /** Controls runtime remote fallback if same-origin weights are missing. Default: "huggingface". */
+  remoteFallback?: "huggingface" | "none";
   sizeBytes: number;
   sha256: string;
   weight: number;
@@ -123,16 +129,16 @@ export type VisualDetectorProfile = {
   limitations: readonly string[];
 };
 
-export const VISUAL_MODEL_CACHE_NAME = "slop-check-visual-models-v1";
+export const VISUAL_MODEL_CACHE_NAME = "slop-check-visual-models-v2";
 export const MAX_VISUAL_SCAN_BYTES = 10 * 1024 * 1024;
 export const MAX_VISUAL_SCAN_PIXELS = 40_000_000;
 
 /**
  * Empirically calibrated printed-poster ("analog hole") thresholds for
- * `commfor-lowq-2026-fp16` with a wide abstention band (0.35–0.94) to absorb
+ * `slop-check-vit384-v2-fp16` with a wide abstention band (0.35–0.94) to absorb
  * print halftone, paper grain, and border/typography drift.
  *
- * Provisional pending physical real-printer + real-smartphone validation.
+ * Provisional pending broader real-printer + real-smartphone validation.
  */
 export const PRINT_POSTER_THRESHOLDS: VisualThresholds = {
   noStrongMax: 0.35,
@@ -141,18 +147,19 @@ export const PRINT_POSTER_THRESHOLDS: VisualThresholds = {
 };
 
 /**
- * Empirically measured synthetic print-and-recapture benchmark summary for
- * `commfor-lowq-2026-fp16` on tuned Cond C1 (rectified + selective 2D FFT notch)
- * at `@0.965` strongMin (16/18 AI recall, 1/18 non-AI FPR, 0.9475 ROC-AUC,
- * 11/18 strict 0% FPR `tprAt5Fpr`). Provisional pending physical print validation.
+ * Empirically measured matched-pair physical CMYK print-and-recapture + 2D FFT
+ * notch benchmark summary for `slop-check-vit384-v2-fp16` (16 modern AI vs 22
+ * hard-real images, `@0.94` moderateMin: 13/16 AI recall, 0/22 non-AI FPR,
+ * 0.9943 ROC-AUC, 100% TPR@5%FPR; plus 0/20 FPR on real photographed posters).
+ * Provisional pending broader real-printer + real-phone validation.
  */
 export const PRINT_POSTER_BENCHMARK_SUMMARY: VisualBenchmarkSummary = {
-  corpusSize: 36,
-  aiRecall: 0.8889,
-  nonAiFpr: 0.0556,
-  evaluatedAt: "2026-12-24T01:14:03.780Z",
-  rocAuc: 0.9475,
-  tprAt5Fpr: 0.6111,
+  corpusSize: 38,
+  aiRecall: 0.8125,
+  nonAiFpr: 0.0,
+  evaluatedAt: "2026-12-26T04:39:00.000Z",
+  rocAuc: 0.9943,
+  tprAt5Fpr: 1.0,
 };
 
 export const PRINT_POSTER_ANALOG_HOLE_CAVEAT =
@@ -167,27 +174,35 @@ export const PRINT_POSTER_LIMITATIONS: readonly string[] = [
 
 /**
  * Empirically validated default browser detector profile.
- * Updated from the real Chromium multi-model benchmark (`latest-benchmark.json`).
+ * WiSE-FT (α=0.50) fine-tuned from CommunityForensics Low-Quality 2026 ViT-Small/384
+ * with selective teacher logit anchoring, frontier-2026 generators, wild Reddit images,
+ * physical CMYK halftone + JPEG + FFT-notch print-recapture, and hard human-art/vector/
+ * cartoon/poster negatives. Self-hosted as two <21 MiB same-origin static shards verified
+ * against the full-file SHA-256 before ONNX Runtime execution.
  */
 export const ACTIVE_VISUAL_PROFILE: VisualDetectorProfile = {
-  id: "commfor-lowq-2026-fp16",
-  label: "CommunityForensics Low-Quality 2026 (ViT-Small 384 · FP16)",
-  revision: "6fca3e7f4365363ee5c0fdb1a17d73917d54413d",
-  license: "MIT (model card/config; OwensLab MIT base)",
-  totalSizeBytes: 43_778_110,
+  id: "slop-check-vit384-v2-fp16",
+  label: "Slop Check ViT-384 v2 (WiSE-FT · FP16)",
+  revision: "396f3fef4ea40da14e9460e1a1bc0aa0ba968955",
+  license: "CC-BY-NC-4.0 (fine-tuned from MIT CommunityForensics-2026 base)",
+  totalSizeBytes: 43_772_290,
   models: [
     {
-      id: "commfor-lowq-2026-fp16",
-      label: "CommunityForensics Low-Quality 2026 ViT-384 (FP16)",
-      repoId: "Thermostatic/community-forensics-low-quality-detector-2026-08",
-      revision: "6fca3e7f4365363ee5c0fdb1a17d73917d54413d",
-      license: "MIT",
-      localSlug: "commfor-lowq-2026-fp16",
+      id: "slop-check-vit384-v2-fp16",
+      label: "Slop Check ViT-384 v2 (WiSE-FT · FP16)",
+      repoId: "rogersau/slop-check",
+      revision: "396f3fef4ea40da14e9460e1a1bc0aa0ba968955",
+      license: "CC-BY-NC-4.0",
+      localSlug: "slop-check-vit384-v2-fp16",
       subfolder: "",
-      modelFileName: "community_forensics_low_quality_fp16",
-      onnxPath: "community_forensics_low_quality_fp16.onnx",
-      sizeBytes: 43_778_110,
-      sha256: "88ca8e90e5ab33e6e13887124614e14ba96d7c8cc9ecb21505b63cdc6549ff17",
+      modelFileName: "slop_check_vit384_v2_fp16",
+      onnxPath: "slop_check_vit384_v2_fp16.onnx",
+      shardCount: 2,
+      releaseAssetUrl:
+        "https://github.com/rogersau/slop-check/releases/download/model-vit384-v2-2026-12/slop_check_vit384_v2_fp16.onnx",
+      remoteFallback: "none",
+      sizeBytes: 43_772_290,
+      sha256: "396f3fef4ea40da14e9460e1a1bc0aa0ba968955f5b1db83fdaac13b0c942a9f",
       weight: 1.0,
       preprocess: {
         resize: {
@@ -216,17 +231,17 @@ export const ACTIVE_VISUAL_PROFILE: VisualDetectorProfile = {
   preprocessingParity:
     "Exact Pillow-parity separable bicubic resize (short edge 440 -> center-crop 384x384, ImageNet normalization)",
   benchmarkSummary: {
-    corpusSize: 36,
+    corpusSize: 58,
     aiRecall: 1.0,
-    nonAiFpr: 0.0,
-    evaluatedAt: "2026-12-23T02:56:52.345Z",
-    rocAuc: 1.0,
-    tprAt5Fpr: 1.0,
+    nonAiFpr: 0.0714,
+    evaluatedAt: "2026-12-26T04:39:00.000Z",
+    rocAuc: 0.9881,
+    tprAt5Fpr: 0.875,
   },
   limitations: [
     "Visual model scores are learned pattern indicators, not calibrated probabilities or cryptographic proof of authorship.",
     "Severe downscaling (e.g., <=128px), multi-hop social-media re-encoding, small partial AI edits, or unseen future generators can reduce recall.",
-    "Heavily processed photographs, digital illustrations, and screenshots can occasionally trigger false positives.",
+    "Heavily processed photographs, classical fine-art paintings, stylized digital illustrations, and screenshots can still occasionally trigger false positives.",
     "No strong visual AI signal does not prove an image is human-made.",
   ],
 };
@@ -434,17 +449,30 @@ export function formatModelSize(bytes: number): string {
 }
 
 /**
- * Builds the same-origin self-hosted URL and the immutable pinned Hugging Face
- * Hub revision URL for a model artifact.
+ * Builds same-origin self-hosted URLs (single-file and optional static shards),
+ * optional pinned Hugging Face Hub fallback URL, and a content-addressed Cache API key.
  */
 export function buildModelUrls(
   spec: VisualModelSpec,
   origin?: string,
-): { localUrl: string; hubUrl: string; cacheKey: string } {
+): { localUrl: string; localPartUrls: string[]; hubUrl: string | null; cacheKey: string } {
+  const resolveLocal = (path: string): string => (origin ? new URL(path, origin).href : path);
   const localPath = `/models/${spec.localSlug}/${spec.onnxPath}`;
-  const localUrl = origin ? new URL(localPath, origin).href : localPath;
-  const hubUrl = `https://huggingface.co/${spec.repoId}/resolve/${spec.revision}/${spec.onnxPath}`;
-  return { localUrl, hubUrl, cacheKey: hubUrl };
+  const localUrl = resolveLocal(localPath);
+  const shardCount =
+    spec.shardCount !== undefined && Number.isInteger(spec.shardCount) && spec.shardCount > 1
+      ? spec.shardCount
+      : 0;
+  const localPartUrls =
+    shardCount > 1
+      ? Array.from({ length: shardCount }, (_, idx) => resolveLocal(`${localPath}.part${idx}`))
+      : [];
+  const hubUrl =
+    spec.remoteFallback === "none"
+      ? null
+      : `https://huggingface.co/${spec.repoId}/resolve/${spec.revision}/${spec.onnxPath}`;
+  const cacheKey = `https://slopcheck.local/models/${spec.localSlug}/${spec.sha256}/${spec.onnxPath}`;
+  return { localUrl, localPartUrls, hubUrl, cacheKey };
 }
 
 /** Returns the qualitative meter position (0..100) for UI display without claiming a probability. */

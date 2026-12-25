@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vp dev",
-    "build": "tsc -b && vp build && rm -f dist/image_provenance/.dev.vars",
+    "build": "node scripts/stage-visual-model.mjs && tsc -b && vp build && rm -f dist/image_provenance/.dev.vars",
+    "visual:stage": "node scripts/stage-visual-model.mjs",
     "preview": "vp preview",
     "deploy": "wrangler deploy",
     "lint": "vp lint",

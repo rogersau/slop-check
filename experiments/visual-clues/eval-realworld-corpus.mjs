@@ -107,10 +107,21 @@ function resolveGitCommonRoot() {
 }
 
 function parseCliOptions(args) {
-  const valueFlags = new Set(["manifest", "dir", "cache-dir", "out-dir", "threads", "model"]);
-  const boolFlags = new Set(["self-test", "help"]);
+  const valueFlags = new Set([
+    "manifest",
+    "dir",
+    "cache-dir",
+    "out-dir",
+    "threads",
+    "model",
+    "slope",
+    "intercept",
+    "candidate-label",
+  ]);
+  const boolFlags = new Set(["self-test", "help", "allow-custom-model"]);
   let help = false;
   let selfTest = false;
+  let allowCustomModel = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (!arg.startsWith("--")) {
@@ -122,6 +133,7 @@ function parseCliOptions(args) {
     if (boolFlags.has(name)) {
       if (name === "help") help = true;
       if (name === "self-test") selfTest = true;
+      if (name === "allow-custom-model") allowCustomModel = true;
       continue;
     }
     if (!valueFlags.has(name)) {
@@ -151,15 +163,21 @@ function parseCliOptions(args) {
   const outDirExplicit = outDirRaw !== null;
   const manifestRaw = getValue("manifest");
   const dirRaw = getValue("dir");
+  const slopeRaw = getValue("slope");
+  const interceptRaw = getValue("intercept");
   return {
     help,
     selfTest,
+    allowCustomModel,
     manifest: manifestRaw !== null ? resolve(process.cwd(), manifestRaw) : null,
     dir: dirRaw !== null ? resolve(process.cwd(), dirRaw) : null,
     cacheDir: cacheDirRaw !== null ? resolve(process.cwd(), cacheDirRaw) : DEFAULT_CACHE_DIR,
     outDir: outDirRaw !== null ? resolve(process.cwd(), outDirRaw) : DEFAULT_OUT_DIR,
     outDirExplicit,
     model: getValue("model") !== null ? resolve(process.cwd(), getValue("model")) : null,
+    slope: slopeRaw !== null ? Number(slopeRaw) : null,
+    intercept: interceptRaw !== null ? Number(interceptRaw) : null,
+    candidateLabel: getValue("candidate-label"),
     threads: getValue("threads"),
   };
 }
@@ -621,15 +639,36 @@ async function createModelRunner(spec, modelPath) {
 }
 
 async function prepareModel(explicitModelPath) {
-  const spec = STANDARD_MODEL_SPEC;
-  const candidates = await collectModelCandidates(explicitModelPath);
+  const baseSpec = STANDARD_MODEL_SPEC;
+  const isCustomCandidate = Boolean(explicitModelPath && options.allowCustomModel);
+  const spec = isCustomCandidate
+    ? {
+        ...baseSpec,
+        id: options.candidateLabel ?? "custom-candidate-vit384-fp16",
+        label: options.candidateLabel ?? "Custom Candidate ViT-Small 384 (FP16)",
+        revision: "local-candidate",
+        output:
+          baseSpec.output.kind === "sigmoid"
+            ? {
+                kind: "sigmoid",
+                slope: Number.isFinite(options.slope) ? options.slope : baseSpec.output.slope,
+                intercept: Number.isFinite(options.intercept)
+                  ? options.intercept
+                  : baseSpec.output.intercept,
+              }
+            : baseSpec.output,
+      }
+    : baseSpec;
+  const candidates = isCustomCandidate
+    ? [explicitModelPath]
+    : await collectModelCandidates(explicitModelPath);
   const info = {
     id: spec.id,
     label: spec.label,
     revision: spec.revision,
     license: spec.license,
-    expectedSha256: spec.sha256,
-    expectedBytes: spec.sizeBytes,
+    expectedSha256: isCustomCandidate ? null : spec.sha256,
+    expectedBytes: isCustomCandidate ? null : spec.sizeBytes,
     path: null,
     verified: false,
     available: false,
@@ -652,19 +691,19 @@ async function prepareModel(explicitModelPath) {
     }
     if (!candidateStat.isFile()) continue;
     if (firstExisting === null) firstExisting = candidate;
-    if (candidateStat.size !== spec.sizeBytes) {
+    if (!isCustomCandidate && candidateStat.size !== spec.sizeBytes) {
       mismatchNote = `size ${candidateStat.size} != expected ${spec.sizeBytes}`;
       continue;
     }
     const bytes = await readFile(candidate);
     const actualSha = sha256Hex(bytes);
-    if (actualSha !== spec.sha256) {
+    if (!isCustomCandidate && actualSha !== spec.sha256) {
       mismatchNote = `SHA-256 ${actualSha} != expected ${spec.sha256}`;
       continue;
     }
     foundPath = candidate;
     info.path = displayPath(candidate);
-    info.verified = true;
+    info.verified = !isCustomCandidate;
     info.actualSha256 = actualSha;
     info.actualBytes = bytes.length;
     break;

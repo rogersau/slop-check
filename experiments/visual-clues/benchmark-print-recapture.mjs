@@ -92,6 +92,13 @@ const filterConditionIds = filterConditionsRaw
   ? new Set(filterConditionsRaw.split(",").filter(Boolean))
   : null;
 const threadsArg = Number(getFlagValue("--threads=") ?? 0);
+const candidateOnnxRaw = getFlagValue("--candidate-onnx=");
+const candidateOnnxPath = candidateOnnxRaw ? resolve(process.cwd(), candidateOnnxRaw) : null;
+const candidateId = getFlagValue("--candidate-id=") ?? "candidate-vit384-fp16";
+const candidateSlopeRaw = getFlagValue("--candidate-slope=");
+const candidateInterceptRaw = getFlagValue("--candidate-intercept=");
+const outJsonRaw = getFlagValue("--out-json=");
+const customOutJsonPath = outJsonRaw ? resolve(process.cwd(), outJsonRaw) : null;
 const ORT_THREADS =
   Number.isInteger(threadsArg) && threadsArg > 0
     ? threadsArg
@@ -1926,7 +1933,8 @@ async function createModelRunner(spec) {
   const opts = { executionProviders: ["cpu"], intraOpNumThreads: ORT_THREADS };
   if (spec.kind === "single") {
     const t0 = performance.now();
-    const sess = await ort.InferenceSession.create(join(MODEL_ROOT, spec.files[0].relPath), opts);
+    const modelFilePath = spec.files[0].absPath ?? join(MODEL_ROOT, spec.files[0].relPath);
+    const sess = await ort.InferenceSession.create(modelFilePath, opts);
     const loadMs = performance.now() - t0;
     const inName = sess.inputNames[0];
     const outName = sess.outputNames[0];
@@ -3200,16 +3208,54 @@ if (mergeFromPath && existsSync(mergeFromPath)) {
   console.log(`[merge] Loaded ${existingModels.length} prior models from ${mergeFromPath}`);
 }
 
+// Optional local candidate ONNX model (e.g., Colab fine-tuned checkpoint)
+if (candidateOnnxPath) {
+  if (!existsSync(candidateOnnxPath)) {
+    throw new Error(`Candidate ONNX not found: ${candidateOnnxPath}`);
+  }
+  const candBuf = await readFile(candidateOnnxPath);
+  const candSha = createHash("sha256").update(candBuf).digest("hex");
+  const baseOut = ACTIVE_VISUAL_PROFILE.models[0].output;
+  const slope =
+    candidateSlopeRaw !== null && Number.isFinite(Number(candidateSlopeRaw))
+      ? Number(candidateSlopeRaw)
+      : baseOut.kind === "sigmoid"
+        ? baseOut.slope
+        : 1.0;
+  const intercept =
+    candidateInterceptRaw !== null && Number.isFinite(Number(candidateInterceptRaw))
+      ? Number(candidateInterceptRaw)
+      : baseOut.kind === "sigmoid"
+        ? baseOut.intercept
+        : 0.0;
+  MODEL_CATALOG.unshift({
+    id: candidateId,
+    label: `${candidateId} (Colab Fine-Tuned ViT-S/384 · FP16)`,
+    architecture: "ViT-Small/384 (Colab Fine-Tuned)",
+    browserViable: true,
+    isActiveProduction: false,
+    repoId: "local-candidate",
+    revision: "local-candidate",
+    license: "CC-BY-NC-4.0 (fine-tuned on OpenFake + WikiArt + PKU + pre-2021 posters)",
+    sizeBytes: candBuf.length,
+    kind: "single",
+    files: [{ relPath: candidateOnnxPath, absPath: candidateOnnxPath, sha256: candSha }],
+    preprocess: ACTIVE_VISUAL_PROFILE.models[0].preprocess,
+    output: { kind: "sigmoid", slope, intercept },
+  });
+}
+
 // Select models to run & verify ONNX SHA-256 hashes
 const selectedModels = MODEL_CATALOG.filter((m) => {
   if (filterModelIds) return filterModelIds.has(m.id);
+  if (candidateOnnxPath) return m.id === candidateId;
   if (fastOnly && m.isHeavy) return false;
   return true;
 });
 
 for (const m of selectedModels) {
   for (const f of m.files) {
-    const full = join(MODEL_ROOT, f.relPath);
+    const full = f.absPath ?? join(MODEL_ROOT, f.relPath);
     if (!existsSync(full)) {
       throw new Error(`Missing cached ONNX file for ${m.id}: ${full}`);
     }
@@ -3468,7 +3514,13 @@ const report = {
   ],
 };
 
-await writeFile(REPORT_JSON_PATH, JSON.stringify(report, null, 2) + "\n");
-await writeFile(REPORT_MD_PATH, buildMarkdownReport(report));
-console.log(`\nWrote ${REPORT_JSON_PATH}`);
-console.log(`Wrote ${REPORT_MD_PATH}`);
+if (customOutJsonPath) {
+  await mkdir(dirname(customOutJsonPath), { recursive: true });
+  await writeFile(customOutJsonPath, JSON.stringify(report, null, 2) + "\n");
+  console.log(`\nWrote candidate JSON report: ${customOutJsonPath}`);
+} else {
+  await writeFile(REPORT_JSON_PATH, JSON.stringify(report, null, 2) + "\n");
+  await writeFile(REPORT_MD_PATH, buildMarkdownReport(report));
+  console.log(`\nWrote ${REPORT_JSON_PATH}`);
+  console.log(`Wrote ${REPORT_MD_PATH}`);
+}

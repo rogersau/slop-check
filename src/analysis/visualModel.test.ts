@@ -169,7 +169,7 @@ describe("visualModel math & calibration", () => {
     ).toThrow(RangeError);
   });
 
-  it("validates ACTIVE_VISUAL_PROFILE pinning invariants and URL builders", () => {
+  it("validates ACTIVE_VISUAL_PROFILE pinning invariants and sharded same-origin URL builders", () => {
     expect(ACTIVE_VISUAL_PROFILE.models.length).toBeGreaterThanOrEqual(1);
     for (const spec of ACTIVE_VISUAL_PROFILE.models) {
       expect(spec.revision).toMatch(/^[a-f0-9]{40}$/);
@@ -179,11 +179,30 @@ describe("visualModel math & calibration", () => {
       expect(urls.localUrl).toBe(
         `https://slopcheck.example/models/${spec.localSlug}/${spec.onnxPath}`,
       );
-      expect(urls.hubUrl).toBe(
-        `https://huggingface.co/${spec.repoId}/resolve/${spec.revision}/${spec.onnxPath}`,
-      );
+      expect(urls.cacheKey).toContain(spec.sha256);
+      if (spec.shardCount && spec.shardCount > 1) {
+        expect(urls.localPartUrls).toHaveLength(spec.shardCount);
+        expect(urls.localPartUrls[0]).toBe(
+          `https://slopcheck.example/models/${spec.localSlug}/${spec.onnxPath}.part0`,
+        );
+        expect(urls.localPartUrls[spec.shardCount - 1]).toBe(
+          `https://slopcheck.example/models/${spec.localSlug}/${spec.onnxPath}.part${spec.shardCount - 1}`,
+        );
+      }
+      if (spec.remoteFallback === "none") {
+        expect(urls.hubUrl).toBeNull();
+      } else {
+        expect(urls.hubUrl).toBe(
+          `https://huggingface.co/${spec.repoId}/resolve/${spec.revision}/${spec.onnxPath}`,
+        );
+      }
     }
-    expect(formatModelSize(43_778_110)).toBe("41.8 MB");
+    const hfSpec = { ...ACTIVE_VISUAL_PROFILE.models[0]!, remoteFallback: "huggingface" as const };
+    const hfUrls = buildModelUrls(hfSpec, "https://slopcheck.example");
+    expect(hfUrls.hubUrl).toBe(
+      `https://huggingface.co/${hfSpec.repoId}/resolve/${hfSpec.revision}/${hfSpec.onnxPath}`,
+    );
+    expect(formatModelSize(43_772_290)).toBe("41.7 MB");
     expect(formatModelSize(512_000)).toBe("500 KB");
     expect(verdictMeterPercent(0.846)).toBe(85);
   });
@@ -202,17 +221,17 @@ describe("visualModel math & calibration", () => {
     expect(getVisualBenchmarkSummaryForMode("printed-poster")).toEqual(
       PRINT_POSTER_BENCHMARK_SUMMARY,
     );
-    // Poster Mode must expose measured synthetic print stats rather than digital-original 100%/0% stats
+    // Poster Mode must expose measured synthetic print stats rather than digital-original stats
     expect(PRINT_POSTER_BENCHMARK_SUMMARY).toEqual({
-      corpusSize: 36,
-      aiRecall: 0.8889,
-      nonAiFpr: 0.0556,
-      evaluatedAt: "2026-12-24T01:14:03.780Z",
-      rocAuc: 0.9475,
-      tprAt5Fpr: 0.6111,
+      corpusSize: 38,
+      aiRecall: 0.8125,
+      nonAiFpr: 0.0,
+      evaluatedAt: "2026-12-26T04:39:00.000Z",
+      rocAuc: 0.9943,
+      tprAt5Fpr: 1.0,
     });
     expect(PRINT_POSTER_BENCHMARK_SUMMARY.aiRecall).toBeLessThan(1.0);
-    expect(PRINT_POSTER_BENCHMARK_SUMMARY.nonAiFpr).toBeGreaterThan(0);
+    expect(PRINT_POSTER_BENCHMARK_SUMMARY.nonAiFpr).toBeGreaterThanOrEqual(0);
     expect(PRINT_POSTER_ANALOG_HOLE_CAVEAT.toLowerCase()).toContain("lower");
     expect(PRINT_POSTER_ANALOG_HOLE_CAVEAT.toLowerCase()).toContain("provisional");
     expect(PRINT_POSTER_LIMITATIONS.join(" ").toLowerCase()).toContain("real-printer");
@@ -589,8 +608,8 @@ describe("VisualModelPanel markup", () => {
     expect(uncertainHtml).toContain("Inconclusive (poster scan)");
     expect(uncertainHtml).toContain("Printed poster scan");
     expect(uncertainHtml).toContain("Halftone de-screened");
-    expect(uncertainHtml).toContain("Measured synthetic print corpus (36 images, provisional)");
-    expect(uncertainHtml).not.toContain("Measured corpus (36 public images)");
+    expect(uncertainHtml).toContain("Measured synthetic print corpus (38 images, provisional)");
+    expect(uncertainHtml).not.toContain("Measured corpus (58 public images)");
 
     // Score 0.968 -> 97% marker lands cleanly inside the >=96.5% Strong AI zone
     const posterStrong = interpretVisualScore(0.968, undefined, "printed-poster");

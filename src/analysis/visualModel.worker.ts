@@ -181,7 +181,7 @@ async function fetchVerifiedModelBytes(
     typeof self.location?.origin === "string" && self.location.origin !== "null"
       ? self.location.origin
       : undefined;
-  const { localUrl, hubUrl, cacheKey } = buildModelUrls(spec, origin);
+  const { localUrl, localPartUrls, hubUrl, cacheKey } = buildModelUrls(spec, origin);
   const cache = await openModelCache();
 
   // 1. Browser Cache API hit (instant subsequent scans, zero network)
@@ -223,9 +223,67 @@ async function fetchVerifiedModelBytes(
   };
 
   let verifiedBytes: Uint8Array | null = null;
+  let integrityMismatch = false;
 
-  // 2. Try same-origin self-hosted `/models/<slug>/<onnxPath>` first (zero external network).
-  if (origin) {
+  // 2a. Try same-origin sharded static assets (`/models/<slug>/<onnxPath>.part0..N-1`) first (zero external network).
+  if (origin && localPartUrls.length > 1) {
+    try {
+      const parts: Uint8Array[] = [];
+      let loadedSoFar = 0;
+      let allPartsOk = true;
+      const expectedPartMax = Math.ceil(spec.sizeBytes / localPartUrls.length) + 1024 * 1024;
+      for (let i = 0; i < localPartUrls.length; i++) {
+        const partUrl = localPartUrls[i]!;
+        const partResp = await fetch(partUrl, {
+          credentials: "same-origin",
+          cache: "default",
+        });
+        const contentType = (partResp.headers.get("content-type") ?? "").toLowerCase();
+        if (!partResp.ok || contentType.includes("text/html")) {
+          allPartsOk = false;
+          break;
+        }
+        const prefixLoaded = loadedSoFar;
+        const partBytes = await streamResponseWithProgress(
+          partResp,
+          expectedPartMax,
+          (partLoaded) =>
+            reportChunk(
+              Math.min(spec.sizeBytes, prefixLoaded + partLoaded),
+              spec.sizeBytes,
+              `same-origin part ${i + 1}/${localPartUrls.length}`,
+            ),
+        );
+        loadedSoFar += partBytes.byteLength;
+        if (loadedSoFar > spec.sizeBytes + 1024 * 1024) {
+          allPartsOk = false;
+          integrityMismatch = true;
+          break;
+        }
+        parts.push(partBytes);
+      }
+      if (allPartsOk && loadedSoFar === spec.sizeBytes) {
+        const merged = new Uint8Array(loadedSoFar);
+        let offset = 0;
+        for (const p of parts) {
+          merged.set(p, offset);
+          offset += p.byteLength;
+        }
+        if ((await sha256Hex(merged)) === spec.sha256) {
+          verifiedBytes = merged;
+        } else {
+          integrityMismatch = true;
+        }
+      } else if (allPartsOk) {
+        integrityMismatch = true;
+      }
+    } catch {
+      // Sharded same-origin assets unavailable; fall through to unsharded local asset.
+    }
+  }
+
+  // 2b. Try unsharded same-origin self-hosted `/models/<slug>/<onnxPath>` (zero external network).
+  if (!verifiedBytes && origin) {
     try {
       const localResp = await fetch(localUrl, {
         credentials: "same-origin",
@@ -238,15 +296,17 @@ async function fetchVerifiedModelBytes(
         );
         if (bytes.byteLength === spec.sizeBytes && (await sha256Hex(bytes)) === spec.sha256) {
           verifiedBytes = bytes;
+        } else {
+          integrityMismatch = true;
         }
       }
     } catch {
-      // Same-origin model not hosted; fall through to pinned HF Hub revision.
+      // Same-origin model not hosted; fall through to pinned remote fallback if configured.
     }
   }
 
-  // 3. Fallback to exact pinned Hugging Face Hub revision (user explicitly clicked scan).
-  if (!verifiedBytes) {
+  // 3. Fallback to exact pinned Hugging Face Hub revision only when configured.
+  if (!verifiedBytes && hubUrl) {
     const hubResp = await fetch(hubUrl, {
       mode: "cors",
       credentials: "omit",
@@ -267,6 +327,14 @@ async function fetchVerifiedModelBytes(
       );
     }
     verifiedBytes = bytes;
+  }
+
+  if (!verifiedBytes) {
+    throw new Error(
+      integrityMismatch
+        ? "Downloaded model weights failed SHA-256 integrity verification and were rejected."
+        : "Could not download verified model weights. Check your network connection and retry.",
+    );
   }
 
   // Persist verified weights in Cache API so subsequent scans are instant.
