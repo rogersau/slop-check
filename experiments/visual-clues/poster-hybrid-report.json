@@ -1,0 +1,189 @@
+{
+  "generatedAt": "2026-12-25T14:16:50.476Z",
+  "summary": [
+    {
+      "mode": "Classical (shipped 7e0c1b2)",
+      "smartdoc100": {
+        "detected": 53,
+        "total": 100,
+        "hi75": 45,
+        "hi90": 39,
+        "meanIoUDet": 0.8851,
+        "meanIoUAll": 0.4691,
+        "byBg": {
+          "background01": 0.903,
+          "background02": 0.098,
+          "background03": 0.441,
+          "background04": 0.903,
+          "background05": 0
+        }
+      },
+      "cocoNeg50": {
+        "fp": 7,
+        "total": 50,
+        "fpr": 0.14
+      },
+      "billboards20": {
+        "detected": 15,
+        "total": 20
+      },
+      "wikimedia": {
+        "printed-real": {
+          "total": 20,
+          "detected": 11
+        },
+        "hard-real": {
+          "total": 22,
+          "detected": 4
+        },
+        "ai-modern": {
+          "total": 16,
+          "detected": 1
+        },
+        "printed-ai": {
+          "total": 2,
+          "detected": 1
+        }
+      },
+      "meanMs": 25.2
+    },
+    {
+      "mode": "Neural-only (INT8 thr=0.60)",
+      "smartdoc100": {
+        "detected": 97,
+        "total": 100,
+        "hi75": 97,
+        "hi90": 74,
+        "meanIoUDet": 0.9145,
+        "meanIoUAll": 0.8871,
+        "byBg": {
+          "background01": 0.942,
+          "background02": 0.918,
+          "background03": 0.891,
+          "background04": 0.932,
+          "background05": 0.752
+        }
+      },
+      "cocoNeg50": {
+        "fp": 4,
+        "total": 50,
+        "fpr": 0.08
+      },
+      "billboards20": {
+        "detected": 14,
+        "total": 20
+      },
+      "wikimedia": {
+        "printed-real": {
+          "total": 20,
+          "detected": 8
+        },
+        "hard-real": {
+          "total": 22,
+          "detected": 3
+        },
+        "ai-modern": {
+          "total": 16,
+          "detected": 0
+        },
+        "printed-ai": {
+          "total": 2,
+          "detected": 2
+        }
+      },
+      "meanMs": 41
+    },
+    {
+      "mode": "Hybrid Neural+Snap (thr=0.60)",
+      "smartdoc100": {
+        "detected": 97,
+        "total": 100,
+        "hi75": 97,
+        "hi90": 72,
+        "meanIoUDet": 0.9257,
+        "meanIoUAll": 0.898,
+        "byBg": {
+          "background01": 0.959,
+          "background02": 0.938,
+          "background03": 0.926,
+          "background04": 0.923,
+          "background05": 0.744
+        }
+      },
+      "cocoNeg50": {
+        "fp": 4,
+        "total": 50,
+        "fpr": 0.08
+      },
+      "billboards20": {
+        "detected": 14,
+        "total": 20
+      },
+      "wikimedia": {
+        "printed-real": {
+          "total": 20,
+          "detected": 8
+        },
+        "hard-real": {
+          "total": 22,
+          "detected": 3
+        },
+        "ai-modern": {
+          "total": 16,
+          "detected": 0
+        },
+        "printed-ai": {
+          "total": 2,
+          "detected": 2
+        }
+      },
+      "meanMs": 40.2
+    },
+    {
+      "mode": "Hybrid Neural+Snap (thr=0.72)",
+      "smartdoc100": {
+        "detected": 97,
+        "total": 100,
+        "hi75": 97,
+        "hi90": 72,
+        "meanIoUDet": 0.9257,
+        "meanIoUAll": 0.898,
+        "byBg": {
+          "background01": 0.959,
+          "background02": 0.938,
+          "background03": 0.926,
+          "background04": 0.923,
+          "background05": 0.744
+        }
+      },
+      "cocoNeg50": {
+        "fp": 2,
+        "total": 50,
+        "fpr": 0.04
+      },
+      "billboards20": {
+        "detected": 13,
+        "total": 20
+      },
+      "wikimedia": {
+        "printed-real": {
+          "total": 20,
+          "detected": 7
+        },
+        "hard-real": {
+          "total": 22,
+          "detected": 3
+        },
+        "ai-modern": {
+          "total": 16,
+          "detected": 0
+        },
+        "printed-ai": {
+          "total": 2,
+          "detected": 2
+        }
+      },
+      "meanMs": 39.4
+    }
+  ]
+}

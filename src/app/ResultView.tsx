@@ -929,7 +929,9 @@ export function ResultView({
                           aria-expanded={posterDrawerOpen}
                           onClick={handleTogglePosterDrawer}
                         >
-                          Photo of a printed poster?
+                          {posterQuad?.detected
+                            ? "Photo of a printed poster? (corners found)"
+                            : "Photo of a printed poster?"}
                         </button>
                       ) : null}
                       {!showScreenshotBanner ? (

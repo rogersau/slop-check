@@ -9,6 +9,14 @@ import {
   type RasterBuffer,
 } from "./pixelForensics.ts";
 import {
+  detectPosterQuadHybrid,
+  parsePosterQuadWeights,
+  POSTER_QUAD_NET_DEFAULT_THRESHOLD,
+  toPosterQuadDetection,
+  verifyPosterQuadWeightsBuffer,
+  type PosterQuadNetWeights,
+} from "./posterQuadNet.ts";
+import {
   analyzePrintRecapture,
   detectPosterQuad,
   type PosterQuad,
@@ -18,6 +26,57 @@ import {
   type RecapturePatchName,
 } from "./recaptureForensics.ts";
 import { detectPhoneScreenshotCrop, type ScreenshotCropDetection } from "./screenshotCrop.ts";
+import posterQuadWeightsUrl from "./weights/poster-quad-v1.bin?url";
+
+let cachedPosterWeightsPromise: Promise<PosterQuadNetWeights | null> | null = null;
+
+function loadPosterQuadWeightsOnce(): Promise<PosterQuadNetWeights | null> {
+  if (cachedPosterWeightsPromise) return cachedPosterWeightsPromise;
+  cachedPosterWeightsPromise = (async () => {
+    if (typeof fetch !== "function" || !posterQuadWeightsUrl) return null;
+    try {
+      const response = await fetch(posterQuadWeightsUrl, {
+        credentials: "omit",
+        cache: "force-cache",
+      });
+      if (!response.ok) return null;
+      const buf = await response.arrayBuffer();
+      const verified = await verifyPosterQuadWeightsBuffer(buf);
+      if (!verified) return null;
+      return parsePosterQuadWeights(buf);
+    } catch {
+      return null;
+    }
+  })();
+  return cachedPosterWeightsPromise;
+}
+
+function attachInnerArtworkQuad(
+  originalRaster: RasterBuffer,
+  base: PosterQuadDetection,
+): PosterQuadDetection {
+  if (!base.detected) return base;
+  try {
+    const previewFlat = rectifyPosterRegion(originalRaster, base.quad, {
+      maxDimension: 480,
+      coordinateMode: "normalized",
+      interpolation: "bilinear",
+    });
+    const inner = detectPosterArtworkCrop(previewFlat, {
+      sourceQuad: base.quad,
+    });
+    if (inner.detected && inner.mappedQuad) {
+      return {
+        ...base,
+        artworkQuad: inner.mappedQuad,
+        artworkTrimFraction: inner.removedAreaFraction,
+      };
+    }
+  } catch {
+    // Keep outer posterQuad cleanly if inner artwork estimation fails.
+  }
+  return base;
+}
 
 export const RECAPTURE_NATIVE_PATCH_SIZE = 256;
 
@@ -271,38 +330,56 @@ async function handleAnalyze(request: ForensicsWorkerRequest): Promise<void> {
     // Preserve a 1:1 native-resolution crop for Bayer CFA checks whenever the working buffer was downscaled.
     const nativeCrop = scaled ? extractNativeCenterCrop(bitmap) : null;
 
-    // Detect framed poster boundary on the downscaled raster, then extract up to 5 unscaled
-    // 1:1 native-resolution patches directly from `bitmap` (preserving AM halftone frequencies
-    // that alias/vanish after 1024px downscaling) before running print-recapture forensics.
-    const posterQuadRaw = detectPosterQuad(originalRaster);
-    let posterQuad: PosterQuadDetection = posterQuadRaw;
-    if (posterQuadRaw.detected) {
-      try {
-        const previewFlat = rectifyPosterRegion(originalRaster, posterQuadRaw.quad, {
-          maxDimension: 480,
-          coordinateMode: "normalized",
-          interpolation: "bilinear",
-        });
-        const inner = detectPosterArtworkCrop(previewFlat, {
-          sourceQuad: posterQuadRaw.quad,
-        });
-        if (inner.detected && inner.mappedQuad) {
-          posterQuad = {
-            ...posterQuadRaw,
-            artworkQuad: inner.mappedQuad,
-            artworkTrimFraction: inner.removedAreaFraction,
-          };
-        }
-      } catch {
-        // Keep outer posterQuad cleanly if inner artwork estimation fails.
+    // Detect framed poster boundary via verified pure-TS PosterQuadNet-v1 + sub-pixel
+    // edge snapping (gracefully falling back to classical Hough if weights are unavailable),
+    // then extract up to 5 unscaled 1:1 native-resolution patches directly from `bitmap`
+    // (preserving AM halftone frequencies that vanish after 1024px downscaling).
+    const posterWeights = await loadPosterQuadWeightsOnce();
+    let posterQuadRaw: PosterQuadDetection;
+    let classicalAttempted = false;
+    if (posterWeights) {
+      const hybrid = detectPosterQuadHybrid(originalRaster, posterWeights, {
+        minPresenceProb: POSTER_QUAD_NET_DEFAULT_THRESHOLD,
+        minMaskConsistency: 0.52,
+        snapToEdges: true,
+      });
+      if (hybrid.detected) {
+        posterQuadRaw = toPosterQuadDetection(hybrid);
+      } else if (hybrid.presenceProb >= 0.35 && hybrid.maskConsistency >= 0.65) {
+        classicalAttempted = true;
+        const classical = detectPosterQuad(originalRaster);
+        posterQuadRaw =
+          classical.detected && classical.confidence >= 0.84
+            ? classical
+            : toPosterQuadDetection(hybrid);
+      } else {
+        posterQuadRaw = toPosterQuadDetection(hybrid);
       }
+    } else {
+      classicalAttempted = true;
+      posterQuadRaw = detectPosterQuad(originalRaster);
     }
+
+    let posterQuad: PosterQuadDetection = attachInnerArtworkQuad(originalRaster, posterQuadRaw);
     const regionQuad = posterQuad.detected ? posterQuad.quad : undefined;
     const nativePatches = extractNativeRecapturePatches(bitmap, regionQuad);
     const recapture = analyzePrintRecapture(originalRaster, {
       nativePatches: nativePatches.length > 0 ? nativePatches : undefined,
       regionQuad,
     });
+
+    // If physical CMYK halftone print recapture IS strongly confirmed but the neural quad net
+    // abstained (e.g. minimalist geometric prints), rescue via high-confidence classical quad.
+    if (
+      !posterQuad.detected &&
+      !classicalAttempted &&
+      recapture.likelihoodTier === "likely-print-recapture"
+    ) {
+      const classical = detectPosterQuad(originalRaster);
+      if (classical.detected && classical.confidence >= 0.72) {
+        posterQuad = attachInnerArtworkQuad(originalRaster, classical);
+      }
+    }
     const screenshotCrop = detectPhoneScreenshotCrop(originalRaster, {
       sourceWidth,
       sourceHeight,
