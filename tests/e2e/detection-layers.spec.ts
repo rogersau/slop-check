@@ -169,14 +169,19 @@ function buildTiltedHalftonePosterPng(): Buffer {
         let g: number;
         let b: number;
 
-        // Crisp paper border around colorful sunset-and-ridge artwork interior
-        if (pt.x < 0.08 || pt.x > 0.92 || pt.y < 0.08 || pt.y > 0.92) {
-          r = 228;
-          g = 220;
-          b = 205;
+        // Crisp unprinted paper border around colorful halftoned sunset-and-ridge artwork interior
+        const isBorder = pt.x < 0.09 || pt.x > 0.91 || pt.y < 0.12 || pt.y > 0.88;
+        if (isBorder) {
+          r = 232;
+          g = 228;
+          b = 218;
+          rgba[idx] = clampByte(Math.max(20, Math.min(244, r * lamp + noise * 0.4)));
+          rgba[idx + 1] = clampByte(Math.max(20, Math.min(244, g * lamp + noise * 0.4)));
+          rgba[idx + 2] = clampByte(Math.max(20, Math.min(244, b * lamp + noise * 0.4)));
+          rgba[idx + 3] = 255;
         } else {
-          const ax = (pt.x - 0.08) / 0.84;
-          const ay = (pt.y - 0.08) / 0.84;
+          const ax = (pt.x - 0.09) / 0.82;
+          const ay = (pt.y - 0.12) / 0.76;
           const sunDist = Math.hypot(ax - 0.52, ay - 0.36);
           const ridgeY = 0.62 + 0.09 * Math.sin(ax * Math.PI * 2.4);
           if (ay > ridgeY) {
@@ -192,23 +197,23 @@ function buildTiltedHalftonePosterPng(): Buffer {
             g = 144 + 42 * (1 - ay);
             b = 118 + 68 * (1 - ay);
           }
+
+          // Angled CMYK halftone rosette (15°, 75°, 45°) on matte paper tonal floor
+          const cDot = dotLattice(x, y, 15, freq) * 18;
+          const mDot = dotLattice(x, y, 75, freq) * 18;
+          const kDot = dotLattice(x, y, 45, freq) * 15;
+
+          rgba[idx] = clampByte(
+            Math.max(20, Math.min(242, r * lamp - cDot + mDot * 0.35 + kDot + noise)),
+          );
+          rgba[idx + 1] = clampByte(
+            Math.max(20, Math.min(242, g * lamp - mDot + cDot * 0.25 + kDot + noise)),
+          );
+          rgba[idx + 2] = clampByte(
+            Math.max(20, Math.min(242, b * lamp + cDot * 0.3 + mDot * 0.3 + kDot + noise)),
+          );
+          rgba[idx + 3] = 255;
         }
-
-        // Angled CMYK halftone rosette (15°, 75°, 45°) on matte paper tonal floor
-        const cDot = dotLattice(x, y, 15, freq) * 18;
-        const mDot = dotLattice(x, y, 75, freq) * 18;
-        const kDot = dotLattice(x, y, 45, freq) * 15;
-
-        rgba[idx] = clampByte(
-          Math.max(20, Math.min(242, r * lamp - cDot + mDot * 0.35 + kDot + noise)),
-        );
-        rgba[idx + 1] = clampByte(
-          Math.max(20, Math.min(242, g * lamp - mDot + cDot * 0.25 + kDot + noise)),
-        );
-        rgba[idx + 2] = clampByte(
-          Math.max(20, Math.min(242, b * lamp + cDot * 0.3 + mDot * 0.3 + kDot + noise)),
-        );
-        rgba[idx + 3] = 255;
       } else {
         // Darker warm-charcoal gallery wall so poster edges stand out cleanly
         const wall = 54 + 6 * Math.sin(x * 0.09) + 5 * Math.cos(y * 0.11) + noise;
@@ -584,9 +589,10 @@ test.describe("4-layer AI detection integration", () => {
     await expect(recaptureBanner).toContainText(
       "Printing strips digital signatures and watermarks",
     );
+    await expect(page.locator(".sunny-ai-cta-btn")).toHaveText("Auto-straighten & scan poster");
 
     const openFromBannerBtn = recaptureBanner.getByRole("button", {
-      name: "Straighten poster & scan artwork",
+      name: "Adjust corners",
     });
     await expect(openFromBannerBtn).toBeVisible();
     await openFromBannerBtn.click();
@@ -597,6 +603,10 @@ test.describe("4-layer AI detection integration", () => {
     await expect(
       posterDrawer.getByRole("button", { name: "Auto-detect", exact: true }),
     ).toHaveAttribute("aria-pressed", "true");
+    await expect(
+      posterDrawer.getByRole("button", { name: "Outer frame", exact: true }),
+    ).toBeVisible();
+    await expect(posterDrawer).toContainText(/Auto-trimmed \d+% border\/text/);
     await expect(
       posterDrawer.getByRole("checkbox", { name: /Remove printer halftone dots/i }),
     ).toBeChecked();

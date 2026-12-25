@@ -55,6 +55,12 @@
   border: 1px solid var(--v-unk-bd);
 }
 
+.poster-context-chip-trim {
+  background: var(--v-ok-bg);
+  color: var(--v-ok-fg);
+  border-color: var(--v-ok-bd);
+}
+
 .poster-drawer-head h4 {
   font-family: var(--font-serif);
   font-size: 1.24rem;

@@ -1,3 +1,4 @@
+import { detectPosterArtworkCrop, rectifyPosterRegion } from "./perspectiveRectify.ts";
 import {
   analyzePixelForensics,
   CFA_NATIVE_CROP_SIZE,
@@ -273,7 +274,29 @@ async function handleAnalyze(request: ForensicsWorkerRequest): Promise<void> {
     // Detect framed poster boundary on the downscaled raster, then extract up to 5 unscaled
     // 1:1 native-resolution patches directly from `bitmap` (preserving AM halftone frequencies
     // that alias/vanish after 1024px downscaling) before running print-recapture forensics.
-    const posterQuad = detectPosterQuad(originalRaster);
+    const posterQuadRaw = detectPosterQuad(originalRaster);
+    let posterQuad: PosterQuadDetection = posterQuadRaw;
+    if (posterQuadRaw.detected) {
+      try {
+        const previewFlat = rectifyPosterRegion(originalRaster, posterQuadRaw.quad, {
+          maxDimension: 480,
+          coordinateMode: "normalized",
+          interpolation: "bilinear",
+        });
+        const inner = detectPosterArtworkCrop(previewFlat, {
+          sourceQuad: posterQuadRaw.quad,
+        });
+        if (inner.detected && inner.mappedQuad) {
+          posterQuad = {
+            ...posterQuadRaw,
+            artworkQuad: inner.mappedQuad,
+            artworkTrimFraction: inner.removedAreaFraction,
+          };
+        }
+      } catch {
+        // Keep outer posterQuad cleanly if inner artwork estimation fails.
+      }
+    }
     const regionQuad = posterQuad.detected ? posterQuad.quad : undefined;
     const nativePatches = extractNativeRecapturePatches(bitmap, regionQuad);
     const recapture = analyzePrintRecapture(originalRaster, {

@@ -1,0 +1,1249 @@
+{
+  "generatedAt": "2026-12-25T13:21:11.439Z",
+  "hasInnerArtworkCrop": true,
+  "sources": {
+    "smartdoc": {
+      "dataset": "dronefreak/SmartDoc2015-Page-Detection",
+      "license": "CC-BY-4.0",
+      "count": 30
+    },
+    "cgl": {
+      "dataset": "creative-graphic-design/CGL-Dataset",
+      "license": "CC-BY-NC-SA-4.0",
+      "count": 20
+    },
+    "mobileScreenshots": {
+      "dataset": "UI-MOPD/Uni-GUI-Mobile",
+      "license": "Apache-2.0",
+      "count": 20
+    }
+  },
+  "summary": {
+    "smartdoc": {
+      "total": 30,
+      "detected": 21,
+      "highIoU75": 19,
+      "meanIoU": 0.9213
+    },
+    "wikimediaQuads": {
+      "printed-real": {
+        "total": 18,
+        "detected": 9
+      },
+      "printed-ai": {
+        "total": 2,
+        "detected": 1
+      },
+      "hard-real": {
+        "total": 22,
+        "detected": 4
+      },
+      "ai-modern": {
+        "total": 16,
+        "detected": 1
+      }
+    },
+    "cglPosters": {
+      "total": 20,
+      "innerCropFired": 15,
+      "fullFpr85": 5,
+      "fullFpr965": 3,
+      "croppedFpr85": 3,
+      "croppedFpr965": 2
+    },
+    "realMobileScreenshots": {
+      "total": 20,
+      "detected": 5
+    }
+  },
+  "smartdocResults": [
+    {
+      "id": "background01/datasheet001/0016",
+      "background": "background01",
+      "documentType": "datasheet",
+      "detected": true,
+      "confidence": 0.889,
+      "areaFraction": 0.162,
+      "iou": 0.9877,
+      "ms": 44.4,
+      "fallbackReason": null
+    },
+    {
+      "id": "background01/datasheet001/0026",
+      "background": "background01",
+      "documentType": "datasheet",
+      "detected": true,
+      "confidence": 0.889,
+      "areaFraction": 0.162,
+      "iou": 0.9865,
+      "ms": 25.7,
+      "fallbackReason": null
+    },
+    {
+      "id": "background01/datasheet001/0036",
+      "background": "background01",
+      "documentType": "datasheet",
+      "detected": true,
+      "confidence": 0.89,
+      "areaFraction": 0.166,
+      "iou": 0.9858,
+      "ms": 29.6,
+      "fallbackReason": null
+    },
+    {
+      "id": "background01/datasheet001/0046",
+      "background": "background01",
+      "documentType": "datasheet",
+      "detected": true,
+      "confidence": 0.891,
+      "areaFraction": 0.17,
+      "iou": 0.983,
+      "ms": 25,
+      "fallbackReason": null
+    },
+    {
+      "id": "background01/datasheet001/0056",
+      "background": "background01",
+      "documentType": "datasheet",
+      "detected": true,
+      "confidence": 0.891,
+      "areaFraction": 0.168,
+      "iou": 0.9851,
+      "ms": 23,
+      "fallbackReason": null
+    },
+    {
+      "id": "background01/datasheet001/0066",
+      "background": "background01",
+      "documentType": "datasheet",
+      "detected": true,
+      "confidence": 0.892,
+      "areaFraction": 0.174,
+      "iou": 0.9893,
+      "ms": 22.7,
+      "fallbackReason": null
+    },
+    {
+      "id": "background01/magazine005/0192",
+      "background": "background01",
+      "documentType": "magazine",
+      "detected": true,
+      "confidence": 0.733,
+      "areaFraction": 0.147,
+      "iou": 0.7415,
+      "ms": 33.6,
+      "fallbackReason": null
+    },
+    {
+      "id": "background01/paper001/0010",
+      "background": "background01",
+      "documentType": "paper",
+      "detected": true,
+      "confidence": 0.89,
+      "areaFraction": 0.164,
+      "iou": 0.983,
+      "ms": 41.2,
+      "fallbackReason": null
+    },
+    {
+      "id": "background01/paper001/0020",
+      "background": "background01",
+      "documentType": "paper",
+      "detected": true,
+      "confidence": 0.889,
+      "areaFraction": 0.16,
+      "iou": 0.9767,
+      "ms": 26,
+      "fallbackReason": null
+    },
+    {
+      "id": "background01/paper001/0030",
+      "background": "background01",
+      "documentType": "paper",
+      "detected": true,
+      "confidence": 0.889,
+      "areaFraction": 0.162,
+      "iou": 0.9653,
+      "ms": 22,
+      "fallbackReason": null
+    },
+    {
+      "id": "background01/paper001/0040",
+      "background": "background01",
+      "documentType": "paper",
+      "detected": true,
+      "confidence": 0.888,
+      "areaFraction": 0.158,
+      "iou": 0.9797,
+      "ms": 18.7,
+      "fallbackReason": null
+    },
+    {
+      "id": "background01/paper001/0050",
+      "background": "background01",
+      "documentType": "paper",
+      "detected": true,
+      "confidence": 0.889,
+      "areaFraction": 0.16,
+      "iou": 0.986,
+      "ms": 20.8,
+      "fallbackReason": null
+    },
+    {
+      "id": "background02/magazine004/0186",
+      "background": "background02",
+      "documentType": "magazine",
+      "detected": false,
+      "confidence": 0,
+      "areaFraction": 1,
+      "iou": 0,
+      "ms": 23.8,
+      "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+    },
+    {
+      "id": "background02/magazine004/0196",
+      "background": "background02",
+      "documentType": "magazine",
+      "detected": false,
+      "confidence": 0,
+      "areaFraction": 1,
+      "iou": 0,
+      "ms": 21.3,
+      "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+    },
+    {
+      "id": "background02/magazine004/0206",
+      "background": "background02",
+      "documentType": "magazine",
+      "detected": false,
+      "confidence": 0,
+      "areaFraction": 1,
+      "iou": 0,
+      "ms": 19.6,
+      "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+    },
+    {
+      "id": "background02/magazine004/0216",
+      "background": "background02",
+      "documentType": "magazine",
+      "detected": false,
+      "confidence": 0,
+      "areaFraction": 1,
+      "iou": 0,
+      "ms": 18.4,
+      "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+    },
+    {
+      "id": "background02/magazine004/0226",
+      "background": "background02",
+      "documentType": "magazine",
+      "detected": false,
+      "confidence": 0,
+      "areaFraction": 1,
+      "iou": 0,
+      "ms": 20.5,
+      "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+    },
+    {
+      "id": "background02/magazine005/0010",
+      "background": "background02",
+      "documentType": "magazine",
+      "detected": false,
+      "confidence": 0,
+      "areaFraction": 1,
+      "iou": 0,
+      "ms": 20.1,
+      "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+    },
+    {
+      "id": "background03/magazine005/0082",
+      "background": "background03",
+      "documentType": "magazine",
+      "detected": true,
+      "confidence": 0.876,
+      "areaFraction": 0.154,
+      "iou": 0.9631,
+      "ms": 23.5,
+      "fallbackReason": null
+    },
+    {
+      "id": "background03/magazine005/0092",
+      "background": "background03",
+      "documentType": "magazine",
+      "detected": true,
+      "confidence": 0.871,
+      "areaFraction": 0.134,
+      "iou": 0.9771,
+      "ms": 21.9,
+      "fallbackReason": null
+    },
+    {
+      "id": "background03/magazine005/0102",
+      "background": "background03",
+      "documentType": "magazine",
+      "detected": false,
+      "confidence": 0,
+      "areaFraction": 1,
+      "iou": 0,
+      "ms": 20.3,
+      "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+    },
+    {
+      "id": "background03/magazine005/0112",
+      "background": "background03",
+      "documentType": "magazine",
+      "detected": true,
+      "confidence": 0.864,
+      "areaFraction": 0.123,
+      "iou": 0.9637,
+      "ms": 20.5,
+      "fallbackReason": null
+    },
+    {
+      "id": "background03/magazine005/0122",
+      "background": "background03",
+      "documentType": "magazine",
+      "detected": true,
+      "confidence": 0.874,
+      "areaFraction": 0.139,
+      "iou": 0.9767,
+      "ms": 34.5,
+      "fallbackReason": null
+    },
+    {
+      "id": "background03/magazine005/0132",
+      "background": "background03",
+      "documentType": "magazine",
+      "detected": true,
+      "confidence": 0.875,
+      "areaFraction": 0.143,
+      "iou": 0.9756,
+      "ms": 24.5,
+      "fallbackReason": null
+    },
+    {
+      "id": "background04/patent001/0019",
+      "background": "background04",
+      "documentType": "patent",
+      "detected": true,
+      "confidence": 0.842,
+      "areaFraction": 0.156,
+      "iou": 0.9818,
+      "ms": 21.6,
+      "fallbackReason": null
+    },
+    {
+      "id": "background04/patent001/0031",
+      "background": "background04",
+      "documentType": "patent",
+      "detected": true,
+      "confidence": 0.846,
+      "areaFraction": 0.158,
+      "iou": 0.9755,
+      "ms": 19.5,
+      "fallbackReason": null
+    },
+    {
+      "id": "background04/patent001/0043",
+      "background": "background04",
+      "documentType": "patent",
+      "detected": true,
+      "confidence": 0.848,
+      "areaFraction": 0.165,
+      "iou": 0.9843,
+      "ms": 21.3,
+      "fallbackReason": null
+    },
+    {
+      "id": "background05/paper005/0086",
+      "background": "background05",
+      "documentType": "paper",
+      "detected": false,
+      "confidence": 0,
+      "areaFraction": 1,
+      "iou": 0,
+      "ms": 20,
+      "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+    },
+    {
+      "id": "background05/patent001/0006",
+      "background": "background05",
+      "documentType": "patent",
+      "detected": false,
+      "confidence": 0,
+      "areaFraction": 1,
+      "iou": 0,
+      "ms": 20.3,
+      "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+    },
+    {
+      "id": "background05/patent001/0018",
+      "background": "background05",
+      "documentType": "patent",
+      "detected": true,
+      "confidence": 0.616,
+      "areaFraction": 0.124,
+      "iou": 0,
+      "ms": 22.5,
+      "fallbackReason": null
+    }
+  ],
+  "wmByBucket": {
+    "printed-real": [
+      {
+        "id": "printed-real-amsterdam-waste-container-poster",
+        "detected": true,
+        "confidence": 0.759,
+        "areaFraction": 0.237,
+        "recaptureTier": "none",
+        "fallbackReason": null
+      },
+      {
+        "id": "printed-real-polish-protest-posters-2016",
+        "detected": true,
+        "confidence": 0.85,
+        "areaFraction": 0.284,
+        "recaptureTier": "possible-print-or-screen",
+        "fallbackReason": null
+      },
+      {
+        "id": "printed-real-nakameguro-poster-pylon",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "printed-real-athens-billposting-2009",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "printed-real-aarhus-poster-column",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "printed-real-poland-election-posters-2006",
+        "detected": true,
+        "confidence": 0.628,
+        "areaFraction": 0.217,
+        "recaptureTier": "none",
+        "fallbackReason": null
+      },
+      {
+        "id": "printed-real-barcelona-torn-posters",
+        "detected": true,
+        "confidence": 0.81,
+        "areaFraction": 0.322,
+        "recaptureTier": "none",
+        "fallbackReason": null
+      },
+      {
+        "id": "printed-real-amritsar-hoardings",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "printed-real-cusco-illuminated-billboard",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "printed-real-managua-car-billboard-1984",
+        "detected": true,
+        "confidence": 0.613,
+        "areaFraction": 0.202,
+        "recaptureTier": "none",
+        "fallbackReason": null
+      },
+      {
+        "id": "printed-real-obermarchtal-advertising-column",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "printed-real-turkish-street-poster-closeup",
+        "detected": true,
+        "confidence": 0.908,
+        "areaFraction": 0.682,
+        "recaptureTier": "none",
+        "fallbackReason": null
+      },
+      {
+        "id": "printed-real-capitol-theatre-poster-cases",
+        "detected": true,
+        "confidence": 0.759,
+        "areaFraction": 0.304,
+        "recaptureTier": "none",
+        "fallbackReason": null
+      },
+      {
+        "id": "printed-real-nara-taped-poster",
+        "detected": true,
+        "confidence": 0.835,
+        "areaFraction": 0.144,
+        "recaptureTier": "none",
+        "fallbackReason": null
+      },
+      {
+        "id": "printed-real-bergerac-poster-board",
+        "detected": true,
+        "confidence": 0.873,
+        "areaFraction": 0.377,
+        "recaptureTier": "none",
+        "fallbackReason": null
+      },
+      {
+        "id": "printed-real-souled-american-wheatpaste",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "printed-real-hong-kong-flyer-wall",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "printed-real-oulu-poster-wall",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      }
+    ],
+    "printed-ai": [
+      {
+        "id": "printed-ai-truck-side-rice-ad",
+        "detected": true,
+        "confidence": 0.782,
+        "areaFraction": 0.171,
+        "recaptureTier": "none",
+        "fallbackReason": null
+      },
+      {
+        "id": "printed-ai-shanghai-stall-aigc-menu",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      }
+    ],
+    "hard-real": [
+      {
+        "id": "hard-real-oranges-gain-mapped-hdr",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-zz-top-concert-lowlight",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-walk-off-earth-concert",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-double-rainbow-moscow",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-vienna-station-ceiling",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-lightbox-knitted-doll",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-diamond-rings-studio",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-alexandra-mor-diamond-stack",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-rapidograph-macro",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-stop-nonsense-masonry-wall",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-brick-wall-2026",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-st-petersburg-tile-floor",
+        "detected": true,
+        "confidence": 0.665,
+        "areaFraction": 0.351,
+        "recaptureTier": "none",
+        "fallbackReason": null
+      },
+      {
+        "id": "hard-real-striped-linsey-woolsey",
+        "detected": true,
+        "confidence": 0.89,
+        "areaFraction": 0.165,
+        "recaptureTier": "none",
+        "fallbackReason": null
+      },
+      {
+        "id": "hard-real-plaid-homespun-cloth",
+        "detected": true,
+        "confidence": 0.892,
+        "areaFraction": 0.173,
+        "recaptureTier": "none",
+        "fallbackReason": null
+      },
+      {
+        "id": "hard-real-chinese-android-tv-screen",
+        "detected": true,
+        "confidence": 0.915,
+        "areaFraction": 0.339,
+        "recaptureTier": "none",
+        "fallbackReason": null
+      },
+      {
+        "id": "hard-real-ceefax-crt-screen",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-restaurant-tv-news",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-lcd-monitor-rgb-keyboard",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-met-harvesters",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-met-death-of-socrates",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-met-the-oxbow",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "hard-real-digital-illustrated-avatar",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      }
+    ],
+    "ai-modern": [
+      {
+        "id": "ai-modern-flux-scenic-forest-valley",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "ai-modern-flux-sunset-valley-raw",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "ai-modern-flux2-mountain-path",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "ai-modern-flux1-rhinoceros-cinema",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "ai-modern-midjourney-greenwood-estates",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "ai-modern-midjourney-night-898",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "ai-modern-midjourney-aibrain",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "ai-modern-dalle3-artificial-planet",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "ai-modern-dalle3-christmas-001",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "ai-modern-dalle-ww2-poster-digital",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "ai-modern-dalle2-dungeon-background",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "ai-modern-sd35-cyberpunk-chef",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "ai-modern-sd-vangogh-parody",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "ai-modern-ideogram3-simulated-universe",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "possible-print-or-screen",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      },
+      {
+        "id": "ai-modern-ideogram-tipografi",
+        "detected": true,
+        "confidence": 0.851,
+        "areaFraction": 0.174,
+        "recaptureTier": "none",
+        "fallbackReason": null
+      },
+      {
+        "id": "ai-modern-firefly-realistic-portrait",
+        "detected": false,
+        "confidence": 0,
+        "areaFraction": 1,
+        "recaptureTier": "none",
+        "fallbackReason": "No clean four-sided poster boundary stood out from the scene; using full frame."
+      }
+    ]
+  },
+  "cglResults": [
+    {
+      "id": "cgl-1",
+      "fullScore": 0.7964,
+      "innerDetected": false,
+      "removedAreaFraction": 0,
+      "textRemovedFrac": 0,
+      "croppedScore": 0.7964
+    },
+    {
+      "id": "cgl-31",
+      "fullScore": 0.1745,
+      "innerDetected": true,
+      "removedAreaFraction": 0.3929,
+      "textRemovedFrac": 0.089,
+      "croppedScore": 0.0106
+    },
+    {
+      "id": "cgl-42",
+      "fullScore": 0.971,
+      "innerDetected": false,
+      "removedAreaFraction": 0,
+      "textRemovedFrac": 0,
+      "croppedScore": 0.971
+    },
+    {
+      "id": "cgl-43",
+      "fullScore": 0.9244,
+      "innerDetected": true,
+      "removedAreaFraction": 0.6112,
+      "textRemovedFrac": 0.084,
+      "croppedScore": 0.5256
+    },
+    {
+      "id": "cgl-48",
+      "fullScore": 0.9668,
+      "innerDetected": true,
+      "removedAreaFraction": 0.4634,
+      "textRemovedFrac": 0.051,
+      "croppedScore": 0.9654
+    },
+    {
+      "id": "cgl-57",
+      "fullScore": 0.17,
+      "innerDetected": true,
+      "removedAreaFraction": 0.244,
+      "textRemovedFrac": 0.101,
+      "croppedScore": 0.0846
+    },
+    {
+      "id": "cgl-80",
+      "fullScore": 0.144,
+      "innerDetected": true,
+      "removedAreaFraction": 0.6013,
+      "textRemovedFrac": 0.993,
+      "croppedScore": 0.1433
+    },
+    {
+      "id": "cgl-127",
+      "fullScore": 0.9152,
+      "innerDetected": true,
+      "removedAreaFraction": 0.147,
+      "textRemovedFrac": 0.058,
+      "croppedScore": 0.7853
+    },
+    {
+      "id": "cgl-129",
+      "fullScore": 0.5164,
+      "innerDetected": true,
+      "removedAreaFraction": 0.5663,
+      "textRemovedFrac": 0.291,
+      "croppedScore": 0.3123
+    },
+    {
+      "id": "cgl-130",
+      "fullScore": 0.9868,
+      "innerDetected": true,
+      "removedAreaFraction": 0.4838,
+      "textRemovedFrac": 0.069,
+      "croppedScore": 0.9244
+    },
+    {
+      "id": "cgl-132",
+      "fullScore": 0.54,
+      "innerDetected": true,
+      "removedAreaFraction": 0.52,
+      "textRemovedFrac": 0.002,
+      "croppedScore": 0.5634
+    },
+    {
+      "id": "cgl-144",
+      "fullScore": 0.7406,
+      "innerDetected": true,
+      "removedAreaFraction": 0.2064,
+      "textRemovedFrac": 0.001,
+      "croppedScore": 0.6759
+    },
+    {
+      "id": "cgl-166",
+      "fullScore": 0.0451,
+      "innerDetected": true,
+      "removedAreaFraction": 0.3585,
+      "textRemovedFrac": 0.075,
+      "croppedScore": 0.0036
+    },
+    {
+      "id": "cgl-179",
+      "fullScore": 0.0103,
+      "innerDetected": true,
+      "removedAreaFraction": 0.2218,
+      "textRemovedFrac": 0.197,
+      "croppedScore": 0.0053
+    },
+    {
+      "id": "cgl-186",
+      "fullScore": 0.3288,
+      "innerDetected": false,
+      "removedAreaFraction": 0,
+      "textRemovedFrac": 0,
+      "croppedScore": 0.3288
+    },
+    {
+      "id": "cgl-193",
+      "fullScore": 0.5632,
+      "innerDetected": true,
+      "removedAreaFraction": 0.3863,
+      "textRemovedFrac": 0.151,
+      "croppedScore": 0.511
+    },
+    {
+      "id": "cgl-196",
+      "fullScore": 0.1863,
+      "innerDetected": true,
+      "removedAreaFraction": 0.5826,
+      "textRemovedFrac": 0.129,
+      "croppedScore": 0.5512
+    },
+    {
+      "id": "cgl-198",
+      "fullScore": 0.2831,
+      "innerDetected": true,
+      "removedAreaFraction": 0.2913,
+      "textRemovedFrac": 0.003,
+      "croppedScore": 0.1071
+    },
+    {
+      "id": "cgl-216",
+      "fullScore": 0.3928,
+      "innerDetected": false,
+      "removedAreaFraction": 0,
+      "textRemovedFrac": 0,
+      "croppedScore": 0.3928
+    },
+    {
+      "id": "cgl-243",
+      "fullScore": 0.3821,
+      "innerDetected": false,
+      "removedAreaFraction": 0,
+      "textRemovedFrac": 0,
+      "croppedScore": 0.3821
+    }
+  ],
+  "mobileResults": [
+    {
+      "id": "unigui-0",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "low-confidence"
+    },
+    {
+      "id": "unigui-3",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "no-media-region"
+    },
+    {
+      "id": "unigui-6",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "no-media-region"
+    },
+    {
+      "id": "unigui-9",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "low-confidence"
+    },
+    {
+      "id": "unigui-12",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "no-media-region"
+    },
+    {
+      "id": "unigui-15",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "no-media-region"
+    },
+    {
+      "id": "unigui-18",
+      "width": 1080,
+      "height": 2400,
+      "detected": true,
+      "confidence": 0.909,
+      "layoutKind": "social-feed",
+      "chromeTheme": "light",
+      "removedAreaFraction": 0.8056,
+      "reason": "detected"
+    },
+    {
+      "id": "unigui-21",
+      "width": 1080,
+      "height": 2400,
+      "detected": true,
+      "confidence": 0.909,
+      "layoutKind": "social-feed",
+      "chromeTheme": "light",
+      "removedAreaFraction": 0.8056,
+      "reason": "detected"
+    },
+    {
+      "id": "unigui-24",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "no-media-region"
+    },
+    {
+      "id": "unigui-27",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "low-confidence"
+    },
+    {
+      "id": "unigui-30",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "no-media-region"
+    },
+    {
+      "id": "unigui-33",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "no-media-region"
+    },
+    {
+      "id": "unigui-36",
+      "width": 1080,
+      "height": 2400,
+      "detected": true,
+      "confidence": 0.967,
+      "layoutKind": "social-feed",
+      "chromeTheme": "light",
+      "removedAreaFraction": 0.5508,
+      "reason": "detected"
+    },
+    {
+      "id": "unigui-39",
+      "width": 1080,
+      "height": 2400,
+      "detected": true,
+      "confidence": 0.968,
+      "layoutKind": "social-feed",
+      "chromeTheme": "light",
+      "removedAreaFraction": 0.5488,
+      "reason": "detected"
+    },
+    {
+      "id": "unigui-42",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "low-confidence"
+    },
+    {
+      "id": "unigui-45",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "low-confidence"
+    },
+    {
+      "id": "unigui-48",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "no-media-region"
+    },
+    {
+      "id": "unigui-51",
+      "width": 1080,
+      "height": 2400,
+      "detected": true,
+      "confidence": 0.813,
+      "layoutKind": "social-feed",
+      "chromeTheme": "light",
+      "removedAreaFraction": 0.5646,
+      "reason": "detected"
+    },
+    {
+      "id": "unigui-54",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "no-media-region"
+    },
+    {
+      "id": "unigui-57",
+      "width": 1080,
+      "height": 2400,
+      "detected": false,
+      "confidence": 0,
+      "layoutKind": "none",
+      "chromeTheme": "none",
+      "removedAreaFraction": 0,
+      "reason": "no-media-region"
+    }
+  ]
+}

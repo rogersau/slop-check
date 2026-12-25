@@ -149,6 +149,10 @@ export type PosterQuadDetection = {
   detected: boolean;
   /** Normalized [0..1] corners ordered clockwise [TL, TR, BR, BL]. Falls back to FULL_FRAME_QUAD. */
   quad: PosterQuad;
+  /** Optional inner-artwork normalized quad with outer paper/frame borders and typography banners trimmed. */
+  artworkQuad?: PosterQuad | null;
+  /** Fraction of outer poster area trimmed to isolate `artworkQuad` (0 when no inner trim was needed). */
+  artworkTrimFraction?: number;
   confidence: number;
   areaFraction: number;
   /** Edge support fraction along each side [top, right, bottom, left] in [0..1]. */
@@ -2025,14 +2029,12 @@ export function detectPosterQuad(
   magSamples.sort((a, b) => a - b);
   const p88 = quantileSorted(magSamples, 0.88);
   const p95 = quantileSorted(magSamples, 0.95);
-  const edgeThresh = Math.max(22, p88);
-  const supportThresh = Math.max(16, edgeThresh * 0.65);
 
-  if (p95 < 24) {
+  if (p95 < 20) {
     return fallback("No strong contrast border detected (low-contrast or uniform image).");
   }
 
-  // Gradient-guided Hough Transform (theta in [0..179] deg, rho in [-maxRho..+maxRho])
+  // Precompute trig tables for Gradient-guided Hough Transform (theta in [0..179] deg)
   const maxRho = Math.ceil(Math.hypot(w, h));
   const rhoBins = 2 * maxRho + 1;
   const thetaBins = 180;
@@ -2044,245 +2046,420 @@ export function detectPosterQuad(
     sinTable[t] = Math.sin(rad);
   }
 
-  const accum = new Float32Array(thetaBins * rhoBins);
-  const borderSkip = 2;
-
-  for (let y = borderSkip; y < h - borderSkip; y += 1) {
-    const rowOff = y * w;
-    for (let x = borderSkip; x < w - borderSkip; x += 1) {
-      const idx = rowOff + x;
-      const m = edgeMag[idx]!;
-      if (m < edgeThresh) continue;
-
-      // 1D non-maximum suppression along gradient normal
-      const gx = gradX[idx]!;
-      const gy = gradY[idx]!;
-      const gLen = Math.hypot(gx, gy);
-      if (gLen < 1e-4) continue;
-      const ux = Math.round(gx / gLen);
-      const uy = Math.round(gy / gLen);
-      const mPrev = edgeMag[(y - uy) * w + (x - ux)]!;
-      const mNext = edgeMag[(y + uy) * w + (x + ux)]!;
-      if (m < mPrev || m < mNext) continue;
-
-      let deg = Math.round((Math.atan2(gy, gx) * 180) / Math.PI);
-      if (deg < 0) deg += 180;
-      if (deg >= 180) deg -= 180;
-
-      // Cap individual pixel weight so one tiny neon glare cannot overpower a long poster edge
-      const vote = Math.min(2.0, m / Math.max(edgeThresh, 1));
-      for (let d = -4; d <= 4; d += 1) {
-        const t = (deg + d + 180) % 180;
-        const r = Math.round(x * cosTable[t]! + y * sinTable[t]!) + maxRho;
-        if (r >= 0 && r < rhoBins) {
-          accum[t * rhoBins + r] = accum[t * rhoBins + r]! + vote;
-        }
-      }
-    }
-  }
-
-  // Extract top non-maximum-suppressed candidate lines
-  const minVotes = Math.max(12, Math.min(w, h) * 0.16);
-  const rawLines: HoughLine[] = [];
-  for (let t = 0; t < thetaBins; t += 1) {
-    const base = t * rhoBins;
-    for (let r = 1; r < rhoBins - 1; r += 1) {
-      const v = accum[base + r]!;
-      if (v < minVotes) continue;
-      if (v >= accum[base + r - 1]! && v >= accum[base + r + 1]!) {
-        const rho = r - maxRho;
-        const rad = (t * Math.PI) / 180;
-        rawLines.push({
-          thetaRad: rad,
-          thetaDeg: t,
-          rho,
-          nx: cosTable[t]!,
-          ny: sinTable[t]!,
-          votes: v,
-        });
-      }
-    }
-  }
-
-  rawLines.sort((a, b) => b.votes - a.votes);
-
-  const rhoSep = Math.max(7, Math.round(Math.min(w, h) * 0.045));
-  const candidateLines: HoughLine[] = [];
-  for (const line of rawLines) {
-    if (candidateLines.length >= 18) break;
-    const duplicate = candidateLines.some((existing) => {
-      const angDiff = angularDiffMod180Deg(existing.thetaDeg, line.thetaDeg);
-      if (angDiff > 10) return false;
-      // Handle theta wrap around 0/180 where rho flips sign
-      const rawDiff = Math.abs(existing.thetaDeg - line.thetaDeg);
-      const effectiveRho = rawDiff > 90 ? -line.rho : line.rho;
-      return Math.abs(existing.rho - effectiveRho) <= rhoSep;
-    });
-    if (!duplicate) {
-      candidateLines.push(line);
-    }
-  }
-
-  if (candidateLines.length < 4) {
-    return fallback("Fewer than four straight boundary edges were detected.");
-  }
-
-  // Search candidate 4-line quadrilaterals formed by two opposite-edge pairs (A1, A2) and (B1, B2)
-  const imgArea = w * h;
-  const marginPx = Math.max(3, Math.round(Math.min(w, h) * 0.02));
-  const minEdgePx = Math.min(w, h) * 0.2;
-
   type QuadCandidate = {
     quadWork: PosterQuad;
     score: number;
     areaFraction: number;
     sideSupport: [number, number, number, number];
+    supportThresh: number;
   };
 
-  let best: QuadCandidate | null = null;
-  const nLines = candidateLines.length;
+  type QuadPassParams = {
+    edgeThresh: number;
+    supportThresh: number;
+    maxLines: number;
+    minSideReq: number;
+    meanSideReq: number;
+    maxExtRatio: number;
+    maxHighExtSides: number;
+    minStep: number;
+    minSignCons: number;
+    minScoreReq: number;
+  };
 
-  for (let i = 0; i < nLines; i += 1) {
-    const la1 = candidateLines[i]!;
-    for (let j = i + 1; j < nLines; j += 1) {
-      const la2 = candidateLines[j]!;
-      // Opposite sides of a perspective-tilted poster can converge by up to ~32 deg
-      if (angularDiffMod180Deg(la1.thetaDeg, la2.thetaDeg) > 32) continue;
+  const runQuadPass = (params: QuadPassParams): QuadCandidate | null => {
+    const accum = new Float32Array(thetaBins * rhoBins);
+    const borderSkip = 2;
 
-      // Start k = i + 1 so each unordered pair of opposite-edge pairs {{la1,la2},{lb1,lb2}} is evaluated once.
-      for (let k = i + 1; k < nLines; k += 1) {
-        if (k === j) continue;
-        const lb1 = candidateLines[k]!;
-        const crossAngle1 = angularDiffMod180Deg(la1.thetaDeg, lb1.thetaDeg);
-        if (crossAngle1 < 42 || crossAngle1 > 138) continue;
+    for (let y = borderSkip; y < h - borderSkip; y += 1) {
+      const rowOff = y * w;
+      for (let x = borderSkip; x < w - borderSkip; x += 1) {
+        const idx = rowOff + x;
+        const m = edgeMag[idx]!;
+        if (m < params.edgeThresh) continue;
 
-        for (let m = k + 1; m < nLines; m += 1) {
-          if (m === j) continue;
-          const lb2 = candidateLines[m]!;
-          if (angularDiffMod180Deg(lb1.thetaDeg, lb2.thetaDeg) > 32) continue;
-          const crossAngle2 = angularDiffMod180Deg(la2.thetaDeg, lb2.thetaDeg);
-          if (crossAngle2 < 42 || crossAngle2 > 138) continue;
+        // 1D non-maximum suppression along gradient normal
+        const gx = gradX[idx]!;
+        const gy = gradY[idx]!;
+        const gLen = Math.hypot(gx, gy);
+        if (gLen < 1e-4) continue;
+        const ux = Math.round(gx / gLen);
+        const uy = Math.round(gy / gLen);
+        const mPrev = edgeMag[(y - uy) * w + (x - ux)]!;
+        const mNext = edgeMag[(y + uy) * w + (x + ux)]!;
+        if (m < mPrev || m < mNext) continue;
 
-          // Intersect (la1, lb1), (la1, lb2), (la2, lb2), (la2, lb1)
-          const p0 = intersectLines(la1, lb1);
-          const p1 = intersectLines(la1, lb2);
-          const p2 = intersectLines(la2, lb2);
-          const p3 = intersectLines(la2, lb1);
-          if (!p0 || !p1 || !p2 || !p3) continue;
+        let deg = Math.round((Math.atan2(gy, gx) * 180) / Math.PI);
+        if (deg < 0) deg += 180;
+        if (deg >= 180) deg -= 180;
 
-          // All 4 vertices must sit inside the image (with small margin for clipped corner)
-          const rawPts: [Point2D, Point2D, Point2D, Point2D] = [p0, p1, p2, p3];
-          if (
-            rawPts.some(
-              (pt) =>
-                pt.x < -marginPx ||
-                pt.x > w - 1 + marginPx ||
-                pt.y < -marginPx ||
-                pt.y > h - 1 + marginPx,
-            )
-          ) {
-            continue;
-          }
-
-          const ordered = orderQuadCorners(rawPts);
-          const check = validatePosterQuad(ordered);
-          if (!check.valid || check.orientation !== "cw") continue;
-
-          const areaFraction = check.area / imgArea;
-          if (areaFraction < minAreaFraction || areaFraction > maxAreaFraction) continue;
-
-          const eTop = Math.hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y);
-          const eRight = Math.hypot(ordered[2].x - ordered[1].x, ordered[2].y - ordered[1].y);
-          const eBot = Math.hypot(ordered[3].x - ordered[2].x, ordered[3].y - ordered[2].y);
-          const eLeft = Math.hypot(ordered[0].x - ordered[3].x, ordered[0].y - ordered[3].y);
-
-          if (Math.min(eTop, eRight, eBot, eLeft) < minEdgePx) continue;
-          // Reject extreme opposite-edge collapse or needle-thin aspect ratios
-          if (Math.min(eTop, eBot) / Math.max(eTop, eBot) < 0.42) continue;
-          if (Math.min(eLeft, eRight) / Math.max(eLeft, eRight) < 0.42) continue;
-          const aspect = (eTop + eBot) / Math.max(1, eLeft + eRight);
-          if (aspect < 0.25 || aspect > 4.0) continue;
-
-          // Verify interior angles are in [45 deg, 135 deg]
-          let badAngle = false;
-          for (let c = 0; c < 4; c += 1) {
-            const prev = ordered[(c + 3) % 4]!;
-            const curr = ordered[c]!;
-            const next = ordered[(c + 1) % 4]!;
-            const v1x = prev.x - curr.x;
-            const v1y = prev.y - curr.y;
-            const v2x = next.x - curr.x;
-            const v2y = next.y - curr.y;
-            const cosA = (v1x * v2x + v1y * v2y) / (Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y));
-            if (!Number.isFinite(cosA) || Math.abs(cosA) > 0.72) {
-              badAngle = true;
-              break;
-            }
-          }
-          if (badAngle) continue;
-
-          // Measure aligned edge support along all 4 segments
-          const s0 = measureSegmentSupport(
-            ordered[0],
-            ordered[1],
-            edgeMag,
-            gradX,
-            gradY,
-            w,
-            h,
-            supportThresh,
-          );
-          const s1 = measureSegmentSupport(
-            ordered[1],
-            ordered[2],
-            edgeMag,
-            gradX,
-            gradY,
-            w,
-            h,
-            supportThresh,
-          );
-          const s2 = measureSegmentSupport(
-            ordered[2],
-            ordered[3],
-            edgeMag,
-            gradX,
-            gradY,
-            w,
-            h,
-            supportThresh,
-          );
-          const s3 = measureSegmentSupport(
-            ordered[3],
-            ordered[0],
-            edgeMag,
-            gradX,
-            gradY,
-            w,
-            h,
-            supportThresh,
-          );
-
-          const minSide = Math.min(s0, s1, s2, s3);
-          const meanSide = 0.25 * (s0 + s1 + s2 + s3);
-          if (minSide < 0.42 || meanSide < 0.56) continue;
-
-          // Slight preference for larger well-supported outer poster boundaries over nested inner boxes
-          const areaBonus = clamp((areaFraction - 0.12) / 0.55, 0, 1);
-          const score = 0.52 * meanSide + 0.36 * minSide + 0.12 * areaBonus;
-
-          if (!best || score > best.score) {
-            best = {
-              quadWork: ordered,
-              score,
-              areaFraction,
-              sideSupport: [s0, s1, s2, s3],
-            };
+        // Cap individual pixel weight so high-contrast interior text/glare cannot overpower subtle outer sheet edges
+        const vote = Math.min(2.0, m / Math.max(params.edgeThresh, 1));
+        for (let d = -4; d <= 4; d += 1) {
+          const t = (deg + d + 180) % 180;
+          const r = Math.round(x * cosTable[t]! + y * sinTable[t]!) + maxRho;
+          if (r >= 0 && r < rhoBins) {
+            accum[t * rhoBins + r] = accum[t * rhoBins + r]! + vote;
           }
         }
       }
     }
-  }
+
+    const minVotes = Math.max(12, Math.min(w, h) * 0.16);
+    const rawLines: HoughLine[] = [];
+    for (let t = 0; t < thetaBins; t += 1) {
+      const base = t * rhoBins;
+      for (let r = 1; r < rhoBins - 1; r += 1) {
+        const v = accum[base + r]!;
+        if (v < minVotes) continue;
+        if (v >= accum[base + r - 1]! && v >= accum[base + r + 1]!) {
+          const rho = r - maxRho;
+          const rad = (t * Math.PI) / 180;
+          rawLines.push({
+            thetaRad: rad,
+            thetaDeg: t,
+            rho,
+            nx: cosTable[t]!,
+            ny: sinTable[t]!,
+            votes: v,
+          });
+        }
+      }
+    }
+
+    rawLines.sort((a, b) => b.votes - a.votes);
+
+    const rhoSep = Math.max(7, Math.round(Math.min(w, h) * 0.045));
+    const candidateLines: HoughLine[] = [];
+    for (const line of rawLines) {
+      if (candidateLines.length >= params.maxLines) break;
+      const duplicate = candidateLines.some((existing) => {
+        const angDiff = angularDiffMod180Deg(existing.thetaDeg, line.thetaDeg);
+        if (angDiff > 10) return false;
+        const rawDiff = Math.abs(existing.thetaDeg - line.thetaDeg);
+        const effectiveRho = rawDiff > 90 ? -line.rho : line.rho;
+        return Math.abs(existing.rho - effectiveRho) <= rhoSep;
+      });
+      if (!duplicate) {
+        candidateLines.push(line);
+      }
+    }
+
+    if (candidateLines.length < 4) return null;
+
+    const imgArea = w * h;
+    const marginPx = Math.max(3, Math.round(Math.min(w, h) * 0.02));
+    const minEdgePx = Math.min(w, h) * 0.2;
+    const probeDist = Math.max(3, Math.round(Math.min(w, h) * 0.028));
+
+    let passBest: QuadCandidate | null = null;
+    const nLines = candidateLines.length;
+
+    for (let i = 0; i < nLines; i += 1) {
+      const la1 = candidateLines[i]!;
+      for (let j = i + 1; j < nLines; j += 1) {
+        const la2 = candidateLines[j]!;
+        if (angularDiffMod180Deg(la1.thetaDeg, la2.thetaDeg) > 32) continue;
+
+        for (let k = i + 1; k < nLines; k += 1) {
+          if (k === j) continue;
+          const lb1 = candidateLines[k]!;
+          const crossAngle1 = angularDiffMod180Deg(la1.thetaDeg, lb1.thetaDeg);
+          if (crossAngle1 < 42 || crossAngle1 > 138) continue;
+
+          for (let m = k + 1; m < nLines; m += 1) {
+            if (m === j) continue;
+            const lb2 = candidateLines[m]!;
+            if (angularDiffMod180Deg(lb1.thetaDeg, lb2.thetaDeg) > 32) continue;
+            const crossAngle2 = angularDiffMod180Deg(la2.thetaDeg, lb2.thetaDeg);
+            if (crossAngle2 < 42 || crossAngle2 > 138) continue;
+
+            const p0 = intersectLines(la1, lb1);
+            const p1 = intersectLines(la1, lb2);
+            const p2 = intersectLines(la2, lb2);
+            const p3 = intersectLines(la2, lb1);
+            if (!p0 || !p1 || !p2 || !p3) continue;
+
+            const rawPts: [Point2D, Point2D, Point2D, Point2D] = [p0, p1, p2, p3];
+            if (
+              rawPts.some(
+                (pt) =>
+                  pt.x < -marginPx ||
+                  pt.x > w - 1 + marginPx ||
+                  pt.y < -marginPx ||
+                  pt.y > h - 1 + marginPx,
+              )
+            ) {
+              continue;
+            }
+
+            const ordered = orderQuadCorners(rawPts);
+            const check = validatePosterQuad(ordered);
+            if (!check.valid || check.orientation !== "cw") continue;
+
+            const areaFraction = check.area / imgArea;
+            if (areaFraction < minAreaFraction || areaFraction > maxAreaFraction) continue;
+
+            const eTop = Math.hypot(ordered[1].x - ordered[0].x, ordered[1].y - ordered[0].y);
+            const eRight = Math.hypot(ordered[2].x - ordered[1].x, ordered[2].y - ordered[1].y);
+            const eBot = Math.hypot(ordered[3].x - ordered[2].x, ordered[3].y - ordered[2].y);
+            const eLeft = Math.hypot(ordered[0].x - ordered[3].x, ordered[0].y - ordered[3].y);
+
+            if (Math.min(eTop, eRight, eBot, eLeft) < minEdgePx) continue;
+            if (Math.min(eTop, eBot) / Math.max(eTop, eBot) < 0.42) continue;
+            if (Math.min(eLeft, eRight) / Math.max(eLeft, eRight) < 0.42) continue;
+            const aspect = (eTop + eBot) / Math.max(1, eLeft + eRight);
+            if (aspect < 0.25 || aspect > 4.0) continue;
+
+            let badAngle = false;
+            for (let c = 0; c < 4; c += 1) {
+              const prev = ordered[(c + 3) % 4]!;
+              const curr = ordered[c]!;
+              const next = ordered[(c + 1) % 4]!;
+              const v1x = prev.x - curr.x;
+              const v1y = prev.y - curr.y;
+              const v2x = next.x - curr.x;
+              const v2y = next.y - curr.y;
+              const cosA = (v1x * v2x + v1y * v2y) / (Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y));
+              if (!Number.isFinite(cosA) || Math.abs(cosA) > 0.72) {
+                badAngle = true;
+                break;
+              }
+            }
+            if (badAngle) continue;
+
+            const s0 = measureSegmentSupport(
+              ordered[0],
+              ordered[1],
+              edgeMag,
+              gradX,
+              gradY,
+              w,
+              h,
+              params.supportThresh,
+            );
+            const s1 = measureSegmentSupport(
+              ordered[1],
+              ordered[2],
+              edgeMag,
+              gradX,
+              gradY,
+              w,
+              h,
+              params.supportThresh,
+            );
+            const s2 = measureSegmentSupport(
+              ordered[2],
+              ordered[3],
+              edgeMag,
+              gradX,
+              gradY,
+              w,
+              h,
+              params.supportThresh,
+            );
+            const s3 = measureSegmentSupport(
+              ordered[3],
+              ordered[0],
+              edgeMag,
+              gradX,
+              gradY,
+              w,
+              h,
+              params.supportThresh,
+            );
+
+            const minSide = Math.min(s0, s1, s2, s3);
+            const meanSide = 0.25 * (s0 + s1 + s2 + s3);
+            if (minSide < params.minSideReq || meanSide < params.meanSideReq) continue;
+
+            // Reject repeating architectural/brick/tile/ceiling grids whose straight lines
+            // continue strongly past the 4 corners, and require real sheet-vs-surround contrast.
+            const cx = 0.25 * (ordered[0].x + ordered[1].x + ordered[2].x + ordered[3].x);
+            const cy = 0.25 * (ordered[0].y + ordered[1].y + ordered[2].y + ordered[3].y);
+
+            let extRatioSum = 0;
+            let extRatioCount = 0;
+            let highExtSides = 0;
+            let stepSum = 0;
+            let signConsSum = 0;
+            let contrastSides = 0;
+
+            for (let side = 0; side < 4; side += 1) {
+              const pa = ordered[side]!;
+              const pb = ordered[(side + 1) % 4]!;
+              const sdx = pb.x - pa.x;
+              const sdy = pb.y - pa.y;
+              const slen = Math.hypot(sdx, sdy);
+              if (slen < 1) continue;
+
+              let nx = -sdy / slen;
+              let ny = sdx / slen;
+              const midX = 0.5 * (pa.x + pb.x);
+              const midY = 0.5 * (pa.y + pb.y);
+              if ((midX - cx) * nx + (midY - cy) * ny < 0) {
+                nx = -nx;
+                ny = -ny;
+              }
+
+              let inY = 0;
+              let inCb = 0;
+              let inCr = 0;
+              let outY = 0;
+              let outCb = 0;
+              let outCr = 0;
+              let pos = 0;
+              let neg = 0;
+              let cSamples = 0;
+
+              for (let stepK = 1; stepK <= 10; stepK += 1) {
+                const t = stepK / 11;
+                const bx = pa.x + sdx * t;
+                const by = pa.y + sdy * t;
+                const ix = Math.round(bx - nx * probeDist);
+                const iy = Math.round(by - ny * probeDist);
+                const ox = Math.round(bx + nx * probeDist);
+                const oy = Math.round(by + ny * probeDist);
+                if (
+                  ix < 0 ||
+                  ix >= w ||
+                  iy < 0 ||
+                  iy >= h ||
+                  ox < 0 ||
+                  ox >= w ||
+                  oy < 0 ||
+                  oy >= h
+                ) {
+                  continue;
+                }
+                const iIdx = iy * w + ix;
+                const oIdx = oy * w + ox;
+                const yI = ySmooth[iIdx]!;
+                const cbI = cbSmooth[iIdx]!;
+                const crI = crSmooth[iIdx]!;
+                const yO = ySmooth[oIdx]!;
+                const cbO = cbSmooth[oIdx]!;
+                const crO = crSmooth[oIdx]!;
+                inY += yI;
+                inCb += cbI;
+                inCr += crI;
+                outY += yO;
+                outCb += cbO;
+                outCr += crO;
+                const dl = yI - yO;
+                if (dl > 5) pos += 1;
+                else if (dl < -5) neg += 1;
+                cSamples += 1;
+              }
+              if (cSamples >= 3) {
+                const dyMean = (inY - outY) / cSamples;
+                const dcbMean = ((inCb - outCb) / cSamples) * 1.35;
+                const dcrMean = ((inCr - outCr) / cSamples) * 1.35;
+                stepSum += Math.hypot(dyMean, dcbMean, dcrMean);
+                signConsSum += Math.max(pos, neg) / cSamples;
+                contrastSides += 1;
+              }
+
+              const alignedPeakGrad = (px: number, py: number): number => {
+                let bestG = -1;
+                for (let off = -2; off <= 2; off += 1) {
+                  const rx = Math.round(px + nx * off);
+                  const ry = Math.round(py + ny * off);
+                  if (rx < 1 || rx >= w - 1 || ry < 1 || ry >= h - 1) continue;
+                  const idx = ry * w + rx;
+                  const gm = edgeMag[idx]!;
+                  const aligned =
+                    gm >= 1e-4 && Math.abs((gradX[idx]! * nx + gradY[idx]! * ny) / gm) >= 0.72
+                      ? gm
+                      : 0;
+                  if (aligned > bestG) bestG = aligned;
+                }
+                return bestG;
+              };
+
+              let segGradSum = 0;
+              let segGradN = 0;
+              for (let stepK = 1; stepK <= 12; stepK += 1) {
+                const gVal = alignedPeakGrad(pa.x + (sdx * stepK) / 13, pa.y + (sdy * stepK) / 13);
+                if (gVal >= 0) {
+                  segGradSum += gVal;
+                  segGradN += 1;
+                }
+              }
+              let extGradSum = 0;
+              let extGradN = 0;
+              for (const tExt of [-0.26, -0.19, -0.12, -0.06, 1.06, 1.12, 1.19, 1.26]) {
+                const gVal = alignedPeakGrad(pa.x + sdx * tExt, pa.y + sdy * tExt);
+                if (gVal >= 0) {
+                  extGradSum += gVal;
+                  extGradN += 1;
+                }
+              }
+              if (segGradN > 0 && extGradN >= 2) {
+                const sRatio = extGradSum / extGradN / Math.max(segGradSum / segGradN, 1);
+                extRatioSum += sRatio;
+                extRatioCount += 1;
+                if (sRatio > 0.5) highExtSides += 1;
+              }
+            }
+
+            const meanExtRatio = extRatioCount > 0 ? extRatioSum / extRatioCount : 0;
+            const meanStep = contrastSides > 0 ? stepSum / contrastSides : 0;
+            const meanSignCons = contrastSides > 0 ? signConsSum / contrastSides : 0;
+
+            if (meanExtRatio > params.maxExtRatio || highExtSides > params.maxHighExtSides)
+              continue;
+            if (
+              contrastSides >= 3 &&
+              (meanStep < params.minStep || (meanStep < 22 && meanSignCons < params.minSignCons))
+            ) {
+              continue;
+            }
+
+            const areaBonus = clamp((areaFraction - 0.12) / 0.55, 0, 1);
+            const terminationBonus = clamp((params.maxExtRatio - meanExtRatio) / 0.34, 0, 1);
+            const contrastBonus = clamp((meanStep - 8) / 36, 0, 1);
+            const score =
+              0.44 * meanSide +
+              0.28 * minSide +
+              0.12 * areaBonus +
+              0.1 * terminationBonus +
+              0.06 * contrastBonus;
+
+            if (score >= params.minScoreReq && (!passBest || score > passBest.score)) {
+              passBest = {
+                quadWork: ordered,
+                score,
+                areaFraction,
+                sideSupport: [s0, s1, s2, s3],
+                supportThresh: params.supportThresh,
+              };
+            }
+          }
+        }
+      }
+    }
+
+    return passBest;
+  };
+
+  // High-contrast edge pass with +/-2px corner-termination & sheet-contrast guards
+  const standardEdgeThresh = Math.max(22, p88);
+  const best: QuadCandidate | null =
+    p95 >= 24
+      ? runQuadPass({
+          edgeThresh: standardEdgeThresh,
+          supportThresh: Math.max(16, standardEdgeThresh * 0.65),
+          maxLines: 20,
+          minSideReq: 0.42,
+          meanSideReq: 0.56,
+          maxExtRatio: 0.42,
+          maxHighExtSides: 1,
+          minStep: 10,
+          minSignCons: 0.58,
+          minScoreReq: minConfidence,
+        })
+      : null;
 
   if (!best || best.score < minConfidence) {
     return fallback(
@@ -2290,6 +2467,8 @@ export function detectPosterQuad(
       best?.score ?? 0,
     );
   }
+
+  const supportThresh = best.supportThresh;
 
   // Sub-pixel weighted least-squares refinement along each of the 4 poster edges
   let finalWorkQuad = best.quadWork;

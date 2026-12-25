@@ -254,7 +254,19 @@ export function ResultView({
     }
   }, [handleOpenScreenshotDrawer, screenshotDrawerOpen, setScreenshotDrawerOpen]);
 
+  const canAutoStraightenPoster =
+    recapture?.likelihoodTier === "likely-print-recapture" && Boolean(posterQuad?.detected);
+
   const defaultVisualRun = useCallback(() => {
+    if (canAutoStraightenPoster && posterQuad) {
+      visualController.run({
+        scanMode: "printed-poster",
+        posterQuad: posterQuad.artworkQuad ?? posterQuad.quad,
+        autoTrimArtwork: !posterQuad.artworkQuad,
+        descreen: true,
+      });
+      return;
+    }
     if (recapture?.likelihoodTier === "likely-print-recapture") {
       visualController.run({ scanMode: "printed-poster" });
       return;
@@ -267,7 +279,13 @@ export function ResultView({
       return;
     }
     visualController.run();
-  }, [recapture?.likelihoodTier, screenshotCrop, visualController]);
+  }, [
+    canAutoStraightenPoster,
+    posterQuad,
+    recapture?.likelihoodTier,
+    screenshotCrop,
+    visualController,
+  ]);
 
   const handleScanRectifiedPoster = useCallback(
     (rectified: RasterBuffer, options: { descreen: boolean }) => {
@@ -667,22 +685,32 @@ export function ResultView({
       : `Found the image inside your screenshot (${screenshotTrimmedPct}% app bars trimmed for the AI scan). Original bytes stay untouched.`;
 
   const halftoneDetected = Boolean(recapture && recapture.metrics.halftone.rosetteScore >= 0.45);
+  const posterTrimmedPct =
+    canAutoStraightenPoster && posterQuad?.artworkQuad && posterQuad.artworkTrimFraction
+      ? Math.round(posterQuad.artworkTrimFraction * 100)
+      : 0;
 
   const recaptureBannerChip =
     recapture?.surfaceClassification === "likely-screen"
       ? "Possible screen photo"
-      : recapture?.likelihoodTier === "likely-print-recapture"
-        ? "Printed surface detected"
-        : recapture?.surfaceClassification === "likely-print"
-          ? "Possible printed poster"
-          : "Possible print or screen photo";
+      : canAutoStraightenPoster
+        ? "Printed poster detected"
+        : recapture?.likelihoodTier === "likely-print-recapture"
+          ? "Printed surface detected"
+          : recapture?.surfaceClassification === "likely-print"
+            ? "Possible printed poster"
+            : "Possible print or screen photo";
 
   const recaptureBannerCopy =
     recapture?.surfaceClassification === "likely-screen"
       ? "This looks like a photo of a screen. Photographing a display strips digital signatures and watermarks, so missing tags are expected — if it’s a printed poster instead, you can straighten and scan the artwork."
-      : recapture?.surfaceClassification === "likely-print"
-        ? "This looks like a photo of a printed poster. Printing strips digital signatures and watermarks, so missing tags are expected."
-        : "This looks like a photo of a printed poster or screen. Printing strips digital signatures and watermarks, so missing tags are expected.";
+      : canAutoStraightenPoster
+        ? posterTrimmedPct > 0
+          ? `Found the printed poster and isolated its inner artwork (${posterTrimmedPct}% border/text trimmed for the AI scan). Printing strips digital signatures and watermarks, so missing tags are expected.`
+          : "Found the printed poster edges — the AI scan will automatically straighten the poster and reduce print dots. Printing strips digital signatures and watermarks, so missing tags are expected."
+        : recapture?.surfaceClassification === "likely-print"
+          ? "This looks like a photo of a printed poster. Printing strips digital signatures and watermarks, so missing tags are expected."
+          : "This looks like a photo of a printed poster or screen. Printing strips digital signatures and watermarks, so missing tags are expected.";
 
   const showCompactVisualCard =
     detailMode === "simple" &&
@@ -872,11 +900,15 @@ export function ResultView({
                 ) : (
                   <>
                     <p className="sunny-ai-cta-copy">
-                      {showScreenshotBanner
-                        ? "Phone screenshot detected — we’ll automatically crop out the app bars before scanning pixels on your device."
-                        : unifiedVerdict.kind === "no-signals"
-                          ? "No tags left in this file — scan the pixels directly with our on-device AI model."
-                          : "Want a second check? Scan the pixels directly with our on-device AI model."}
+                      {canAutoStraightenPoster
+                        ? posterTrimmedPct > 0
+                          ? `Printed poster detected — we’ll automatically straighten the artwork (trimming ${posterTrimmedPct}% border/text) and reduce print dots before scanning on your device.`
+                          : "Printed poster detected — we’ll automatically straighten the poster and reduce print dots before scanning on your device."
+                        : showScreenshotBanner
+                          ? "Phone screenshot detected — we’ll automatically crop out the app bars before scanning pixels on your device."
+                          : unifiedVerdict.kind === "no-signals"
+                            ? "No tags left in this file — scan the pixels directly with our on-device AI model."
+                            : "Want a second check? Scan the pixels directly with our on-device AI model."}
                     </p>
                     <div className="sunny-ai-cta-actions">
                       <button
@@ -884,7 +916,11 @@ export function ResultView({
                         className="button-primary sunny-ai-cta-btn"
                         onClick={defaultVisualRun}
                       >
-                        {showScreenshotBanner ? "Auto-crop & scan with AI" : "Scan pixels with AI"}
+                        {canAutoStraightenPoster
+                          ? "Auto-straighten & scan poster"
+                          : showScreenshotBanner
+                            ? "Auto-crop & scan with AI"
+                            : "Scan pixels with AI"}
                       </button>
                       {!showRecaptureBanner ? (
                         <button
@@ -954,14 +990,18 @@ export function ResultView({
           <button
             type="button"
             className={
-              posterDrawerOpen
+              posterDrawerOpen || canAutoStraightenPoster
                 ? "button button-small recapture-banner-btn"
                 : "button-primary recapture-banner-btn"
             }
             aria-expanded={posterDrawerOpen}
             onClick={handleTogglePosterDrawer}
           >
-            {posterDrawerOpen ? "Hide poster tool" : "Straighten poster & scan artwork"}
+            {posterDrawerOpen
+              ? "Hide poster tool"
+              : canAutoStraightenPoster
+                ? "Adjust corners"
+                : "Straighten poster & scan artwork"}
           </button>
         </aside>
       ) : null}
@@ -1010,6 +1050,8 @@ export function ResultView({
             originalUrl={state.previewUrl}
             blob={state.bytes}
             initialQuad={posterQuad?.quad ?? null}
+            initialArtworkQuad={posterQuad?.artworkQuad ?? null}
+            artworkTrimFraction={posterQuad?.artworkTrimFraction ?? 0}
             quadDetected={posterQuad?.detected ?? false}
             recaptureLikelihood={recapture?.likelihoodTier ?? "none"}
             halftoneDetected={halftoneDetected}

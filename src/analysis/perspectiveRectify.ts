@@ -9,6 +9,7 @@
  */
 
 import type { RasterBuffer } from "./pixelForensics.ts";
+import type { NormalizedCropRect } from "./screenshotCrop.ts";
 
 export type Point2D = {
   x: number;
@@ -1958,5 +1959,516 @@ export function descreenHalftone(
     chromaNotches,
     peakAttenuationDb: roundMetric(peakAttenuationDb, 2),
     illuminationFlattened,
+  };
+}
+
+/* ==========================================================================
+   Inner-Artwork Poster Border & Typography Banner Stripper
+   ========================================================================== */
+
+export type DetectPosterArtworkOptions = {
+  /** Optional normalized outer poster quad in the original photo to project the cropped artwork quad back onto. */
+  sourceQuad?: PosterQuad;
+  /** Maximum fraction to trim from each side during outer paper/frame border stripping (default 0.24). */
+  maxBorderTrimFraction?: number;
+  /** Maximum fraction to trim from each side when stripping typography/title/footer banners (default 0.36). */
+  maxBannerTrimFraction?: number;
+};
+
+export type PosterArtworkCropResult = {
+  detected: boolean;
+  /** Normalized [0, 1] crop rect inside the rectified poster sheet. */
+  cropRect: NormalizedCropRect;
+  /** Projected normalized [0, 1] inner-artwork quad in the original photo (when `sourceQuad` was supplied). */
+  mappedQuad?: PosterQuad;
+  removedAreaFraction: number;
+  trimmedSides: {
+    top: number;
+    bottom: number;
+    left: number;
+    right: number;
+  };
+  reason: string;
+};
+
+/**
+ * Projects a normalized `[0, 1]` sub-rectangle inside a rectified front-facing
+ * poster back onto the original photo's normalized `[0, 1]` coordinates using
+ * the exact 8-DOF projective homography of `sourceQuad`.
+ */
+export function projectRectIntoQuad(
+  sourceQuad: PosterQuad,
+  innerRect: NormalizedCropRect,
+): PosterQuad | null {
+  const unitQuad: PosterQuad = [
+    { x: 0, y: 0 },
+    { x: 1, y: 0 },
+    { x: 1, y: 1 },
+    { x: 0, y: 1 },
+  ];
+  const h = computeHomographyBetweenQuads(unitQuad, sourceQuad);
+  if (!h) return null;
+
+  const x0 = clamp(innerRect.x, 0, 1);
+  const y0 = clamp(innerRect.y, 0, 1);
+  const x1 = clamp(innerRect.x + innerRect.width, 0, 1);
+  const y1 = clamp(innerRect.y + innerRect.height, 0, 1);
+  if (x1 - x0 < 0.1 || y1 - y0 < 0.1) return null;
+
+  const tl = applyHomography(h.forward, x0, y0);
+  const tr = applyHomography(h.forward, x1, y0);
+  const br = applyHomography(h.forward, x1, y1);
+  const bl = applyHomography(h.forward, x0, y1);
+  if (!tl || !tr || !br || !bl) return null;
+
+  const mapped: PosterQuad = [
+    { x: roundMetric(clamp(tl.x, 0, 1), 4), y: roundMetric(clamp(tl.y, 0, 1), 4) },
+    { x: roundMetric(clamp(tr.x, 0, 1), 4), y: roundMetric(clamp(tr.y, 0, 1), 4) },
+    { x: roundMetric(clamp(br.x, 0, 1), 4), y: roundMetric(clamp(br.y, 0, 1), 4) },
+    { x: roundMetric(clamp(bl.x, 0, 1), 4), y: roundMetric(clamp(bl.y, 0, 1), 4) },
+  ];
+  const check = validatePosterQuad(mapped);
+  if (!check.valid || check.orientation !== "cw") return null;
+  return mapped;
+}
+
+function rgbMaxDiff(
+  r1: number,
+  g1: number,
+  b1: number,
+  r2: number,
+  g2: number,
+  b2: number,
+): number {
+  const dr = Math.abs(r1 - r2);
+  const dg = Math.abs(g1 - g2);
+  const db = Math.abs(b1 - b2);
+  return dr >= dg ? (dr >= db ? dr : db) : dg >= db ? dg : db;
+}
+
+type LineArtworkStats = {
+  smoothFrac: number;
+  bgMatchFrac: number;
+  internalFillFrac: number;
+  spanFrac: number;
+  meanGrad: number;
+  isUniformBorder: boolean;
+  isTypographyBanner: boolean;
+};
+
+/**
+ * Inspects a single horizontal row (or vertical column) inside `[spanStart, spanEnd)`
+ * to separate uniform poster paper/frame margins and smooth-background typography
+ * headers/footers/side-panels from dense photographic/illustrated artwork.
+ */
+function analyzePosterSlice(
+  data: Uint8ClampedArray,
+  width: number,
+  orientation: "row" | "col",
+  index: number,
+  spanStart: number,
+  spanEnd: number,
+  refColor: readonly [number, number, number] | null,
+): LineArtworkStats {
+  const length = spanEnd - spanStart;
+  const step = Math.max(1, Math.floor(length / 160));
+  const samples: number[] = [];
+  for (let s = spanStart; s < spanEnd; s += step) samples.push(s);
+  const n = samples.length;
+  if (n < 8) {
+    return {
+      smoothFrac: 0,
+      bgMatchFrac: 0,
+      internalFillFrac: 1,
+      spanFrac: 1,
+      meanGrad: 0,
+      isUniformBorder: false,
+      isTypographyBanner: false,
+    };
+  }
+
+  // Estimate dominant smooth background color on this slice using quantized 16-level bins
+  const bins = new Map<number, { count: number; r: number; g: number; b: number }>();
+  const isSmoothArr = new Uint8Array(n);
+  let smoothCount = 0;
+  let gradSum = 0;
+
+  const getOffset = (s: number): number =>
+    orientation === "row" ? (index * width + s) * 4 : (s * width + index) * 4;
+
+  for (let i = 0; i < n; i += 1) {
+    const s = samples[i]!;
+    const p = getOffset(s);
+    const r = data[p]!;
+    const g = data[p + 1]!;
+    const b = data[p + 2]!;
+
+    const sPrev = i > 0 ? samples[i - 1]! : s;
+    const sNext = i + 1 < n ? samples[i + 1]! : s;
+    const pPrev = getOffset(sPrev);
+    const pNext = getOffset(sNext);
+    const d1 = rgbMaxDiff(r, g, b, data[pPrev]!, data[pPrev + 1]!, data[pPrev + 2]!);
+    const d2 = rgbMaxDiff(r, g, b, data[pNext]!, data[pNext + 1]!, data[pNext + 2]!);
+    const localDiff = Math.max(d1, d2);
+    gradSum += localDiff;
+
+    if (localDiff <= 7) {
+      isSmoothArr[i] = 1;
+      smoothCount += 1;
+      const key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+      const entry = bins.get(key);
+      if (entry) {
+        entry.count += 1;
+        entry.r += r;
+        entry.g += g;
+        entry.b += b;
+      } else {
+        bins.set(key, { count: 1, r, g, b });
+      }
+    }
+  }
+
+  let bgR = refColor ? refColor[0] : 0;
+  let bgG = refColor ? refColor[1] : 0;
+  let bgB = refColor ? refColor[2] : 0;
+  let hasBg = refColor !== null;
+
+  if (bins.size > 0) {
+    let bestBin: { count: number; r: number; g: number; b: number } | null = null;
+    for (const entry of bins.values()) {
+      if (!bestBin || entry.count > bestBin.count) bestBin = entry;
+    }
+    if (bestBin && bestBin.count >= n * 0.25) {
+      const mr = bestBin.r / bestBin.count;
+      const mg = bestBin.g / bestBin.count;
+      const mb = bestBin.b / bestBin.count;
+      // Prefer explicit border reference color when it matches; otherwise use slice's own smooth background
+      if (!refColor || rgbMaxDiff(mr, mg, mb, refColor[0], refColor[1], refColor[2]) > 26) {
+        bgR = mr;
+        bgG = mg;
+        bgB = mb;
+        hasBg = true;
+      }
+    }
+  }
+
+  const isBgArr = new Uint8Array(n);
+  let bgMatchCount = 0;
+  for (let i = 0; i < n; i += 1) {
+    const p = getOffset(samples[i]!);
+    const r = data[p]!;
+    const g = data[p + 1]!;
+    const b = data[p + 2]!;
+    const matchesRef =
+      refColor !== null && rgbMaxDiff(r, g, b, refColor[0], refColor[1], refColor[2]) <= 24;
+    const matchesLocal = hasBg && rgbMaxDiff(r, g, b, bgR, bgG, bgB) <= 28;
+    if (matchesRef || matchesLocal) {
+      bgMatchCount += 1;
+      isBgArr[i] = 1;
+    }
+  }
+
+  // Also absorb wide smooth gradient runs (>= 12% of slice) so gradient typography headers count as smooth background
+  const minSmoothRun = Math.max(5, Math.round(n * 0.12));
+  let runStart = -1;
+  for (let i = 0; i <= n; i += 1) {
+    const sm = i < n && isSmoothArr[i] === 1;
+    if (sm) {
+      if (runStart < 0) runStart = i;
+    } else if (runStart >= 0) {
+      if (i - runStart >= minSmoothRun) {
+        for (let k = runStart; k < i; k += 1) {
+          isBgArr[k] = 1;
+        }
+      }
+      runStart = -1;
+    }
+  }
+
+  // Measure outer non-background span and internal fill density (text strokes are sparse; artwork is dense)
+  let firstNon = -1;
+  let lastNon = -1;
+  let transitions = 0;
+  for (let i = 0; i < n; i += 1) {
+    if (i > 0 && isBgArr[i] !== isBgArr[i - 1]) transitions += 1;
+    if (isBgArr[i] === 0) {
+      const hasNeighbor = (i > 0 && isBgArr[i - 1] === 0) || (i + 1 < n && isBgArr[i + 1] === 0);
+      if (hasNeighbor) {
+        if (firstNon < 0) firstNon = i;
+        lastNon = i;
+      }
+    }
+  }
+
+  let spanFrac = 0;
+  let internalFillFrac = 0;
+  if (firstNon >= 0 && lastNon >= firstNon) {
+    const spanLen = lastNon - firstNon + 1;
+    spanFrac = spanLen / n;
+    let nonInSpan = 0;
+    for (let i = firstNon; i <= lastNon; i += 1) {
+      if (isBgArr[i] === 0) nonInSpan += 1;
+    }
+    internalFillFrac = nonInSpan / spanLen;
+  }
+
+  const smoothFrac = smoothCount / n;
+  const bgMatchFrac = bgMatchCount / n;
+  const meanGrad = gradSum / n;
+
+  const isUniformBorder =
+    (bgMatchFrac >= 0.86 && smoothFrac >= 0.72) || (smoothFrac >= 0.92 && meanGrad <= 4.5);
+
+  // Sparse text/logo strokes sitting on a flat or smooth-gradient poster header/footer/side panel
+  const isTypographyBanner =
+    isUniformBorder ||
+    (smoothFrac >= 0.56 &&
+      internalFillFrac < 0.48 &&
+      (bgMatchFrac >= 0.45 || smoothFrac >= 0.7) &&
+      (transitions >= 2 || spanFrac < 0.55));
+
+  return {
+    smoothFrac,
+    bgMatchFrac,
+    internalFillFrac,
+    spanFrac,
+    meanGrad,
+    isUniformBorder,
+    isTypographyBanner,
+  };
+}
+
+function estimateEdgeMedianColor(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  side: "top" | "bottom" | "left" | "right",
+): [number, number, number] {
+  const rs: number[] = [];
+  const gs: number[] = [];
+  const bs: number[] = [];
+  const strip = Math.max(2, Math.round(Math.min(width, height) * 0.015));
+
+  if (side === "top" || side === "bottom") {
+    const y0 = side === "top" ? 0 : Math.max(0, height - strip);
+    const y1 = side === "top" ? Math.min(height, strip) : height;
+    const stepX = Math.max(1, Math.floor(width / 64));
+    for (let y = y0; y < y1; y += 1) {
+      for (let x = 0; x < width; x += stepX) {
+        const p = (y * width + x) * 4;
+        rs.push(data[p]!);
+        gs.push(data[p + 1]!);
+        bs.push(data[p + 2]!);
+      }
+    }
+  } else {
+    const x0 = side === "left" ? 0 : Math.max(0, width - strip);
+    const x1 = side === "left" ? Math.min(width, strip) : width;
+    const stepY = Math.max(1, Math.floor(height / 64));
+    for (let y = 0; y < height; y += stepY) {
+      for (let x = x0; x < x1; x += 1) {
+        const p = (y * width + x) * 4;
+        rs.push(data[p]!);
+        gs.push(data[p + 1]!);
+        bs.push(data[p + 2]!);
+      }
+    }
+  }
+
+  if (rs.length === 0) return [240, 240, 240];
+  rs.sort((a, b) => a - b);
+  gs.sort((a, b) => a - b);
+  bs.sort((a, b) => a - b);
+  const mid = rs.length >> 1;
+  return [rs[mid]!, gs[mid]!, bs[mid]!];
+}
+
+/**
+ * Inspects a front-facing rectified poster sheet to automatically strip outer
+ * paper/frame borders and smooth-background title/credits typography banners,
+ * isolating the inner artwork region (which sharply reduces false positives
+ * caused by crisp vector typography on real printed posters).
+ *
+ * Strictly read-only: never mutates `rectified.data`.
+ */
+export function detectPosterArtworkCrop(
+  rectified: RasterBuffer,
+  options: DetectPosterArtworkOptions = {},
+): PosterArtworkCropResult {
+  const fullRect: NormalizedCropRect = { x: 0, y: 0, width: 1, height: 1 };
+  const noCrop = (reason: string): PosterArtworkCropResult => ({
+    detected: false,
+    cropRect: { ...fullRect },
+    ...(options.sourceQuad ? { mappedQuad: options.sourceQuad } : {}),
+    removedAreaFraction: 0,
+    trimmedSides: { top: 0, bottom: 0, left: 0, right: 0 },
+    reason,
+  });
+
+  if (!isValidRaster(rectified) || rectified.width < 96 || rectified.height < 96) {
+    return noCrop("Rectified poster is too small for automatic inner-artwork border trimming.");
+  }
+
+  const { width, height, data } = rectified;
+  const maxBorderFrac = clamp(options.maxBorderTrimFraction ?? 0.24, 0.05, 0.35);
+  const maxBannerFrac = clamp(options.maxBannerTrimFraction ?? 0.36, 0.1, 0.45);
+
+  const topColor = estimateEdgeMedianColor(data, width, height, "top");
+  const botColor = estimateEdgeMedianColor(data, width, height, "bottom");
+  const leftColor = estimateEdgeMedianColor(data, width, height, "left");
+  const rightColor = estimateEdgeMedianColor(data, width, height, "right");
+
+  const maxBorderY = Math.floor(height * maxBorderFrac);
+  const maxBorderX = Math.floor(width * maxBorderFrac);
+
+  // Pass 1: Strip uniform outer paper / mat / frame margins from all 4 sides
+  let y0 = 0;
+  while (y0 < maxBorderY) {
+    const st = analyzePosterSlice(data, width, "row", y0, 0, width, topColor);
+    if (st.isUniformBorder) y0 += 1;
+    else break;
+  }
+  let y1 = height;
+  while (height - y1 < maxBorderY && y1 > y0 + 64) {
+    const st = analyzePosterSlice(data, width, "row", y1 - 1, 0, width, botColor);
+    if (st.isUniformBorder) y1 -= 1;
+    else break;
+  }
+  let x0 = 0;
+  while (x0 < maxBorderX) {
+    const st = analyzePosterSlice(data, width, "col", x0, y0, y1, leftColor);
+    if (st.isUniformBorder) x0 += 1;
+    else break;
+  }
+  let x1 = width;
+  while (width - x1 < maxBorderX && x1 > x0 + 64) {
+    const st = analyzePosterSlice(data, width, "col", x1 - 1, y0, y1, rightColor);
+    if (st.isUniformBorder) x1 -= 1;
+    else break;
+  }
+
+  // Pass 2: Trim smooth-background typography / title / footer / side-panel banners
+  // Allow tolerating tiny 1-2% accent lines/dividers inside a banner while stopping at dense artwork.
+  const maxBannerY = Math.floor(height * maxBannerFrac);
+  const maxBannerX = Math.floor(width * maxBannerFrac);
+  const maxLineBridgeY = Math.max(2, Math.round(height * 0.015));
+  const maxLineBridgeX = Math.max(2, Math.round(width * 0.015));
+
+  const walkBanner = (
+    start: number,
+    dir: 1 | -1,
+    limit: number,
+    orientation: "row" | "col",
+    spanStart: number,
+    spanEnd: number,
+    refCol: [number, number, number],
+    maxBridge: number,
+  ): { end: number; bannerCount: number; smoothSum: number } => {
+    let cur = start;
+    let lastValid = start;
+    let bridgeRun = 0;
+    let bannerCount = 0;
+    let smoothSum = 0;
+
+    while (dir === 1 ? cur < limit : cur > limit) {
+      const idx = dir === 1 ? cur : cur - 1;
+      const st = analyzePosterSlice(data, width, orientation, idx, spanStart, spanEnd, refCol);
+      if (st.isTypographyBanner) {
+        bannerCount += 1;
+        smoothSum += st.smoothFrac;
+        bridgeRun = 0;
+        lastValid = cur + dir;
+      } else {
+        bridgeRun += 1;
+        if (bridgeRun > maxBridge) break;
+      }
+      cur += dir;
+    }
+    return { end: lastValid, bannerCount, smoothSum };
+  };
+
+  const topBanner = walkBanner(y0, 1, maxBannerY, "row", x0, x1, topColor, maxLineBridgeY);
+  const botBanner = walkBanner(
+    y1,
+    -1,
+    Math.max(topBanner.end + Math.round(height * 0.42), height - maxBannerY),
+    "row",
+    x0,
+    x1,
+    botColor,
+    maxLineBridgeY,
+  );
+
+  // Only adopt top/bottom banner trims if they span at least 4% of height cleanly
+  if ((topBanner.end - y0) / height >= 0.04) y0 = topBanner.end;
+  if ((y1 - botBanner.end) / height >= 0.04) y1 = botBanner.end;
+
+  const leftBanner = walkBanner(x0, 1, maxBannerX, "col", y0, y1, leftColor, maxLineBridgeX);
+  const rightBanner = walkBanner(
+    x1,
+    -1,
+    Math.max(leftBanner.end + Math.round(width * 0.45), width - maxBannerX),
+    "col",
+    y0,
+    y1,
+    rightColor,
+    maxLineBridgeX,
+  );
+  if ((leftBanner.end - x0) / width >= 0.05) x0 = leftBanner.end;
+  if ((x1 - rightBanner.end) / width >= 0.05) x1 = rightBanner.end;
+
+  const cropW = x1 - x0;
+  const cropH = y1 - y0;
+  const widthFrac = cropW / width;
+  const heightFrac = cropH / height;
+  const areaFrac = widthFrac * heightFrac;
+  const removedAreaFraction = clamp(1 - areaFrac, 0, 1);
+
+  if (cropW < 96 || cropH < 96 || widthFrac < 0.45 || heightFrac < 0.42 || areaFrac < 0.28) {
+    return noCrop("Remaining inner region would be too small; keeping full rectified poster.");
+  }
+
+  if (removedAreaFraction < 0.1) {
+    return noCrop("Poster artwork already fills nearly the entire sheet; no inner trim needed.");
+  }
+
+  // Verify the remaining inner artwork is genuinely richer/denser than the trimmed margins
+  let innerSmoothSum = 0;
+  let innerSamples = 0;
+  const probeStepY = Math.max(1, Math.floor(cropH / 16));
+  for (let y = y0 + probeStepY; y < y1 - probeStepY; y += probeStepY) {
+    const st = analyzePosterSlice(data, width, "row", y, x0, x1, null);
+    innerSmoothSum += st.smoothFrac;
+    innerSamples += 1;
+  }
+  const innerSmooth = innerSamples > 0 ? innerSmoothSum / innerSamples : 1;
+  if (innerSmooth > 0.88) {
+    return noCrop("Poster interior is mostly flat graphics; keeping full rectified sheet.");
+  }
+
+  const cropRect: NormalizedCropRect = {
+    x: roundMetric(x0 / width, 4),
+    y: roundMetric(y0 / height, 4),
+    width: roundMetric(cropW / width, 4),
+    height: roundMetric(cropH / height, 4),
+  };
+
+  const mappedQuad = options.sourceQuad
+    ? (projectRectIntoQuad(options.sourceQuad, cropRect) ?? undefined)
+    : undefined;
+
+  const trimmedPct = Math.round(removedAreaFraction * 100);
+  return {
+    detected: true,
+    cropRect,
+    ...(mappedQuad ? { mappedQuad } : {}),
+    removedAreaFraction: roundMetric(removedAreaFraction, 4),
+    trimmedSides: {
+      top: roundMetric(y0 / height, 4),
+      bottom: roundMetric((height - y1) / height, 4),
+      left: roundMetric(x0 / width, 4),
+      right: roundMetric((width - x1) / width, 4),
+    },
+    reason: `Trimmed ${trimmedPct}% outer poster borders/typography to isolate the artwork.`,
   };
 }

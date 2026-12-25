@@ -25,6 +25,8 @@ export type PosterRectifyDrawerProps = {
   originalUrl: string | null;
   blob: Blob;
   initialQuad?: PosterQuad | null;
+  initialArtworkQuad?: PosterQuad | null;
+  artworkTrimFraction?: number;
   quadDetected?: boolean;
   recaptureLikelihood?: "none" | "possible-print-or-screen" | "likely-print-recapture";
   halftoneDetected?: boolean;
@@ -34,7 +36,7 @@ export type PosterRectifyDrawerProps = {
 };
 
 export type QuadCornerIndex = 0 | 1 | 2 | 3;
-export type DrawerPresetId = "auto" | "center" | "full" | "custom";
+export type DrawerPresetId = "auto" | "outer" | "center" | "full" | "custom";
 
 export type QuadUpdateResult =
   | {
@@ -234,21 +236,54 @@ export function nudgeQuadCorner(
 export function resolveInitialDrawerQuad(
   initialQuad?: PosterQuad | null,
   quadDetected?: boolean,
-): { quad: PosterQuad; activePreset: Exclude<DrawerPresetId, "custom">; canAutoDetect: boolean } {
-  if (quadDetected && initialQuad) {
-    const clamped = clampNormalizedQuad(initialQuad);
-    if (validateDrawerQuad(clamped).valid) {
+  initialArtworkQuad?: PosterQuad | null,
+): {
+  quad: PosterQuad;
+  outerQuad: PosterQuad | null;
+  activePreset: Exclude<DrawerPresetId, "custom">;
+  canAutoDetect: boolean;
+  hasOuterPreset: boolean;
+} {
+  if (quadDetected) {
+    const outerClamped = initialQuad ? clampNormalizedQuad(initialQuad) : null;
+    const outerValid = outerClamped !== null && validateDrawerQuad(outerClamped).valid;
+    const innerClamped = initialArtworkQuad ? clampNormalizedQuad(initialArtworkQuad) : null;
+    const innerValid = innerClamped !== null && validateDrawerQuad(innerClamped).valid;
+
+    if (innerValid && outerValid) {
       return {
-        quad: clamped,
+        quad: innerClamped,
+        outerQuad: outerClamped,
         activePreset: "auto",
         canAutoDetect: true,
+        hasOuterPreset: true,
+      };
+    }
+    if (innerValid) {
+      return {
+        quad: innerClamped,
+        outerQuad: null,
+        activePreset: "auto",
+        canAutoDetect: true,
+        hasOuterPreset: false,
+      };
+    }
+    if (outerValid) {
+      return {
+        quad: outerClamped,
+        outerQuad: null,
+        activePreset: "auto",
+        canAutoDetect: true,
+        hasOuterPreset: false,
       };
     }
   }
   return {
     quad: CENTER_ARTWORK_QUAD,
+    outerQuad: null,
     activePreset: "center",
     canAutoDetect: false,
+    hasOuterPreset: false,
   };
 }
 
@@ -365,6 +400,8 @@ export function PosterRectifyDrawer({
   originalUrl,
   blob,
   initialQuad = null,
+  initialArtworkQuad = null,
+  artworkTrimFraction = 0,
   quadDetected = false,
   recaptureLikelihood = "none",
   halftoneDetected = false,
@@ -378,8 +415,8 @@ export function PosterRectifyDrawer({
   const descreenHelpId = useId();
 
   const initialPreset = useMemo(
-    () => resolveInitialDrawerQuad(initialQuad, quadDetected),
-    [initialQuad, quadDetected],
+    () => resolveInitialDrawerQuad(initialQuad, quadDetected, initialArtworkQuad),
+    [initialArtworkQuad, initialQuad, quadDetected],
   );
   const initialDescreen = defaultDescreenChecked(halftoneDetected, recaptureLikelihood);
 
@@ -567,9 +604,11 @@ export function PosterRectifyDrawer({
       const nextQuad =
         preset === "auto"
           ? initialPreset.quad
-          : preset === "center"
-            ? CENTER_ARTWORK_QUAD
-            : FULL_FRAME_QUAD;
+          : preset === "outer"
+            ? (initialPreset.outerQuad ?? initialPreset.quad)
+            : preset === "center"
+              ? CENTER_ARTWORK_QUAD
+              : FULL_FRAME_QUAD;
       setScanErrorState(null);
       setSession((prev) => {
         const same = prev.sourceBlob === blob;
@@ -584,7 +623,7 @@ export function PosterRectifyDrawer({
         };
       });
     },
-    [blob, initialDescreen, initialPreset.quad],
+    [blob, initialDescreen, initialPreset.outerQuad, initialPreset.quad],
   );
 
   const pointerToNormalized = useCallback((clientX: number, clientY: number): Point2D | null => {
@@ -740,6 +779,10 @@ export function PosterRectifyDrawer({
       : recaptureLikelihood === "possible-print-or-screen"
         ? "Possible print or screen photo"
         : null;
+  const trimmedPct =
+    initialPreset.hasOuterPreset && Number.isFinite(artworkTrimFraction) && artworkTrimFraction > 0
+      ? Math.round(artworkTrimFraction * 100)
+      : 0;
 
   return (
     <section
@@ -753,6 +796,11 @@ export function PosterRectifyDrawer({
             <span>Printed poster tool</span>
             {recaptureChipText ? (
               <span className="poster-context-chip">{recaptureChipText}</span>
+            ) : null}
+            {trimmedPct > 0 ? (
+              <span className="poster-context-chip poster-context-chip-trim">
+                Auto-trimmed {trimmedPct}% border/text
+              </span>
             ) : null}
           </div>
           <h4 id={headingId}>Straighten printed poster</h4>
@@ -783,6 +831,16 @@ export function PosterRectifyDrawer({
                 onClick={() => selectPreset("auto")}
               >
                 Auto-detect
+              </button>
+            ) : null}
+            {initialPreset.hasOuterPreset ? (
+              <button
+                type="button"
+                className="poster-preset-btn"
+                aria-pressed={activePreset === "outer"}
+                onClick={() => selectPreset("outer")}
+              >
+                Outer frame
               </button>
             ) : null}
             <button

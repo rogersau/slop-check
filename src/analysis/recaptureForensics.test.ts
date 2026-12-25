@@ -662,6 +662,37 @@ describe("detectPosterQuad", () => {
     expect(fullDet.quad).toEqual(FULL_FRAME_QUAD);
   });
 
+  it("rejects repeating brick and floor-tile grids whose straight lines continue past corners", () => {
+    const w = 360;
+    const h = 300;
+    const gauss = makeGaussianRng(1109);
+
+    // Full-frame architectural tile grid with crisp grout lines running edge-to-edge
+    const tileGrid = makeRaster(w, h, (x, y) => {
+      const grout = x % 60 < 3 || y % 60 < 3;
+      const tileTone =
+        ((Math.floor(x / 60) + Math.floor(y / 60)) % 2 === 0 ? 186 : 158) + gauss() * 3;
+      if (grout) return [52 + gauss() * 2, 50 + gauss() * 2, 48 + gauss() * 2, 255];
+      return [tileTone, tileTone - 4, tileTone - 8, 255];
+    });
+    const tileDet = detectPosterQuad(tileGrid);
+    expect(tileDet.detected).toBe(false);
+    expect(tileDet.quad).toEqual(FULL_FRAME_QUAD);
+
+    // Repeating staggered brick wall texture
+    const brickWall = makeRaster(w, h, (x, y) => {
+      const row = Math.floor(y / 28);
+      const offset = (row % 2) * 36;
+      const mortar = y % 28 < 3 || (x + offset) % 72 < 3;
+      const n = gauss() * 4;
+      if (mortar) return [205 + n, 200 + n, 192 + n, 255];
+      return [142 + n, 76 + n, 62 + n, 255];
+    });
+    const brickDet = detectPosterQuad(brickWall);
+    expect(brickDet.detected).toBe(false);
+    expect(brickDet.quad).toEqual(FULL_FRAME_QUAD);
+  });
+
   it("cleanly falls back to full-frame corners when no framed poster exists or image is tiny/uniform", () => {
     const natural = makeNaturalPhoto(320, 240, 1102);
     const natDet = detectPosterQuad(natural);

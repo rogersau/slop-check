@@ -1,6 +1,12 @@
 import { validateImageBytes } from "../../shared/imageInfo";
 import { preprocessRgbaToNchw } from "./imageResample";
-import { descreenHalftone } from "./perspectiveRectify";
+import {
+  descreenHalftone,
+  detectPosterArtworkCrop,
+  rectifyPosterRegion,
+  validatePosterQuad,
+  type PosterQuad,
+} from "./perspectiveRectify";
 import type { RasterBuffer } from "./pixelForensics";
 import { cropRasterBuffer, validateCropRect, type NormalizedCropRect } from "./screenshotCrop";
 import {
@@ -33,6 +39,10 @@ export type VisualWorkerRequest =
       blob: Blob;
       scanMode?: VisualScanMode;
       rectifiedBuffer?: RasterBuffer;
+      /** Optional normalized [0, 1] poster quad to perspective-straighten directly from full native pixels. */
+      posterQuad?: PosterQuad;
+      /** When true alongside `posterQuad`, runs automatic inner-artwork border/title trimming on the straightened sheet. */
+      autoTrimArtwork?: boolean;
       descreen?: boolean;
       cropRect?: NormalizedCropRect;
       cropSource?: VisualCropSource;
@@ -469,9 +479,18 @@ function isValidDerivedBuffer(buffer: RasterBuffer): boolean {
 }
 
 async function handleScan(request: VisualScanRequest): Promise<void> {
-  const { requestId, blob, rectifiedBuffer, descreen, cropRect, cropSource } = request;
+  const {
+    requestId,
+    blob,
+    rectifiedBuffer,
+    posterQuad,
+    autoTrimArtwork,
+    descreen,
+    cropRect,
+    cropSource,
+  } = request;
   const scanMode: VisualScanMode =
-    request.scanMode ?? (rectifiedBuffer ? "printed-poster" : "standard");
+    request.scanMode ?? (rectifiedBuffer || posterQuad ? "printed-poster" : "standard");
 
   const emitProgress = (progress: VisualScanProgress) => {
     post({ type: "progress", requestId, progress });
@@ -506,7 +525,20 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
     return;
   }
 
-  if (!rectifiedBuffer && cropRect !== undefined) {
+  if (!rectifiedBuffer && posterQuad !== undefined) {
+    const quadCheck = validatePosterQuad(posterQuad);
+    if (!quadCheck.valid || quadCheck.orientation !== "cw") {
+      post({
+        type: "error",
+        requestId,
+        code: "invalid_poster_quad",
+        message: "The detected poster quadrilateral is invalid.",
+      });
+      return;
+    }
+  }
+
+  if (!rectifiedBuffer && !posterQuad && cropRect !== undefined) {
     const cropCheck = validateCropRect(cropRect);
     if (!cropCheck.valid) {
       post({
@@ -546,20 +578,25 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
   const { runtimes, backend, loadMs } = await ensureLoaded(profile, emitProgress);
   const transformers = await loadTransformers();
 
-  const shouldDescreen = Boolean(rectifiedBuffer && descreen === true);
-  const shouldCropScreenshot = Boolean(!rectifiedBuffer && cropRect);
+  const shouldAutoStraighten = Boolean(!rectifiedBuffer && posterQuad);
+  const shouldDescreen = Boolean((rectifiedBuffer || shouldAutoStraighten) && descreen === true);
+  const shouldCropScreenshot = Boolean(!rectifiedBuffer && !shouldAutoStraighten && cropRect);
   emitProgress({
     phase: "inferring",
     percent: 15,
     bytesLoaded: profile.totalSizeBytes,
     bytesTotal: profile.totalSizeBytes,
-    detail: shouldDescreen
-      ? "Applying selective 2D FFT halftone de-screen and running local neural inference…"
-      : rectifiedBuffer
-        ? "Scoring straightened poster artwork with local neural inference…"
-        : shouldCropScreenshot
-          ? "Cropping phone screenshot UI and running local neural inference…"
-          : "Running Pillow-parity resampling and local neural inference…",
+    detail: shouldAutoStraighten
+      ? shouldDescreen
+        ? "Auto-straightening poster, reducing halftone dots, and running local neural inference…"
+        : "Auto-straightening poster and running local neural inference…"
+      : shouldDescreen
+        ? "Applying selective 2D FFT halftone de-screen and running local neural inference…"
+        : rectifiedBuffer
+          ? "Scoring straightened poster artwork with local neural inference…"
+          : shouldCropScreenshot
+            ? "Cropping phone screenshot UI and running local neural inference…"
+            : "Running Pillow-parity resampling and local neural inference…",
   });
 
   const inferStart = performance.now();
@@ -567,6 +604,7 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
   let width: number;
   let height: number;
   let descreened = false;
+  let autoTrimmedPosterArtwork = false;
   let croppedRegion: VisualCroppedRegion | undefined;
 
   if (rectifiedBuffer) {
@@ -586,7 +624,43 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
     }
   } else {
     const decoded = await decodeOriginalRgba(bytes, validation.info.mime);
-    if (cropRect) {
+    if (posterQuad) {
+      const rectified = rectifyPosterRegion(
+        { width: decoded.width, height: decoded.height, data: decoded.rgba },
+        posterQuad,
+        {
+          maxDimension: 1280,
+          coordinateMode: "normalized",
+          interpolation: "bicubic",
+        },
+      );
+      let working: RasterBuffer = {
+        width: rectified.width,
+        height: rectified.height,
+        data: rectified.data,
+      };
+      if (autoTrimArtwork !== false) {
+        const inner = detectPosterArtworkCrop(working);
+        if (inner.detected) {
+          working = cropRasterBuffer(working, inner.cropRect);
+          autoTrimmedPosterArtwork = true;
+        }
+      }
+      if (shouldDescreen) {
+        const cleaned = descreenHalftone(working, {
+          method: "fft-notch",
+          flattenIllumination: false,
+        });
+        rgba = cleaned.data;
+        width = cleaned.width;
+        height = cleaned.height;
+        descreened = true;
+      } else {
+        rgba = working.data;
+        width = working.width;
+        height = working.height;
+      }
+    } else if (cropRect) {
       const cropped = cropRasterBuffer(
         { width: decoded.width, height: decoded.height, data: decoded.rgba },
         cropRect,
@@ -646,15 +720,14 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
   const interpreted = interpretVisualScore(aiScore, thresholds, scanMode);
   const totalInferenceMs = Number((performance.now() - inferStart).toFixed(1));
 
-  const preprocessingParity = rectifiedBuffer
-    ? descreened
-      ? `${profile.preprocessingParity} · Straightened poster crop + selective 2D FFT halftone notch`
-      : `${profile.preprocessingParity} · Straightened poster crop`
-    : croppedRegion
-      ? `${profile.preprocessingParity} · ${croppedRegion.source === "auto-screenshot" ? "Auto-cropped" : "Cropped"} screenshot region (${croppedRegion.croppedWidth}×${croppedRegion.croppedHeight} from ${croppedRegion.originalWidth}×${croppedRegion.originalHeight})`
-      : scanMode === "printed-poster"
-        ? `${profile.preprocessingParity} · Printed-poster thresholds`
-        : profile.preprocessingParity;
+  const preprocessingParity =
+    rectifiedBuffer || shouldAutoStraighten
+      ? `${profile.preprocessingParity} · ${shouldAutoStraighten ? "Auto-straightened" : "Straightened"} poster${autoTrimmedPosterArtwork ? " + inner artwork trim" : " crop"}${descreened ? " + selective 2D FFT halftone notch" : ""}`
+      : croppedRegion
+        ? `${profile.preprocessingParity} · ${croppedRegion.source === "auto-screenshot" ? "Auto-cropped" : "Cropped"} screenshot region (${croppedRegion.croppedWidth}×${croppedRegion.croppedHeight} from ${croppedRegion.originalWidth}×${croppedRegion.originalHeight})`
+        : scanMode === "printed-poster"
+          ? `${profile.preprocessingParity} · Printed-poster thresholds`
+          : profile.preprocessingParity;
 
   const limitations =
     scanMode === "printed-poster" ? [...PRINT_POSTER_LIMITATIONS] : [...profile.limitations];

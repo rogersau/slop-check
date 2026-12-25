@@ -5,10 +5,12 @@ import {
   computeHomographyBetweenQuads,
   DEFAULT_MAX_RECTIFY_DIMENSION,
   descreenHalftone,
+  detectPosterArtworkCrop,
   FULL_FRAME_QUAD,
   invertHomography,
   MAX_SAFE_DESCREEN_DIMENSION,
   orderQuadCorners,
+  projectRectIntoQuad,
   rectifyPosterRegion,
   validatePosterQuad,
   type PosterQuad,
@@ -542,5 +544,118 @@ describe("descreenHalftone", () => {
       data: new Uint8ClampedArray((MAX_SAFE_DESCREEN_DIMENSION + 1) * 64 * 4),
     };
     expect(() => descreenHalftone(oversizedEdge)).toThrow(RangeError);
+  });
+});
+
+describe("detectPosterArtworkCrop & projectRectIntoQuad", () => {
+  it("strips outer paper borders and smooth-background typography banners without mutating input", () => {
+    const w = 320;
+    const h = 440;
+    // Outer cream poster paper (8% sides) + top title header (y < 92) + bottom credits footer (y >= 348)
+    // surrounding richly textured photographic/painted artwork in x=[26..294), y=[92..348)
+    let rng = 0x9e37_79b9;
+    const nextJitter = (): number => {
+      rng = (rng + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(rng ^ (rng >>> 15), 1 | rng);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (((t ^ (t >>> 14)) >>> 0) / 0x1_0000_0000 - 0.5) * 48;
+    };
+
+    const poster = makeRaster(w, h, (x, y) => {
+      const inArtX = x >= 26 && x < 294;
+      const inArtY = y >= 92 && y < 348;
+      if (inArtX && inArtY) {
+        const j = nextJitter();
+        const wave = Math.sin(x * 0.27) * Math.cos(y * 0.23) * 42;
+        return [128 + wave + j, 96 - wave * 0.6 + j, 154 + wave * 0.4 - j, 255];
+      }
+      // Sparse crisp dark headline strokes inside top banner (y=36..58) & footer (y=376..392)
+      const inTopText = y >= 36 && y <= 58 && x >= 52 && x <= 268 && x % 14 < 4;
+      const inBotText = y >= 376 && y <= 392 && x >= 76 && x <= 244 && x % 12 < 3;
+      if (inTopText || inBotText) {
+        return [26, 26, 28, 255];
+      }
+      // Clean cream poster paper background
+      return [244, 240, 232, 255];
+    });
+
+    const snapshot = poster.data.slice();
+    const tiltedOuterQuad: PosterQuad = [
+      { x: 0.14, y: 0.1 },
+      { x: 0.84, y: 0.14 },
+      { x: 0.88, y: 0.88 },
+      { x: 0.1, y: 0.84 },
+    ];
+
+    const res = detectPosterArtworkCrop(poster, { sourceQuad: tiltedOuterQuad });
+    expect(buffersEqual(poster.data, snapshot)).toBe(true);
+    expect(res.detected).toBe(true);
+    expect(res.removedAreaFraction).toBeGreaterThan(0.35);
+    expect(res.trimmedSides.top).toBeGreaterThan(0.15);
+    expect(res.trimmedSides.bottom).toBeGreaterThan(0.15);
+    expect(res.trimmedSides.left).toBeGreaterThan(0.05);
+    expect(res.trimmedSides.right).toBeGreaterThan(0.05);
+    expect(res.cropRect.x).toBeGreaterThan(0.05);
+    expect(res.cropRect.y).toBeGreaterThan(0.15);
+    expect(res.cropRect.width).toBeLessThan(0.9);
+    expect(res.cropRect.height).toBeLessThan(0.7);
+
+    // Projected inner quad is a valid clockwise convex quad strictly inside the tilted outer quad
+    expect(res.mappedQuad).toBeDefined();
+    const check = validatePosterQuad(res.mappedQuad!);
+    expect(check.valid).toBe(true);
+    if (check.valid) {
+      expect(check.orientation).toBe("cw");
+    }
+    expect(res.mappedQuad![0].x).toBeGreaterThan(tiltedOuterQuad[0].x);
+    expect(res.mappedQuad![0].y).toBeGreaterThan(tiltedOuterQuad[0].y);
+    expect(res.mappedQuad![2].x).toBeLessThan(tiltedOuterQuad[2].x);
+    expect(res.mappedQuad![2].y).toBeLessThan(tiltedOuterQuad[2].y);
+  });
+
+  it("leaves full-bleed richly textured artwork untouched and handles tiny buffers safely", () => {
+    let rng = 0x1234_abcd;
+    const nextNoise = (): number => {
+      rng = (rng + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(rng ^ (rng >>> 15), 1 | rng);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (((t ^ (t >>> 14)) >>> 0) / 0x1_0000_0000 - 0.5) * 60;
+    };
+
+    const fullBleed = makeRaster(256, 256, (x, y) => {
+      const n = nextNoise();
+      const pat = Math.sin(x * 0.29) * Math.cos(y * 0.31) * 45;
+      return [120 + pat + n, 110 - pat * 0.5 + n, 130 + pat * 0.3 - n, 255];
+    });
+    const res = detectPosterArtworkCrop(fullBleed);
+    expect(res.detected).toBe(false);
+    expect(res.removedAreaFraction).toBe(0);
+    expect(res.cropRect).toEqual({ x: 0, y: 0, width: 1, height: 1 });
+
+    const tiny = makeRaster(48, 48, () => [240, 240, 240, 255]);
+    const tinyRes = detectPosterArtworkCrop(tiny);
+    expect(tinyRes.detected).toBe(false);
+  });
+
+  it("projects normalized sub-rectangles cleanly back through a perspective homography", () => {
+    const outer: PosterQuad = [
+      { x: 0.2, y: 0.1 },
+      { x: 0.8, y: 0.1 },
+      { x: 0.9, y: 0.9 },
+      { x: 0.1, y: 0.9 },
+    ];
+    const mapped = projectRectIntoQuad(outer, { x: 0.1, y: 0.2, width: 0.8, height: 0.6 });
+    expect(mapped).not.toBeNull();
+    expect(mapped![0].y).toBeCloseTo(mapped![1].y, 3);
+    expect(mapped![2].y).toBeCloseTo(mapped![3].y, 3);
+    expect(mapped![0].y).toBeGreaterThan(0.1);
+    expect(mapped![2].y).toBeLessThan(0.9);
+    // Perspective foreshortening: bottom inner width is wider than top inner width
+    const topW = mapped![1].x - mapped![0].x;
+    const botW = mapped![2].x - mapped![3].x;
+    expect(botW).toBeGreaterThan(topW);
+
+    // Rejects degenerate sub-rects
+    expect(projectRectIntoQuad(outer, { x: 0.4, y: 0.4, width: 0.02, height: 0.5 })).toBeNull();
   });
 });

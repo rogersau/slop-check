@@ -449,6 +449,59 @@ describe("VisualModelClient worker lifecycle", () => {
     expect(new Uint8Array(await blob.arrayBuffer())).toEqual(originalBytes);
     client.dispose();
   });
+
+  it("forwards posterQuad and autoTrimArtwork for 1-click auto-straightened poster scans without mutating original Blob or caller quad", async () => {
+    const workers: FakeVisualWorker[] = [];
+    const client = new VisualModelClient(() => {
+      const w = new FakeVisualWorker();
+      workers.push(w);
+      return w;
+    });
+
+    const originalBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43]);
+    const blob = new Blob([originalBytes], { type: "image/jpeg" });
+    const posterQuad = [
+      { x: 0.16, y: 0.12 },
+      { x: 0.84, y: 0.15 },
+      { x: 0.86, y: 0.86 },
+      { x: 0.12, y: 0.82 },
+    ] as const;
+
+    const promise = client.scan(blob, {
+      scanMode: "printed-poster",
+      posterQuad,
+      autoTrimArtwork: false,
+      descreen: true,
+    });
+
+    const w = workers[0]!;
+    const req = w.sent[0]!;
+    if (req.type !== "scan") throw new Error("Expected scan request");
+    expect(req.blob).toBe(blob);
+    expect(req.scanMode).toBe("printed-poster");
+    expect(req.posterQuad).toEqual(posterQuad);
+    expect(req.posterQuad).not.toBe(posterQuad);
+    expect(req.autoTrimArtwork).toBe(false);
+    expect(req.descreen).toBe(true);
+    expect(w.transfers[0]).toBeUndefined();
+
+    w.emitMessage({
+      type: "result",
+      requestId: req.requestId,
+      result: {
+        ...SAMPLE_RESULT,
+        aiScore: 0.971,
+        scanMode: "printed-poster",
+        descreened: true,
+      },
+    });
+
+    const res = await promise;
+    expect(res.scanMode).toBe("printed-poster");
+    expect(res.descreened).toBe(true);
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(originalBytes);
+    client.dispose();
+  });
 });
 
 describe("VisualModelPanel markup", () => {

@@ -145,11 +145,26 @@ describe("PosterRectifyDrawer pure quad & default helpers", () => {
 
     const withDetected = resolveInitialDrawerQuad(detectedQuad, true);
     expect(withDetected.canAutoDetect).toBe(true);
+    expect(withDetected.hasOuterPreset).toBe(false);
     expect(withDetected.activePreset).toBe("auto");
     expect(withDetected.quad).toEqual(detectedQuad);
 
-    const withoutDetected = resolveInitialDrawerQuad(FULL_FRAME_QUAD, false);
+    const innerArtworkQuad: PosterQuad = [
+      { x: 0.21, y: 0.22 },
+      { x: 0.79, y: 0.24 },
+      { x: 0.77, y: 0.8 },
+      { x: 0.19, y: 0.78 },
+    ];
+    const withInnerTrim = resolveInitialDrawerQuad(detectedQuad, true, innerArtworkQuad);
+    expect(withInnerTrim.canAutoDetect).toBe(true);
+    expect(withInnerTrim.hasOuterPreset).toBe(true);
+    expect(withInnerTrim.activePreset).toBe("auto");
+    expect(withInnerTrim.quad).toEqual(innerArtworkQuad);
+    expect(withInnerTrim.outerQuad).toEqual(detectedQuad);
+
+    const withoutDetected = resolveInitialDrawerQuad(FULL_FRAME_QUAD, false, innerArtworkQuad);
     expect(withoutDetected.canAutoDetect).toBe(false);
+    expect(withoutDetected.hasOuterPreset).toBe(false);
     expect(withoutDetected.activePreset).toBe("center");
     expect(withoutDetected.quad).toEqual(CENTER_ARTWORK_QUAD);
 
@@ -162,6 +177,7 @@ describe("PosterRectifyDrawer pure quad & default helpers", () => {
     ];
     const invalidFallback = resolveInitialDrawerQuad(degenerate, true);
     expect(invalidFallback.canAutoDetect).toBe(false);
+    expect(invalidFallback.hasOuterPreset).toBe(false);
     expect(invalidFallback.quad).toEqual(CENTER_ARTWORK_QUAD);
   });
 
@@ -273,6 +289,35 @@ describe("PosterRectifyDrawer SSR markup & UX honesty guarantees", () => {
     expect(html).not.toMatch(/guaranteed|100%\s*authentic|proves?\s+(?:ai|human)/i);
   });
 
+  it("renders Outer frame preset and auto-trimmed border chip when initialArtworkQuad is supplied", () => {
+    const outerQuad: PosterQuad = [
+      { x: 0.14, y: 0.11 },
+      { x: 0.86, y: 0.13 },
+      { x: 0.84, y: 0.89 },
+      { x: 0.11, y: 0.87 },
+    ];
+    const innerQuad: PosterQuad = [
+      { x: 0.2, y: 0.22 },
+      { x: 0.8, y: 0.23 },
+      { x: 0.78, y: 0.79 },
+      { x: 0.18, y: 0.78 },
+    ];
+    const html = renderDrawer({
+      initialQuad: outerQuad,
+      initialArtworkQuad: innerQuad,
+      artworkTrimFraction: 0.28,
+      quadDetected: true,
+      recaptureLikelihood: "likely-print-recapture",
+    });
+
+    expect(html).toContain("Auto-trimmed 28% border/text");
+    expect(html).toContain("Auto-detect");
+    expect(html).toContain("Outer frame");
+    // Handles start on the trimmed inner artwork quad, not the outer frame
+    expect(html).toContain('aria-label="Top-left corner (20%, 22%)"');
+    expect(html).toContain('aria-label="Bottom-right corner (78%, 79%)"');
+  });
+
   it("omits Auto-detect preset and unchecks halftone toggle by default when not detected", () => {
     const html = renderDrawer({
       quadDetected: false,
@@ -281,6 +326,8 @@ describe("PosterRectifyDrawer SSR markup & UX honesty guarantees", () => {
     });
 
     expect(html).not.toContain("Auto-detect");
+    expect(html).not.toContain("Outer frame");
+    expect(html).not.toContain("Auto-trimmed");
     expect(html).toContain("Center artwork");
     expect(html).toContain("Full image");
     // Center artwork (12% inset) coordinates rendered on handles

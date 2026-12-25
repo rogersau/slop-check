@@ -1,3 +1,4 @@
+import type { PosterQuad } from "./perspectiveRectify";
 import type { RasterBuffer } from "./pixelForensics";
 import type { NormalizedCropRect } from "./screenshotCrop";
 import type {
@@ -9,11 +10,15 @@ import type {
 import type { VisualWorkerRequest, VisualWorkerResponse } from "./visualModel.worker";
 
 export type VisualModelScanOptions = {
-  /** Threshold & reporting mode; defaults to "standard" (or "printed-poster" when `rectifiedBuffer` is supplied). */
+  /** Threshold & reporting mode; defaults to "standard" (or "printed-poster" when `rectifiedBuffer` or `posterQuad` is supplied). */
   scanMode?: VisualScanMode;
   /** Optional derived straightened poster buffer to score instead of decoding `blob` (original `blob` stays untouched). */
   rectifiedBuffer?: RasterBuffer;
-  /** When true alongside `rectifiedBuffer`, runs selective 2D FFT notch halftone de-screening before inference. */
+  /** Optional normalized [0, 1] poster quad to straighten directly from full native decoded pixels inside the worker. */
+  posterQuad?: PosterQuad;
+  /** When true alongside `posterQuad`, runs automatic inner-artwork border/title trimming on the flattened poster. */
+  autoTrimArtwork?: boolean;
+  /** When true alongside `rectifiedBuffer` or `posterQuad`, runs selective 2D FFT notch halftone de-screening before inference. */
   descreen?: boolean;
   /** Optional normalized [0, 1] crop rect sliced from a full-resolution decoded copy (e.g. phone screenshot auto-crop). */
   cropRect?: NormalizedCropRect;
@@ -204,6 +209,19 @@ export class VisualModelClient {
             requestId,
             blob,
             ...(options.scanMode !== undefined ? { scanMode: options.scanMode } : {}),
+            ...(options.posterQuad !== undefined
+              ? {
+                  posterQuad: [
+                    { ...options.posterQuad[0] },
+                    { ...options.posterQuad[1] },
+                    { ...options.posterQuad[2] },
+                    { ...options.posterQuad[3] },
+                  ] as PosterQuad,
+                }
+              : {}),
+            ...(options.autoTrimArtwork !== undefined
+              ? { autoTrimArtwork: options.autoTrimArtwork }
+              : {}),
             ...(options.descreen !== undefined ? { descreen: options.descreen } : {}),
             ...(options.cropRect !== undefined ? { cropRect: { ...options.cropRect } } : {}),
             ...(options.cropSource !== undefined ? { cropSource: options.cropSource } : {}),

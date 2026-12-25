@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PREVIEW_PIXEL_LIMIT, type ImageInfo } from "../../shared/imageInfo";
 import { runPixelForensics, type PixelForensicsResult } from "../analysis/forensicsClient";
+import type { PosterQuad } from "../analysis/perspectiveRectify";
 import type { RasterBuffer } from "../analysis/pixelForensics";
 import type { NormalizedCropRect } from "../analysis/screenshotCrop";
 import {
@@ -116,6 +117,8 @@ export type VisualScanStatus = "idle" | "running" | "completed" | "cancelled" | 
 export type VisualScanRunOptions = {
   scanMode?: VisualScanMode;
   rectifiedBuffer?: RasterBuffer;
+  posterQuad?: PosterQuad;
+  autoTrimArtwork?: boolean;
   descreen?: boolean;
   cropRect?: NormalizedCropRect;
   cropSource?: VisualCropSource;
@@ -173,11 +176,13 @@ export function useVisualScanController(
 
       const scanMode = options?.scanMode;
       const rectifiedBuffer = options?.rectifiedBuffer;
+      const posterQuad = options?.posterQuad;
+      const autoTrimArtwork = options?.autoTrimArtwork;
       const descreen = options?.descreen;
       const cropRect = options?.cropRect;
       const cropSource = options?.cropSource;
-      const isPosterScan = scanMode === "printed-poster" || Boolean(rectifiedBuffer);
-      const isScreenshotCropScan = Boolean(!rectifiedBuffer && cropRect);
+      const isPosterScan = scanMode === "printed-poster" || Boolean(rectifiedBuffer || posterQuad);
+      const isScreenshotCropScan = Boolean(!rectifiedBuffer && !posterQuad && cropRect);
 
       setState({
         targetKey,
@@ -189,7 +194,9 @@ export function useVisualScanController(
           bytesLoaded: 0,
           bytesTotal: ACTIVE_VISUAL_PROFILE.totalSizeBytes,
           detail: isPosterScan
-            ? "Preparing straightened poster scan on your device…"
+            ? posterQuad
+              ? "Auto-straightening printed poster on your device…"
+              : "Preparing straightened poster scan on your device…"
             : isScreenshotCropScan
               ? "Preparing cropped screenshot scan on your device…"
               : "Checking device cache for AI model…",
@@ -200,6 +207,8 @@ export function useVisualScanController(
       void runVisualModelScan(blob, {
         ...(scanMode !== undefined ? { scanMode } : {}),
         ...(rectifiedBuffer !== undefined ? { rectifiedBuffer } : {}),
+        ...(posterQuad !== undefined ? { posterQuad } : {}),
+        ...(autoTrimArtwork !== undefined ? { autoTrimArtwork } : {}),
         ...(descreen !== undefined ? { descreen } : {}),
         ...(cropRect !== undefined ? { cropRect } : {}),
         ...(cropSource !== undefined ? { cropSource } : {}),
