@@ -118,7 +118,7 @@ function formatDimensions(width: number, height: number): string {
 }
 
 function sourceKindLabel(kind: string | undefined): string {
-  if (kind === "example") return "Sample image · synthetic";
+  if (kind === "example") return "Sample image · bundled";
   if (kind === "paste") return "Pasted image";
   if (kind === "url") return "Downloaded from a link";
   return "Your file";
@@ -1137,7 +1137,7 @@ export function ResultView({
       {state.source?.kind === "example" ? (
         <p className="sample-notice">
           <InfoIcon />
-          Synthetic sample — demonstrates local checks only.
+          Bundled sample — demonstrates local checks only.
         </p>
       ) : null}
 

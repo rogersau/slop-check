@@ -13,21 +13,23 @@ test("sample picker runs all bundled examples through local detectors", async ({
   });
 
   await page.goto("/");
-  await expect(page.getByText("Synthetic samples checked locally.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Bundled samples checked locally.", { exact: true })).toBeVisible();
+  await expect(page.locator(".sample-card img")).toHaveCount(4);
 
   const cases = [
-    { button: "Signed credentials example", headline: "Image history found" },
-    { button: "AI metadata example", headline: "Possible AI involvement" },
-    { button: "No provenance example", headline: "No background information found" },
+    { button: "Signed photo example", headline: "Image history found" },
+    { button: "AI art with metadata example", headline: "Possible AI involvement" },
+    { button: "Unmarked AI image example", headline: "No background information found" },
+    { button: "Unmarked photo example", headline: "No background information found" },
   ];
 
   for (const item of cases) {
     await page.getByRole("button", { name: item.button, exact: true }).click();
     const article = page.locator("article[data-scan-id]");
     await expect(article).toHaveAttribute("data-outcome", "completed", { timeout: 60_000 });
-    await expect(page.locator(".source-label")).toHaveText(/Sample image · synthetic/);
+    await expect(page.locator(".source-label")).toHaveText(/Sample image · bundled/);
     await expect(page.locator(".sample-notice")).toHaveText(
-      "Synthetic sample — demonstrates local checks only.",
+      "Bundled sample — demonstrates local checks only.",
     );
     await expect(page.locator(".headline h3")).toHaveText(item.headline);
 
@@ -52,7 +54,13 @@ test("replacing a delayed sample keeps the newer local result", async ({ page })
     sampleFinished = resolve;
   });
 
-  await page.route("**/examples/metadata-clue.png", async (route) => {
+  await page.goto("/");
+
+  await page.route("**/examples/ai-metadata.webp", async (route) => {
+    if (route.request().resourceType() !== "fetch") {
+      await route.continue();
+      return;
+    }
     sampleRequested();
     try {
       await gate;
@@ -64,8 +72,7 @@ test("replacing a delayed sample keeps the newer local result", async ({ page })
     }
   });
 
-  await page.goto("/");
-  await page.getByRole("button", { name: "AI metadata example", exact: true }).click();
+  await page.getByRole("button", { name: "AI art with metadata example", exact: true }).click();
   await requested;
   await expect(page.getByRole("status")).toContainText(/Reading image|Checking locally/);
 
