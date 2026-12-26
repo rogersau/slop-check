@@ -247,6 +247,21 @@
   line-height: 1.5;
 }
 
+.visual-localized-note {
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--v-caution-bg);
+  border: 1px solid var(--v-caution-bd);
+  color: var(--v-caution-fg);
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+
+.visual-localized-note code {
+  font-family: var(--font-mono);
+  font-weight: 700;
+}
+
 .visual-meter-block {
   display: grid;
   gap: 6px;

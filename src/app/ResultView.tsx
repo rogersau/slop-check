@@ -257,35 +257,49 @@ export function ResultView({
   const canAutoStraightenPoster =
     recapture?.likelihoodTier === "likely-print-recapture" && Boolean(posterQuad?.detected);
 
+  const runVisualWithTier = useCallback(
+    (scanTier: "standard" | "deep" = "standard") => {
+      const tierOpt = scanTier === "deep" ? { scanTier: "deep" as const } : {};
+      if (canAutoStraightenPoster && posterQuad) {
+        visualController.run({
+          ...tierOpt,
+          scanMode: "printed-poster",
+          posterQuad: posterQuad.artworkQuad ?? posterQuad.quad,
+          autoTrimArtwork: !posterQuad.artworkQuad,
+          descreen: true,
+        });
+        return;
+      }
+      if (recapture?.likelihoodTier === "likely-print-recapture") {
+        visualController.run({ ...tierOpt, scanMode: "printed-poster" });
+        return;
+      }
+      if (screenshotCrop) {
+        visualController.run({
+          ...tierOpt,
+          cropRect: screenshotCrop.cropRect,
+          cropSource: "auto-screenshot",
+        });
+        return;
+      }
+      visualController.run(scanTier === "deep" ? { scanTier: "deep" } : undefined);
+    },
+    [
+      canAutoStraightenPoster,
+      posterQuad,
+      recapture?.likelihoodTier,
+      screenshotCrop,
+      visualController,
+    ],
+  );
+
   const defaultVisualRun = useCallback(() => {
-    if (canAutoStraightenPoster && posterQuad) {
-      visualController.run({
-        scanMode: "printed-poster",
-        posterQuad: posterQuad.artworkQuad ?? posterQuad.quad,
-        autoTrimArtwork: !posterQuad.artworkQuad,
-        descreen: true,
-      });
-      return;
-    }
-    if (recapture?.likelihoodTier === "likely-print-recapture") {
-      visualController.run({ scanMode: "printed-poster" });
-      return;
-    }
-    if (screenshotCrop) {
-      visualController.run({
-        cropRect: screenshotCrop.cropRect,
-        cropSource: "auto-screenshot",
-      });
-      return;
-    }
-    visualController.run();
-  }, [
-    canAutoStraightenPoster,
-    posterQuad,
-    recapture?.likelihoodTier,
-    screenshotCrop,
-    visualController,
-  ]);
+    runVisualWithTier("standard");
+  }, [runVisualWithTier]);
+
+  const deepVisualRun = useCallback(() => {
+    runVisualWithTier("deep");
+  }, [runVisualWithTier]);
 
   const handleScanRectifiedPoster = useCallback(
     (rectified: RasterBuffer, options: { descreen: boolean }) => {
@@ -1162,6 +1176,7 @@ export function ResultView({
                   compact
                   controller={visualController}
                   onRun={defaultVisualRun}
+                  onRunDeep={deepVisualRun}
                 />
               ) : null
             }
@@ -1228,6 +1243,7 @@ export function ResultView({
                   scanId={state.scanId}
                   controller={visualController}
                   onRun={defaultVisualRun}
+                  onRunDeep={deepVisualRun}
                 />
               </div>
             ) : null}

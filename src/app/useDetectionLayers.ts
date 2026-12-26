@@ -5,11 +5,13 @@ import type { PosterQuad } from "../analysis/perspectiveRectify";
 import type { RasterBuffer } from "../analysis/pixelForensics";
 import type { NormalizedCropRect } from "../analysis/screenshotCrop";
 import {
-  ACTIVE_VISUAL_PROFILE,
+  getDeepScanExtraBytes,
+  getVisualProfileForTier,
   type VisualCropSource,
   type VisualModelResult,
   type VisualScanMode,
   type VisualScanProgress,
+  type VisualScanTier,
 } from "../analysis/visualModel";
 import { runVisualModelScan, VisualModelCancelledError } from "../analysis/visualModelClient";
 
@@ -115,6 +117,7 @@ export function usePixelForensicsController(
 export type VisualScanStatus = "idle" | "running" | "completed" | "cancelled" | "error";
 
 export type VisualScanRunOptions = {
+  scanTier?: VisualScanTier;
   scanMode?: VisualScanMode;
   rectifiedBuffer?: RasterBuffer;
   posterQuad?: PosterQuad;
@@ -174,6 +177,7 @@ export function useVisualScanController(
       const controller = new AbortController();
       abortRef.current = controller;
 
+      const scanTier = options?.scanTier ?? "standard";
       const scanMode = options?.scanMode;
       const rectifiedBuffer = options?.rectifiedBuffer;
       const posterQuad = options?.posterQuad;
@@ -183,6 +187,11 @@ export function useVisualScanController(
       const cropSource = options?.cropSource;
       const isPosterScan = scanMode === "printed-poster" || Boolean(rectifiedBuffer || posterQuad);
       const isScreenshotCropScan = Boolean(!rectifiedBuffer && !posterQuad && cropRect);
+      const activeProfile = getVisualProfileForTier(scanTier);
+      const estimatedBytes =
+        scanTier === "deep" && result !== null
+          ? getDeepScanExtraBytes() || activeProfile.totalSizeBytes
+          : activeProfile.totalSizeBytes;
 
       setState({
         targetKey,
@@ -192,19 +201,23 @@ export function useVisualScanController(
           phase: "downloading",
           percent: 0,
           bytesLoaded: 0,
-          bytesTotal: ACTIVE_VISUAL_PROFILE.totalSizeBytes,
-          detail: isPosterScan
-            ? posterQuad
-              ? "Auto-straightening printed poster on your device…"
-              : "Preparing straightened poster scan on your device…"
-            : isScreenshotCropScan
-              ? "Preparing cropped screenshot scan on your device…"
-              : "Checking device cache for AI model…",
+          bytesTotal: estimatedBytes,
+          detail:
+            scanTier === "deep"
+              ? "Preparing 2-model Deep Scan on your device…"
+              : isPosterScan
+                ? posterQuad
+                  ? "Auto-straightening printed poster on your device…"
+                  : "Preparing straightened poster scan on your device…"
+                : isScreenshotCropScan
+                  ? "Preparing cropped screenshot scan on your device…"
+                  : "Checking device cache for AI model…",
         },
         errorMessage: null,
       });
 
       void runVisualModelScan(blob, {
+        ...(scanTier !== "standard" ? { scanTier } : {}),
         ...(scanMode !== undefined ? { scanMode } : {}),
         ...(rectifiedBuffer !== undefined ? { rectifiedBuffer } : {}),
         ...(posterQuad !== undefined ? { posterQuad } : {}),

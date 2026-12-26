@@ -63,6 +63,7 @@ test("built Worker serves sharded same-origin visual model and runs real on-devi
   page.on("pageerror", (error) => consoleErrors.push(error.message));
 
   const modelPartResponses: Array<{ url: string; status: number; cacheControl: string }> = [];
+  const dinoPartResponses: Array<{ url: string; status: number }> = [];
   const huggingFaceRequests: string[] = [];
   page.on("request", (req) => {
     const url = req.url();
@@ -76,6 +77,8 @@ test("built Worker serves sharded same-origin visual model and runs real on-devi
         status: resp.status(),
         cacheControl: resp.headers()["cache-control"] ?? "",
       });
+    } else if (url.includes("/models/slop-check-dinov2-b336-q4/")) {
+      dinoPartResponses.push({ url, status: resp.status() });
     }
   });
 
@@ -112,6 +115,32 @@ test("built Worker serves sharded same-origin visual model and runs real on-devi
   expect(modelPartResponses.map((r) => r.status)).toEqual([200, 200]);
   expect(modelPartResponses.some((r) => r.url.endsWith(".part0"))).toBe(true);
   expect(modelPartResponses.some((r) => r.url.endsWith(".part1"))).toBe(true);
+
+  // Now click opt-in Deep Scan (+59.8 MB once) and verify real 2-model orthogonal inference (ViT-384 + DINOv2-Base Q4)
+  const deepBtn = page
+    .locator("#visual-model-panel")
+    .getByRole("button", { name: /run deep scan/i });
+  await expect(deepBtn).toBeVisible({ timeout: 10_000 });
+  await deepBtn.click();
+
+  await expect(
+    resultCard.locator(".visual-mode-badge", { hasText: "Deep Scan (2 models)" }),
+  ).toBeVisible({
+    timeout: 90_000,
+  });
+  await expect(resultCard.locator(".visual-ensemble-breakdown")).toContainText(
+    "Slop Check ViT-384 v2",
+  );
+  await expect(resultCard.locator(".visual-ensemble-breakdown")).toContainText(
+    "Slop Check DINOv2-Base 336",
+  );
+
+  // Only the 3 new DINOv2 shards should be downloaded; ViT-384 stayed warm in memory (still 2 responses)!
+  expect(modelPartResponses).toHaveLength(2);
+  expect(dinoPartResponses.map((r) => r.status)).toEqual([200, 200, 200]);
+  expect(dinoPartResponses.some((r) => r.url.endsWith(".part0"))).toBe(true);
+  expect(dinoPartResponses.some((r) => r.url.endsWith(".part1"))).toBe(true);
+  expect(dinoPartResponses.some((r) => r.url.endsWith(".part2"))).toBe(true);
   expect(huggingFaceRequests).toEqual([]);
   expect(consoleErrors).toEqual([]);
 });

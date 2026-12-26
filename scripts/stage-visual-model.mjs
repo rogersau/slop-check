@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ACTIVE_VISUAL_PROFILE } from "../src/analysis/visualModel.ts";
+import { ACTIVE_VISUAL_PROFILE, DEEP_VISUAL_PROFILE } from "../src/analysis/visualModel.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const PUBLIC_MODELS_DIR = join(ROOT, "public/models");
@@ -91,6 +91,10 @@ async function stageSpec(spec) {
   const localCandidates = [
     join(ROOT, ".cache/visual-clues-eval/models", spec.localSlug, spec.onnxPath),
     join(ROOT, ".cache/visual-clues-eval/models/slop-check-vit384-v5/soup_v5_800_a50_fp16.onnx"),
+    join(
+      ROOT,
+      ".cache/visual-clues-eval/models/slop-check-dinov2-b336-v2/dinov2_b336_v2_q4_bs32.onnx",
+    ),
   ];
 
   let modelBytes = null;
@@ -141,7 +145,13 @@ async function stageSpec(spec) {
   );
 }
 
-const activeSlugs = new Set(ACTIVE_VISUAL_PROFILE.models.map((m) => m.localSlug));
+const allSpecsMap = new Map();
+for (const spec of ACTIVE_VISUAL_PROFILE.models) allSpecsMap.set(spec.id, spec);
+if (DEEP_VISUAL_PROFILE) {
+  for (const spec of DEEP_VISUAL_PROFILE.models) allSpecsMap.set(spec.id, spec);
+}
+const allSpecs = [...allSpecsMap.values()];
+const activeSlugs = new Set(allSpecs.map((m) => m.localSlug));
 await mkdir(PUBLIC_MODELS_DIR, { recursive: true });
 const existingDirs = await readdir(PUBLIC_MODELS_DIR).catch(() => []);
 for (const entry of existingDirs) {
@@ -150,6 +160,6 @@ for (const entry of existingDirs) {
   }
 }
 
-for (const spec of ACTIVE_VISUAL_PROFILE.models) {
+for (const spec of allSpecs) {
   await stageSpec(spec);
 }

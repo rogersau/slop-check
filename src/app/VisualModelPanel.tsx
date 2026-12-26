@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  ACTIVE_VISUAL_PROFILE,
+  DEEP_VISUAL_PROFILE,
   formatModelSize,
+  getDeepScanExtraBytes,
+  getVisualProfileForTier,
   getVisualThresholdsForMode,
   verdictMeterPercent,
   type VisualModelResult,
   type VisualScanProgress,
+  type VisualScanTier,
   type VisualVerdict,
 } from "../analysis/visualModel";
 import { runVisualModelScan, VisualModelCancelledError } from "../analysis/visualModelClient";
@@ -20,6 +23,8 @@ export type VisualModelPanelProps = {
   controller?: VisualScanController;
   /** Optional custom run handler (e.g. to preserve printed-poster or auto-screenshot crop routing). */
   onRun?: () => void;
+  /** Optional custom Deep Scan run handler (2-model orthogonal ensemble, preserving crop/poster routing). */
+  onRunDeep?: () => void;
   result?: VisualModelResult | null;
   onResult?: (result: VisualModelResult | null) => void;
 };
@@ -56,6 +61,7 @@ export function VisualModelPanel({
   compact = false,
   controller: externalController,
   onRun,
+  onRunDeep,
   result: controlledResult,
   onResult,
 }: VisualModelPanelProps) {
@@ -103,19 +109,29 @@ export function VisualModelPanel({
       ? panelState.errorMessage
       : null;
 
-  async function handleRun() {
-    if (onRun) {
+  async function handleRun(tier: VisualScanTier = "standard") {
+    if (tier === "deep" && onRunDeep) {
+      if (!disabled) onRunDeep();
+      return;
+    }
+    if (tier === "standard" && onRun) {
       if (!disabled) onRun();
       return;
     }
     if (externalController) {
-      if (!disabled) externalController.run();
+      if (!disabled) externalController.run(tier === "deep" ? { scanTier: "deep" } : undefined);
       return;
     }
     if (!blob || disabled || status === "running") return;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+
+    const targetProfile = getVisualProfileForTier(tier);
+    const bytesTotal =
+      tier === "deep" && activeResult !== null
+        ? getDeepScanExtraBytes() || targetProfile.totalSizeBytes
+        : targetProfile.totalSizeBytes;
 
     setPanelState({
       targetKey,
@@ -125,14 +141,18 @@ export function VisualModelPanel({
         phase: "downloading",
         percent: 0,
         bytesLoaded: 0,
-        bytesTotal: ACTIVE_VISUAL_PROFILE.totalSizeBytes,
-        detail: "Checking device cache for AI model…",
+        bytesTotal,
+        detail:
+          tier === "deep"
+            ? "Preparing 2-model Deep Scan on your device…"
+            : "Checking device cache for AI model…",
       },
       errorMessage: null,
     });
 
     try {
       const scanResult = await runVisualModelScan(blob, {
+        ...(tier !== "standard" ? { scanTier: tier } : {}),
         signal: controller.signal,
         onProgress: (next) => {
           if (!controller.signal.aborted) {
@@ -195,7 +215,10 @@ export function VisualModelPanel({
     }));
   }
 
-  const profile = ACTIVE_VISUAL_PROFILE;
+  const profile = getVisualProfileForTier(activeResult?.scanTier);
+  const deepAvailable = Boolean(DEEP_VISUAL_PROFILE);
+  const deepExtraBytes = getDeepScanExtraBytes();
+  const isDeepResult = activeResult?.scanTier === "deep";
   const isPosterScan = activeResult?.scanMode === "printed-poster";
   const thresholds = getVisualThresholdsForMode(activeResult?.scanMode, profile);
   const meterPercent = activeResult ? verdictMeterPercent(activeResult.aiScore) : 0;
@@ -295,6 +318,9 @@ export function VisualModelPanel({
               <span className="visual-verdict-badge" data-tone={VERDICT_TONE[activeResult.verdict]}>
                 {activeResult.verdictLabel}
               </span>
+              {isDeepResult ? (
+                <span className="visual-mode-badge">Deep Scan (2 models)</span>
+              ) : null}
               {isPosterScan ? (
                 <>
                   <span className="visual-mode-badge">Printed poster scan</span>
@@ -311,6 +337,11 @@ export function VisualModelPanel({
                     : "Cropped region scanned"}
                 </span>
               ) : null}
+              {activeResult.multiCrop ? (
+                <span className="visual-mode-badge visual-mode-badge-subtle">
+                  {activeResult.multiCrop.viewCount} views · 1:1 patches
+                </span>
+              ) : null}
             </div>
             {!compact ? (
               <span className="visual-timing-meta">
@@ -323,6 +354,14 @@ export function VisualModelPanel({
           </div>
 
           <p className="visual-result-summary">{activeResult.summary}</p>
+
+          {activeResult.multiCrop?.localizedPeak ? (
+            <p className="visual-localized-note" role="note">
+              Localized AI-like region detected in a native 1:1 patch (index{" "}
+              <code>{activeResult.multiCrop.localizedPeak.score.toFixed(2)}</code>) — possible
+              collage, pasted inset, or partial edit. Inspect closely.
+            </p>
+          ) : null}
 
           {/* Calibrated qualitative verdict meter (never a fake "100% authentic" score) */}
           <div className="visual-meter-block">
@@ -432,14 +471,27 @@ export function VisualModelPanel({
       {!compact ? (
         <div className="visual-model-actions">
           {status !== "running" ? (
-            <button
-              type="button"
-              className="button-primary"
-              disabled={!blob || disabled}
-              onClick={() => void handleRun()}
-            >
-              {activeResult ? "Re-run Visual AI Scan" : "Run Visual AI Scan"}
-            </button>
+            <>
+              <button
+                type="button"
+                className="button-primary"
+                disabled={!blob || disabled}
+                onClick={() => void handleRun("standard")}
+              >
+                {activeResult ? "Re-run Visual AI Scan" : "Run Visual AI Scan"}
+              </button>
+              {deepAvailable && !isDeepResult ? (
+                <button
+                  type="button"
+                  className="button"
+                  disabled={!blob || disabled}
+                  onClick={() => void handleRun("deep")}
+                  title="Runs a second orthogonal on-device neural architecture (DINOv2-Base) alongside ViT-384 for an independent second opinion"
+                >
+                  Run Deep Scan (+{formatModelSize(deepExtraBytes)} once)
+                </button>
+              ) : null}
+            </>
           ) : null}
           <span className="visual-privacy-hint">Runs locally · never uploads your image</span>
         </div>

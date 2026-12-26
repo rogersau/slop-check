@@ -8,10 +8,13 @@
  * probabilities and never replacements for cryptographic C2PA provenance.
  */
 import type { PreprocessSpec } from "./imageResample";
+import type { VisualMultiCropSummary } from "./visualMultiCrop";
 
 export type VisualBackend = "webgpu" | "wasm";
 
 export type VisualScanMode = "standard" | "printed-poster";
+
+export type VisualScanTier = "standard" | "deep";
 
 export type VisualCropSource = "auto-screenshot" | "manual-screenshot";
 
@@ -61,6 +64,8 @@ export type VisualModelSpec = {
   releaseAssetUrl?: string;
   /** Controls runtime remote fallback if same-origin weights are missing. Default: "huggingface". */
   remoteFallback?: "huggingface" | "none";
+  /** Maximum native 1:1 detail patches scored alongside the global view in standard mode (0 disables multi-crop). */
+  multiCropMaxPatches?: number;
   sizeBytes: number;
   sha256: string;
   weight: number;
@@ -100,6 +105,7 @@ export type VisualModelResult = {
   modelLabel: string;
   revision: string;
   backend: VisualBackend;
+  scanTier?: VisualScanTier;
   aiScore: number;
   verdict: VisualVerdict;
   verdictLabel: string;
@@ -107,6 +113,7 @@ export type VisualModelResult = {
   scanMode?: VisualScanMode;
   descreened?: boolean;
   croppedRegion?: VisualCroppedRegion;
+  multiCrop?: VisualMultiCropSummary;
   perModel?: PerModelScore[];
   inferenceMs: number;
   loadMs: number;
@@ -122,6 +129,7 @@ export type VisualDetectorProfile = {
   revision: string;
   license: string;
   models: readonly VisualModelSpec[];
+  ensembleMethod?: "linear" | "log-odds";
   totalSizeBytes: number;
   thresholds: VisualThresholds;
   preprocessingParity: string;
@@ -201,6 +209,7 @@ export const ACTIVE_VISUAL_PROFILE: VisualDetectorProfile = {
       releaseAssetUrl:
         "https://github.com/rogersau/slop-check/releases/download/model-vit384-v2-2026-12/slop_check_vit384_v2_fp16.onnx",
       remoteFallback: "none",
+      multiCropMaxPatches: 3,
       sizeBytes: 43_772_290,
       sha256: "396f3fef4ea40da14e9460e1a1bc0aa0ba968955f5b1db83fdaac13b0c942a9f",
       weight: 1.0,
@@ -229,14 +238,14 @@ export const ACTIVE_VISUAL_PROFILE: VisualDetectorProfile = {
     strongMin: 0.85,
   },
   preprocessingParity:
-    "Exact Pillow-parity separable bicubic resize (short edge 440 -> center-crop 384x384, ImageNet normalization)",
+    "Pillow-parity bicubic global view (440 -> 384x384) + up to 3 native 1:1 440px detail patches (ImageNet normalization)",
   benchmarkSummary: {
     corpusSize: 58,
     aiRecall: 1.0,
-    nonAiFpr: 0.0714,
-    evaluatedAt: "2026-12-26T04:39:00.000Z",
-    rocAuc: 0.9881,
-    tprAt5Fpr: 0.875,
+    nonAiFpr: 0.0238,
+    evaluatedAt: "2026-12-26T10:42:00.000Z",
+    rocAuc: 0.9955,
+    tprAt5Fpr: 1.0,
   },
   limitations: [
     "Visual model scores are learned pattern indicators, not calibrated probabilities or cryptographic proof of authorship.",
@@ -245,6 +254,102 @@ export const ACTIVE_VISUAL_PROFILE: VisualDetectorProfile = {
     "No strong visual AI signal does not prove an image is human-made.",
   ],
 };
+
+/**
+ * Optional orthogonal "Deep Scan" 2-model ensemble profile pairing our primary
+ * `ViT-Small/384 v2` (multi-crop) with `DINOv2-Base/336` (87.1M LVD-142M
+ * self-supervised backbone + multi-layer feature fusion, Q4 MatMulNBits
+ * 59.8 MB in 3 same-origin <20 MiB shards). Combines both architectures via
+ * clamped Bayesian log-odds (`0.65 ViT-384 + 0.35 DINOv2-Base`) — lifting
+ * Wild Reddit TPR@5%FPR dramatically (DINOv2 solo 85.0% vs ViT 57.5%), cutting
+ * local real-world moderate FPR in half (4.8% -> 2.4%), and preserving 100%
+ * modern AI recall.
+ */
+export const DEEP_VISUAL_PROFILE: VisualDetectorProfile | null = {
+  id: "slop-check-deep-ensemble-v1",
+  label: "Slop Check Deep Scan (ViT-384 v2 + DINOv2-Base 336 · 2-Model Ensemble)",
+  revision: "e1cc39f51a71f34e09bb0f4f9d2cde68b33f265b",
+  license: "CC-BY-NC-4.0 (ViT-384 WiSE-FT + Apache-2.0 DINOv2-Base LVD-142M fine-tune)",
+  ensembleMethod: "log-odds",
+  totalSizeBytes: 43_772_290 + 62_662_881,
+  models: [
+    {
+      ...ACTIVE_VISUAL_PROFILE.models[0]!,
+      weight: 0.65,
+    },
+    {
+      id: "slop-check-dinov2-b336-q4",
+      label: "Slop Check DINOv2-Base 336 (LVD-142M · Q4)",
+      repoId: "rogersau/slop-check",
+      revision: "e1cc39f51a71f34e09bb0f4f9d2cde68b33f265b",
+      license: "CC-BY-NC-4.0",
+      localSlug: "slop-check-dinov2-b336-q4",
+      subfolder: "",
+      modelFileName: "slop_check_dinov2_b336_q4",
+      onnxPath: "slop_check_dinov2_b336_q4.onnx",
+      shardCount: 3,
+      releaseAssetUrl:
+        "https://github.com/rogersau/slop-check/releases/download/model-dinov2-b336-v2026-12/slop_check_dinov2_b336_q4.onnx",
+      remoteFallback: "none",
+      multiCropMaxPatches: 0,
+      sizeBytes: 62_662_881,
+      sha256: "e1cc39f51a71f34e09bb0f4f9d2cde68b33f265bd4ee80d1f395aaece11b9d9f",
+      weight: 0.35,
+      preprocess: {
+        resize: {
+          kind: "shortest-edge",
+          shortestEdge: 384,
+          cropWidth: 336,
+          cropHeight: 336,
+        },
+        resample: "bicubic",
+        rescaleFactor: 1 / 255,
+        mean: [0.485, 0.456, 0.406],
+        std: [0.229, 0.224, 0.225],
+      },
+      output: {
+        kind: "sigmoid",
+        slope: 1.3287490125163421,
+        intercept: -0.16269327081634166,
+      },
+    },
+  ],
+  thresholds: {
+    noStrongMax: 0.35,
+    moderateMin: 0.78,
+    strongMin: 0.85,
+  },
+  preprocessingParity:
+    "2-architecture ensemble: ViT-384 (440 -> 384x384 + up to 3 native 1:1 patches) + DINOv2-Base (384 -> 336x336 patch14_reg4) blended via clamped Bayesian log-odds",
+  benchmarkSummary: {
+    corpusSize: 58,
+    aiRecall: 1.0,
+    nonAiFpr: 0.0238,
+    evaluatedAt: "2026-12-26T12:57:00.000Z",
+    rocAuc: 0.9911,
+    tprAt5Fpr: 1.0,
+  },
+  limitations: [
+    "Visual model scores are learned pattern indicators, not calibrated probabilities or cryptographic proof of authorship.",
+    "Combining two distinct architectures improves wild-social robustness and reduces fine-art false positives, but heavy downscaling, partial edits, or unseen generators can still reduce accuracy.",
+    "Stylized digital illustrations and heavily processed photographs can occasionally trigger false positives even across two architectures.",
+    "No strong visual AI signal does not prove an image is human-made.",
+  ],
+};
+
+/** Returns the active detector profile for the requested scan tier, falling back safely to standard if Deep Scan is disabled. */
+export function getVisualProfileForTier(tier: VisualScanTier = "standard"): VisualDetectorProfile {
+  return tier === "deep" && DEEP_VISUAL_PROFILE ? DEEP_VISUAL_PROFILE : ACTIVE_VISUAL_PROFILE;
+}
+
+/** Extra download bytes required for Deep Scan beyond the standard profile (0 if unavailable). */
+export function getDeepScanExtraBytes(): number {
+  if (!DEEP_VISUAL_PROFILE) return 0;
+  const standardIds = new Set(ACTIVE_VISUAL_PROFILE.models.map((m) => m.id));
+  return DEEP_VISUAL_PROFILE.models
+    .filter((m) => !standardIds.has(m.id))
+    .reduce((sum, m) => sum + m.sizeBytes, 0);
+}
 
 /** Numerically stable logistic sigmoid. */
 export function sigmoid(x: number): number {
@@ -336,6 +441,44 @@ export function combineEnsembleScores(
     weightTotal += entry.weight;
   }
   return Math.min(1, Math.max(0, weightedSum / weightTotal));
+}
+
+/**
+ * Combines independent calibrated model scores in clamped Bayesian log-odds
+ * space so a high-certainty detection from one architecture isn't washed out
+ * by mild uncertainty in the other, while still allowing strong real-image
+ * consensus to suppress false positives.
+ */
+export function combineEnsembleLogOdds(
+  entries: readonly { score: number; weight: number }[],
+  cap = 6.0,
+): number {
+  if (entries.length === 0) {
+    throw new RangeError("At least one model score is required");
+  }
+  if (!Number.isFinite(cap) || cap <= 0) {
+    throw new RangeError(`Invalid log-odds cap: ${cap}`);
+  }
+  for (const entry of entries) {
+    if (!Number.isFinite(entry.score) || entry.score < 0 || entry.score > 1) {
+      throw new RangeError(`Invalid model score: ${entry.score}`);
+    }
+    if (!Number.isFinite(entry.weight) || entry.weight <= 0) {
+      throw new RangeError(`Invalid model weight: ${entry.weight}`);
+    }
+  }
+  if (entries.length === 1) {
+    return entries[0]!.score;
+  }
+  let weightedLogOdds = 0;
+  let weightTotal = 0;
+  for (const entry of entries) {
+    const p = Math.min(1 - 1e-6, Math.max(1e-6, entry.score));
+    const lo = Math.min(cap, Math.max(-cap, Math.log(p / (1 - p))));
+    weightedLogOdds += lo * entry.weight;
+    weightTotal += entry.weight;
+  }
+  return sigmoid(weightedLogOdds / weightTotal);
 }
 
 /** Returns the calibrated threshold set for the active scan mode. */

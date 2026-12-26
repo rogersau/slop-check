@@ -6,10 +6,13 @@ import type {
   VisualModelResult,
   VisualScanMode,
   VisualScanProgress,
+  VisualScanTier,
 } from "./visualModel";
 import type { VisualWorkerRequest, VisualWorkerResponse } from "./visualModel.worker";
 
 export type VisualModelScanOptions = {
+  /** Scan profile tier ("standard" fast single model or opt-in "deep" multi-architecture ensemble). */
+  scanTier?: VisualScanTier;
   /** Threshold & reporting mode; defaults to "standard" (or "printed-poster" when `rectifiedBuffer` or `posterQuad` is supplied). */
   scanMode?: VisualScanMode;
   /** Optional derived straightened poster buffer to score instead of decoding `blob` (original `blob` stays untouched). */
@@ -194,6 +197,7 @@ export class VisualModelClient {
             type: "scan",
             requestId,
             blob,
+            ...(options.scanTier !== undefined ? { scanTier: options.scanTier } : {}),
             ...(options.scanMode !== undefined ? { scanMode: options.scanMode } : {}),
             rectifiedBuffer: {
               width: options.rectifiedBuffer.width,
@@ -208,6 +212,7 @@ export class VisualModelClient {
             type: "scan",
             requestId,
             blob,
+            ...(options.scanTier !== undefined ? { scanTier: options.scanTier } : {}),
             ...(options.scanMode !== undefined ? { scanMode: options.scanMode } : {}),
             ...(options.posterQuad !== undefined
               ? {

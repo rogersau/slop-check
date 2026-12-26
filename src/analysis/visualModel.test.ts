@@ -5,9 +5,13 @@ import { VisualModelPanel } from "../app/VisualModelPanel";
 import {
   ACTIVE_VISUAL_PROFILE,
   buildModelUrls,
+  combineEnsembleLogOdds,
   combineEnsembleScores,
+  DEEP_VISUAL_PROFILE,
   formatModelSize,
+  getDeepScanExtraBytes,
   getVisualBenchmarkSummaryForMode,
+  getVisualProfileForTier,
   getVisualThresholdsForMode,
   interpretVisualScore,
   PRINT_POSTER_ANALOG_HOLE_CAVEAT,
@@ -141,6 +145,22 @@ describe("visualModel math & calibration", () => {
     expect(() => combineEnsembleScores([])).toThrow(RangeError);
     expect(() => combineEnsembleScores([{ score: 1.5, weight: 1 }])).toThrow(RangeError);
     expect(() => combineEnsembleScores([{ score: 0.5, weight: 0 }])).toThrow(RangeError);
+
+    // Clamped Bayesian log-odds preserves high-certainty AI detection when second model is mildly uncertain
+    expect(combineEnsembleLogOdds([{ score: 0.82, weight: 1 }])).toBeCloseTo(0.82, 6);
+    const logOddsHigh = combineEnsembleLogOdds([
+      { score: 0.999, weight: 0.65 },
+      { score: 0.25, weight: 0.35 },
+    ]);
+    expect(logOddsHigh).toBeGreaterThan(0.95);
+    // And suppresses borderline false positives when the orthogonal model strongly sees real content
+    const logOddsSuppressed = combineEnsembleLogOdds([
+      { score: 0.79, weight: 0.65 },
+      { score: 0.05, weight: 0.35 },
+    ]);
+    expect(logOddsSuppressed).toBeLessThan(0.5);
+    expect(() => combineEnsembleLogOdds([])).toThrow(RangeError);
+    expect(() => combineEnsembleLogOdds([{ score: 0.5, weight: 1 }], 0)).toThrow(RangeError);
   });
 
   it("interprets all 4 calibrated verdict tiers honestly with abstention band", () => {
@@ -205,6 +225,20 @@ describe("visualModel math & calibration", () => {
     expect(formatModelSize(43_772_290)).toBe("41.7 MB");
     expect(formatModelSize(512_000)).toBe("500 KB");
     expect(verdictMeterPercent(0.846)).toBe(85);
+
+    // Validate opt-in Deep Scan 2-model orthogonal ensemble profile pinning
+    expect(DEEP_VISUAL_PROFILE).not.toBeNull();
+    expect(getVisualProfileForTier("deep")).toBe(DEEP_VISUAL_PROFILE);
+    expect(DEEP_VISUAL_PROFILE!.models).toHaveLength(2);
+    expect(DEEP_VISUAL_PROFILE!.ensembleMethod).toBe("log-odds");
+    expect(getDeepScanExtraBytes()).toBe(62_662_881);
+    const dinoSpec = DEEP_VISUAL_PROFILE!.models[1]!;
+    expect(dinoSpec.revision).toMatch(/^[a-f0-9]{40}$/);
+    expect(dinoSpec.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(dinoSpec.shardCount).toBe(3);
+    const dinoUrls = buildModelUrls(dinoSpec, "https://slopcheck.example");
+    expect(dinoUrls.localPartUrls).toHaveLength(3);
+    expect(dinoUrls.hubUrl).toBeNull();
   });
 
   it("enforces PRINT_POSTER_THRESHOLDS with wide 0.35–0.94 abstention, strong at >=0.965, honest caveats, and zero fake probabilities", () => {
@@ -532,6 +566,7 @@ describe("VisualModelPanel markup", () => {
       }),
     );
     expect(html).toContain("Run Visual AI Scan");
+    expect(html).toContain(`Run Deep Scan (+${formatModelSize(getDeepScanExtraBytes())} once)`);
     expect(html).toContain(formatModelSize(ACTIVE_VISUAL_PROFILE.totalSizeBytes));
     expect(html).toContain("On-device");
     expect(html).toContain("never uploads your image");
@@ -673,5 +708,61 @@ describe("VisualModelPanel markup", () => {
       }),
     );
     expect(manualHtml).toContain("Cropped region scanned");
+  });
+
+  it("renders native multi-crop badge, localized patch callout, and Deep Scan badge cleanly", () => {
+    const html = renderToStaticMarkup(
+      createElement(VisualModelPanel, {
+        blob: new Blob([new Uint8Array([1, 2, 3])]),
+        scanId: "scan-mc-1",
+        result: {
+          ...SAMPLE_RESULT,
+          scanTier: "deep",
+          aiScore: 0.24,
+          verdict: "no-strong-ai-visual",
+          verdictLabel: "No strong AI pattern",
+          multiCrop: {
+            viewCount: 4,
+            patchCount: 3,
+            globalScore: 0.18,
+            nativeMedianScore: 0.22,
+            nativeMaxScore: 0.96,
+            localizedPeak: {
+              score: 0.96,
+              rect: { x: 0.5, y: 0.1, width: 0.3, height: 0.3 },
+            },
+          },
+        },
+      }),
+    );
+    expect(html).toContain("Deep Scan (2 models)");
+    expect(html).toContain("4 views · 1:1 patches");
+    expect(html).toContain("Localized AI-like region detected");
+    expect(html).toContain("0.96");
+  });
+
+  it("forwards scanTier='deep' through VisualModelClient without mutating original Blob", async () => {
+    const workers: FakeVisualWorker[] = [];
+    const client = new VisualModelClient(() => {
+      const w = new FakeVisualWorker();
+      workers.push(w);
+      return w;
+    });
+    const originalBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+    const blob = new Blob([originalBytes], { type: "image/jpeg" });
+    const promise = client.scan(blob, { scanTier: "deep" });
+    const w = workers[0]!;
+    const req = w.sent[0]!;
+    if (req.type !== "scan") throw new Error("Expected scan request");
+    expect(req.scanTier).toBe("deep");
+    w.emitMessage({
+      type: "result",
+      requestId: req.requestId,
+      result: { ...SAMPLE_RESULT, scanTier: "deep" },
+    });
+    const res = await promise;
+    expect(res.scanTier).toBe("deep");
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(originalBytes);
+    client.dispose();
   });
 });

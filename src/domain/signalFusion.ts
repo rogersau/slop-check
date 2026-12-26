@@ -72,10 +72,23 @@ export type FusionVisualCroppedRegion = {
   originalHeight: number;
 };
 
+export type FusionVisualMultiCrop = {
+  viewCount: number;
+  patchCount: number;
+  globalScore: number;
+  nativeMedianScore: number;
+  nativeMaxScore: number;
+  localizedPeak?: {
+    score: number;
+    rect: { x: number; y: number; width: number; height: number };
+  };
+};
+
 export type FusionVisualResult = {
   modelId: string;
   modelLabel: string;
   backend: "webgpu" | "wasm";
+  scanTier?: "standard" | "deep";
   aiScore: number;
   verdict: "strong-ai-visual" | "moderate-ai-visual" | "inconclusive" | "no-strong-ai-visual";
   verdictLabel: string;
@@ -83,6 +96,7 @@ export type FusionVisualResult = {
   scanMode?: FusionVisualScanMode;
   descreened?: boolean;
   croppedRegion?: FusionVisualCroppedRegion;
+  multiCrop?: FusionVisualMultiCrop;
   benchmarkSummary?: FusionVisualBenchmarkSummary;
 };
 
@@ -1142,6 +1156,18 @@ function buildVisualLayer(
       status: `${cr.croppedWidth}×${cr.croppedHeight}`,
       tone: "info",
       note: "Trimmed screenshot UI/letterbox bars from a decoded copy before scanning; original file bytes stayed untouched.",
+    });
+  }
+
+  if (visual.multiCrop) {
+    detailRows.push({
+      label: "Multi-view scan",
+      tech: `${visual.multiCrop.viewCount} views (1 global + ${visual.multiCrop.patchCount} 1:1)`,
+      status: visual.multiCrop.localizedPeak ? "Local peak" : "Native 1:1",
+      tone: visual.multiCrop.localizedPeak ? "flagged" : "info",
+      note: visual.multiCrop.localizedPeak
+        ? `Global index ${visual.multiCrop.globalScore.toFixed(2)}, native 1:1 median ${visual.multiCrop.nativeMedianScore.toFixed(2)}, localized peak ${visual.multiCrop.localizedPeak.score.toFixed(2)} (possible collage or partial edit).`
+        : `Blends global resized view (${visual.multiCrop.globalScore.toFixed(2)}) with ${visual.multiCrop.patchCount} native 1:1 detail patches (median ${visual.multiCrop.nativeMedianScore.toFixed(2)}).`,
     });
   }
 

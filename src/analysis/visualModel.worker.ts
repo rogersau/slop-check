@@ -10,10 +10,11 @@ import {
 import type { RasterBuffer } from "./pixelForensics";
 import { cropRasterBuffer, validateCropRect, type NormalizedCropRect } from "./screenshotCrop";
 import {
-  ACTIVE_VISUAL_PROFILE,
   buildModelUrls,
+  combineEnsembleLogOdds,
   combineEnsembleScores,
   getVisualBenchmarkSummaryForMode,
+  getVisualProfileForTier,
   getVisualThresholdsForMode,
   interpretVisualScore,
   MAX_VISUAL_SCAN_BYTES,
@@ -30,13 +31,21 @@ import {
   type VisualModelSpec,
   type VisualScanMode,
   type VisualScanProgress,
+  type VisualScanTier,
 } from "./visualModel";
+import {
+  aggregateMultiViewScores,
+  extractNativeDetailPatches,
+  type MultiViewScoreSample,
+  type VisualMultiCropSummary,
+} from "./visualMultiCrop";
 
 export type VisualWorkerRequest =
   | {
       type: "scan";
       requestId: number;
       blob: Blob;
+      scanTier?: VisualScanTier;
       scanMode?: VisualScanMode;
       rectifiedBuffer?: RasterBuffer;
       /** Optional normalized [0, 1] poster quad to perspective-straighten directly from full native pixels. */
@@ -74,8 +83,7 @@ type LoadedModelRuntime = {
 type TransformersModule = typeof import("@huggingface/transformers");
 
 let transformersPromise: Promise<TransformersModule> | null = null;
-let loadedRuntimes: LoadedModelRuntime[] | null = null;
-let loadedBackend: VisualBackend | null = null;
+const loadedRuntimes = new Map<string, LoadedModelRuntime>();
 
 function post(message: VisualWorkerResponse): void {
   self.postMessage(message);
@@ -450,21 +458,22 @@ async function ensureLoaded(
   profile: VisualDetectorProfile,
   emitProgress: (progress: VisualScanProgress) => void,
 ): Promise<{ runtimes: LoadedModelRuntime[]; backend: VisualBackend; loadMs: number }> {
-  if (loadedRuntimes && loadedBackend) {
-    return { runtimes: loadedRuntimes, backend: loadedBackend, loadMs: 0 };
+  const missingSpecs = profile.models.filter((spec) => !loadedRuntimes.has(spec.id));
+  if (missingSpecs.length === 0) {
+    const runtimes = profile.models.map((spec) => loadedRuntimes.get(spec.id)!);
+    const backend: VisualBackend = runtimes.every((r) => r.backend === "webgpu")
+      ? "webgpu"
+      : "wasm";
+    return { runtimes, backend, loadMs: 0 };
   }
 
   const start = performance.now();
+  const pendingBytesTotal = missingSpecs.reduce((sum, spec) => sum + spec.sizeBytes, 0);
   const verifiedBuffers: Uint8Array[] = [];
   let loadedBytes = 0;
 
-  for (const spec of profile.models) {
-    const bytes = await fetchVerifiedModelBytes(
-      spec,
-      loadedBytes,
-      profile.totalSizeBytes,
-      emitProgress,
-    );
+  for (const spec of missingSpecs) {
+    const bytes = await fetchVerifiedModelBytes(spec, loadedBytes, pendingBytesTotal, emitProgress);
     verifiedBuffers.push(bytes);
     loadedBytes += bytes.byteLength;
   }
@@ -472,40 +481,37 @@ async function ensureLoaded(
   emitProgress({
     phase: "initializing",
     percent: 15,
-    bytesLoaded: profile.totalSizeBytes,
-    bytesTotal: profile.totalSizeBytes,
+    bytesLoaded: pendingBytesTotal,
+    bytesTotal: pendingBytesTotal,
     detail: "Initializing local ONNX runtime (WebGPU / WebAssembly)…",
   });
 
   const [transformers, hasWebGpu] = await Promise.all([loadTransformers(), detectWebGpuSupport()]);
-  const runtimes: LoadedModelRuntime[] = [];
 
-  for (let i = 0; i < profile.models.length; i++) {
-    const spec = profile.models[i]!;
+  for (let i = 0; i < missingSpecs.length; i++) {
+    const spec = missingSpecs[i]!;
     const buffer = verifiedBuffers[i]!;
     emitProgress({
       phase: "initializing",
-      percent: Math.round(25 + ((i + 0.5) / profile.models.length) * 70),
-      bytesLoaded: profile.totalSizeBytes,
-      bytesTotal: profile.totalSizeBytes,
+      percent: Math.round(25 + ((i + 0.5) / missingSpecs.length) * 70),
+      bytesLoaded: pendingBytesTotal,
+      bytesTotal: pendingBytesTotal,
       detail: `Compiling ${spec.label} (${hasWebGpu ? "WebGPU with WASM fallback" : "WebAssembly"})…`,
     });
     const runtime = await createRuntimeForSpec(transformers, spec, buffer, hasWebGpu);
-    runtimes.push(runtime);
+    loadedRuntimes.set(spec.id, runtime);
   }
 
+  const runtimes = profile.models.map((spec) => loadedRuntimes.get(spec.id)!);
   const effectiveBackend: VisualBackend = runtimes.every((r) => r.backend === "webgpu")
     ? "webgpu"
     : "wasm";
 
-  loadedRuntimes = runtimes;
-  loadedBackend = effectiveBackend;
-
   emitProgress({
     phase: "initializing",
     percent: 100,
-    bytesLoaded: profile.totalSizeBytes,
-    bytesTotal: profile.totalSizeBytes,
+    bytesLoaded: pendingBytesTotal,
+    bytesTotal: pendingBytesTotal,
     detail: `Ready (${effectiveBackend.toUpperCase()})`,
   });
 
@@ -642,7 +648,10 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
   }
 
   const inputSha256 = await sha256Hex(bytes);
-  const profile = ACTIVE_VISUAL_PROFILE;
+  const scanTier: VisualScanTier = request.scanTier === "deep" ? "deep" : "standard";
+  const profile = getVisualProfileForTier(scanTier);
+  const effectiveTier: VisualScanTier =
+    scanTier === "deep" && profile.models.length > 1 ? "deep" : "standard";
   const { runtimes, backend, loadMs } = await ensureLoaded(profile, emitProgress);
   const transformers = await loadTransformers();
 
@@ -751,11 +760,23 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
     }
   }
 
-  const perModel: PerModelScore[] = [];
-  for (let i = 0; i < runtimes.length; i++) {
-    const runtime = runtimes[i]!;
-    const modelStart = performance.now();
-    const preprocessed = preprocessRgbaToNchw(rgba, width, height, runtime.spec.preprocess);
+  const thresholds = getVisualThresholdsForMode(scanMode, profile);
+  const maxPatchesNeeded =
+    scanMode === "standard"
+      ? Math.max(0, ...runtimes.map((r) => r.spec.multiCropMaxPatches ?? 0))
+      : 0;
+  const nativePatches =
+    maxPatchesNeeded > 0
+      ? extractNativeDetailPatches({ width, height, data: rgba }, { maxPatches: maxPatchesNeeded })
+      : [];
+
+  const runSingleView = async (
+    runtime: LoadedModelRuntime,
+    viewRgba: Uint8ClampedArray,
+    viewW: number,
+    viewH: number,
+  ): Promise<{ score: number; rawLogit: number | null }> => {
+    const preprocessed = preprocessRgbaToNchw(viewRgba, viewW, viewH, runtime.spec.preprocess);
     const inputTensor = new transformers.Tensor("float32", preprocessed.data, preprocessed.dims);
     const ortTensor = (inputTensor as unknown as { ort_tensor: unknown }).ort_tensor;
     const outputs = await runtime.session.run({ [runtime.inputName]: ortTensor });
@@ -763,13 +784,60 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
     if (!outTensor) {
       throw new Error(`Model ${runtime.spec.id} produced no output tensor.`);
     }
-    const { score, rawLogit } = scoreFromLogits(outTensor.data, runtime.spec.output);
+    return scoreFromLogits(outTensor.data, runtime.spec.output);
+  };
+
+  const perModel: PerModelScore[] = [];
+  let primaryMultiCrop: VisualMultiCropSummary | undefined;
+
+  for (let i = 0; i < runtimes.length; i++) {
+    const runtime = runtimes[i]!;
+    const modelStart = performance.now();
+    const globalOut = await runSingleView(runtime, rgba, width, height);
+    const patchLimit =
+      scanMode === "standard" ? Math.max(0, runtime.spec.multiCropMaxPatches ?? 0) : 0;
+    const patchesForModel = patchLimit > 0 ? nativePatches.slice(0, patchLimit) : [];
+
+    let finalScore = globalOut.score;
+    let finalLogit = globalOut.rawLogit;
+
+    if (patchesForModel.length > 0) {
+      const patchSamples: MultiViewScoreSample[] = [];
+      for (let pIdx = 0; pIdx < patchesForModel.length; pIdx++) {
+        const patch = patchesForModel[pIdx]!;
+        emitProgress({
+          phase: "inferring",
+          percent: Math.round(
+            20 + ((i + (pIdx + 1) / (patchesForModel.length + 1)) / runtimes.length) * 75,
+          ),
+          bytesLoaded: profile.totalSizeBytes,
+          bytesTotal: profile.totalSizeBytes,
+          detail: `Scanning native 1:1 patch ${pIdx + 1}/${patchesForModel.length} (${runtime.spec.label})…`,
+        });
+        const pOut = await runSingleView(
+          runtime,
+          patch.buffer.data,
+          patch.buffer.width,
+          patch.buffer.height,
+        );
+        patchSamples.push({ ...pOut, rect: patch.rect });
+      }
+      const agg = aggregateMultiViewScores(globalOut, patchSamples, runtime.spec.output, {
+        moderateThreshold: thresholds.moderateMin,
+      });
+      finalScore = agg.score;
+      finalLogit = agg.rawLogit;
+      if (i === 0 && agg.summary) {
+        primaryMultiCrop = agg.summary;
+      }
+    }
+
     perModel.push({
       modelId: runtime.spec.id,
       modelLabel: runtime.spec.label,
       weight: runtime.spec.weight,
-      rawScore: score,
-      rawLogit,
+      rawScore: finalScore,
+      rawLogit: finalLogit,
       inferenceMs: Number((performance.now() - modelStart).toFixed(1)),
     });
     emitProgress({
@@ -781,10 +849,11 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
     });
   }
 
-  const aiScore = combineEnsembleScores(
-    perModel.map((m) => ({ score: m.rawScore, weight: m.weight })),
-  );
-  const thresholds = getVisualThresholdsForMode(scanMode, profile);
+  const scoreInputs = perModel.map((m) => ({ score: m.rawScore, weight: m.weight }));
+  const aiScore =
+    profile.ensembleMethod === "log-odds"
+      ? combineEnsembleLogOdds(scoreInputs)
+      : combineEnsembleScores(scoreInputs);
   const interpreted = interpretVisualScore(aiScore, thresholds, scanMode);
   const totalInferenceMs = Number((performance.now() - inferStart).toFixed(1));
 
@@ -805,6 +874,7 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
     modelLabel: profile.label,
     revision: profile.revision,
     backend,
+    scanTier: effectiveTier,
     aiScore: Number(aiScore.toFixed(4)),
     verdict: interpreted.verdict,
     verdictLabel: interpreted.verdictLabel,
@@ -812,6 +882,7 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
     scanMode,
     descreened,
     ...(croppedRegion ? { croppedRegion } : {}),
+    ...(primaryMultiCrop ? { multiCrop: primaryMultiCrop } : {}),
     ...(perModel.length > 1 ? { perModel } : {}),
     inferenceMs: totalInferenceMs,
     loadMs: Number(loadMs.toFixed(1)),
@@ -825,12 +896,11 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
 }
 
 async function disposeAll(): Promise<void> {
-  if (loadedRuntimes) {
-    for (const runtime of loadedRuntimes) {
+  if (loadedRuntimes.size > 0) {
+    for (const runtime of loadedRuntimes.values()) {
       await runtime.dispose().catch(() => {});
     }
-    loadedRuntimes = null;
-    loadedBackend = null;
+    loadedRuntimes.clear();
   }
   post({ type: "disposed" });
 }
