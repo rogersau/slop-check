@@ -1719,6 +1719,12 @@ input::placeholder {
   color: var(--muted);
 }
 
+.remote-provider-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .remote-consent {
   display: flex;
   gap: 10px;

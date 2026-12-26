@@ -69,6 +69,7 @@ const TECHNIQUE_LABELS: Record<string, string> = {
   exif: "Camera/app details",
   xmp: "Editing / IPTC details",
   synthid: "Invisible watermark (SynthID)",
+  "google-verify-ai": "Statistical AI detection (Google Verify AI)",
   "sd-dwtdct": "Open watermark (Stable Diffusion DwtDct)",
   "stealth-pnginfo": "Hidden pixel metadata (Stealth PNG Info)",
   "metadata-coverage": "Metadata coverage",
@@ -124,6 +125,7 @@ function sourceKindLabel(kind: string | undefined): string {
 }
 
 function checkerLabel(finding: Finding): string {
+  if (finding.technique === "google-verify-ai") return "Google Verify AI";
   if (finding.technique === "sd-dwtdct") return "Open AI watermark";
   if (finding.technique === "stealth-pnginfo") return "Hidden pixel metadata";
   if (finding.kind === "c2pa") return "Image history";
@@ -151,6 +153,7 @@ export function ResultView({
   const [findingPage, setFindingPage] = useState(0);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [turnstileResetNonce, setTurnstileResetNonce] = useState(0);
+  const [selectedRemoteProviderId, setSelectedRemoteProviderId] = useState<string | null>(null);
   const [posterDrawerState, setPosterDrawerState] = useState<{
     scanId: string | null;
     open: boolean;
@@ -405,10 +408,29 @@ export function ResultView({
           : null,
     [capabilities, local, localCheck, state.remote],
   );
-  const remoteChecker = capabilities?.checkers.find(
-    (checker) =>
-      checker.id === "openai-provenance" && checker.kind === "remote" && checker.available,
+  const availableRemoteCheckers = useMemo(
+    () =>
+      (capabilities?.checkers ?? []).filter(
+        (checker) =>
+          checker.kind === "remote" &&
+          checker.available &&
+          (checker.id === "openai-provenance" || checker.id === "google-watermark-check") &&
+          capabilities?.consent.providers.some((provider) => provider.id === checker.id),
+      ),
+    [capabilities],
   );
+  const remoteChecker = useMemo(() => {
+    if (availableRemoteCheckers.length === 0) return undefined;
+    if (selectedRemoteProviderId) {
+      const explicit = availableRemoteCheckers.find((c) => c.id === selectedRemoteProviderId);
+      if (explicit) return explicit;
+    }
+    if (state.remote.checkerId) {
+      const active = availableRemoteCheckers.find((c) => c.id === state.remote.checkerId);
+      if (active) return active;
+    }
+    return availableRemoteCheckers[0];
+  }, [availableRemoteCheckers, selectedRemoteProviderId, state.remote.checkerId]);
   const findingCount = evidence?.findings.length ?? 0;
   const pageCount = Math.max(1, Math.ceil(findingCount / 20));
   const currentPage = Math.min(findingPage, pageCount - 1);
@@ -419,6 +441,12 @@ export function ResultView({
   const remoteProvider = remoteChecker
     ? capabilities?.consent.providers.find((provider) => provider.id === remoteChecker.id)
     : undefined;
+  const remoteResultProvider = state.remote.checkerId
+    ? capabilities?.consent.providers.find((provider) => provider.id === state.remote.checkerId)
+    : undefined;
+  const remoteMatchesSelected =
+    remoteChecker !== undefined && state.remote.checkerId === remoteChecker.id;
+  const activeRemoteStatus = remoteMatchesSelected ? state.remote.status : "idle";
   const remoteConsent =
     remoteChecker !== undefined &&
     hasRemoteConsent(state.remote, remoteChecker.id, capabilities?.consent.policyVersion ?? "");
@@ -429,7 +457,15 @@ export function ResultView({
     !offline &&
     supportsRemoteFormat &&
     remoteConsent &&
+    state.remote.status !== "running" &&
     (!turnstileRequired || (turnstileSiteKey !== null && turnstileToken !== null));
+
+  function handleSelectRemoteProvider(providerId: string) {
+    if (state.remote.status === "running" || providerId === remoteChecker?.id) return;
+    setSelectedRemoteProviderId(providerId);
+    setTurnstileToken(null);
+    setTurnstileResetNonce((current) => current + 1);
+  }
 
   function handleRunRemote(providerId: string) {
     if (!canSendRemote) return;
@@ -737,6 +773,26 @@ export function ResultView({
     local && !checking && remoteChecker && remoteProvider ? (
       <section className="remote-check" aria-labelledby="remote-check-heading">
         <h4 id="remote-check-heading">Run additional checks</h4>
+        {availableRemoteCheckers.length > 1 ? (
+          <div className="remote-provider-picker" role="group" aria-label="Choose remote provider">
+            {availableRemoteCheckers.map((checker) => {
+              const def = capabilities?.consent.providers.find((p) => p.id === checker.id);
+              const selected = checker.id === remoteChecker.id;
+              return (
+                <button
+                  key={checker.id}
+                  type="button"
+                  className={selected ? "button-primary button-small" : "button button-small"}
+                  aria-pressed={selected}
+                  disabled={state.remote.status === "running"}
+                  onClick={() => handleSelectRemoteProvider(checker.id)}
+                >
+                  {def?.label ?? checker.id}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
         <p>Check the original image with {remoteProvider.label} for its provenance signals.</p>
         {offline ? (
           <p className="turnstile-note" role="status">
@@ -770,8 +826,8 @@ export function ResultView({
             </p>
             {turnstileRequired &&
             remoteConsent &&
-            state.remote.status !== "running" &&
-            state.remote.status !== "completed" ? (
+            activeRemoteStatus !== "running" &&
+            activeRemoteStatus !== "completed" ? (
               turnstileSiteKey ? (
                 <TurnstileWidget
                   siteKey={turnstileSiteKey}
@@ -785,7 +841,7 @@ export function ResultView({
                 </p>
               )
             ) : null}
-            {state.remote.status === "running" ? (
+            {activeRemoteStatus === "running" ? (
               <div className="remote-status" role="status" aria-live="polite">
                 <span className="spinner" aria-hidden="true" />
                 <span>Checking with {remoteProvider.label}…</span>
@@ -794,7 +850,7 @@ export function ResultView({
                 </button>
               </div>
             ) : null}
-            {state.remote.status === "error" ? (
+            {activeRemoteStatus === "error" ? (
               <div className="remote-error" role="alert">
                 <span>
                   {state.remote.message ?? "The additional check could not be completed."}
@@ -809,19 +865,19 @@ export function ResultView({
                 </button>
               </div>
             ) : null}
-            {state.remote.status === "cancelled" ? (
+            {activeRemoteStatus === "cancelled" ? (
               <p className="remote-status" role="status">
                 The additional check was cancelled.
               </p>
             ) : null}
-            {state.remote.status === "completed" ? (
+            {activeRemoteStatus === "completed" ? (
               <p className="remote-status" role="status">
                 Additional check complete.
               </p>
             ) : null}
-            {state.remote.status !== "running" &&
-            state.remote.status !== "completed" &&
-            state.remote.status !== "error" ? (
+            {activeRemoteStatus !== "running" &&
+            activeRemoteStatus !== "completed" &&
+            activeRemoteStatus !== "error" ? (
               <button
                 type="button"
                 className="button-primary"
@@ -1268,7 +1324,7 @@ export function ResultView({
                             {checkerLabel(finding)}
                             <span className="finding-location">
                               {state.remote.findings.includes(finding)
-                                ? `${remoteProvider?.label ?? "Provider"} · External`
+                                ? `${remoteResultProvider?.label ?? remoteProvider?.label ?? "Provider"} · External`
                                 : "On your device"}
                             </span>
                           </h5>

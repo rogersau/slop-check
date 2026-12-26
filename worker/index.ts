@@ -7,11 +7,11 @@ import { handleCheck } from "./check";
 import { assessTurnstileConfig, isTurnstileRequired } from "./controls/turnstile";
 import type { Env } from "./env";
 import { errorEnvelope, jsonResponse, SECURITY_HEADERS } from "./http";
-import { assessOpenAIActivation } from "./providers/activation";
+import { assessGoogleActivation, assessOpenAIActivation } from "./providers/activation";
 
 const SCHEMA_VERSION = 1;
 
-const DOCUMENTATION_REVIEWED_AT = "2026-09-14";
+const DOCUMENTATION_REVIEWED_AT = "2026-12-26";
 
 type CheckerCapability = RemoteCapabilities["checkers"][number];
 
@@ -23,6 +23,7 @@ type CheckerCapability = RemoteCapabilities["checkers"][number];
  */
 function checkers(env: Env): CheckerCapability[] {
   const openai = assessOpenAIActivation(env);
+  const google = assessGoogleActivation(env);
   return [
     {
       id: "local-c2pa",
@@ -62,9 +63,9 @@ function checkers(env: Env): CheckerCapability[] {
     {
       id: "google-watermark-check",
       kind: "remote",
-      available: false,
-      reasonCode: "provider_deferred",
-      techniques: [],
+      available: google.available,
+      reasonCode: google.reasonCode,
+      techniques: google.available ? ["ai-detection", "c2pa"] : [],
     },
     {
       id: "meta-watermark-check",

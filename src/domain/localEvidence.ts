@@ -56,6 +56,14 @@ function watermarkFindings(local: LocalCheckReport): Finding[] {
   }));
 }
 
+const SUPPORTED_REMOTE_CHECKER_IDS = new Set(["openai-provenance", "google-watermark-check"]);
+
+function defaultRemoteLabel(checkerId: string): string {
+  if (checkerId === "openai-provenance") return "OpenAI";
+  if (checkerId === "google-watermark-check") return "Google Verify AI";
+  return checkerId;
+}
+
 export function localEvidence(
   local: LocalCheckReport,
   capabilities: RemoteCapabilities | null = null,
@@ -78,42 +86,51 @@ export function localEvidence(
       summary: "Some embedded file details could not be read. Metadata coverage is incomplete.",
     });
   }
-  const availableChecker = capabilities?.checkers.find(
-    (checker) =>
-      checker.id === "openai-provenance" && checker.kind === "remote" && checker.available,
-  );
-  const provider = availableChecker
-    ? capabilities?.consent.providers.find((item) => item.id === availableChecker.id)
-    : undefined;
-  const remoteOutcome: CheckOutcome = availableChecker
-    ? {
-        checkerId: availableChecker.id,
-        label:
-          provider?.label ??
-          (availableChecker.id === "openai-provenance" ? "OpenAI" : availableChecker.id),
-        status:
-          remote?.status === "running"
-            ? "running"
-            : remote?.status === "completed"
-              ? "completed"
-              : remote?.status === "error"
-                ? "error"
-                : remote?.status === "cancelled"
-                  ? "cancelled"
-                  : "skipped",
-        reasonCode:
-          remote?.status === "error" || remote?.status === "cancelled"
-            ? remoteFailureReason(remote.reasonCode)
-            : null,
-        findings: remote?.status === "completed" ? remote.findings : [],
-      }
-    : {
-        checkerId: "remote-providers",
-        label: "Extra services",
-        status: "unavailable",
-        reasonCode: capabilities === null ? REMOTE_UNKNOWN_REASON : REMOTE_UNAVAILABLE_REASON,
-        findings: [],
-      };
+  const availableCheckers =
+    capabilities?.checkers.filter(
+      (checker) =>
+        checker.kind === "remote" &&
+        checker.available &&
+        SUPPORTED_REMOTE_CHECKER_IDS.has(checker.id),
+    ) ?? [];
+  const remoteOutcomes: CheckOutcome[] =
+    availableCheckers.length > 0
+      ? availableCheckers.map((checker) => {
+          const provider = capabilities?.consent.providers.find((item) => item.id === checker.id);
+          const matchesRemote =
+            remote !== null &&
+            (remote.checkerId === checker.id ||
+              (availableCheckers.length === 1 && remote.checkerId === null));
+          const activeRemote = matchesRemote ? remote : null;
+          return {
+            checkerId: checker.id,
+            label: provider?.label ?? defaultRemoteLabel(checker.id),
+            status:
+              activeRemote?.status === "running"
+                ? "running"
+                : activeRemote?.status === "completed"
+                  ? "completed"
+                  : activeRemote?.status === "error"
+                    ? "error"
+                    : activeRemote?.status === "cancelled"
+                      ? "cancelled"
+                      : "skipped",
+            reasonCode:
+              activeRemote?.status === "error" || activeRemote?.status === "cancelled"
+                ? remoteFailureReason(activeRemote.reasonCode)
+                : null,
+            findings: activeRemote?.status === "completed" ? activeRemote.findings : [],
+          };
+        })
+      : [
+          {
+            checkerId: "remote-providers",
+            label: "Extra services",
+            status: "unavailable",
+            reasonCode: capabilities === null ? REMOTE_UNKNOWN_REASON : REMOTE_UNAVAILABLE_REASON,
+            findings: [],
+          },
+        ];
 
   const outcomes: CheckOutcome[] = [
     {
@@ -141,7 +158,7 @@ export function localEvidence(
           },
         ]
       : []),
-    remoteOutcome,
+    ...remoteOutcomes,
   ];
 
   return { outcomes, findings: outcomes.flatMap((outcome) => outcome.findings) };

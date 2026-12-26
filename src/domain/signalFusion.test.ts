@@ -1303,4 +1303,67 @@ describe("SignalBreakdown component", () => {
       expect(html).not.toMatch(FAKE_PROBABILITY_RE);
     }
   });
+
+  it("surfaces Google Verify AI statistical findings in Layer 4 without ever claiming verified-ai or overriding C2PA", () => {
+    const verifyAiHigh: Finding = {
+      kind: "unknown",
+      technique: "google-verify-ai",
+      detection: "detected",
+      validation: "not_applicable",
+      scope: "generation",
+      aiRelated: true,
+      issuer: "Google Cloud Verify AI",
+      model: "ai-content-detection@001",
+      generatedAt: null,
+      fieldPath: "aiGeneratedLikelihood:HIGH",
+      summary:
+        "Google Verify AI reported a high statistical AI-generation likelihood (HIGH). Statistical signal — not cryptographic proof.",
+    };
+    const verifyAiLow: Finding = {
+      ...verifyAiHigh,
+      detection: "not_detected",
+      scope: "unknown",
+      aiRelated: false,
+      fieldPath: "aiGeneratedLikelihood:VERY_LOW",
+      summary:
+        "Google Verify AI reported minimal to no statistical AI-generation signal (VERY_LOW). Does not prove human authorship.",
+    };
+
+    // High statistical likelihood alone -> possible-ai-signals (NOT verified-ai), Layer 4 populated
+    const highOnly = fuseDetectionSignals({
+      outcomes: [
+        makeOutcome("local-c2pa", "completed", []),
+        makeOutcome("local-metadata", "completed", []),
+        makeOutcome("google-watermark-check", "completed", [verifyAiHigh]),
+      ],
+    });
+    expect(highOnly.tier).toBe("possible-ai-signals");
+    expect(highOnly.layers[3].status).toBe("ai-clue");
+    expect(highOnly.layers[3].detailRows.some((r) => r.label === "Google Verify AI")).toBe(true);
+    assertNoFakeProbabilities(highOnly);
+
+    // High statistical likelihood vs trusted camera C2PA -> conflicting (never overrides C2PA)
+    const conflict = fuseDetectionSignals({
+      outcomes: [
+        makeOutcome("local-c2pa", "completed", [trustedCapture]),
+        makeOutcome("local-metadata", "completed", []),
+        makeOutcome("google-watermark-check", "completed", [verifyAiHigh]),
+      ],
+    });
+    expect(conflict.tier).toBe("conflicting");
+    expect(conflict.layers[0].status).toBe("authentic-signal");
+    expect(conflict.layers[3].status).toBe("ai-clue");
+
+    // Very low statistical likelihood -> no-signals with honest negative caveat
+    const lowOnly = fuseDetectionSignals({
+      outcomes: [
+        makeOutcome("local-c2pa", "completed", []),
+        makeOutcome("local-metadata", "completed", []),
+        makeOutcome("google-watermark-check", "completed", [verifyAiLow]),
+      ],
+    });
+    expect(lowOnly.tier).toBe("no-signals");
+    expect(lowOnly.layers[3].status).toBe("clean");
+    expect(lowOnly.caveat).toBe(NEGATIVE_CAVEAT);
+  });
 });

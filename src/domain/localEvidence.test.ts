@@ -832,4 +832,79 @@ describe("localEvidence + deriveHeadline reconciliation matrix", () => {
       }
     },
   );
+
+  it("supports Google Verify AI alongside OpenAI without mixing provider outcomes", () => {
+    const dualCaps: RemoteCapabilities = {
+      schemaVersion: 1,
+      generatedAt: "2026-12-26T00:00:00Z",
+      documentationReviewedAt: "2026-12-26",
+      checkers: [
+        {
+          id: "openai-provenance",
+          kind: "remote",
+          available: true,
+          reasonCode: null,
+          techniques: ["c2pa", "synthid"],
+        },
+        {
+          id: "google-watermark-check",
+          kind: "remote",
+          available: true,
+          reasonCode: null,
+          techniques: ["ai-detection", "c2pa"],
+        },
+      ],
+      turnstile: { required: false, siteKey: null },
+      consent: {
+        policyVersion: "2026-12-26-v2",
+        providers: [
+          { id: "openai-provenance", label: "OpenAI", disclosure: "OpenAI disclosure." },
+          {
+            id: "google-watermark-check",
+            label: "Google Verify AI",
+            disclosure: "Google Verify AI disclosure.",
+          },
+        ],
+      },
+    };
+    const verifyAiFinding: Finding = {
+      kind: "unknown",
+      technique: "google-verify-ai",
+      detection: "detected",
+      validation: "not_applicable",
+      scope: "generation",
+      aiRelated: true,
+      issuer: "Google Cloud Verify AI",
+      model: "ai-content-detection@001",
+      generatedAt: null,
+      fieldPath: "aiGeneratedLikelihood:HIGH",
+      summary: "Google Verify AI reported a high statistical AI-generation likelihood (HIGH).",
+    };
+
+    const evidence = localEvidence(
+      {
+        c2pa: c2paReport([], { manifestPresent: false, validationState: null }),
+        c2paError: null,
+        metadata: { entries: [], limitsHit: [], skippedReason: null },
+        metadataError: null,
+      },
+      dualCaps,
+      remote({
+        status: "completed",
+        checkerId: "google-watermark-check",
+        findings: [verifyAiFinding],
+      }),
+    );
+
+    const openaiOutcome = evidence.outcomes.find((o) => o.checkerId === "openai-provenance");
+    const googleOutcome = evidence.outcomes.find((o) => o.checkerId === "google-watermark-check");
+    expect(openaiOutcome).toMatchObject({ label: "OpenAI", status: "skipped", findings: [] });
+    expect(googleOutcome).toMatchObject({
+      label: "Google Verify AI",
+      status: "completed",
+      findings: [verifyAiFinding],
+    });
+    // Statistical Verify AI score maps to ai-related (Possible AI involvement), never cryptographic ai-provenance
+    expect(deriveHeadline(evidence.outcomes).kind).toBe("ai-related");
+  });
 });

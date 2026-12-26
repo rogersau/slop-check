@@ -20,6 +20,27 @@ export interface Env {
    */
   OPENAI_PUBLIC_APPROVED?: string;
   /**
+   * Google Cloud project ID allowlisted for Verify AI (`ai-content-detection:detectContent`).
+   * Optional if the service account JSON already carries a valid `project_id`.
+   */
+  GOOGLE_PROJECT_ID?: string;
+  /**
+   * Cloudflare secret binding containing a Google Cloud Service Account JSON key
+   * (with `client_email` and PKCS#8 `private_key`). Set via `wrangler secret put`.
+   */
+  GOOGLE_SERVICE_ACCOUNT_JSON?: string;
+  /**
+   * Short-lived Google OAuth 2.0 Bearer access token for local development only
+   * (e.g. `gcloud auth print-access-token`). Ignored in production.
+   */
+  GOOGLE_ACCESS_TOKEN?: string;
+  /** Explicit activation switch for Google Verify AI; only "true" enables anything. */
+  GOOGLE_FEATURE_FLAG?: string;
+  /** Owner-approved maximum Google Verify AI requests per day; absent or <=0 means disabled. */
+  GOOGLE_DAILY_QUOTA?: string;
+  /** Explicit owner sign-off for public production Google Verify AI checks ("true"). */
+  GOOGLE_PUBLIC_APPROVED?: string;
+  /**
    * Deployment environment:
    * - "development": local development (Turnstile enforced when configured)
    * - "production": public deployment (requires Turnstile, per-IP rate limit,

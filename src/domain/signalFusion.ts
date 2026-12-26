@@ -261,6 +261,7 @@ type ExtractedSignals = {
   aiMetadataFindings: Finding[];
   nonAiMetadataFindings: Finding[];
   incompleteMetadataFindings: Finding[];
+  remoteStatisticalFindings: Finding[];
   c2paOutcome: CheckOutcome | undefined;
   metadataOutcome: CheckOutcome | undefined;
   remoteOutcomes: CheckOutcome[];
@@ -327,6 +328,9 @@ function extractSignals(input: SignalFusionInput): ExtractedSignals {
   const incompleteMetadataFindings = metadataFindings.filter(
     (f) => f.detection === "inconclusive" || f.validation === "incomplete",
   );
+  const remoteStatisticalFindings = completedFindings.filter(
+    (f) => f.kind === "unknown" && f.technique === "google-verify-ai",
+  );
 
   const c2paOutcome = outcomes.find(
     (o) => o.checkerId === "local-c2pa" || o.findings.some((f) => f.kind === "c2pa"),
@@ -359,6 +363,7 @@ function extractSignals(input: SignalFusionInput): ExtractedSignals {
     aiMetadataFindings,
     nonAiMetadataFindings,
     incompleteMetadataFindings,
+    remoteStatisticalFindings,
     c2paOutcome,
     metadataOutcome,
     remoteOutcomes,
@@ -1057,12 +1062,54 @@ function buildPixelLayer(
   };
 }
 
+function remoteStatisticalMeta(finding: Finding): {
+  level: "strong" | "moderate" | "low" | "inconclusive";
+  statusLabel: string;
+  tone: FusionDetailTone;
+} {
+  const path = finding.fieldPath ?? "";
+  if (path.endsWith(":VERY_HIGH")) {
+    return { level: "strong", statusLabel: "Very high", tone: "flagged" };
+  }
+  if (path.endsWith(":HIGH")) {
+    return { level: "strong", statusLabel: "High", tone: "flagged" };
+  }
+  if (path.endsWith(":MEDIUM")) {
+    return { level: "moderate", statusLabel: "Moderate", tone: "flagged" };
+  }
+  if (path.endsWith(":VERY_LOW")) {
+    return { level: "low", statusLabel: "Very low", tone: "ok" };
+  }
+  if (path.endsWith(":LOW")) {
+    return { level: "low", statusLabel: "Low", tone: "ok" };
+  }
+  if (finding.aiRelated && finding.detection === "detected") {
+    return { level: "moderate", statusLabel: "Flagged", tone: "flagged" };
+  }
+  if (finding.detection === "not_detected") {
+    return { level: "low", statusLabel: "Low", tone: "ok" };
+  }
+  return { level: "inconclusive", statusLabel: "Unclear", tone: "muted" };
+}
+
 function buildVisualLayer(
   input: SignalFusionInput,
   effectiveVisualScanMode: FusionVisualScanMode,
+  remoteStatisticalFindings: readonly Finding[],
 ): FusionLayerSummary {
   const isPosterMode = effectiveVisualScanMode === "printed-poster";
   const visualCaveat = isPosterMode ? VISUAL_POSTER_CAVEAT : VISUAL_CAVEAT;
+  const remoteRows: FusionDetailRow[] = remoteStatisticalFindings.map((finding) => {
+    const meta = remoteStatisticalMeta(finding);
+    return {
+      label: "Google Verify AI",
+      tech: finding.model ? `External · ${finding.model}` : "External",
+      status: meta.statusLabel,
+      tone: meta.tone,
+      note: finding.summary,
+    };
+  });
+  const remoteDetails = remoteStatisticalFindings.map((finding) => describeFinding(finding));
 
   if (input.visualError) {
     return {
@@ -1071,7 +1118,7 @@ function buildVisualLayer(
       status: "error",
       badge: "Model failed",
       summary: `Local visual AI model scan failed: ${input.visualError}`,
-      details: [`Runtime error: ${input.visualError}`],
+      details: [`Runtime error: ${input.visualError}`, ...remoteDetails],
       detailRows: [
         {
           label: "Visual AI model",
@@ -1079,6 +1126,7 @@ function buildVisualLayer(
           tone: "flagged",
           note: input.visualError,
         },
+        ...remoteRows,
       ],
       caveat: visualCaveat,
     };
@@ -1086,6 +1134,43 @@ function buildVisualLayer(
 
   const visual = input.visualResult;
   if (!visual) {
+    if (remoteStatisticalFindings.length > 0) {
+      const primary = remoteStatisticalFindings[0]!;
+      const meta = remoteStatisticalMeta(primary);
+      const status: FusionLayerStatus =
+        meta.level === "strong" || meta.level === "moderate"
+          ? "ai-clue"
+          : meta.level === "low"
+            ? "clean"
+            : "inconclusive";
+      const badge =
+        meta.level === "strong"
+          ? `Verify AI: ${meta.statusLabel}`
+          : meta.level === "moderate"
+            ? "Verify AI: Moderate"
+            : meta.level === "low"
+              ? `Verify AI: ${meta.statusLabel}`
+              : "Verify AI: Unclear";
+      return {
+        id: "visual-model",
+        title: LAYER_TITLES["visual-model"],
+        status,
+        badge,
+        summary: primary.summary,
+        details: remoteDetails,
+        detailRows: [
+          ...remoteRows,
+          {
+            label: "On-device neural scan",
+            tech: "WebGPU / WASM",
+            status: "Not run",
+            tone: "muted",
+            note: "Local model has not run yet; click Run Visual AI Scan for an on-device check.",
+          },
+        ],
+        caveat: visualCaveat,
+      };
+    }
     return {
       id: "visual-model",
       title: LAYER_TITLES["visual-model"],
@@ -1198,6 +1283,11 @@ function buildVisualLayer(
     }
   }
 
+  if (remoteRows.length > 0) {
+    details.push(...remoteDetails);
+    detailRows.push(...remoteRows);
+  }
+
   let status: FusionLayerStatus;
   let badge: string;
 
@@ -1218,6 +1308,17 @@ function buildVisualLayer(
       status = "clean";
       badge = visual.verdictLabel || "No strong visual AI signal";
       break;
+  }
+
+  if (
+    status !== "ai-clue" &&
+    remoteStatisticalFindings.some((f) => {
+      const level = remoteStatisticalMeta(f).level;
+      return level === "strong" || level === "moderate";
+    })
+  ) {
+    status = "ai-clue";
+    badge = "External AI clue";
   }
 
   return {
@@ -1276,7 +1377,7 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
     suppressPixelAnomalyForPrintContext,
     suppressPixelAnomalyForScreenshot,
   );
-  const layer4 = buildVisualLayer(input, effectiveVisualScanMode);
+  const layer4 = buildVisualLayer(input, effectiveVisualScanMode, s.remoteStatisticalFindings);
   const layers: [FusionLayerSummary, FusionLayerSummary, FusionLayerSummary, FusionLayerSummary] = [
     layer1,
     layer2,
@@ -1305,6 +1406,12 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
     !suppressPixelAnomalyForScreenshot;
   const hasStrongVisualAi = input.visualResult?.verdict === "strong-ai-visual";
   const hasModerateVisualAi = input.visualResult?.verdict === "moderate-ai-visual";
+  const hasStrongRemoteStatisticalAi = s.remoteStatisticalFindings.some(
+    (f) => remoteStatisticalMeta(f).level === "strong",
+  );
+  const hasModerateRemoteStatisticalAi = s.remoteStatisticalFindings.some(
+    (f) => remoteStatisticalMeta(f).level === "moderate",
+  );
 
   // Rule 1 & Rule 4 (camera capture conflicts first — never silently erase either fact!)
   if (hasTrustedCapture && (hasTrustedAiGen || hasVendorWatermark)) {
@@ -1371,6 +1478,9 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
           ? "a strong Poster-Mode visual AI model clue"
           : "a strong visual AI model signal",
       );
+    }
+    if (hasStrongRemoteStatisticalAi) {
+      nonCryptoConflicts.push("a high Google Verify AI statistical signal");
     }
 
     if (nonCryptoConflicts.length > 0) {
@@ -1468,6 +1578,16 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
       label: isPosterScanMode
         ? "a moderate Poster-Mode visual AI model clue"
         : "a moderate local visual AI model signal",
+    });
+  } else if (hasStrongRemoteStatisticalAi) {
+    nonCryptoLayerTriggers.push({
+      layerId: "visual-model",
+      label: "a high Google Verify AI statistical signal",
+    });
+  } else if (hasModerateRemoteStatisticalAi) {
+    nonCryptoLayerTriggers.push({
+      layerId: "visual-model",
+      label: "a moderate Google Verify AI statistical signal",
     });
   }
 

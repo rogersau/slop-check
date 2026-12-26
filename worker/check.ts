@@ -7,11 +7,7 @@ import {
   TURNSTILE_TOKEN_HEADER,
   type RemoteEvent,
 } from "../shared/remote";
-import {
-  checkIpRateLimit,
-  extractClientIp,
-  type IpRateLimitDecision,
-} from "./controls/rateLimit";
+import { checkIpRateLimit, extractClientIp, type IpRateLimitDecision } from "./controls/rateLimit";
 import {
   isTurnstileRequired,
   verifyTurnstileToken,
@@ -20,7 +16,14 @@ import {
 } from "./controls/turnstile";
 import type { Env } from "./env";
 import { errorEnvelope, SECURITY_HEADERS } from "./http";
-import { assessOpenAIActivation, parseDailyQuota } from "./providers/activation";
+import {
+  anyRemoteProviderAvailable,
+  assessProviderActivation,
+  dailyQuotaForProvider,
+  isSupportedRemoteProvider,
+  resolveGoogleProjectId,
+} from "./providers/activation";
+import { runGoogleVerifyAICheck } from "./providers/google";
 import { runOpenAICheck, type FetchLike, type OpenAIErrorCode } from "./providers/openai";
 
 const SCAN_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
@@ -43,6 +46,15 @@ export type CheckDependencies = {
     signal: AbortSignal;
     fetchImpl?: FetchLike;
   }) => ReturnType<typeof runOpenAICheck>;
+  runGoogleCheck: (options: {
+    projectId: string;
+    serviceAccountJson?: string;
+    accessToken?: string;
+    bytes: Uint8Array;
+    mediaType: string;
+    signal: AbortSignal;
+    fetchImpl?: FetchLike;
+  }) => ReturnType<typeof runGoogleVerifyAICheck>;
   reserveQuota: (env: Env, providerId: string) => Promise<QuotaDecision>;
   checkRateLimit: (request: Request, env: Env) => Promise<IpRateLimitDecision>;
   verifyTurnstile: (options: {
@@ -80,7 +92,7 @@ function secondsUntilReset(resetAtIso: string, nowMs: number): number | undefine
 
 async function reserveProviderQuota(env: Env, providerId: string): Promise<QuotaDecision> {
   if (!env.QUOTA) return { ok: false, reason: "quota_unavailable" };
-  const dailyQuota = parseDailyQuota(env.OPENAI_DAILY_QUOTA);
+  const dailyQuota = dailyQuotaForProvider(env, providerId);
   if (dailyQuota === null) {
     return { ok: false, reason: "quota_unavailable" };
   }
@@ -240,6 +252,7 @@ export async function handleCheck(
 ): Promise<Response> {
   const deps: CheckDependencies = {
     runProviderCheck: runOpenAICheck,
+    runGoogleCheck: runGoogleVerifyAICheck,
     reserveQuota: reserveProviderQuota,
     checkRateLimit: checkIpRateLimit,
     verifyTurnstile: defaultVerifyTurnstile,
@@ -279,8 +292,7 @@ export async function handleCheck(
     }
   }
 
-  const activation = assessOpenAIActivation(env);
-  if (!activation.available) {
+  if (!anyRemoteProviderAvailable(env)) {
     return errorEnvelope(
       "remote_checks_disabled",
       "Remote provider checks are not enabled in this deployment.",
@@ -329,8 +341,15 @@ export async function handleCheck(
 
   const providerId = request.headers.get("x-provider")?.trim() ?? "";
   const provider = remoteProvider(providerId);
-  if (!provider || providerId !== "openai-provenance") {
+  if (!provider || !isSupportedRemoteProvider(providerId)) {
     return errorEnvelope("invalid_provider", "The selected provider is not available.", 400);
+  }
+  if (!assessProviderActivation(env, providerId).available) {
+    return errorEnvelope(
+      "remote_checks_disabled",
+      "The selected remote provider is not enabled in this deployment.",
+      503,
+    );
   }
 
   if (request.headers.get("x-consent-policy") !== REMOTE_CONSENT_POLICY_VERSION) {
@@ -346,8 +365,7 @@ export async function handleCheck(
     return errorEnvelope("invalid_scan_id", "The scan identifier is invalid.", 400);
   }
 
-  const mediaType =
-    request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
+  const mediaType = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
   if (!SUPPORTED_TYPES.has(mediaType)) {
     return errorEnvelope(
       "unsupported_media_type",
@@ -429,12 +447,22 @@ export async function handleCheck(
       emit({ type: "started", version: 1, sequence: nextSequence(), scanId });
 
       const startedAt = deps.now();
-      const outcome = await deps.runProviderCheck({
-        apiKey: env.OPENAI_API_KEY ?? "",
-        bytes: body.bytes,
-        mediaType,
-        signal,
-      });
+      const outcome =
+        providerId === "google-watermark-check"
+          ? await deps.runGoogleCheck({
+              projectId: resolveGoogleProjectId(env) ?? "",
+              serviceAccountJson: env.GOOGLE_SERVICE_ACCOUNT_JSON,
+              accessToken: env.ENVIRONMENT === "development" ? env.GOOGLE_ACCESS_TOKEN : undefined,
+              bytes: body.bytes,
+              mediaType,
+              signal,
+            })
+          : await deps.runProviderCheck({
+              apiKey: env.OPENAI_API_KEY ?? "",
+              bytes: body.bytes,
+              mediaType,
+              signal,
+            });
       const durationMs = Math.max(0, deps.now() - startedAt);
 
       const result: CheckResult = outcome.ok
