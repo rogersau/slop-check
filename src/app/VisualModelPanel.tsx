@@ -446,7 +446,7 @@ export function VisualModelPanel({
                 <div>
                   <dt>
                     {isPosterScan
-                      ? `Measured synthetic print corpus (${activeResult.benchmarkSummary.corpusSize} images, provisional)`
+                      ? `Measured real physical-print corpus (${activeResult.benchmarkSummary.corpusSize} photographed prints)`
                       : `Measured corpus (${activeResult.benchmarkSummary.corpusSize} public images)`}
                   </dt>
                   <dd>

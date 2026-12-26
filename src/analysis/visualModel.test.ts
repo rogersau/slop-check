@@ -255,20 +255,20 @@ describe("visualModel math & calibration", () => {
     expect(getVisualBenchmarkSummaryForMode("printed-poster")).toEqual(
       PRINT_POSTER_BENCHMARK_SUMMARY,
     );
-    // Poster Mode must expose measured synthetic print stats rather than digital-original stats
+    // Poster Mode must expose measured real physical-print stats rather than digital-original stats
     expect(PRINT_POSTER_BENCHMARK_SUMMARY).toEqual({
-      corpusSize: 38,
-      aiRecall: 0.8125,
-      nonAiFpr: 0.0,
-      evaluatedAt: "2026-12-26T04:39:00.000Z",
-      rocAuc: 0.9943,
-      tprAt5Fpr: 1.0,
+      corpusSize: 51,
+      aiRecall: 0.3333,
+      nonAiFpr: 0.0667,
+      evaluatedAt: "2026-12-26T14:32:15.362Z",
+      rocAuc: 0.6556,
+      tprAt5Fpr: 0.1905,
     });
     expect(PRINT_POSTER_BENCHMARK_SUMMARY.aiRecall).toBeLessThan(1.0);
-    expect(PRINT_POSTER_BENCHMARK_SUMMARY.nonAiFpr).toBeGreaterThanOrEqual(0);
+    expect(PRINT_POSTER_BENCHMARK_SUMMARY.nonAiFpr).toBeGreaterThan(0);
     expect(PRINT_POSTER_ANALOG_HOLE_CAVEAT.toLowerCase()).toContain("lower");
-    expect(PRINT_POSTER_ANALOG_HOLE_CAVEAT.toLowerCase()).toContain("provisional");
-    expect(PRINT_POSTER_LIMITATIONS.join(" ").toLowerCase()).toContain("real-printer");
+    expect(PRINT_POSTER_ANALOG_HOLE_CAVEAT.toLowerCase()).toContain("not proof");
+    expect(PRINT_POSTER_LIMITATIONS.join(" ").toLowerCase()).toContain("51 real");
 
     const fakeProbRe = /\b\d+(?:\.\d+)?%\s*(?:human|real|authentic|likely\s+ai|ai-generated)\b/i;
 
@@ -288,7 +288,7 @@ describe("visualModel math & calibration", () => {
 
     const moderate = interpretVisualScore(0.94, undefined, "printed-poster");
     expect(moderate.verdict).toBe("moderate-ai-visual");
-    expect(moderate.summary.toLowerCase()).toContain("provisional");
+    expect(moderate.summary.toLowerCase()).toContain("lower");
     expect(moderate.summary.toLowerCase()).toContain("not proof");
     expect(moderate.summary).not.toMatch(fakeProbRe);
 
@@ -298,7 +298,6 @@ describe("visualModel math & calibration", () => {
     const strong = interpretVisualScore(0.965, undefined, "printed-poster");
     expect(strong.verdict).toBe("strong-ai-visual");
     expect(strong.summary.toLowerCase()).toContain("lower");
-    expect(strong.summary.toLowerCase()).toContain("provisional");
     expect(strong.summary.toLowerCase()).toContain("not proof");
     expect(strong.summary).not.toMatch(fakeProbRe);
   });
@@ -643,7 +642,7 @@ describe("VisualModelPanel markup", () => {
     expect(uncertainHtml).toContain("Inconclusive (poster scan)");
     expect(uncertainHtml).toContain("Printed poster scan");
     expect(uncertainHtml).toContain("Halftone de-screened");
-    expect(uncertainHtml).toContain("Measured synthetic print corpus (38 images, provisional)");
+    expect(uncertainHtml).toContain("Measured real physical-print corpus (51 photographed prints)");
     expect(uncertainHtml).not.toContain("Measured corpus (58 public images)");
 
     // Score 0.968 -> 97% marker lands cleanly inside the >=96.5% Strong AI zone

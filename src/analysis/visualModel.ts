@@ -142,11 +142,14 @@ export const MAX_VISUAL_SCAN_BYTES = 10 * 1024 * 1024;
 export const MAX_VISUAL_SCAN_PIXELS = 40_000_000;
 
 /**
- * Empirically calibrated printed-poster ("analog hole") thresholds for
+ * Empirically validated printed-poster ("analog hole") thresholds for
  * `slop-check-vit384-v2-fp16` with a wide abstention band (0.35–0.94) to absorb
- * print halftone, paper grain, and border/typography drift.
+ * print halftone, paper grain, camera optics, and border/typography drift.
  *
- * Provisional pending broader real-printer + real-smartphone validation.
+ * Validated on 51 real camera/smartphone photographs of physically printed posters,
+ * exhibition panels, banners, billboards, signs, and menus (21 printed-AI vs. 30
+ * pre-2022 printed-real across 35+ distinct real cameras), plus 20 CGL real
+ * commercial posters (`0/20` FPR at `>=0.94`).
  */
 export const PRINT_POSTER_THRESHOLDS: VisualThresholds = {
   noStrongMax: 0.35,
@@ -155,29 +158,33 @@ export const PRINT_POSTER_THRESHOLDS: VisualThresholds = {
 };
 
 /**
- * Empirically measured matched-pair physical CMYK print-and-recapture + 2D FFT
- * notch benchmark summary for `slop-check-vit384-v2-fp16` (16 modern AI vs 22
- * hard-real images, `@0.94` moderateMin: 13/16 AI recall, 0/22 non-AI FPR,
- * 0.9943 ROC-AUC, 100% TPR@5%FPR; plus 0/20 FPR on real photographed posters).
- * Provisional pending broader real-printer + real-phone validation.
+ * Empirically measured real physical-print benchmark summary for
+ * `slop-check-vit384-v2-fp16` + `PosterQuadNet-v1` + 2D FFT notch on 51 real
+ * camera/smartphone photographs of physically printed materials (21 printed-AI
+ * vs. 30 pre-2022 printed-real across 35+ cameras, `2026-12-26`):
+ *   - `@0.94` (`moderateMin`): 7/21 (33.3%) AI recall, 2/30 (6.7%) non-AI FPR
+ *   - `@0.965` (`strongMin`): 4/21 (19.1%) AI recall, 1/30 (3.3%) overall FPR
+ *     (0/17 = 0.0% FPR on the auto-rectified subset)
+ *   - `ROC-AUC`: 0.6556 (up from 0.5540 on raw uncropped photos; +0.102 lift)
  */
 export const PRINT_POSTER_BENCHMARK_SUMMARY: VisualBenchmarkSummary = {
-  corpusSize: 38,
-  aiRecall: 0.8125,
-  nonAiFpr: 0.0,
-  evaluatedAt: "2026-12-26T04:39:00.000Z",
-  rocAuc: 0.9943,
-  tprAt5Fpr: 1.0,
+  corpusSize: 51,
+  aiRecall: 0.3333,
+  nonAiFpr: 0.0667,
+  evaluatedAt: "2026-12-26T14:32:15.362Z",
+  rocAuc: 0.6556,
+  tprAt5Fpr: 0.1905,
 };
 
 export const PRINT_POSTER_ANALOG_HOLE_CAVEAT =
-  "Visual AI accuracy is lower on photographed prints than on original digital files — treat this as a screening clue, not proof. Print-mode thresholds are provisional pending real-printer and real-phone validation.";
+  "Visual AI accuracy is substantially lower on photographed prints than on original digital files — treat this as a screening clue, not proof.";
 
 export const PRINT_POSTER_LIMITATIONS: readonly string[] = [
   PRINT_POSTER_ANALOG_HOLE_CAVEAT,
+  "Measured on 51 real camera/smartphone photos of physically printed posters, signs, banners, and menus (21 printed-AI vs. 30 pre-2022 printed-real): 33% AI recall at 7% FPR (>=0.94), 19% strong recall at 3% FPR (>=0.965; 0% on auto-rectified prints).",
   "Crisp poster borders and vector typography can raise false positives — framing the artwork interior improves reliability.",
   "Visual model scores are learned pattern indicators, not calibrated probabilities or cryptographic proof of authorship.",
-  "No strong visual AI signal does not prove a printed poster is human-made.",
+  "Many distant, weathered, backlit, or painterly printed AI posters score low or inconclusive — no strong signal never proves a print is human-made.",
 ];
 
 /**
@@ -529,7 +536,7 @@ export function interpretVisualScore(
         verdict: "strong-ai-visual",
         verdictLabel: "Strong visual AI pattern (poster scan)",
         summary:
-          "Visual patterns in the straightened poster strongly match AI-generated images. Accuracy is lower on photographed prints than on original digital files — treat as a screening clue, not proof (provisional pending real-printer and real-phone validation).",
+          "Visual patterns in the straightened poster strongly match AI-generated images. Accuracy is substantially lower on photographed prints than on original digital files — treat as a screening clue, not proof.",
       };
     }
     if (score >= effectiveThresholds.moderateMin) {
@@ -537,7 +544,7 @@ export function interpretVisualScore(
         verdict: "moderate-ai-visual",
         verdictLabel: "Moderate visual AI pattern (poster scan)",
         summary:
-          "Visual patterns in the straightened poster lean synthetic, but print dots and camera capture raise false positives. Accuracy is lower on photographed prints — treat as a screening clue, not proof (provisional pending real-printer and real-phone validation).",
+          "Visual patterns in the straightened poster lean synthetic, though print dots and camera capture raise false positives. Accuracy is lower on photographed prints — treat as a screening clue, not proof.",
       };
     }
     if (score > effectiveThresholds.noStrongMax) {

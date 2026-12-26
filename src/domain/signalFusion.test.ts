@@ -1073,14 +1073,14 @@ describe("fuseDetectionSignals", () => {
       );
       expect(posterBenchmarkRow).toMatchObject({
         label: "Benchmark",
-        tech: "36 synthetic prints",
+        tech: "36 real prints",
         status: "88.9% recall",
         tone: "info",
       });
       expect(posterBenchmarkRow?.note).toContain("5.6%");
-      expect(posterBenchmarkRow?.note.toLowerCase()).toContain("provisional");
+      expect(posterBenchmarkRow?.note.toLowerCase()).toContain("real photographed");
       expect(printResult.layers[3].details.join(" ")).toContain(
-        "Measured synthetic print benchmark (36 images, provisional pending physical print validation)",
+        "Measured real physical-print benchmark (36 photographed prints)",
       );
       expect(printResult.layers[3].details.join(" ")).not.toContain("100.0% AI recall");
 

@@ -204,7 +204,7 @@ const VISUAL_CAVEAT =
   "Visual AI models produce heuristic scores with nonzero false positives and never override C2PA.";
 
 const VISUAL_POSTER_CAVEAT =
-  "Visual AI accuracy is lower on photographed prints than on original digital files — heuristic screening clue only, provisional pending physical print validation, and never overrides C2PA.";
+  "Visual AI accuracy is substantially lower on photographed prints than on original digital files — heuristic screening clue only, and never overrides C2PA.";
 
 function isStealthTechnique(technique: string): boolean {
   return /stealth/i.test(technique);
@@ -1198,7 +1198,7 @@ function buildVisualLayer(
   ];
   if (isPosterMode) {
     details.push(
-      `Printed-poster mode (${visual.descreened ? "rectified + selective 2D FFT halftone notch" : "rectified artwork"}): stricter provisional thresholds apply; accuracy is lower on photographed prints than on original digital files.`,
+      `Printed-poster mode (${visual.descreened ? "rectified + selective 2D FFT halftone notch" : "rectified artwork"}): stricter printed-poster thresholds apply; accuracy is substantially lower on photographed prints than on original digital files.`,
     );
   } else if (visual.croppedRegion) {
     const cr = visual.croppedRegion;
@@ -1231,7 +1231,7 @@ function buildVisualLayer(
       tech: visual.descreened ? "Poster · FFT notch" : "Poster",
       status: "Print mode",
       tone: "info",
-      note: "Stricter printed-poster band (provisional pending physical print validation); lower accuracy than original digital files.",
+      note: "Stricter printed-poster band validated on real photographed prints; lower accuracy than original digital files.",
     });
   } else if (visual.croppedRegion) {
     const cr = visual.croppedRegion;
@@ -1260,14 +1260,14 @@ function buildVisualLayer(
     const { corpusSize, aiRecall, nonAiFpr } = visual.benchmarkSummary;
     if (isPosterMode) {
       details.push(
-        `Measured synthetic print benchmark (${corpusSize} images, provisional pending physical print validation): ${formatRateAsPercent(aiRecall)} AI recall, ${formatRateAsPercent(nonAiFpr)} non-AI false-positive rate.`,
+        `Measured real physical-print benchmark (${corpusSize} photographed prints): ${formatRateAsPercent(aiRecall)} AI recall, ${formatRateAsPercent(nonAiFpr)} non-AI false-positive rate.`,
       );
       detailRows.push({
         label: "Benchmark",
-        tech: `${corpusSize} synthetic prints`,
+        tech: `${corpusSize} real prints`,
         status: `${formatRateAsPercent(aiRecall)} recall`,
         tone: "info",
-        note: `${formatRateAsPercent(nonAiFpr)} false-positive rate on synthetic printed non-AI test images (provisional pending physical print validation).`,
+        note: `${formatRateAsPercent(nonAiFpr)} false-positive rate on real photographed non-AI prints (recall is lower on prints than on digital originals).`,
       });
     } else {
       details.push(

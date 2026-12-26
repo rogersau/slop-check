@@ -1,0 +1,2805 @@
+{
+  "generatedAt": "2026-12-26T14:32:15.360Z",
+  "counts": {
+    "aiTotal": 21,
+    "realTotal": 30,
+    "aiQuadDetected": 14,
+    "realQuadDetected": 17
+  },
+  "excludedAiIds": [
+    "printed-ai-kina-yang-night-poster-01",
+    "printed-ai-kina-yang-night-poster-02",
+    "printed-ai-kina-yang-night-poster-03",
+    "printed-ai-connaught-ai-baubles-wide",
+    "printed-ai-connaught-ai-baubles-close",
+    "printed-ai-swat-bbq-truck",
+    "printed-ai-bento-master-menu",
+    "printed-ai-ashdod-eye-exhibition-01"
+  ],
+  "summary": {
+    "legacy": {
+      "full": {
+        "nAi": 21,
+        "nReal": 30,
+        "rocAuc": 0.5762,
+        "aiMedian": 0.6344,
+        "realMedian": 0.378,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.6667,
+            "aiHits": 14,
+            "realFpr": 0.6,
+            "realFps": 18
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.5238,
+            "aiHits": 11,
+            "realFpr": 0.4,
+            "realFps": 12
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.4762,
+            "aiHits": 10,
+            "realFpr": 0.2667,
+            "realFps": 8
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.2,
+            "realFps": 6
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.2,
+            "realFps": 6
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.1667,
+            "realFps": 5
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.2857,
+            "aiHits": 6,
+            "realFpr": 0.0667,
+            "realFps": 2
+          }
+        ]
+      },
+      "rect": {
+        "nAi": 21,
+        "nReal": 30,
+        "rocAuc": 0.6778,
+        "aiMedian": 0.7413,
+        "realMedian": 0.368,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.7143,
+            "aiHits": 15,
+            "realFpr": 0.5667,
+            "realFps": 17
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.619,
+            "aiHits": 13,
+            "realFpr": 0.4,
+            "realFps": 12
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.5714,
+            "aiHits": 12,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.4762,
+            "aiHits": 10,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.4762,
+            "aiHits": 10,
+            "realFpr": 0.1,
+            "realFps": 3
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.3333,
+            "aiHits": 7,
+            "realFpr": 0.0333,
+            "realFps": 1
+          }
+        ]
+      },
+      "notch": {
+        "nAi": 21,
+        "nReal": 30,
+        "rocAuc": 0.6746,
+        "aiMedian": 0.7422,
+        "realMedian": 0.3582,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.7143,
+            "aiHits": 15,
+            "realFpr": 0.5333,
+            "realFps": 16
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.619,
+            "aiHits": 13,
+            "realFpr": 0.3333,
+            "realFps": 10
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.5714,
+            "aiHits": 12,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.4762,
+            "aiHits": 10,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.4762,
+            "aiHits": 10,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.3333,
+            "aiHits": 7,
+            "realFpr": 0.0333,
+            "realFps": 1
+          }
+        ]
+      },
+      "quadSubsetNotch": {
+        "nAi": 14,
+        "nReal": 17,
+        "rocAuc": 0.6639,
+        "aiMedian": 0.7364,
+        "realMedian": 0.4489,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.7143,
+            "aiHits": 10,
+            "realFpr": 0.5882,
+            "realFps": 10
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.6429,
+            "aiHits": 9,
+            "realFpr": 0.4118,
+            "realFps": 7
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.5714,
+            "aiHits": 8,
+            "realFpr": 0.1765,
+            "realFps": 3
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.4286,
+            "aiHits": 6,
+            "realFpr": 0.1765,
+            "realFps": 3
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.4286,
+            "aiHits": 6,
+            "realFpr": 0.0588,
+            "realFps": 1
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.2857,
+            "aiHits": 4,
+            "realFpr": 0.0588,
+            "realFps": 1
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.2857,
+            "aiHits": 4,
+            "realFpr": 0.0588,
+            "realFps": 1
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.2857,
+            "aiHits": 4,
+            "realFpr": 0,
+            "realFps": 0
+          }
+        ]
+      }
+    },
+    "vit": {
+      "full": {
+        "nAi": 21,
+        "nReal": 30,
+        "rocAuc": 0.554,
+        "aiMedian": 0.507,
+        "realMedian": 0.3629,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.5714,
+            "aiHits": 12,
+            "realFpr": 0.5,
+            "realFps": 15
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.5238,
+            "aiHits": 11,
+            "realFpr": 0.4333,
+            "realFps": 13
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.4286,
+            "aiHits": 9,
+            "realFpr": 0.2333,
+            "realFps": 7
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.2,
+            "realFps": 6
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.3333,
+            "aiHits": 7,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.2381,
+            "aiHits": 5,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.1905,
+            "aiHits": 4,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.1429,
+            "aiHits": 3,
+            "realFpr": 0.0667,
+            "realFps": 2
+          }
+        ]
+      },
+      "rect": {
+        "nAi": 21,
+        "nReal": 30,
+        "rocAuc": 0.6667,
+        "aiMedian": 0.6667,
+        "realMedian": 0.4114,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.6667,
+            "aiHits": 14,
+            "realFpr": 0.5333,
+            "realFps": 16
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.619,
+            "aiHits": 13,
+            "realFpr": 0.3333,
+            "realFps": 10
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.5238,
+            "aiHits": 11,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.4286,
+            "aiHits": 9,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.3333,
+            "aiHits": 7,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.1905,
+            "aiHits": 4,
+            "realFpr": 0.0333,
+            "realFps": 1
+          }
+        ]
+      },
+      "notch": {
+        "nAi": 21,
+        "nReal": 30,
+        "rocAuc": 0.6556,
+        "aiMedian": 0.6638,
+        "realMedian": 0.3735,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.6667,
+            "aiHits": 14,
+            "realFpr": 0.5333,
+            "realFps": 16
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.619,
+            "aiHits": 13,
+            "realFpr": 0.3,
+            "realFps": 9
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.5238,
+            "aiHits": 11,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.4286,
+            "aiHits": 9,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.3333,
+            "aiHits": 7,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.1905,
+            "aiHits": 4,
+            "realFpr": 0.0333,
+            "realFps": 1
+          }
+        ]
+      },
+      "quadSubsetNotch": {
+        "nAi": 14,
+        "nReal": 17,
+        "rocAuc": 0.6261,
+        "aiMedian": 0.6506,
+        "realMedian": 0.4095,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.6429,
+            "aiHits": 9,
+            "realFpr": 0.6471,
+            "realFps": 11
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.6429,
+            "aiHits": 9,
+            "realFpr": 0.2941,
+            "realFps": 5
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.5,
+            "aiHits": 7,
+            "realFpr": 0.1765,
+            "realFps": 3
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.3571,
+            "aiHits": 5,
+            "realFpr": 0.0588,
+            "realFps": 1
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.2857,
+            "aiHits": 4,
+            "realFpr": 0.0588,
+            "realFps": 1
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.2857,
+            "aiHits": 4,
+            "realFpr": 0.0588,
+            "realFps": 1
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.2857,
+            "aiHits": 4,
+            "realFpr": 0.0588,
+            "realFps": 1
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.1429,
+            "aiHits": 2,
+            "realFpr": 0,
+            "realFps": 0
+          }
+        ]
+      }
+    },
+    "dino": {
+      "full": {
+        "nAi": 21,
+        "nReal": 30,
+        "rocAuc": 0.5524,
+        "aiMedian": 0.4345,
+        "realMedian": 0.2595,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.5238,
+            "aiHits": 11,
+            "realFpr": 0.4667,
+            "realFps": 14
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.4762,
+            "aiHits": 10,
+            "realFpr": 0.4,
+            "realFps": 12
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.4286,
+            "aiHits": 9,
+            "realFpr": 0.3333,
+            "realFps": 10
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.3333,
+            "aiHits": 7,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.2381,
+            "aiHits": 5,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.2381,
+            "aiHits": 5,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.2381,
+            "aiHits": 5,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.1905,
+            "aiHits": 4,
+            "realFpr": 0.0333,
+            "realFps": 1
+          }
+        ]
+      },
+      "rect": {
+        "nAi": 21,
+        "nReal": 30,
+        "rocAuc": 0.5587,
+        "aiMedian": 0.603,
+        "realMedian": 0.36,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.619,
+            "aiHits": 13,
+            "realFpr": 0.5333,
+            "realFps": 16
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.5238,
+            "aiHits": 11,
+            "realFpr": 0.4333,
+            "realFps": 13
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.4762,
+            "aiHits": 10,
+            "realFpr": 0.3,
+            "realFps": 9
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.3333,
+            "aiHits": 7,
+            "realFpr": 0.1,
+            "realFps": 3
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.2857,
+            "aiHits": 6,
+            "realFpr": 0.0333,
+            "realFps": 1
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.1905,
+            "aiHits": 4,
+            "realFpr": 0,
+            "realFps": 0
+          }
+        ]
+      },
+      "notch": {
+        "nAi": 21,
+        "nReal": 30,
+        "rocAuc": 0.5619,
+        "aiMedian": 0.603,
+        "realMedian": 0.361,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.619,
+            "aiHits": 13,
+            "realFpr": 0.5333,
+            "realFps": 16
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.5238,
+            "aiHits": 11,
+            "realFpr": 0.4333,
+            "realFps": 13
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.4762,
+            "aiHits": 10,
+            "realFpr": 0.3,
+            "realFps": 9
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.1333,
+            "realFps": 4
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.3333,
+            "aiHits": 7,
+            "realFpr": 0.1,
+            "realFps": 3
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.2857,
+            "aiHits": 6,
+            "realFpr": 0.0333,
+            "realFps": 1
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.1905,
+            "aiHits": 4,
+            "realFpr": 0,
+            "realFps": 0
+          }
+        ]
+      },
+      "quadSubsetNotch": {
+        "nAi": 14,
+        "nReal": 17,
+        "rocAuc": 0.4454,
+        "aiMedian": 0.4474,
+        "realMedian": 0.5003,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.5714,
+            "aiHits": 8,
+            "realFpr": 0.7059,
+            "realFps": 12
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.4286,
+            "aiHits": 6,
+            "realFpr": 0.5294,
+            "realFps": 9
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.3571,
+            "aiHits": 5,
+            "realFpr": 0.2941,
+            "realFps": 5
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.2857,
+            "aiHits": 4,
+            "realFpr": 0.1765,
+            "realFps": 3
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.2857,
+            "aiHits": 4,
+            "realFpr": 0.1765,
+            "realFps": 3
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.2143,
+            "aiHits": 3,
+            "realFpr": 0.1176,
+            "realFps": 2
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.1429,
+            "aiHits": 2,
+            "realFpr": 0,
+            "realFps": 0
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.0714,
+            "aiHits": 1,
+            "realFpr": 0,
+            "realFps": 0
+          }
+        ]
+      }
+    },
+    "deep": {
+      "full": {
+        "nAi": 21,
+        "nReal": 30,
+        "rocAuc": 0.5603,
+        "aiMedian": 0.5111,
+        "realMedian": 0.3732,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.619,
+            "aiHits": 13,
+            "realFpr": 0.6,
+            "realFps": 18
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.5238,
+            "aiHits": 11,
+            "realFpr": 0.3667,
+            "realFps": 11
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.4762,
+            "aiHits": 10,
+            "realFpr": 0.2,
+            "realFps": 6
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.2857,
+            "aiHits": 6,
+            "realFpr": 0.1,
+            "realFps": 3
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.2857,
+            "aiHits": 6,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.1905,
+            "aiHits": 4,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.1905,
+            "aiHits": 4,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.1429,
+            "aiHits": 3,
+            "realFpr": 0.0667,
+            "realFps": 2
+          }
+        ]
+      },
+      "rect": {
+        "nAi": 21,
+        "nReal": 30,
+        "rocAuc": 0.6413,
+        "aiMedian": 0.7187,
+        "realMedian": 0.3732,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.7143,
+            "aiHits": 15,
+            "realFpr": 0.5667,
+            "realFps": 17
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.5238,
+            "aiHits": 11,
+            "realFpr": 0.3667,
+            "realFps": 11
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.5238,
+            "aiHits": 11,
+            "realFpr": 0.1667,
+            "realFps": 5
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.2857,
+            "aiHits": 6,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.2857,
+            "aiHits": 6,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.2381,
+            "aiHits": 5,
+            "realFpr": 0.0333,
+            "realFps": 1
+          }
+        ]
+      },
+      "notch": {
+        "nAi": 21,
+        "nReal": 30,
+        "rocAuc": 0.6381,
+        "aiMedian": 0.7187,
+        "realMedian": 0.3732,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.7143,
+            "aiHits": 15,
+            "realFpr": 0.5667,
+            "realFps": 17
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.5238,
+            "aiHits": 11,
+            "realFpr": 0.3333,
+            "realFps": 10
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.5238,
+            "aiHits": 11,
+            "realFpr": 0.1667,
+            "realFps": 5
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.381,
+            "aiHits": 8,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.2857,
+            "aiHits": 6,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.2857,
+            "aiHits": 6,
+            "realFpr": 0.0667,
+            "realFps": 2
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.2381,
+            "aiHits": 5,
+            "realFpr": 0.0333,
+            "realFps": 1
+          }
+        ]
+      },
+      "quadSubsetNotch": {
+        "nAi": 14,
+        "nReal": 17,
+        "rocAuc": 0.5462,
+        "aiMedian": 0.432,
+        "realMedian": 0.4572,
+        "thresholds": [
+          {
+            "thr": 0.35,
+            "aiRecall": 0.7143,
+            "aiHits": 10,
+            "realFpr": 0.6471,
+            "realFps": 11
+          },
+          {
+            "thr": 0.5,
+            "aiRecall": 0.4286,
+            "aiHits": 6,
+            "realFpr": 0.4706,
+            "realFps": 8
+          },
+          {
+            "thr": 0.65,
+            "aiRecall": 0.4286,
+            "aiHits": 6,
+            "realFpr": 0.2353,
+            "realFps": 4
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.2857,
+            "aiHits": 4,
+            "realFpr": 0.0588,
+            "realFps": 1
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.2857,
+            "aiHits": 4,
+            "realFpr": 0.0588,
+            "realFps": 1
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.2143,
+            "aiHits": 3,
+            "realFpr": 0.0588,
+            "realFps": 1
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.2143,
+            "aiHits": 3,
+            "realFpr": 0.0588,
+            "realFps": 1
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.2143,
+            "aiHits": 3,
+            "realFpr": 0,
+            "realFps": 0
+          }
+        ]
+      }
+    }
+  },
+  "results": [
+    {
+      "id": "printed-ai-truck-side-rice-ad",
+      "truth": "ai",
+      "camera": "",
+      "license": "CC BY 4.0",
+      "width": 1280,
+      "height": 1707,
+      "recaptureTier": "possible-print-or-screen",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 38,
+      "scores": {
+        "full": {
+          "vit": 0.0835,
+          "dino": 0.0919,
+          "deep": 0.0864,
+          "legacy": 0.1015
+        },
+        "rect": {
+          "vit": 0.024,
+          "dino": 0.0728,
+          "deep": 0.0356,
+          "legacy": 0.0215
+        },
+        "notch": {
+          "vit": 0.0265,
+          "dino": 0.0845,
+          "deep": 0.0401,
+          "legacy": 0.0202
+        }
+      }
+    },
+    {
+      "id": "printed-ai-shanghai-stall-aigc-menu",
+      "truth": "ai",
+      "camera": "",
+      "license": "Public domain",
+      "width": 1280,
+      "height": 1035,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 9,
+      "scores": {
+        "full": {
+          "vit": 0.0206,
+          "dino": 0.1817,
+          "deep": 0.0458,
+          "legacy": 0.0137
+        },
+        "rect": {
+          "vit": 0.333,
+          "dino": 0.6815,
+          "deep": 0.4538,
+          "legacy": 0.4858
+        },
+        "notch": {
+          "vit": 0.327,
+          "dino": 0.6818,
+          "deep": 0.4496,
+          "legacy": 0.478
+        }
+      }
+    },
+    {
+      "id": "printed-ai-dog-stickers-biedronka",
+      "truth": "ai",
+      "camera": "samsung Galaxy A15 5G (EXIF Make: samsung; Model: Galaxy A15 5G; Software: MediaTek Camera Application)",
+      "license": "CC0",
+      "width": 4080,
+      "height": 3060,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.9981,
+          "dino": 0.9978,
+          "deep": 0.9975,
+          "legacy": 0.9992
+        },
+        "rect": {
+          "vit": 0.9981,
+          "dino": 0.9978,
+          "deep": 0.9975,
+          "legacy": 0.9992
+        },
+        "notch": {
+          "vit": 0.9981,
+          "dino": 0.9978,
+          "deep": 0.9975,
+          "legacy": 0.9992
+        }
+      }
+    },
+    {
+      "id": "printed-ai-kakadu-zoo-signage",
+      "truth": "ai",
+      "camera": "samsung Galaxy A15 5G (EXIF Make: samsung; Model: Galaxy A15 5G; Software: MediaTek Camera Application)",
+      "license": "CC0",
+      "width": 4080,
+      "height": 3060,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.9506,
+          "dino": 0.9628,
+          "deep": 0.9552,
+          "legacy": 0.9727
+        },
+        "rect": {
+          "vit": 0.9506,
+          "dino": 0.9628,
+          "deep": 0.9552,
+          "legacy": 0.9727
+        },
+        "notch": {
+          "vit": 0.9506,
+          "dino": 0.9628,
+          "deep": 0.9552,
+          "legacy": 0.9727
+        }
+      }
+    },
+    {
+      "id": "printed-ai-bricomarche-savings-banks",
+      "truth": "ai",
+      "camera": "samsung Galaxy A15 5G (EXIF Make: samsung; Model: Galaxy A15 5G; Software: MediaTek Camera Application)",
+      "license": "CC0",
+      "width": 4080,
+      "height": 3060,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.9192,
+          "dino": 0.6561,
+          "deep": 0.8589,
+          "legacy": 0.9537
+        },
+        "rect": {
+          "vit": 0.9192,
+          "dino": 0.6561,
+          "deep": 0.8589,
+          "legacy": 0.9537
+        },
+        "notch": {
+          "vit": 0.9192,
+          "dino": 0.6561,
+          "deep": 0.8589,
+          "legacy": 0.9537
+        }
+      }
+    },
+    {
+      "id": "printed-ai-friday-night-street-food-banner",
+      "truth": "ai",
+      "camera": "samsung SM-A215U (Samsung Galaxy A21; EXIF; Software: Adobe Photoshop 27.11)",
+      "license": "CC BY-SA 4.0",
+      "width": 2556,
+      "height": 3846,
+      "recaptureTier": "possible-print-or-screen",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 6,
+      "scores": {
+        "full": {
+          "vit": 0.6882,
+          "dino": 0.7275,
+          "deep": 0.7023,
+          "legacy": 0.651
+        },
+        "rect": {
+          "vit": 0.6381,
+          "dino": 0.9085,
+          "deep": 0.7635,
+          "legacy": 0.6014
+        },
+        "notch": {
+          "vit": 0.6374,
+          "dino": 0.9083,
+          "deep": 0.763,
+          "legacy": 0.601
+        }
+      }
+    },
+    {
+      "id": "printed-ai-publix-halloween-bag",
+      "truth": "ai",
+      "camera": "samsung SM-A215U (Samsung Galaxy A21; EXIF; Software: Adobe Photoshop 27.11)",
+      "license": "CC BY-SA 4.0",
+      "width": 2592,
+      "height": 4608,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.448,
+          "dino": 0.9813,
+          "deep": 0.7774,
+          "legacy": 0.3628
+        },
+        "rect": {
+          "vit": 0.448,
+          "dino": 0.9813,
+          "deep": 0.7774,
+          "legacy": 0.3628
+        },
+        "notch": {
+          "vit": 0.448,
+          "dino": 0.9813,
+          "deep": 0.7774,
+          "legacy": 0.3628
+        }
+      }
+    },
+    {
+      "id": "printed-ai-kazakh-auyl-posters",
+      "truth": "ai",
+      "camera": "samsung Galaxy S23 (EXIF Make: samsung; Model: Galaxy S23; Software: S911BXXSAFZG1)",
+      "license": "Public domain (PD-algorithm)",
+      "width": 4000,
+      "height": 3000,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 8,
+      "scores": {
+        "full": {
+          "vit": 0.9928,
+          "dino": 0.9903,
+          "deep": 0.992,
+          "legacy": 0.9981
+        },
+        "rect": {
+          "vit": 0.9462,
+          "dino": 0.9926,
+          "deep": 0.9728,
+          "legacy": 0.984
+        },
+        "notch": {
+          "vit": 0.9471,
+          "dino": 0.9926,
+          "deep": 0.9731,
+          "legacy": 0.9844
+        }
+      }
+    },
+    {
+      "id": "printed-ai-world-cup-sign-speed-limit",
+      "truth": "ai",
+      "camera": "Camera Make/Model not listed in Commons EXIF; Software: Instagram (Commons category: Photographs of AI-generated images)",
+      "license": "CC BY 4.0",
+      "width": 1284,
+      "height": 1455,
+      "recaptureTier": "possible-print-or-screen",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 100,
+      "scores": {
+        "full": {
+          "vit": 0.2168,
+          "dino": 0.8336,
+          "deep": 0.4327,
+          "legacy": 0.3263
+        },
+        "rect": {
+          "vit": 0.0448,
+          "dino": 0.4516,
+          "deep": 0.1134,
+          "legacy": 0.0222
+        },
+        "notch": {
+          "vit": 0.0402,
+          "dino": 0.4027,
+          "deep": 0.0997,
+          "legacy": 0.0189
+        }
+      }
+    },
+    {
+      "id": "printed-ai-world-cup-pole-sign",
+      "truth": "ai",
+      "camera": "Camera Make/Model not listed in Commons EXIF; Software: Instagram (Commons category: Photographs of AI-generated images)",
+      "license": "CC BY 4.0",
+      "width": 1284,
+      "height": 1455,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.0476,
+          "dino": 0.1621,
+          "deep": 0.0743,
+          "legacy": 0.0425
+        },
+        "rect": {
+          "vit": 0.0476,
+          "dino": 0.1621,
+          "deep": 0.0743,
+          "legacy": 0.0425
+        },
+        "notch": {
+          "vit": 0.0476,
+          "dino": 0.1621,
+          "deep": 0.0743,
+          "legacy": 0.0425
+        }
+      }
+    },
+    {
+      "id": "printed-ai-czech-stickers",
+      "truth": "ai",
+      "camera": "Nothing A063 (EXIF Make: Nothing; Model: A063)",
+      "license": "CC BY-SA 4.0",
+      "width": 3976,
+      "height": 2236,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.999,
+          "dino": 0.9817,
+          "deep": 0.995,
+          "legacy": 0.9995
+        },
+        "rect": {
+          "vit": 0.999,
+          "dino": 0.9817,
+          "deep": 0.995,
+          "legacy": 0.9995
+        },
+        "notch": {
+          "vit": 0.999,
+          "dino": 0.9817,
+          "deep": 0.995,
+          "legacy": 0.9995
+        }
+      }
+    },
+    {
+      "id": "printed-ai-prabowo-gibran-billboard",
+      "truth": "ai",
+      "camera": "samsung SM-A528B (Samsung Galaxy A52s 5G; EXIF; Software: A528BXXU5EWH9)",
+      "license": "CC BY 4.0 / Public domain (PD-algorithm)",
+      "width": 4624,
+      "height": 3468,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.2505,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.5524,
+          "dino": 0.4345,
+          "deep": 0.5111,
+          "legacy": 0.6344
+        },
+        "rect": {
+          "vit": 0.8116,
+          "dino": 0.492,
+          "deep": 0.7187,
+          "legacy": 0.8691
+        },
+        "notch": {
+          "vit": 0.8116,
+          "dino": 0.492,
+          "deep": 0.7187,
+          "legacy": 0.8691
+        }
+      }
+    },
+    {
+      "id": "printed-ai-klimt-medizin-reproduction",
+      "truth": "ai",
+      "camera": "Canon EOS 5D Mark IV (EXIF Make: Canon; Model: Canon EOS 5D Mark IV; Commons category: Taken with Canon EOS 5D Mark IV)",
+      "license": "CC BY-SA 4.0",
+      "width": 2520,
+      "height": 3790,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.0163,
+          "dino": 0.0719,
+          "deep": 0.0276,
+          "legacy": 0.0082
+        },
+        "rect": {
+          "vit": 0.0163,
+          "dino": 0.0719,
+          "deep": 0.0276,
+          "legacy": 0.0082
+        },
+        "notch": {
+          "vit": 0.0163,
+          "dino": 0.0719,
+          "deep": 0.0276,
+          "legacy": 0.0082
+        }
+      }
+    },
+    {
+      "id": "printed-ai-ashdod-eye-exhibition-02",
+      "truth": "ai",
+      "camera": "Google Pixel 8 Pro (EXIF Make: Google; Model: Pixel 8 Pro; Software: HDR+ 1.0.641377693zd)",
+      "license": "CC0 1.0 (photograph) / Public domain (PD-algorithm)",
+      "width": 3072,
+      "height": 4080,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.223,
+      "appliedNotches": 13,
+      "scores": {
+        "full": {
+          "vit": 0.507,
+          "dino": 0.2572,
+          "deep": 0.4127,
+          "legacy": 0.7163
+        },
+        "rect": {
+          "vit": 0.2379,
+          "dino": 0.0906,
+          "deep": 0.1731,
+          "legacy": 0.2743
+        },
+        "notch": {
+          "vit": 0.1348,
+          "dino": 0.0906,
+          "deep": 0.1176,
+          "legacy": 0.1282
+        }
+      }
+    },
+    {
+      "id": "printed-ai-ashdod-eye-exhibition-03",
+      "truth": "ai",
+      "camera": "Google Pixel 8 Pro (EXIF Make: Google; Model: Pixel 8 Pro; Software: HDR+ 1.0.641377693zd)",
+      "license": "CC0 1.0 (photograph) / Public domain (PD-algorithm)",
+      "width": 3072,
+      "height": 4080,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 3,
+      "scores": {
+        "full": {
+          "vit": 0.2061,
+          "dino": 0.1987,
+          "deep": 0.2035,
+          "legacy": 0.3663
+        },
+        "rect": {
+          "vit": 0.6814,
+          "dino": 0.0741,
+          "deep": 0.4038,
+          "legacy": 0.8735
+        },
+        "notch": {
+          "vit": 0.6814,
+          "dino": 0.0741,
+          "deep": 0.4038,
+          "legacy": 0.8735
+        }
+      }
+    },
+    {
+      "id": "printed-ai-ashdod-eye-exhibition-04",
+      "truth": "ai",
+      "camera": "Google Pixel 8 Pro (EXIF Make: Google; Model: Pixel 8 Pro; Software: HDR+ 1.0.641377693zd)",
+      "license": "CC0 1.0 (photograph) / Public domain (PD-algorithm)",
+      "width": 3072,
+      "height": 4080,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.225,
+      "appliedNotches": 4,
+      "scores": {
+        "full": {
+          "vit": 0.8773,
+          "dino": 0.7963,
+          "deep": 0.8527,
+          "legacy": 0.9744
+        },
+        "rect": {
+          "vit": 0.9963,
+          "dino": 0.9463,
+          "deep": 0.9904,
+          "legacy": 0.9993
+        },
+        "notch": {
+          "vit": 0.996,
+          "dino": 0.9465,
+          "deep": 0.99,
+          "legacy": 0.9992
+        }
+      }
+    },
+    {
+      "id": "printed-ai-ashdod-eye-exhibition-05",
+      "truth": "ai",
+      "camera": "Google Pixel 8 Pro (EXIF Make: Google; Model: Pixel 8 Pro; Software: HDR+ 1.0.641377693zd)",
+      "license": "CC0 1.0 (photograph) / Public domain (PD-algorithm)",
+      "width": 3072,
+      "height": 4080,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.2121,
+      "appliedNotches": 10,
+      "scores": {
+        "full": {
+          "vit": 0.8018,
+          "dino": 0.5039,
+          "deep": 0.7138,
+          "legacy": 0.9408
+        },
+        "rect": {
+          "vit": 0.9905,
+          "dino": 0.883,
+          "deep": 0.9765,
+          "legacy": 0.9961
+        },
+        "notch": {
+          "vit": 0.9911,
+          "dino": 0.8815,
+          "deep": 0.9774,
+          "legacy": 0.9963
+        }
+      }
+    },
+    {
+      "id": "printed-ai-ashdod-eye-exhibition-06",
+      "truth": "ai",
+      "camera": "Google Pixel 8 Pro (EXIF Make: Google; Model: Pixel 8 Pro; Software: HDR+ 1.0.641377693zd)",
+      "license": "CC0 1.0 (photograph) / Public domain (PD-algorithm)",
+      "width": 3072,
+      "height": 4080,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.3938,
+      "appliedNotches": 7,
+      "scores": {
+        "full": {
+          "vit": 0.8765,
+          "dino": 0.1586,
+          "deep": 0.6659,
+          "legacy": 0.9719
+        },
+        "rect": {
+          "vit": 0.9511,
+          "dino": 0.603,
+          "deep": 0.8885,
+          "legacy": 0.9833
+        },
+        "notch": {
+          "vit": 0.9511,
+          "dino": 0.603,
+          "deep": 0.8885,
+          "legacy": 0.9833
+        }
+      }
+    },
+    {
+      "id": "printed-ai-ashdod-eye-exhibition-07",
+      "truth": "ai",
+      "camera": "Google Pixel 8 Pro (EXIF Make: Google; Model: Pixel 8 Pro; Software: HDR+ 1.0.641377693zd)",
+      "license": "CC0 1.0 (photograph) / Public domain (PD-algorithm)",
+      "width": 3072,
+      "height": 4080,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.2645,
+      "appliedNotches": 2,
+      "scores": {
+        "full": {
+          "vit": 0.2063,
+          "dino": 0.1244,
+          "deep": 0.1738,
+          "legacy": 0.2595
+        },
+        "rect": {
+          "vit": 0.6667,
+          "dino": 0.0762,
+          "deep": 0.3959,
+          "legacy": 0.7341
+        },
+        "notch": {
+          "vit": 0.6638,
+          "dino": 0.0758,
+          "deep": 0.3934,
+          "legacy": 0.7305
+        }
+      }
+    },
+    {
+      "id": "printed-ai-ashdod-eye-exhibition-08",
+      "truth": "ai",
+      "camera": "Google Pixel 8 Pro (EXIF Make: Google; Model: Pixel 8 Pro; Software: HDR+ 1.0.641377693zd)",
+      "license": "CC0 1.0 (photograph) / Public domain (PD-algorithm)",
+      "width": 3072,
+      "height": 4080,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.1542,
+      "appliedNotches": 4,
+      "scores": {
+        "full": {
+          "vit": 0.07,
+          "dino": 0.093,
+          "deep": 0.0774,
+          "legacy": 0.0546
+        },
+        "rect": {
+          "vit": 0.1663,
+          "dino": 0.0726,
+          "deep": 0.1257,
+          "legacy": 0.1865
+        },
+        "notch": {
+          "vit": 0.167,
+          "dino": 0.0723,
+          "deep": 0.1259,
+          "legacy": 0.1875
+        }
+      }
+    },
+    {
+      "id": "printed-ai-ashdod-eye-exhibition-09",
+      "truth": "ai",
+      "camera": "Google Pixel 8 Pro (EXIF Make: Google; Model: Pixel 8 Pro; Software: HDR+ 1.0.641377693zd)",
+      "license": "CC0 1.0 (photograph) / Public domain (PD-algorithm)",
+      "width": 3072,
+      "height": 4080,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.1312,
+      "appliedNotches": 3,
+      "scores": {
+        "full": {
+          "vit": 0.2139,
+          "dino": 0.0594,
+          "deep": 0.1403,
+          "legacy": 0.3566
+        },
+        "rect": {
+          "vit": 0.6307,
+          "dino": 0.1198,
+          "deep": 0.4134,
+          "legacy": 0.7413
+        },
+        "notch": {
+          "vit": 0.6319,
+          "dino": 0.1202,
+          "deep": 0.4145,
+          "legacy": 0.7422
+        }
+      }
+    },
+    {
+      "id": "matched-real-hot-dougs-specials-menu",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY 2.0",
+      "width": 1974,
+      "height": 2634,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 8,
+      "scores": {
+        "full": {
+          "vit": 0.1837,
+          "dino": 0.7584,
+          "deep": 0.3614,
+          "legacy": 0.2008
+        },
+        "rect": {
+          "vit": 0.4603,
+          "dino": 0.9269,
+          "deep": 0.6869,
+          "legacy": 0.6061
+        },
+        "notch": {
+          "vit": 0.4599,
+          "dino": 0.927,
+          "deep": 0.6868,
+          "legacy": 0.6056
+        }
+      }
+    },
+    {
+      "id": "matched-real-latin-casino-dinner-menu",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 3264,
+      "height": 2448,
+      "recaptureTier": "possible-print-or-screen",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.5638,
+          "dino": 0.7312,
+          "deep": 0.6265,
+          "legacy": 0.5458
+        },
+        "rect": {
+          "vit": 0.5638,
+          "dino": 0.7312,
+          "deep": 0.6265,
+          "legacy": 0.5458
+        },
+        "notch": {
+          "vit": 0.5638,
+          "dino": 0.7312,
+          "deep": 0.6265,
+          "legacy": 0.5458
+        }
+      }
+    },
+    {
+      "id": "matched-real-torii-bilingual-menu",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 2.0",
+      "width": 3264,
+      "height": 2448,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.4676,
+      "appliedNotches": 67,
+      "scores": {
+        "full": {
+          "vit": 0.7817,
+          "dino": 0.7131,
+          "deep": 0.7591,
+          "legacy": 0.8982
+        },
+        "rect": {
+          "vit": 0.7615,
+          "dino": 0.685,
+          "deep": 0.7362,
+          "legacy": 0.858
+        },
+        "notch": {
+          "vit": 0.7289,
+          "dino": 0.6815,
+          "deep": 0.7128,
+          "legacy": 0.8352
+        }
+      }
+    },
+    {
+      "id": "matched-real-akasaka-rikkyu-menu-card",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY 2.0",
+      "width": 4032,
+      "height": 3024,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.2017,
+          "dino": 0.7205,
+          "deep": 0.3629,
+          "legacy": 0.3154
+        },
+        "rect": {
+          "vit": 0.2017,
+          "dino": 0.7205,
+          "deep": 0.3629,
+          "legacy": 0.3154
+        },
+        "notch": {
+          "vit": 0.2017,
+          "dino": 0.7205,
+          "deep": 0.3629,
+          "legacy": 0.3154
+        }
+      }
+    },
+    {
+      "id": "matched-real-chikuzenya-izakaya-menu",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 2.0",
+      "width": 4032,
+      "height": 3024,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.145,
+          "dino": 0.271,
+          "deep": 0.1825,
+          "legacy": 0.1712
+        },
+        "rect": {
+          "vit": 0.145,
+          "dino": 0.271,
+          "deep": 0.1825,
+          "legacy": 0.1712
+        },
+        "notch": {
+          "vit": 0.145,
+          "dino": 0.271,
+          "deep": 0.1825,
+          "legacy": 0.1712
+        }
+      }
+    },
+    {
+      "id": "matched-real-mi-pueblo-printed-menu",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 5312,
+      "height": 2988,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.5413,
+          "dino": 0.2479,
+          "deep": 0.4303,
+          "legacy": 0.4654
+        },
+        "rect": {
+          "vit": 0.5413,
+          "dino": 0.2479,
+          "deep": 0.4303,
+          "legacy": 0.4654
+        },
+        "notch": {
+          "vit": 0.5413,
+          "dino": 0.2479,
+          "deep": 0.4303,
+          "legacy": 0.4654
+        }
+      }
+    },
+    {
+      "id": "matched-real-jerusalem-price-menu-board",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 4032,
+      "height": 3024,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.2375,
+      "appliedNotches": 5,
+      "scores": {
+        "full": {
+          "vit": 0.9213,
+          "dino": 0.1731,
+          "deep": 0.7411,
+          "legacy": 0.9488
+        },
+        "rect": {
+          "vit": 0.4898,
+          "dino": 0.3631,
+          "deep": 0.4444,
+          "legacy": 0.554
+        },
+        "notch": {
+          "vit": 0.4885,
+          "dino": 0.365,
+          "deep": 0.4443,
+          "legacy": 0.5517
+        }
+      }
+    },
+    {
+      "id": "matched-real-ho-yin-seafood-menu-board",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 4128,
+      "height": 3096,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 9,
+      "scores": {
+        "full": {
+          "vit": 0.4412,
+          "dino": 0.5834,
+          "deep": 0.4911,
+          "legacy": 0.5247
+        },
+        "rect": {
+          "vit": 0.1753,
+          "dino": 0.3311,
+          "deep": 0.2222,
+          "legacy": 0.2197
+        },
+        "notch": {
+          "vit": 0.173,
+          "dino": 0.3352,
+          "deep": 0.2216,
+          "legacy": 0.2148
+        }
+      }
+    },
+    {
+      "id": "matched-real-praha-zoo-ibis-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 3.0",
+      "width": 2322,
+      "height": 4128,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.1629,
+      "appliedNotches": 2,
+      "scores": {
+        "full": {
+          "vit": 0.9111,
+          "dino": 0.2186,
+          "deep": 0.744,
+          "legacy": 0.9633
+        },
+        "rect": {
+          "vit": 0.7535,
+          "dino": 0.143,
+          "deep": 0.5249,
+          "legacy": 0.8257
+        },
+        "notch": {
+          "vit": 0.7535,
+          "dino": 0.143,
+          "deep": 0.5249,
+          "legacy": 0.8257
+        }
+      }
+    },
+    {
+      "id": "matched-real-bus-ticket-ad-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 5312,
+      "height": 2988,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.4022,
+      "appliedNotches": 1,
+      "scores": {
+        "full": {
+          "vit": 0.5818,
+          "dino": 0.2474,
+          "deep": 0.4564,
+          "legacy": 0.4911
+        },
+        "rect": {
+          "vit": 0.2214,
+          "dino": 0.4776,
+          "deep": 0.2997,
+          "legacy": 0.1381
+        },
+        "notch": {
+          "vit": 0.2203,
+          "dino": 0.4779,
+          "deep": 0.2989,
+          "legacy": 0.136
+        }
+      }
+    },
+    {
+      "id": "matched-real-jra-japan-cup-station-ad",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 2.0",
+      "width": 3264,
+      "height": 2448,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.9778,
+          "dino": 0.9599,
+          "deep": 0.9727,
+          "legacy": 0.9897
+        },
+        "rect": {
+          "vit": 0.9778,
+          "dino": 0.9599,
+          "deep": 0.9727,
+          "legacy": 0.9897
+        },
+        "notch": {
+          "vit": 0.9778,
+          "dino": 0.9599,
+          "deep": 0.9727,
+          "legacy": 0.9897
+        }
+      }
+    },
+    {
+      "id": "matched-real-ira-concert-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 3.0",
+      "width": 3096,
+      "height": 4128,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 4,
+      "scores": {
+        "full": {
+          "vit": 0.1768,
+          "dino": 0.2066,
+          "deep": 0.1868,
+          "legacy": 0.3602
+        },
+        "rect": {
+          "vit": 0.298,
+          "dino": 0.1927,
+          "deep": 0.2576,
+          "legacy": 0.3581
+        },
+        "notch": {
+          "vit": 0.2964,
+          "dino": 0.1927,
+          "deep": 0.2567,
+          "legacy": 0.3564
+        }
+      }
+    },
+    {
+      "id": "matched-real-antifa-wheatpaste-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 2.0",
+      "width": 3024,
+      "height": 4032,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.1422,
+          "dino": 0.1069,
+          "deep": 0.1289,
+          "legacy": 0.1383
+        },
+        "rect": {
+          "vit": 0.1422,
+          "dino": 0.1069,
+          "deep": 0.1289,
+          "legacy": 0.1383
+        },
+        "notch": {
+          "vit": 0.1422,
+          "dino": 0.1069,
+          "deep": 0.1289,
+          "legacy": 0.1383
+        }
+      }
+    },
+    {
+      "id": "matched-real-popova-exhibition-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 3456,
+      "height": 4608,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "classical-rescue",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.2271,
+      "appliedNotches": 19,
+      "scores": {
+        "full": {
+          "vit": 0.1906,
+          "dino": 0.0913,
+          "deep": 0.1488,
+          "legacy": 0.2622
+        },
+        "rect": {
+          "vit": 0.1258,
+          "dino": 0.0798,
+          "deep": 0.1076,
+          "legacy": 0.1958
+        },
+        "notch": {
+          "vit": 0.1168,
+          "dino": 0.08,
+          "deep": 0.1025,
+          "legacy": 0.1871
+        }
+      }
+    },
+    {
+      "id": "matched-real-bozen-1925-museum-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 3286,
+      "height": 3743,
+      "recaptureTier": "possible-print-or-screen",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 5,
+      "scores": {
+        "full": {
+          "vit": 0.5344,
+          "dino": 0.7365,
+          "deep": 0.6105,
+          "legacy": 0.6576
+        },
+        "rect": {
+          "vit": 0.4134,
+          "dino": 0.9387,
+          "deep": 0.6743,
+          "legacy": 0.5169
+        },
+        "notch": {
+          "vit": 0.3936,
+          "dino": 0.9391,
+          "deep": 0.663,
+          "legacy": 0.4894
+        }
+      }
+    },
+    {
+      "id": "matched-real-metiches-exhibition-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 4000,
+      "height": 3000,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.1583,
+      "appliedNotches": 18,
+      "scores": {
+        "full": {
+          "vit": 0.5553,
+          "dino": 0.563,
+          "deep": 0.558,
+          "legacy": 0.5736
+        },
+        "rect": {
+          "vit": 0.5284,
+          "dino": 0.5002,
+          "deep": 0.5185,
+          "legacy": 0.6058
+        },
+        "notch": {
+          "vit": 0.5207,
+          "dino": 0.5003,
+          "deep": 0.5136,
+          "legacy": 0.5911
+        }
+      }
+    },
+    {
+      "id": "matched-real-morris-column-theatre-posters",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 3104,
+      "height": 1746,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.5164,
+          "dino": 0.1858,
+          "deep": 0.3836,
+          "legacy": 0.376
+        },
+        "rect": {
+          "vit": 0.5164,
+          "dino": 0.1858,
+          "deep": 0.3836,
+          "legacy": 0.376
+        },
+        "notch": {
+          "vit": 0.5164,
+          "dino": 0.1858,
+          "deep": 0.3836,
+          "legacy": 0.376
+        }
+      }
+    },
+    {
+      "id": "matched-real-burma-cinema-poster-wall",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 1500,
+      "height": 1125,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.2701,
+          "dino": 0.0368,
+          "deep": 0.1432,
+          "legacy": 0.36
+        },
+        "rect": {
+          "vit": 0.2701,
+          "dino": 0.0368,
+          "deep": 0.1432,
+          "legacy": 0.36
+        },
+        "notch": {
+          "vit": 0.2701,
+          "dino": 0.0368,
+          "deep": 0.1432,
+          "legacy": 0.36
+        }
+      }
+    },
+    {
+      "id": "matched-real-darwin-museum-exhibition-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 3.0",
+      "width": 2214,
+      "height": 3263,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.4962,
+          "dino": 0.1587,
+          "deep": 0.3558,
+          "legacy": 0.5503
+        },
+        "rect": {
+          "vit": 0.4962,
+          "dino": 0.1587,
+          "deep": 0.3558,
+          "legacy": 0.5503
+        },
+        "notch": {
+          "vit": 0.4962,
+          "dino": 0.1587,
+          "deep": 0.3558,
+          "legacy": 0.5503
+        }
+      }
+    },
+    {
+      "id": "matched-real-avasbart-opera-festival-posters",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 3.0",
+      "width": 2586,
+      "height": 1946,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.0579,
+          "dino": 0.0533,
+          "deep": 0.0562,
+          "legacy": 0.0721
+        },
+        "rect": {
+          "vit": 0.0579,
+          "dino": 0.0533,
+          "deep": 0.0562,
+          "legacy": 0.0721
+        },
+        "notch": {
+          "vit": 0.0579,
+          "dino": 0.0533,
+          "deep": 0.0562,
+          "legacy": 0.0721
+        }
+      }
+    },
+    {
+      "id": "matched-real-flying-fish-menu-board",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 3.0",
+      "width": 3648,
+      "height": 2736,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.1382,
+          "dino": 0.7747,
+          "deep": 0.3192,
+          "legacy": 0.107
+        },
+        "rect": {
+          "vit": 0.1382,
+          "dino": 0.7747,
+          "deep": 0.3192,
+          "legacy": 0.107
+        },
+        "notch": {
+          "vit": 0.1382,
+          "dino": 0.7747,
+          "deep": 0.3192,
+          "legacy": 0.107
+        }
+      }
+    },
+    {
+      "id": "matched-real-jr-west-notice-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 3.0",
+      "width": 800,
+      "height": 1056,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.2714,
+          "dino": 0.8953,
+          "deep": 0.5273,
+          "legacy": 0.2552
+        },
+        "rect": {
+          "vit": 0.5494,
+          "dino": 0.5491,
+          "deep": 0.5493,
+          "legacy": 0.5625
+        },
+        "notch": {
+          "vit": 0.5494,
+          "dino": 0.5491,
+          "deep": 0.5493,
+          "legacy": 0.5625
+        }
+      }
+    },
+    {
+      "id": "matched-real-monz-1990-exhibition-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY 2.0",
+      "width": 4436,
+      "height": 6308,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "classical-rescue",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 67,
+      "scores": {
+        "full": {
+          "vit": 0.9901,
+          "dino": 0.9704,
+          "deep": 0.9854,
+          "legacy": 0.9904
+        },
+        "rect": {
+          "vit": 0.9625,
+          "dino": 0.8833,
+          "deep": 0.9436,
+          "legacy": 0.9599
+        },
+        "notch": {
+          "vit": 0.9622,
+          "dino": 0.8834,
+          "deep": 0.9434,
+          "legacy": 0.9596
+        }
+      }
+    },
+    {
+      "id": "matched-real-doors-concert-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 2.0",
+      "width": 2047,
+      "height": 1356,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.5135,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.1275,
+          "dino": 0.387,
+          "deep": 0.1961,
+          "legacy": 0.1097
+        },
+        "rect": {
+          "vit": 0.4311,
+          "dino": 0.5063,
+          "deep": 0.4572,
+          "legacy": 0.2924
+        },
+        "notch": {
+          "vit": 0.4311,
+          "dino": 0.5063,
+          "deep": 0.4572,
+          "legacy": 0.2924
+        }
+      }
+    },
+    {
+      "id": "matched-real-alcine-47-film-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 2000,
+      "height": 3008,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.0034,
+          "dino": 0.1746,
+          "deep": 0.0143,
+          "legacy": 0.0028
+        },
+        "rect": {
+          "vit": 0.0034,
+          "dino": 0.1746,
+          "deep": 0.0143,
+          "legacy": 0.0028
+        },
+        "notch": {
+          "vit": 0.0034,
+          "dino": 0.1746,
+          "deep": 0.0143,
+          "legacy": 0.0028
+        }
+      }
+    },
+    {
+      "id": "matched-real-don-giovanni-theatre-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 1097,
+      "height": 1041,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.6403,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.8056,
+          "dino": 0.8653,
+          "deep": 0.8285,
+          "legacy": 0.9074
+        },
+        "rect": {
+          "vit": 0.4095,
+          "dino": 0.7139,
+          "deep": 0.5205,
+          "legacy": 0.4489
+        },
+        "notch": {
+          "vit": 0.4095,
+          "dino": 0.7139,
+          "deep": 0.5205,
+          "legacy": 0.4489
+        }
+      }
+    },
+    {
+      "id": "matched-real-leonardo-louvre-ad-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "Public domain",
+      "width": 2816,
+      "height": 2112,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.6647,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.7794,
+          "dino": 0.1194,
+          "deep": 0.5302,
+          "legacy": 0.6886
+        },
+        "rect": {
+          "vit": 0.2171,
+          "dino": 0.357,
+          "deep": 0.2612,
+          "legacy": 0.095
+        },
+        "notch": {
+          "vit": 0.2171,
+          "dino": 0.357,
+          "deep": 0.2612,
+          "legacy": 0.095
+        }
+      }
+    },
+    {
+      "id": "matched-real-moa-bus-stop-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 3870,
+      "height": 2855,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.4196,
+      "appliedNotches": 5,
+      "scores": {
+        "full": {
+          "vit": 0.2241,
+          "dino": 0.0896,
+          "deep": 0.1654,
+          "legacy": 0.158
+        },
+        "rect": {
+          "vit": 0.0368,
+          "dino": 0.1735,
+          "deep": 0.0649,
+          "legacy": 0.0119
+        },
+        "notch": {
+          "vit": 0.0368,
+          "dino": 0.1736,
+          "deep": 0.0649,
+          "legacy": 0.0119
+        }
+      }
+    },
+    {
+      "id": "matched-real-wuppertal-station-ad-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 2595,
+      "height": 3616,
+      "recaptureTier": "none",
+      "quadDetected": true,
+      "quadSource": "hybrid",
+      "innerTrimmed": true,
+      "innerTrimFrac": 0.6215,
+      "appliedNotches": 24,
+      "scores": {
+        "full": {
+          "vit": 0.2847,
+          "dino": 0.4246,
+          "deep": 0.3307,
+          "legacy": 0.38
+        },
+        "rect": {
+          "vit": 0.5609,
+          "dino": 0.5599,
+          "deep": 0.5606,
+          "legacy": 0.5845
+        },
+        "notch": {
+          "vit": 0.3534,
+          "dino": 0.5556,
+          "deep": 0.422,
+          "legacy": 0.3256
+        }
+      }
+    },
+    {
+      "id": "matched-real-arles-expo-photo-poster",
+      "truth": "real",
+      "camera": "",
+      "license": "CC BY-SA 4.0",
+      "width": 2571,
+      "height": 3854,
+      "recaptureTier": "none",
+      "quadDetected": false,
+      "quadSource": "none",
+      "innerTrimmed": false,
+      "innerTrimFrac": 0,
+      "appliedNotches": 0,
+      "scores": {
+        "full": {
+          "vit": 0.1784,
+          "dino": 0.1294,
+          "deep": 0.1598,
+          "legacy": 0.1367
+        },
+        "rect": {
+          "vit": 0.1784,
+          "dino": 0.1294,
+          "deep": 0.1598,
+          "legacy": 0.1367
+        },
+        "notch": {
+          "vit": 0.1784,
+          "dino": 0.1294,
+          "deep": 0.1598,
+          "legacy": 0.1367
+        }
+      }
+    }
+  ]
+}
