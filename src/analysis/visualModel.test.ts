@@ -231,7 +231,7 @@ describe("visualModel math & calibration", () => {
     expect(getVisualProfileForTier("deep")).toBe(DEEP_VISUAL_PROFILE);
     expect(DEEP_VISUAL_PROFILE!.models).toHaveLength(2);
     expect(DEEP_VISUAL_PROFILE!.ensembleMethod).toBe("log-odds");
-    expect(getDeepScanExtraBytes()).toBe(62_662_881);
+    expect(getDeepScanExtraBytes()).toBe(62_663_223);
     const dinoSpec = DEEP_VISUAL_PROFILE!.models[1]!;
     expect(dinoSpec.revision).toMatch(/^[a-f0-9]{40}$/);
     expect(dinoSpec.sha256).toMatch(/^[a-f0-9]{64}$/);
@@ -258,11 +258,11 @@ describe("visualModel math & calibration", () => {
     // Poster Mode must expose measured real physical-print stats rather than digital-original stats
     expect(PRINT_POSTER_BENCHMARK_SUMMARY).toEqual({
       corpusSize: 51,
-      aiRecall: 0.3333,
-      nonAiFpr: 0.0667,
-      evaluatedAt: "2026-12-26T14:32:15.362Z",
-      rocAuc: 0.6556,
-      tprAt5Fpr: 0.1905,
+      aiRecall: 0.4286,
+      nonAiFpr: 0.0333,
+      evaluatedAt: "2026-12-27T01:58:15.013Z",
+      rocAuc: 0.7429,
+      tprAt5Fpr: 0.4286,
     });
     expect(PRINT_POSTER_BENCHMARK_SUMMARY.aiRecall).toBeLessThan(1.0);
     expect(PRINT_POSTER_BENCHMARK_SUMMARY.nonAiFpr).toBeGreaterThan(0);

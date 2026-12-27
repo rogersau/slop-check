@@ -90,11 +90,6 @@ async function stageSpec(spec) {
 
   const localCandidates = [
     join(ROOT, ".cache/visual-clues-eval/models", spec.localSlug, spec.onnxPath),
-    join(ROOT, ".cache/visual-clues-eval/models/slop-check-vit384-v5/soup_v5_800_a50_fp16.onnx"),
-    join(
-      ROOT,
-      ".cache/visual-clues-eval/models/slop-check-dinov2-b336-v2/dinov2_b336_v2_q4_bs32.onnx",
-    ),
   ];
 
   let modelBytes = null;

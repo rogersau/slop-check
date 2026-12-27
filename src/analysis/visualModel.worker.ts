@@ -35,7 +35,10 @@ import {
 } from "./visualModel";
 import {
   aggregateMultiViewScores,
+  combinePosterMultiViewScores,
   extractNativeDetailPatches,
+  extractPosterCenterCrop,
+  extractPosterInteriorTiles,
   type MultiViewScoreSample,
   type VisualMultiCropSummary,
 } from "./visualMultiCrop";
@@ -761,13 +764,21 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
   }
 
   const thresholds = getVisualThresholdsForMode(scanMode, profile);
+  const workingRaster: RasterBuffer = { width, height, data: rgba };
+  const isStraightenedPoster = Boolean(rectifiedBuffer || shouldAutoStraighten);
   const maxPatchesNeeded =
     scanMode === "standard"
       ? Math.max(0, ...runtimes.map((r) => r.spec.multiCropMaxPatches ?? 0))
       : 0;
   const nativePatches =
     maxPatchesNeeded > 0
-      ? extractNativeDetailPatches({ width, height, data: rgba }, { maxPatches: maxPatchesNeeded })
+      ? extractNativeDetailPatches(workingRaster, { maxPatches: maxPatchesNeeded })
+      : [];
+  const posterCenterCrop =
+    scanMode === "printed-poster" ? extractPosterCenterCrop(workingRaster) : null;
+  const posterInteriorTiles =
+    scanMode === "printed-poster" && isStraightenedPoster
+      ? extractPosterInteriorTiles(workingRaster)
       : [];
 
   const runSingleView = async (
@@ -801,7 +812,40 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
     let finalScore = globalOut.score;
     let finalLogit = globalOut.rawLogit;
 
-    if (patchesForModel.length > 0) {
+    if (scanMode === "printed-poster" && posterCenterCrop) {
+      const posterExtraViews = 1 + posterInteriorTiles.length;
+      emitProgress({
+        phase: "inferring",
+        percent: Math.round(20 + ((i + 1 / (posterExtraViews + 1)) / runtimes.length) * 75),
+        bytesLoaded: profile.totalSizeBytes,
+        bytesTotal: profile.totalSizeBytes,
+        detail: `Scanning poster interior center view (${runtime.spec.label})…`,
+      });
+      const centerOut = await runSingleView(
+        runtime,
+        posterCenterCrop.data,
+        posterCenterCrop.width,
+        posterCenterCrop.height,
+      );
+      const tileScores: number[] = [];
+      for (let tIdx = 0; tIdx < posterInteriorTiles.length; tIdx++) {
+        const tile = posterInteriorTiles[tIdx]!;
+        emitProgress({
+          phase: "inferring",
+          percent: Math.round(
+            20 + ((i + (tIdx + 2) / (posterExtraViews + 1)) / runtimes.length) * 75,
+          ),
+          bytesLoaded: profile.totalSizeBytes,
+          bytesTotal: profile.totalSizeBytes,
+          detail: `Scanning poster interior tile ${tIdx + 1}/${posterInteriorTiles.length} (${runtime.spec.label})…`,
+        });
+        const tileOut = await runSingleView(runtime, tile.data, tile.width, tile.height);
+        tileScores.push(tileOut.score);
+      }
+      const posterAgg = combinePosterMultiViewScores(globalOut.score, centerOut.score, tileScores);
+      finalScore = posterAgg.score;
+      finalLogit = null;
+    } else if (patchesForModel.length > 0) {
       const patchSamples: MultiViewScoreSample[] = [];
       for (let pIdx = 0; pIdx < patchesForModel.length; pIdx++) {
         const patch = patchesForModel[pIdx]!;
@@ -857,13 +901,18 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
   const interpreted = interpretVisualScore(aiScore, thresholds, scanMode);
   const totalInferenceMs = Number((performance.now() - inferStart).toFixed(1));
 
+  const posterMultiViewNote =
+    posterInteriorTiles.length > 0
+      ? ` + multi-view poster scan (whole + 75% center + ${posterInteriorTiles.length} interior tiles)`
+      : " + multi-view poster scan (whole + 75% center)";
+
   const preprocessingParity =
     rectifiedBuffer || shouldAutoStraighten
-      ? `${profile.preprocessingParity} · ${shouldAutoStraighten ? "Auto-straightened" : "Straightened"} poster${autoTrimmedPosterArtwork ? " + inner artwork trim" : " crop"}${descreened ? " + selective 2D FFT halftone notch" : ""}`
+      ? `${profile.preprocessingParity} · ${shouldAutoStraighten ? "Auto-straightened" : "Straightened"} poster${autoTrimmedPosterArtwork ? " + inner artwork trim" : " crop"}${descreened ? " + selective 2D FFT halftone notch" : ""}${posterMultiViewNote}`
       : croppedRegion
         ? `${profile.preprocessingParity} · ${croppedRegion.source === "auto-screenshot" ? "Auto-cropped" : "Cropped"} screenshot region (${croppedRegion.croppedWidth}×${croppedRegion.croppedHeight} from ${croppedRegion.originalWidth}×${croppedRegion.originalHeight})`
         : scanMode === "printed-poster"
-          ? `${profile.preprocessingParity} · Printed-poster thresholds`
+          ? `${profile.preprocessingParity} · Printed-poster thresholds${posterMultiViewNote}`
           : profile.preprocessingParity;
 
   const limitations =

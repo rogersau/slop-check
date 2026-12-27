@@ -269,7 +269,7 @@ export function ResultView({
           scanMode: "printed-poster",
           posterQuad: posterQuad.artworkQuad ?? posterQuad.quad,
           autoTrimArtwork: !posterQuad.artworkQuad,
-          descreen: true,
+          descreen: Boolean(recapture && recapture.metrics.halftone.rosetteScore >= 0.45),
         });
         return;
       }
@@ -287,13 +287,7 @@ export function ResultView({
       }
       visualController.run(scanTier === "deep" ? { scanTier: "deep" } : undefined);
     },
-    [
-      canAutoStraightenPoster,
-      posterQuad,
-      recapture?.likelihoodTier,
-      screenshotCrop,
-      visualController,
-    ],
+    [canAutoStraightenPoster, posterQuad, recapture, screenshotCrop, visualController],
   );
 
   const defaultVisualRun = useCallback(() => {

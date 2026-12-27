@@ -3,8 +3,11 @@ import type { RasterBuffer } from "./pixelForensics";
 import { sigmoid } from "./visualModel";
 import {
   aggregateMultiViewScores,
+  combinePosterMultiViewScores,
   computePatchDetailScore,
   extractNativeDetailPatches,
+  extractPosterCenterCrop,
+  extractPosterInteriorTiles,
 } from "./visualMultiCrop";
 
 function makeTexturedRaster(width: number, height: number, flatHalf = false): RasterBuffer {
@@ -107,5 +110,53 @@ describe("visualMultiCrop", () => {
     expect(res.score).toBeLessThan(0.35);
     expect(res.summary?.localizedPeak?.score).toBeGreaterThan(0.95);
     expect(res.summary?.localizedPeak?.rect).toEqual(spikeRect);
+  });
+
+  it("extracts non-mutating 75% center crops and gates 4 interior 55% poster tiles strictly to >=640px short edge", () => {
+    const small = makeTexturedRaster(639, 900);
+    const smallSnap = new Uint8ClampedArray(small.data);
+    const smallCenter = extractPosterCenterCrop(small);
+    expect(smallCenter.width).toBe(Math.round(639 * 0.75));
+    expect(smallCenter.height).toBe(Math.round(900 * 0.75));
+    // Below 640px short edge -> tiles disabled to prevent blurry micro-crops
+    expect(extractPosterInteriorTiles(small)).toEqual([]);
+    expect(small.data.every((v, idx) => v === smallSnap[idx])).toBe(true);
+
+    const large = makeTexturedRaster(1000, 800);
+    const largeSnap = new Uint8ClampedArray(large.data);
+    const tiles = extractPosterInteriorTiles(large);
+    expect(tiles).toHaveLength(4);
+    for (const t of tiles) {
+      expect(t.width).toBe(550);
+      expect(t.height).toBe(440);
+      expect(t.data.length).toBe(550 * 440 * 4);
+      // Mutating a tile copy must never touch source pixels
+      t.data[0] = (t.data[0]! + 77) & 255;
+    }
+    expect(large.data.every((v, idx) => v === largeSnap[idx])).toBe(true);
+  });
+
+  it("combines poster multi-view scores in log-odds space and rejects out-of-range inputs", () => {
+    const c75Only = combinePosterMultiViewScores(0.5, 0.9);
+    expect(c75Only.viewCount).toBe(2);
+    expect(c75Only.top2TileScore).toBeNull();
+    expect(c75Only.score).toBeCloseTo(c75Only.c75Score, 6);
+    expect(c75Only.score).toBeGreaterThan(0.7);
+    expect(c75Only.score).toBeLessThan(0.9);
+
+    // 4 interior tiles: top-2 blend lifts strong interior artwork while filtering out a single noisy corner
+    const withTiles = combinePosterMultiViewScores(0.6, 0.85, [0.98, 0.94, 0.2, 0.15]);
+    expect(withTiles.viewCount).toBe(6);
+    expect(withTiles.top2TileScore).not.toBeNull();
+    expect(withTiles.top2TileScore!).toBeGreaterThan(0.95);
+    expect(withTiles.score).toBeGreaterThan(withTiles.c75Score);
+
+    // Single high tile alone cannot spike as strongly when the second-highest tile is low
+    const oneSpikyTile = combinePosterMultiViewScores(0.3, 0.3, [0.98, 0.15, 0.12, 0.1]);
+    expect(oneSpikyTile.score).toBeLessThan(0.8);
+
+    expect(() => combinePosterMultiViewScores(-0.1, 0.5)).toThrow(RangeError);
+    expect(() => combinePosterMultiViewScores(0.5, 1.1)).toThrow(RangeError);
+    expect(() => combinePosterMultiViewScores(0.5, 0.5, [0.2, Number.NaN])).toThrow(RangeError);
   });
 });

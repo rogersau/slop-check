@@ -29,6 +29,31 @@ export const GLOBAL_LOGIT_WEIGHT = 0.55;
 export const LOCALIZED_PEAK_MIN_SCORE = 0.93;
 export const LOCALIZED_PEAK_MIN_DELTA = 0.25;
 
+/**
+ * Empirically validated resolution-gated multi-view constants for photographed
+ * printed posters (`scanMode === "printed-poster"`).
+ *
+ * Pairing the whole straightened poster with a 75% interior center crop — plus
+ * 4 overlapping 55% interior tiles ONLY on straightened posters with
+ * `min(width, height) >= 640px` — lifts real-print ROC-AUC dramatically while
+ * protecting lower-resolution mobile/social photos from blurry micro-tiles.
+ */
+export const POSTER_MULTIVIEW_CENTER_FRACTION = 0.75;
+export const POSTER_MULTIVIEW_MIN_TILE_EDGE = 640;
+export const POSTER_MULTIVIEW_TILE_FRACTION = 0.55;
+export const POSTER_MULTIVIEW_TILE_MARGIN = 0.05;
+
+export type PosterMultiViewResult = {
+  /** Final multi-view calibrated score in [0, 1]. */
+  score: number;
+  /** Whole + 75% center-crop log-odds blend in [0, 1]. */
+  c75Score: number;
+  /** Top-2 interior tile log-odds blend in [0, 1], or `null` when tiles were skipped. */
+  top2TileScore: number | null;
+  /** Total views evaluated (2 for whole+center, 6 when 4 interior tiles are active). */
+  viewCount: number;
+};
+
 export type NativePatchCrop = {
   /** Pixel origin (inclusive) in the source raster. */
   x: number;
@@ -290,5 +315,123 @@ export function aggregateMultiViewScores(
       nativeMaxScore,
       ...(localizedPeak ? { localizedPeak } : {}),
     },
+  };
+}
+
+function clampedLogOdds(score: number): number {
+  if (!Number.isFinite(score) || score < 0 || score > 1) {
+    throw new RangeError(`Poster multi-view score must be finite in [0, 1], got ${score}`);
+  }
+  const p = Math.min(1 - 1e-6, Math.max(1e-6, score));
+  return Math.log(p / (1 - p));
+}
+
+/**
+ * Extracts a centered interior crop from `raster` without mutating it.
+ * Used in printed-poster mode (`fraction = 0.75`) to suppress noisy outer frames,
+ * gallery walls, and border typography while preserving semantic artwork context.
+ */
+export function extractPosterCenterCrop(
+  raster: RasterBuffer,
+  fraction = POSTER_MULTIVIEW_CENTER_FRACTION,
+): RasterBuffer {
+  if (!Number.isFinite(fraction) || fraction <= 0 || fraction > 1) {
+    throw new RangeError(`Poster center-crop fraction must be in (0, 1], got ${fraction}`);
+  }
+  const cw = Math.min(
+    raster.width,
+    Math.max(1, Math.min(raster.width, Math.max(32, Math.round(raster.width * fraction)))),
+  );
+  const ch = Math.min(
+    raster.height,
+    Math.max(1, Math.min(raster.height, Math.max(32, Math.round(raster.height * fraction)))),
+  );
+  return sliceExactCopy(raster, (raster.width - cw) / 2, (raster.height - ch) / 2, cw, ch);
+}
+
+/**
+ * Extracts 4 overlapping interior quadrant tiles (55% width/height with 5% outer
+ * margin) from a perspective-straightened poster without mutating `raster`.
+ *
+ * Returns `[]` whenever `min(width, height) < minEdge` (default 640 px) so
+ * lower-resolution mobile/social photos are never degraded into blurry micro-tiles.
+ */
+export function extractPosterInteriorTiles(
+  raster: RasterBuffer,
+  options: { minEdge?: number; tileFraction?: number; marginFraction?: number } = {},
+): RasterBuffer[] {
+  const minEdge = options.minEdge ?? POSTER_MULTIVIEW_MIN_TILE_EDGE;
+  const tileFraction = options.tileFraction ?? POSTER_MULTIVIEW_TILE_FRACTION;
+  const marginFraction = options.marginFraction ?? POSTER_MULTIVIEW_TILE_MARGIN;
+
+  if (!Number.isFinite(tileFraction) || tileFraction <= 0 || tileFraction > 1) {
+    throw new RangeError(`Poster tileFraction must be in (0, 1], got ${tileFraction}`);
+  }
+  if (!Number.isFinite(marginFraction) || marginFraction < 0 || marginFraction >= 0.45) {
+    throw new RangeError(`Poster marginFraction must be in [0, 0.45), got ${marginFraction}`);
+  }
+  if (Math.min(raster.width, raster.height) < minEdge) {
+    return [];
+  }
+
+  const cw = Math.min(raster.width, Math.max(32, Math.round(raster.width * tileFraction)));
+  const ch = Math.min(raster.height, Math.max(32, Math.round(raster.height * tileFraction)));
+  const mx = Math.round(raster.width * marginFraction);
+  const my = Math.round(raster.height * marginFraction);
+  const rx = Math.max(0, raster.width - cw - mx);
+  const ry = Math.max(0, raster.height - ch - my);
+
+  return [
+    sliceExactCopy(raster, mx, my, cw, ch),
+    sliceExactCopy(raster, rx, my, cw, ch),
+    sliceExactCopy(raster, mx, ry, cw, ch),
+    sliceExactCopy(raster, rx, ry, cw, ch),
+  ];
+}
+
+/**
+ * Combines whole-poster, 75% interior center-crop, and optional resolution-gated
+ * interior tile scores in log-odds space:
+ *   - `c75Score = sigmoid(0.5 * (logit(whole) + logit(center)))`
+ *   - When >=2 interior tiles are provided:
+ *     `top2 = sigmoid(0.65 * logit(tile_max1) + 0.35 * logit(tile_max2))`
+ *     `score = sigmoid(0.5 * (logit(c75Score) + logit(top2)))`
+ *   - When no tiles are provided, returns `c75Score`.
+ */
+export function combinePosterMultiViewScores(
+  wholeScore: number,
+  centerScore: number,
+  tileScores: readonly number[] = [],
+): PosterMultiViewResult {
+  const c75Logit = 0.5 * (clampedLogOdds(wholeScore) + clampedLogOdds(centerScore));
+  const c75Score = logisticSigmoid(c75Logit);
+
+  if (tileScores.length === 0) {
+    return {
+      score: c75Score,
+      c75Score,
+      top2TileScore: null,
+      viewCount: 2,
+    };
+  }
+
+  const sortedTiles = [...tileScores].map((s) => {
+    clampedLogOdds(s);
+    return s;
+  });
+  sortedTiles.sort((a, b) => b - a);
+
+  const top2Logit =
+    sortedTiles.length >= 2
+      ? 0.65 * clampedLogOdds(sortedTiles[0]!) + 0.35 * clampedLogOdds(sortedTiles[1]!)
+      : clampedLogOdds(sortedTiles[0]!);
+  const top2TileScore = logisticSigmoid(top2Logit);
+  const score = logisticSigmoid(0.5 * (c75Logit + top2Logit));
+
+  return {
+    score,
+    c75Score,
+    top2TileScore,
+    viewCount: 2 + tileScores.length,
   };
 }

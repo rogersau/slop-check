@@ -143,13 +143,14 @@ export const MAX_VISUAL_SCAN_PIXELS = 40_000_000;
 
 /**
  * Empirically validated printed-poster ("analog hole") thresholds for
- * `slop-check-vit384-v2-fp16` with a wide abstention band (0.35–0.94) to absorb
+ * `slop-check-vit384-v3-fp16` with a wide abstention band (0.35–0.94) to absorb
  * print halftone, paper grain, camera optics, and border/typography drift.
  *
- * Validated on 51 real camera/smartphone photographs of physically printed posters,
- * exhibition panels, banners, billboards, signs, and menus (21 printed-AI vs. 30
- * pre-2022 printed-real across 35+ distinct real cameras), plus 20 CGL real
- * commercial posters (`0/20` FPR at `>=0.94`).
+ * Validated on 51 held-out real camera/smartphone photographs of physically
+ * printed posters, exhibition panels, banners, billboards, signs, and menus
+ * (21 printed-AI vs. 30 pre-2022 printed-real across 35+ distinct cameras),
+ * an independent 42-image real-print dev set, plus 20 CGL real commercial
+ * posters (`0/20` FPR at `>=0.94`).
  */
 export const PRINT_POSTER_THRESHOLDS: VisualThresholds = {
   noStrongMax: 0.35,
@@ -158,22 +159,23 @@ export const PRINT_POSTER_THRESHOLDS: VisualThresholds = {
 };
 
 /**
- * Empirically measured real physical-print benchmark summary for
- * `slop-check-vit384-v2-fp16` + `PosterQuadNet-v1` + 2D FFT notch on 51 real
- * camera/smartphone photographs of physically printed materials (21 printed-AI
- * vs. 30 pre-2022 printed-real across 35+ cameras, `2026-12-26`):
- *   - `@0.94` (`moderateMin`): 7/21 (33.3%) AI recall, 2/30 (6.7%) non-AI FPR
- *   - `@0.965` (`strongMin`): 4/21 (19.1%) AI recall, 1/30 (3.3%) overall FPR
- *     (0/17 = 0.0% FPR on the auto-rectified subset)
- *   - `ROC-AUC`: 0.6556 (up from 0.5540 on raw uncropped photos; +0.102 lift)
+ * Empirically measured held-out real physical-print benchmark summary for
+ * `slop-check-vit384-v3-fp16` + `PosterQuadNet-v1` + Resolution-Gated Multi-View
+ * Poster Scan on 51 untouched real camera/smartphone photographs of physically
+ * printed materials (21 printed-AI vs. 30 pre-2022 printed-real across 35+
+ * cameras, `2026-12-27`):
+ *   - `@0.94` (`moderateMin`): 9/21 (42.9%) AI recall, 1/30 (3.3%) non-AI FPR
+ *   - `@0.965` (`strongMin`): 7/21 (33.3%) AI recall, 0/30 (0.0%) non-AI FPR
+ *   - `ROC-AUC`: 0.7429 overall (0.7605 on auto-rectified prints; Deep Scan
+ *     ensemble reaches 0.7762 overall / 0.8151 auto-rectified at 0/30 FPR)
  */
 export const PRINT_POSTER_BENCHMARK_SUMMARY: VisualBenchmarkSummary = {
   corpusSize: 51,
-  aiRecall: 0.3333,
-  nonAiFpr: 0.0667,
-  evaluatedAt: "2026-12-26T14:32:15.362Z",
-  rocAuc: 0.6556,
-  tprAt5Fpr: 0.1905,
+  aiRecall: 0.4286,
+  nonAiFpr: 0.0333,
+  evaluatedAt: "2026-12-27T01:58:15.013Z",
+  rocAuc: 0.7429,
+  tprAt5Fpr: 0.4286,
 };
 
 export const PRINT_POSTER_ANALOG_HOLE_CAVEAT =
@@ -181,7 +183,7 @@ export const PRINT_POSTER_ANALOG_HOLE_CAVEAT =
 
 export const PRINT_POSTER_LIMITATIONS: readonly string[] = [
   PRINT_POSTER_ANALOG_HOLE_CAVEAT,
-  "Measured on 51 real camera/smartphone photos of physically printed posters, signs, banners, and menus (21 printed-AI vs. 30 pre-2022 printed-real): 33% AI recall at 7% FPR (>=0.94), 19% strong recall at 3% FPR (>=0.965; 0% on auto-rectified prints).",
+  "Measured on 51 real held-out camera/smartphone photos of physically printed posters, signs, banners, and menus (21 printed-AI vs. 30 pre-2022 printed-real): 43% AI recall at 3% FPR (>=0.94), 33% strong recall at 0% FPR (>=0.965), ROC-AUC 0.743 (0.761 auto-rectified; Deep Scan 0.776 / 0.815 at 0% FPR).",
   "Crisp poster borders and vector typography can raise false positives — framing the artwork interior improves reliability.",
   "Visual model scores are learned pattern indicators, not calibrated probabilities or cryptographic proof of authorship.",
   "Many distant, weathered, backlit, or painterly printed AI posters score low or inconclusive — no strong signal never proves a print is human-made.",
@@ -189,36 +191,38 @@ export const PRINT_POSTER_LIMITATIONS: readonly string[] = [
 
 /**
  * Empirically validated default browser detector profile.
- * WiSE-FT (α=0.50) fine-tuned from CommunityForensics Low-Quality 2026 ViT-Small/384
- * with selective teacher logit anchoring, frontier-2026 generators, wild Reddit images,
- * physical CMYK halftone + JPEG + FFT-notch print-recapture, and hard human-art/vector/
- * cartoon/poster negatives. Self-hosted as two <21 MiB same-origin static shards verified
- * against the full-file SHA-256 before ONNX Runtime execution.
+ * Print-invariant fine-tune (`ViT-Small/384 v3`, FP16) trained from
+ * CommunityForensics-2026 with dual-view clean-to-recapture consistency, wild
+ * camera/glass/halftone/ISP simulation, multi-panel poster layouts, dense
+ * typography, frontier-2025/2026 generators (FLUX.2, Nano Banana, Seedream,
+ * GPT-Image, Recraft v3), and hard human-art/signage/print-ad negatives.
+ * Self-hosted as two <21 MiB same-origin static shards verified against the
+ * full-file SHA-256 before ONNX Runtime execution.
  */
 export const ACTIVE_VISUAL_PROFILE: VisualDetectorProfile = {
-  id: "slop-check-vit384-v2-fp16",
-  label: "Slop Check ViT-384 v2 (WiSE-FT · FP16)",
-  revision: "396f3fef4ea40da14e9460e1a1bc0aa0ba968955",
+  id: "slop-check-vit384-v3-fp16",
+  label: "Slop Check ViT-384 v3 (Print-Invariant · FP16)",
+  revision: "e6c2b18ee1b7066868be6818cde1ad6c838074b2",
   license: "CC-BY-NC-4.0 (fine-tuned from MIT CommunityForensics-2026 base)",
   totalSizeBytes: 43_772_290,
   models: [
     {
-      id: "slop-check-vit384-v2-fp16",
-      label: "Slop Check ViT-384 v2 (WiSE-FT · FP16)",
+      id: "slop-check-vit384-v3-fp16",
+      label: "Slop Check ViT-384 v3 (Print-Invariant · FP16)",
       repoId: "rogersau/slop-check",
-      revision: "396f3fef4ea40da14e9460e1a1bc0aa0ba968955",
+      revision: "e6c2b18ee1b7066868be6818cde1ad6c838074b2",
       license: "CC-BY-NC-4.0",
-      localSlug: "slop-check-vit384-v2-fp16",
+      localSlug: "slop-check-vit384-v3-fp16",
       subfolder: "",
-      modelFileName: "slop_check_vit384_v2_fp16",
-      onnxPath: "slop_check_vit384_v2_fp16.onnx",
+      modelFileName: "slop_check_vit384_v3_fp16",
+      onnxPath: "slop_check_vit384_v3_fp16.onnx",
       shardCount: 2,
       releaseAssetUrl:
-        "https://github.com/rogersau/slop-check/releases/download/model-vit384-v2-2026-12/slop_check_vit384_v2_fp16.onnx",
+        "https://github.com/rogersau/slop-check/releases/download/model-vit384-v3-2026-12/slop_check_vit384_v3_fp16.onnx",
       remoteFallback: "none",
       multiCropMaxPatches: 3,
       sizeBytes: 43_772_290,
-      sha256: "396f3fef4ea40da14e9460e1a1bc0aa0ba968955f5b1db83fdaac13b0c942a9f",
+      sha256: "e6c2b18ee1b7066868be6818cde1ad6c838074b20e63217cd7def5cd6df0bf93",
       weight: 1.0,
       preprocess: {
         resize: {
@@ -249,9 +253,9 @@ export const ACTIVE_VISUAL_PROFILE: VisualDetectorProfile = {
   benchmarkSummary: {
     corpusSize: 58,
     aiRecall: 1.0,
-    nonAiFpr: 0.0238,
-    evaluatedAt: "2026-12-26T10:42:00.000Z",
-    rocAuc: 0.9955,
+    nonAiFpr: 0.0714,
+    evaluatedAt: "2026-12-27T01:21:00.000Z",
+    rocAuc: 0.994,
     tprAt5Fpr: 1.0,
   },
   limitations: [
@@ -264,43 +268,42 @@ export const ACTIVE_VISUAL_PROFILE: VisualDetectorProfile = {
 
 /**
  * Optional orthogonal "Deep Scan" 2-model ensemble profile pairing our primary
- * `ViT-Small/384 v2` (multi-crop) with `DINOv2-Base/336` (87.1M LVD-142M
+ * `ViT-Small/384 v3` with print-invariant `DINOv2-Base/336 v2` (87.1M LVD-142M
  * self-supervised backbone + multi-layer feature fusion, Q4 MatMulNBits
  * 59.8 MB in 3 same-origin <20 MiB shards). Combines both architectures via
- * clamped Bayesian log-odds (`0.65 ViT-384 + 0.35 DINOv2-Base`) — lifting
- * Wild Reddit TPR@5%FPR dramatically (DINOv2 solo 85.0% vs ViT 57.5%), cutting
- * local real-world moderate FPR in half (4.8% -> 2.4%), and preserving 100%
- * modern AI recall.
+ * clamped Bayesian log-odds (`0.65 ViT-384 v3 + 0.35 DINOv2-Base 336 v2`) —
+ * lifting held-out physical-print ROC-AUC to 0.776 overall / 0.815 auto-rectified
+ * at 0/30 real FPR while preserving 0.991 digital ROC-AUC and 100% modern AI recall.
  */
 export const DEEP_VISUAL_PROFILE: VisualDetectorProfile | null = {
-  id: "slop-check-deep-ensemble-v1",
-  label: "Slop Check Deep Scan (ViT-384 v2 + DINOv2-Base 336 · 2-Model Ensemble)",
-  revision: "e1cc39f51a71f34e09bb0f4f9d2cde68b33f265b",
-  license: "CC-BY-NC-4.0 (ViT-384 WiSE-FT + Apache-2.0 DINOv2-Base LVD-142M fine-tune)",
+  id: "slop-check-deep-ensemble-v2",
+  label: "Slop Check Deep Scan (ViT-384 v3 + DINOv2-Base 336 v2 · 2-Model Ensemble)",
+  revision: "90993e5f127c7c79c70bbea8bf44ee39ddff37f5",
+  license: "CC-BY-NC-4.0 (ViT-384 v3 + Apache-2.0 DINOv2-Base LVD-142M v2 fine-tune)",
   ensembleMethod: "log-odds",
-  totalSizeBytes: 43_772_290 + 62_662_881,
+  totalSizeBytes: 43_772_290 + 62_663_223,
   models: [
     {
       ...ACTIVE_VISUAL_PROFILE.models[0]!,
       weight: 0.65,
     },
     {
-      id: "slop-check-dinov2-b336-q4",
-      label: "Slop Check DINOv2-Base 336 (LVD-142M · Q4)",
+      id: "slop-check-dinov2-b336-v2-q4",
+      label: "Slop Check DINOv2-Base 336 v2 (Print-Invariant · Q4)",
       repoId: "rogersau/slop-check",
-      revision: "e1cc39f51a71f34e09bb0f4f9d2cde68b33f265b",
+      revision: "90993e5f127c7c79c70bbea8bf44ee39ddff37f5",
       license: "CC-BY-NC-4.0",
-      localSlug: "slop-check-dinov2-b336-q4",
+      localSlug: "slop-check-dinov2-b336-v2-q4",
       subfolder: "",
-      modelFileName: "slop_check_dinov2_b336_q4",
-      onnxPath: "slop_check_dinov2_b336_q4.onnx",
+      modelFileName: "slop_check_dinov2_b336_v2_q4",
+      onnxPath: "slop_check_dinov2_b336_v2_q4.onnx",
       shardCount: 3,
       releaseAssetUrl:
-        "https://github.com/rogersau/slop-check/releases/download/model-dinov2-b336-v2026-12/slop_check_dinov2_b336_q4.onnx",
+        "https://github.com/rogersau/slop-check/releases/download/model-dinov2-b336-v2-2026-12/slop_check_dinov2_b336_v2_q4.onnx",
       remoteFallback: "none",
       multiCropMaxPatches: 0,
-      sizeBytes: 62_662_881,
-      sha256: "e1cc39f51a71f34e09bb0f4f9d2cde68b33f265bd4ee80d1f395aaece11b9d9f",
+      sizeBytes: 62_663_223,
+      sha256: "90993e5f127c7c79c70bbea8bf44ee39ddff37f5732faebf687f461207d16781",
       weight: 0.35,
       preprocess: {
         resize: {
@@ -316,8 +319,8 @@ export const DEEP_VISUAL_PROFILE: VisualDetectorProfile | null = {
       },
       output: {
         kind: "sigmoid",
-        slope: 1.3287490125163421,
-        intercept: -0.16269327081634166,
+        slope: 1.1835745171188867,
+        intercept: -0.008617855944642738,
       },
     },
   ],
@@ -327,18 +330,18 @@ export const DEEP_VISUAL_PROFILE: VisualDetectorProfile | null = {
     strongMin: 0.85,
   },
   preprocessingParity:
-    "2-architecture ensemble: ViT-384 (440 -> 384x384 + up to 3 native 1:1 patches) + DINOv2-Base (384 -> 336x336 patch14_reg4) blended via clamped Bayesian log-odds",
+    "2-architecture ensemble: ViT-384 v3 (440 -> 384x384 + up to 3 native 1:1 patches) + DINOv2-Base v2 (384 -> 336x336 patch14_reg4) blended via clamped Bayesian log-odds",
   benchmarkSummary: {
     corpusSize: 58,
     aiRecall: 1.0,
-    nonAiFpr: 0.0238,
-    evaluatedAt: "2026-12-26T12:57:00.000Z",
+    nonAiFpr: 0.0476,
+    evaluatedAt: "2026-12-27T01:45:00.000Z",
     rocAuc: 0.9911,
     tprAt5Fpr: 1.0,
   },
   limitations: [
     "Visual model scores are learned pattern indicators, not calibrated probabilities or cryptographic proof of authorship.",
-    "Combining two distinct architectures improves wild-social robustness and reduces fine-art false positives, but heavy downscaling, partial edits, or unseen generators can still reduce accuracy.",
+    "Combining two distinct architectures improves wild-social and photographed-print robustness and reduces fine-art false positives, but heavy downscaling, partial edits, or unseen generators can still reduce accuracy.",
     "Stylized digital illustrations and heavily processed photographs can occasionally trigger false positives even across two architectures.",
     "No strong visual AI signal does not prove an image is human-made.",
   ],

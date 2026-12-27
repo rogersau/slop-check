@@ -3,12 +3,14 @@
  * Real Physical-Print Calibration Benchmark (21 printed-AI vs. 30 pre-2022 printed-real)
  * comparing ALL live & baseline browser visual models end-to-end:
  *   1. Legacy base: `commfor-lowq-2026-fp16`
- *   2. LIVE Standard Scan: `slop-check-vit384-v2-fp16` (WiSE-FT print-augmented ViT-Small/384)
- *   3. LIVE Deep Scan component: `slop-check-dinov2-b336-q4` (DINOv2-Base/336 LVD-142M Q4)
- *   4. LIVE Deep Scan Ensemble: `0.65 ViT-384 v2 + 0.35 DINOv2-Base 336` via `combineEnsembleLogOdds`
+ *   2. LIVE Standard Scan: `slop-check-vit384-v3-fp16` (Print-Invariant ViT-Small/384)
+ *   3. LIVE Deep Scan component: `slop-check-dinov2-b336-v2-q4` (Print-Invariant DINOv2-Base/336 Q4)
+ *   4. LIVE Deep Scan Ensemble: `0.65 ViT-384 v3 + 0.35 DINOv2-Base 336 v2` via `combineEnsembleLogOdds`
  *
  * Uses exact production preprocessing, `PosterQuadNet-v1` + sub-pixel edge snapping,
- * `detectPosterArtworkCrop`, bicubic `rectifyPosterRegion` (1280px), and selective 2D FFT notch.
+ * `detectPosterArtworkCrop`, bicubic `rectifyPosterRegion` (1280px), Resolution-Gated
+ * Multi-View Poster Scan (`whole + 75% center` + 4 interior 55% tiles on straightened
+ * posters with `min(w, h) >= 640px`), and selective 2D FFT notch comparison.
  */
 
 import { createHash } from "node:crypto";
@@ -42,6 +44,11 @@ import {
   PRINT_POSTER_THRESHOLDS,
   scoreFromLogits,
 } from "../../src/analysis/visualModel.ts";
+import {
+  combinePosterMultiViewScores,
+  extractPosterCenterCrop,
+  extractPosterInteriorTiles,
+} from "../../src/analysis/visualMultiCrop.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
@@ -161,7 +168,7 @@ async function main() {
     wb.buffer.slice(wb.byteOffset, wb.byteOffset + wb.byteLength),
   );
 
-  // Load LIVE ViT-384 v2 + LIVE DINOv2-Base 336 Q4 (SHA-256 verified from public/models) + Legacy CommFor base
+  // Load LIVE ViT-384 v3 + LIVE DINOv2-Base 336 v2 Q4 (SHA-256 verified from public/models) + Legacy CommFor base
   const vitSpec = ACTIVE_VISUAL_PROFILE.models[0];
   const dinoSpec = DEEP_VISUAL_PROFILE.models[1];
   const ortOpts = { executionProviders: ["cpu"], intraOpNumThreads: 4 };
@@ -174,7 +181,7 @@ async function main() {
     ort.InferenceSession.create(dinoBytes, ortOpts),
     existsSync(LEGACY_ONNX_PATH) ? ort.InferenceSession.create(LEGACY_ONNX_PATH, ortOpts) : null,
   ]);
-  console.log("Loaded ViT-384 v2, DINOv2-Base 336 Q4, and legacy CommFor base.");
+  console.log("Loaded ViT-384 v3, DINOv2-Base 336 v2 Q4, and legacy CommFor base.");
 
   async function scoreWith(session, spec, raster) {
     const pre = preprocessRgbaToNchw(raster.data, raster.width, raster.height, spec.preprocess);
@@ -182,6 +189,18 @@ async function main() {
     const out = await session.run({ [session.inputNames[0]]: tensor });
     const logits = out[session.outputNames[0]].data;
     return Number(scoreFromLogits(logits, spec.output).score.toFixed(4));
+  }
+
+  async function scoreWithMultiView(session, spec, raster, isStraightened) {
+    const whole = await scoreWith(session, spec, raster);
+    const centerRaster = extractPosterCenterCrop(raster);
+    const center = await scoreWith(session, spec, centerRaster);
+    const tiles = isStraightened ? extractPosterInteriorTiles(raster) : [];
+    const tileScores = [];
+    for (const tile of tiles) {
+      tileScores.push(await scoreWith(session, spec, tile));
+    }
+    return Number(combinePosterMultiViewScores(whole, center, tileScores).score.toFixed(4));
   }
 
   async function scoreAllModels(raster) {
@@ -194,6 +213,21 @@ async function main() {
       ]).toFixed(4),
     );
     const legacy = legacySession ? await scoreWith(legacySession, vitSpec, raster) : null;
+    return { vit, dino, deep, legacy };
+  }
+
+  async function scoreAllModelsMultiView(raster, isStraightened) {
+    const vit = await scoreWithMultiView(vitSession, vitSpec, raster, isStraightened);
+    const dino = await scoreWithMultiView(dinoSession, dinoSpec, raster, isStraightened);
+    const deep = Number(
+      combineEnsembleLogOdds([
+        { score: vit, weight: 0.65 },
+        { score: dino, weight: 0.35 },
+      ]).toFixed(4),
+    );
+    const legacy = legacySession
+      ? await scoreWithMultiView(legacySession, vitSpec, raster, isStraightened)
+      : null;
     return { vit, dino, deep, legacy };
   }
 
@@ -252,7 +286,8 @@ async function main() {
 
     const full = await scoreAllModels(nativeRaster);
     let rect = full;
-    let notch = full;
+    let rectMultiView = await scoreAllModelsMultiView(nativeRaster, false);
+    let notchMultiView = rectMultiView;
     let appliedNotches = 0;
 
     if (quadDet.detected) {
@@ -263,12 +298,14 @@ async function main() {
         interpolation: "bicubic",
       });
       rect = await scoreAllModels(rectified);
+      rectMultiView = await scoreAllModelsMultiView(rectified, true);
       const notched = descreenHalftone(rectified, {
         method: "fft-notch",
         flattenIllumination: false,
       });
       appliedNotches = notched.appliedNotches;
-      notch = await scoreAllModels(notched);
+      notchMultiView =
+        appliedNotches > 0 ? await scoreAllModelsMultiView(notched, true) : rectMultiView;
     }
 
     const row = {
@@ -287,12 +324,12 @@ async function main() {
       innerTrimmed: Boolean(quadDet.artworkQuad),
       innerTrimFrac: quadDet.artworkTrimFraction,
       appliedNotches,
-      scores: { full, rect, notch },
+      scores: { full, rect, rectMultiView, notchMultiView },
     };
     results.push(row);
 
     console.log(
-      `[${String(i + 1).padStart(2)}/${allItems.length}] ${item.truth.toUpperCase().padEnd(4)} ${item.id.slice(0, 34).padEnd(34)} | q=${quadDet.detected ? "Y" : "."}${quadDet.artworkQuad ? "+T" : "  "} | ViT2=${notch.vit.toFixed(3)} DINO=${notch.dino.toFixed(3)} Deep=${notch.deep.toFixed(3)} (old=${notch.legacy?.toFixed(3) ?? "-"})`,
+      `[${String(i + 1).padStart(2)}/${allItems.length}] ${item.truth.toUpperCase().padEnd(4)} ${item.id.slice(0, 34).padEnd(34)} | q=${quadDet.detected ? "Y" : "."}${quadDet.artworkQuad ? "+T" : "  "} | ViT3=${rectMultiView.vit.toFixed(3)} DINO2=${rectMultiView.dino.toFixed(3)} Deep=${rectMultiView.deep.toFixed(3)} (old=${rectMultiView.legacy?.toFixed(3) ?? "-"})`,
     );
   }
 
@@ -313,13 +350,17 @@ async function main() {
         aiRows.map((r) => r.scores.rect[modelKey]),
         realRows.map((r) => r.scores.rect[modelKey]),
       ),
-      notch: summarizeScores(
-        aiRows.map((r) => r.scores.notch[modelKey]),
-        realRows.map((r) => r.scores.notch[modelKey]),
+      rectMultiView: summarizeScores(
+        aiRows.map((r) => r.scores.rectMultiView[modelKey]),
+        realRows.map((r) => r.scores.rectMultiView[modelKey]),
       ),
-      quadSubsetNotch: summarizeScores(
-        aiQ.map((r) => r.scores.notch[modelKey]),
-        realQ.map((r) => r.scores.notch[modelKey]),
+      notchMultiView: summarizeScores(
+        aiRows.map((r) => r.scores.notchMultiView[modelKey]),
+        realRows.map((r) => r.scores.notchMultiView[modelKey]),
+      ),
+      quadSubsetMultiView: summarizeScores(
+        aiQ.map((r) => r.scores.rectMultiView[modelKey]),
+        realQ.map((r) => r.scores.rectMultiView[modelKey]),
       ),
     };
   }
@@ -347,9 +388,9 @@ async function main() {
   const fmtPct = (v) => `${(v * 100).toFixed(1)}%`;
   const modelNames = {
     legacy: "Legacy `commfor-lowq-2026-fp16`",
-    vit: "LIVE Standard `ViT-384 v2` (WiSE-FT)",
-    dino: "DINOv2-Base 336 Q4 (solo)",
-    deep: "LIVE Deep Scan (`0.65 ViT-384 v2 + 0.35 DINOv2`)",
+    vit: "LIVE Standard `ViT-384 v3` (Print-Invariant)",
+    dino: "DINOv2-Base 336 v2 Q4 (solo)",
+    deep: "LIVE Deep Scan (`0.65 ViT-384 v3 + 0.35 DINOv2 v2`)",
   };
 
   const lines = [
@@ -360,19 +401,19 @@ async function main() {
     `- **Printed-Real controls:** ${realRows.length} pre-2022 (\`2012–2021\` EXIF) physically printed human-made posters, menus, exhibition prints, and transit ads across 28 distinct cameras (20 smartphones + 10 dedicated cameras).`,
     `- **Auto-crop coverage (\`PosterQuadNet-v1\` + inner trim):** ${aiQ.length}/${aiRows.length} (${fmtPct(aiQ.length / aiRows.length)}) printed-AI, ${realQ.length}/${realRows.length} (${fmtPct(realQ.length / realRows.length)}) printed-real.`,
     "",
-    "## Model Comparison (Auto-Rectified + 2D FFT Notch on All 51 Real Physical Prints)",
+    "## Model Comparison (Auto-Rectified + Resolution-Gated Multi-View on All 51 Real Physical Prints)",
     "",
-    "| Model | Full Photo AUC | Auto-Rect + Notch AUC | AI Med / Real Med | @0.78 Rec (FPR) | @0.85 Rec (FPR) | @0.94 Rec (FPR) | @0.965 Rec (FPR) |",
-    "| --- | ---: | ---: | :---: | ---: | ---: | ---: | ---: |",
+    "| Model | Full Photo AUC | Single-View Rect AUC | Multi-View AUC (No Notch) | Multi-View + FFT Notch AUC | AI Med / Real Med | @0.94 Rec (FPR) | @0.965 Rec (FPR) |",
+    "| --- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |",
   ];
 
   for (const key of ["legacy", "vit", "dino", "deep"]) {
     const s = summary[key];
     if (!s) continue;
-    const t = (x) => s.notch.thresholds.find((z) => z.thr === x);
+    const t = (x) => s.rectMultiView.thresholds.find((z) => z.thr === x);
     const fmt = (x) => `${fmtPct(t(x).aiRecall)} (${fmtPct(t(x).realFpr)})`;
     lines.push(
-      `| ${modelNames[key]} | ${s.full.rocAuc.toFixed(4)} | **${s.notch.rocAuc.toFixed(4)}** | ${s.notch.aiMedian.toFixed(3)} / ${s.notch.realMedian.toFixed(3)} | ${fmt(0.78)} | ${fmt(0.85)} | ${fmt(0.94)} | ${fmt(0.965)} |`,
+      `| ${modelNames[key]} | ${s.full.rocAuc.toFixed(4)} | ${s.rect.rocAuc.toFixed(4)} | **${s.rectMultiView.rocAuc.toFixed(4)}** | ${s.notchMultiView.rocAuc.toFixed(4)} | ${s.rectMultiView.aiMedian.toFixed(3)} / ${s.rectMultiView.realMedian.toFixed(3)} | ${fmt(0.94)} | ${fmt(0.965)} |`,
     );
   }
 
@@ -380,13 +421,13 @@ async function main() {
     "",
     "## Auto-Rectified Subset Only (`PosterQuadNet-v1` detected: 14 AI vs. 17 Pre-2022 Real)",
     "",
-    "| Model | ROC-AUC | AI Med / Real Med | @0.78 Rec (FPR) | @0.85 Rec (FPR) | @0.94 Rec (FPR) | @0.965 Rec (FPR) |",
+    "| Model | Multi-View ROC-AUC | AI Med / Real Med | @0.78 Rec (FPR) | @0.85 Rec (FPR) | @0.94 Rec (FPR) | @0.965 Rec (FPR) |",
     "| --- | ---: | :---: | ---: | ---: | ---: | ---: |",
   );
   for (const key of ["legacy", "vit", "dino", "deep"]) {
     const s = summary[key];
     if (!s) continue;
-    const q = s.quadSubsetNotch;
+    const q = s.quadSubsetMultiView;
     const t = (x) => q.thresholds.find((z) => z.thr === x);
     const fmt = (x) => `${fmtPct(t(x).aiRecall)} (${fmtPct(t(x).realFpr)})`;
     lines.push(
