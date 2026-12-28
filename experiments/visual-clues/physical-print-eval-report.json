@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-27T01:58:15.011Z",
+  "generatedAt": "2026-12-28T02:52:47.377Z",
   "counts": {
     "aiTotal": 21,
     "realTotal": 30,
@@ -19,1308 +19,1268 @@
   "summary": {
     "legacy": {
       "full": {
-        "nAi": 21,
-        "nReal": 30,
         "rocAuc": 0.5762,
-        "aiMedian": 0.6344,
-        "realMedian": 0.378,
+        "aiMedian": 0.676,
+        "realMedian": 0.255,
         "thresholds": [
-          {
-            "thr": 0.35,
-            "aiRecall": 0.6667,
-            "aiHits": 14,
-            "realFpr": 0.6,
-            "realFps": 18
-          },
           {
             "thr": 0.5,
             "aiRecall": 0.5238,
-            "aiHits": 11,
-            "realFpr": 0.4,
-            "realFps": 12
+            "realFpr": 0.3667,
+            "aiTp": 11,
+            "realFp": 11
           },
           {
-            "thr": 0.65,
+            "thr": 0.7,
             "aiRecall": 0.4762,
-            "aiHits": 10,
             "realFpr": 0.2667,
-            "realFps": 8
+            "aiTp": 10,
+            "realFp": 8
           },
           {
             "thr": 0.78,
-            "aiRecall": 0.381,
-            "aiHits": 8,
+            "aiRecall": 0.4286,
             "realFpr": 0.2,
-            "realFps": 6
+            "aiTp": 9,
+            "realFp": 6
           },
           {
             "thr": 0.85,
             "aiRecall": 0.381,
-            "aiHits": 8,
             "realFpr": 0.2,
-            "realFps": 6
+            "aiTp": 8,
+            "realFp": 6
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.381,
+            "realFpr": 0.2,
+            "aiTp": 8,
+            "realFp": 6
           },
           {
             "thr": 0.9,
             "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.1667,
-            "realFps": 5
+            "realFpr": 0.2,
+            "aiTp": 8,
+            "realFp": 6
           },
           {
             "thr": 0.94,
             "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.1333,
-            "realFps": 4
+            "realFpr": 0.2,
+            "aiTp": 8,
+            "realFp": 6
           },
           {
             "thr": 0.965,
-            "aiRecall": 0.2857,
-            "aiHits": 6,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.381,
+            "realFpr": 0.2,
+            "aiTp": 8,
+            "realFp": 6
           }
         ]
       },
       "rect": {
-        "nAi": 21,
-        "nReal": 30,
         "rocAuc": 0.6778,
-        "aiMedian": 0.7413,
-        "realMedian": 0.368,
+        "aiMedian": 0.832,
+        "realMedian": 0.2414,
         "thresholds": [
-          {
-            "thr": 0.35,
-            "aiRecall": 0.7143,
-            "aiHits": 15,
-            "realFpr": 0.5667,
-            "realFps": 17
-          },
           {
             "thr": 0.5,
             "aiRecall": 0.619,
-            "aiHits": 13,
-            "realFpr": 0.4,
-            "realFps": 12
+            "realFpr": 0.3667,
+            "aiTp": 13,
+            "realFp": 11
           },
           {
-            "thr": 0.65,
+            "thr": 0.7,
             "aiRecall": 0.5714,
-            "aiHits": 12,
             "realFpr": 0.1333,
-            "realFps": 4
+            "aiTp": 12,
+            "realFp": 4
           },
           {
             "thr": 0.78,
-            "aiRecall": 0.4762,
-            "aiHits": 10,
+            "aiRecall": 0.5714,
             "realFpr": 0.1333,
-            "realFps": 4
+            "aiTp": 12,
+            "realFp": 4
           },
           {
             "thr": 0.85,
             "aiRecall": 0.4762,
-            "aiHits": 10,
-            "realFpr": 0.1,
-            "realFps": 3
+            "realFpr": 0.1333,
+            "aiTp": 10,
+            "realFp": 4
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.4762,
+            "realFpr": 0.1333,
+            "aiTp": 10,
+            "realFp": 4
           },
           {
             "thr": 0.9,
-            "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.4762,
+            "realFpr": 0.1333,
+            "aiTp": 10,
+            "realFp": 4
           },
           {
             "thr": 0.94,
-            "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.4762,
+            "realFpr": 0.1,
+            "aiTp": 10,
+            "realFp": 3
           },
           {
             "thr": 0.965,
-            "aiRecall": 0.3333,
-            "aiHits": 7,
-            "realFpr": 0.0333,
-            "realFps": 1
+            "aiRecall": 0.381,
+            "realFpr": 0.0667,
+            "aiTp": 8,
+            "realFp": 2
           }
         ]
       },
       "rectMultiView": {
-        "nAi": 21,
-        "nReal": 30,
         "rocAuc": 0.6905,
-        "aiMedian": 0.7654,
-        "realMedian": 0.3366,
+        "aiMedian": 0.8609,
+        "realMedian": 0.2006,
         "thresholds": [
-          {
-            "thr": 0.35,
-            "aiRecall": 0.7619,
-            "aiHits": 16,
-            "realFpr": 0.4667,
-            "realFps": 14
-          },
           {
             "thr": 0.5,
             "aiRecall": 0.6667,
-            "aiHits": 14,
             "realFpr": 0.3333,
-            "realFps": 10
+            "aiTp": 14,
+            "realFp": 10
           },
           {
-            "thr": 0.65,
+            "thr": 0.7,
             "aiRecall": 0.5238,
-            "aiHits": 11,
             "realFpr": 0.2,
-            "realFps": 6
+            "aiTp": 11,
+            "realFp": 6
           },
           {
             "thr": 0.78,
-            "aiRecall": 0.4762,
-            "aiHits": 10,
-            "realFpr": 0.1,
-            "realFps": 3
+            "aiRecall": 0.5238,
+            "realFpr": 0.1667,
+            "aiTp": 11,
+            "realFp": 5
           },
           {
             "thr": 0.85,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
+            "aiRecall": 0.5238,
             "realFpr": 0.1,
-            "realFps": 3
+            "aiTp": 11,
+            "realFp": 3
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.4762,
+            "realFpr": 0.1,
+            "aiTp": 10,
+            "realFp": 3
           },
           {
             "thr": 0.9,
             "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.0333,
-            "realFps": 1
+            "realFpr": 0.1,
+            "aiTp": 9,
+            "realFp": 3
           },
           {
             "thr": 0.94,
-            "aiRecall": 0.3333,
-            "aiHits": 7,
-            "realFpr": 0.0333,
-            "realFps": 1
+            "aiRecall": 0.4286,
+            "realFpr": 0.1,
+            "aiTp": 9,
+            "realFp": 3
           },
           {
             "thr": 0.965,
-            "aiRecall": 0.2857,
-            "aiHits": 6,
-            "realFpr": 0,
-            "realFps": 0
+            "aiRecall": 0.4286,
+            "realFpr": 0.0667,
+            "aiTp": 9,
+            "realFp": 2
           }
         ]
       },
       "notchMultiView": {
-        "nAi": 21,
-        "nReal": 30,
         "rocAuc": 0.6794,
-        "aiMedian": 0.761,
-        "realMedian": 0.3229,
+        "aiMedian": 0.856,
+        "realMedian": 0.1842,
         "thresholds": [
-          {
-            "thr": 0.35,
-            "aiRecall": 0.7143,
-            "aiHits": 15,
-            "realFpr": 0.4667,
-            "realFps": 14
-          },
           {
             "thr": 0.5,
             "aiRecall": 0.6667,
-            "aiHits": 14,
-            "realFpr": 0.3333,
-            "realFps": 10
+            "realFpr": 0.3,
+            "aiTp": 14,
+            "realFp": 9
           },
           {
-            "thr": 0.65,
+            "thr": 0.7,
             "aiRecall": 0.5238,
-            "aiHits": 11,
             "realFpr": 0.1667,
-            "realFps": 5
+            "aiTp": 11,
+            "realFp": 5
           },
           {
             "thr": 0.78,
-            "aiRecall": 0.4762,
-            "aiHits": 10,
-            "realFpr": 0.1,
-            "realFps": 3
+            "aiRecall": 0.5238,
+            "realFpr": 0.1333,
+            "aiTp": 11,
+            "realFp": 4
           },
           {
             "thr": 0.85,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.5238,
+            "realFpr": 0.1,
+            "aiTp": 11,
+            "realFp": 3
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.4762,
+            "realFpr": 0.1,
+            "aiTp": 10,
+            "realFp": 3
           },
           {
             "thr": 0.9,
             "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.0333,
-            "realFps": 1
+            "realFpr": 0.1,
+            "aiTp": 9,
+            "realFp": 3
           },
           {
             "thr": 0.94,
-            "aiRecall": 0.3333,
-            "aiHits": 7,
-            "realFpr": 0.0333,
-            "realFps": 1
+            "aiRecall": 0.4286,
+            "realFpr": 0.0667,
+            "aiTp": 9,
+            "realFp": 2
           },
           {
             "thr": 0.965,
-            "aiRecall": 0.2857,
-            "aiHits": 6,
-            "realFpr": 0,
-            "realFps": 0
+            "aiRecall": 0.4286,
+            "realFpr": 0.0333,
+            "aiTp": 9,
+            "realFp": 1
           }
         ]
       },
       "quadSubsetMultiView": {
-        "nAi": 14,
-        "nReal": 17,
         "rocAuc": 0.7059,
-        "aiMedian": 0.6928,
-        "realMedian": 0.3407,
+        "aiMedian": 0.7569,
+        "realMedian": 0.2056,
         "thresholds": [
-          {
-            "thr": 0.35,
-            "aiRecall": 0.8571,
-            "aiHits": 12,
-            "realFpr": 0.4706,
-            "realFps": 8
-          },
           {
             "thr": 0.5,
             "aiRecall": 0.7143,
-            "aiHits": 10,
             "realFpr": 0.4118,
-            "realFps": 7
+            "aiTp": 10,
+            "realFp": 7
           },
           {
-            "thr": 0.65,
+            "thr": 0.7,
             "aiRecall": 0.5,
-            "aiHits": 7,
             "realFpr": 0.2353,
-            "realFps": 4
+            "aiTp": 7,
+            "realFp": 4
           },
           {
             "thr": 0.78,
-            "aiRecall": 0.4286,
-            "aiHits": 6,
-            "realFpr": 0.1176,
-            "realFps": 2
+            "aiRecall": 0.5,
+            "realFpr": 0.2353,
+            "aiTp": 7,
+            "realFp": 4
           },
           {
             "thr": 0.85,
-            "aiRecall": 0.3571,
-            "aiHits": 5,
+            "aiRecall": 0.5,
             "realFpr": 0.1176,
-            "realFps": 2
+            "aiTp": 7,
+            "realFp": 2
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.4286,
+            "realFpr": 0.1176,
+            "aiTp": 6,
+            "realFp": 2
           },
           {
             "thr": 0.9,
             "aiRecall": 0.3571,
-            "aiHits": 5,
-            "realFpr": 0,
-            "realFps": 0
+            "realFpr": 0.1176,
+            "aiTp": 5,
+            "realFp": 2
           },
           {
             "thr": 0.94,
             "aiRecall": 0.3571,
-            "aiHits": 5,
-            "realFpr": 0,
-            "realFps": 0
+            "realFpr": 0.1176,
+            "aiTp": 5,
+            "realFp": 2
           },
           {
             "thr": 0.965,
-            "aiRecall": 0.2857,
-            "aiHits": 4,
-            "realFpr": 0,
-            "realFps": 0
+            "aiRecall": 0.3571,
+            "realFpr": 0.0588,
+            "aiTp": 5,
+            "realFp": 1
           }
         ]
       }
     },
     "vit": {
       "full": {
-        "nAi": 21,
-        "nReal": 30,
-        "rocAuc": 0.6333,
-        "aiMedian": 0.6019,
-        "realMedian": 0.3877,
+        "rocAuc": 0.7175,
+        "aiMedian": 0.1649,
+        "realMedian": 0.0469,
         "thresholds": [
           {
-            "thr": 0.35,
-            "aiRecall": 0.7619,
-            "aiHits": 16,
-            "realFpr": 0.5333,
-            "realFps": 16
-          },
-          {
             "thr": 0.5,
-            "aiRecall": 0.619,
-            "aiHits": 13,
-            "realFpr": 0.4,
-            "realFps": 12
+            "aiRecall": 0.4286,
+            "realFpr": 0.1,
+            "aiTp": 9,
+            "realFp": 3
           },
           {
-            "thr": 0.65,
-            "aiRecall": 0.4762,
-            "aiHits": 10,
-            "realFpr": 0.3,
-            "realFps": 9
+            "thr": 0.7,
+            "aiRecall": 0.3333,
+            "realFpr": 0.0667,
+            "aiTp": 7,
+            "realFp": 2
           },
           {
             "thr": 0.78,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.2667,
-            "realFps": 8
+            "aiRecall": 0.2857,
+            "realFpr": 0.0667,
+            "aiTp": 6,
+            "realFp": 2
           },
           {
             "thr": 0.85,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.2,
-            "realFps": 6
+            "aiRecall": 0.1905,
+            "realFpr": 0.0333,
+            "aiTp": 4,
+            "realFp": 1
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.1905,
+            "realFpr": 0.0333,
+            "aiTp": 4,
+            "realFp": 1
           },
           {
             "thr": 0.9,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.1,
-            "realFps": 3
+            "aiRecall": 0.1905,
+            "realFpr": 0.0333,
+            "aiTp": 4,
+            "realFp": 1
           },
           {
             "thr": 0.94,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.1,
-            "realFps": 3
+            "aiRecall": 0.1429,
+            "realFpr": 0.0333,
+            "aiTp": 3,
+            "realFp": 1
           },
           {
             "thr": 0.965,
-            "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.1429,
+            "realFpr": 0.0333,
+            "aiTp": 3,
+            "realFp": 1
           }
         ]
       },
       "rect": {
-        "nAi": 21,
-        "nReal": 30,
-        "rocAuc": 0.7333,
-        "aiMedian": 0.87,
-        "realMedian": 0.3612,
+        "rocAuc": 0.7794,
+        "aiMedian": 0.4721,
+        "realMedian": 0.0406,
         "thresholds": [
           {
-            "thr": 0.35,
-            "aiRecall": 0.8095,
-            "aiHits": 17,
-            "realFpr": 0.5333,
-            "realFps": 16
-          },
-          {
             "thr": 0.5,
-            "aiRecall": 0.7619,
-            "aiHits": 16,
-            "realFpr": 0.3667,
-            "realFps": 11
+            "aiRecall": 0.4762,
+            "realFpr": 0.1,
+            "aiTp": 10,
+            "realFp": 3
           },
           {
-            "thr": 0.65,
-            "aiRecall": 0.619,
-            "aiHits": 13,
-            "realFpr": 0.2333,
-            "realFps": 7
+            "thr": 0.7,
+            "aiRecall": 0.4762,
+            "realFpr": 0.0667,
+            "aiTp": 10,
+            "realFp": 2
           },
           {
             "thr": 0.78,
-            "aiRecall": 0.5714,
-            "aiHits": 12,
-            "realFpr": 0.2,
-            "realFps": 6
+            "aiRecall": 0.381,
+            "realFpr": 0.0667,
+            "aiTp": 8,
+            "realFp": 2
           },
           {
             "thr": 0.85,
-            "aiRecall": 0.5714,
-            "aiHits": 12,
-            "realFpr": 0.1333,
-            "realFps": 4
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
           },
           {
             "thr": 0.9,
-            "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
           },
           {
             "thr": 0.94,
-            "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.2381,
+            "realFpr": 0,
+            "aiTp": 5,
+            "realFp": 0
           },
           {
             "thr": 0.965,
-            "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.2381,
+            "realFpr": 0,
+            "aiTp": 5,
+            "realFp": 0
           }
         ]
       },
       "rectMultiView": {
-        "nAi": 21,
-        "nReal": 30,
-        "rocAuc": 0.7429,
-        "aiMedian": 0.8461,
-        "realMedian": 0.361,
+        "rocAuc": 0.8079,
+        "aiMedian": 0.4833,
+        "realMedian": 0.0442,
         "thresholds": [
           {
-            "thr": 0.35,
-            "aiRecall": 0.8095,
-            "aiHits": 17,
-            "realFpr": 0.5,
-            "realFps": 15
-          },
-          {
             "thr": 0.5,
-            "aiRecall": 0.7619,
-            "aiHits": 16,
-            "realFpr": 0.3667,
-            "realFps": 11
-          },
-          {
-            "thr": 0.65,
-            "aiRecall": 0.6667,
-            "aiHits": 14,
-            "realFpr": 0.2333,
-            "realFps": 7
-          },
-          {
-            "thr": 0.78,
-            "aiRecall": 0.5714,
-            "aiHits": 12,
-            "realFpr": 0.1333,
-            "realFps": 4
-          },
-          {
-            "thr": 0.85,
             "aiRecall": 0.4762,
-            "aiHits": 10,
-            "realFpr": 0.1,
-            "realFps": 3
-          },
-          {
-            "thr": 0.9,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
             "realFpr": 0.0667,
-            "realFps": 2
+            "aiTp": 10,
+            "realFp": 2
           },
           {
-            "thr": 0.94,
+            "thr": 0.7,
             "aiRecall": 0.4286,
-            "aiHits": 9,
             "realFpr": 0.0333,
-            "realFps": 1
-          },
-          {
-            "thr": 0.965,
-            "aiRecall": 0.3333,
-            "aiHits": 7,
-            "realFpr": 0,
-            "realFps": 0
-          }
-        ]
-      },
-      "notchMultiView": {
-        "nAi": 21,
-        "nReal": 30,
-        "rocAuc": 0.7444,
-        "aiMedian": 0.8437,
-        "realMedian": 0.3296,
-        "thresholds": [
-          {
-            "thr": 0.35,
-            "aiRecall": 0.8095,
-            "aiHits": 17,
-            "realFpr": 0.4667,
-            "realFps": 14
-          },
-          {
-            "thr": 0.5,
-            "aiRecall": 0.7619,
-            "aiHits": 16,
-            "realFpr": 0.3667,
-            "realFps": 11
-          },
-          {
-            "thr": 0.65,
-            "aiRecall": 0.619,
-            "aiHits": 13,
-            "realFpr": 0.2,
-            "realFps": 6
+            "aiTp": 9,
+            "realFp": 1
           },
           {
             "thr": 0.78,
-            "aiRecall": 0.5714,
-            "aiHits": 12,
-            "realFpr": 0.1333,
-            "realFps": 4
+            "aiRecall": 0.381,
+            "realFpr": 0,
+            "aiTp": 8,
+            "realFp": 0
           },
           {
             "thr": 0.85,
-            "aiRecall": 0.4762,
-            "aiHits": 10,
-            "realFpr": 0.1,
-            "realFps": 3
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
           },
           {
             "thr": 0.9,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.0333,
-            "realFps": 1
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
           },
           {
             "thr": 0.94,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.0333,
-            "realFps": 1
-          },
-          {
-            "thr": 0.965,
-            "aiRecall": 0.3333,
-            "aiHits": 7,
+            "aiRecall": 0.2857,
             "realFpr": 0,
-            "realFps": 0
-          }
-        ]
-      },
-      "quadSubsetMultiView": {
-        "nAi": 14,
-        "nReal": 17,
-        "rocAuc": 0.7605,
-        "aiMedian": 0.8441,
-        "realMedian": 0.4984,
-        "thresholds": [
-          {
-            "thr": 0.35,
-            "aiRecall": 0.8571,
-            "aiHits": 12,
-            "realFpr": 0.5882,
-            "realFps": 10
-          },
-          {
-            "thr": 0.5,
-            "aiRecall": 0.8571,
-            "aiHits": 12,
-            "realFpr": 0.4706,
-            "realFps": 8
-          },
-          {
-            "thr": 0.65,
-            "aiRecall": 0.7143,
-            "aiHits": 10,
-            "realFpr": 0.2353,
-            "realFps": 4
-          },
-          {
-            "thr": 0.78,
-            "aiRecall": 0.5714,
-            "aiHits": 8,
-            "realFpr": 0.1176,
-            "realFps": 2
-          },
-          {
-            "thr": 0.85,
-            "aiRecall": 0.4286,
-            "aiHits": 6,
-            "realFpr": 0.1176,
-            "realFps": 2
-          },
-          {
-            "thr": 0.9,
-            "aiRecall": 0.3571,
-            "aiHits": 5,
-            "realFpr": 0.0588,
-            "realFps": 1
-          },
-          {
-            "thr": 0.94,
-            "aiRecall": 0.3571,
-            "aiHits": 5,
-            "realFpr": 0,
-            "realFps": 0
+            "aiTp": 6,
+            "realFp": 0
           },
           {
             "thr": 0.965,
             "aiRecall": 0.2857,
-            "aiHits": 4,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 6,
+            "realFp": 0
+          }
+        ]
+      },
+      "notchMultiView": {
+        "rocAuc": 0.8,
+        "aiMedian": 0.4833,
+        "realMedian": 0.0439,
+        "thresholds": [
+          {
+            "thr": 0.5,
+            "aiRecall": 0.4762,
+            "realFpr": 0.0667,
+            "aiTp": 10,
+            "realFp": 2
+          },
+          {
+            "thr": 0.7,
+            "aiRecall": 0.4286,
+            "realFpr": 0.0333,
+            "aiTp": 9,
+            "realFp": 1
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.381,
+            "realFpr": 0,
+            "aiTp": 8,
+            "realFp": 0
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
+          }
+        ]
+      },
+      "quadSubsetMultiView": {
+        "rocAuc": 0.8319,
+        "aiMedian": 0.41,
+        "realMedian": 0.0587,
+        "thresholds": [
+          {
+            "thr": 0.5,
+            "aiRecall": 0.4286,
+            "realFpr": 0.0588,
+            "aiTp": 6,
+            "realFp": 1
+          },
+          {
+            "thr": 0.7,
+            "aiRecall": 0.3571,
+            "realFpr": 0,
+            "aiTp": 5,
+            "realFp": 0
+          },
+          {
+            "thr": 0.78,
+            "aiRecall": 0.3571,
+            "realFpr": 0,
+            "aiTp": 5,
+            "realFp": 0
+          },
+          {
+            "thr": 0.85,
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 4,
+            "realFp": 0
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 4,
+            "realFp": 0
+          },
+          {
+            "thr": 0.9,
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 4,
+            "realFp": 0
+          },
+          {
+            "thr": 0.94,
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 4,
+            "realFp": 0
+          },
+          {
+            "thr": 0.965,
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 4,
+            "realFp": 0
           }
         ]
       }
     },
     "dino": {
       "full": {
-        "nAi": 21,
-        "nReal": 30,
-        "rocAuc": 0.7143,
-        "aiMedian": 0.5648,
-        "realMedian": 0.2168,
+        "rocAuc": 0.7714,
+        "aiMedian": 0.3202,
+        "realMedian": 0.0418,
         "thresholds": [
           {
-            "thr": 0.35,
-            "aiRecall": 0.6667,
-            "aiHits": 14,
-            "realFpr": 0.3,
-            "realFps": 9
-          },
-          {
             "thr": 0.5,
-            "aiRecall": 0.5238,
-            "aiHits": 11,
-            "realFpr": 0.2667,
-            "realFps": 8
+            "aiRecall": 0.4286,
+            "realFpr": 0.0333,
+            "aiTp": 9,
+            "realFp": 1
           },
           {
-            "thr": 0.65,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.2,
-            "realFps": 6
+            "thr": 0.7,
+            "aiRecall": 0.3333,
+            "realFpr": 0.0333,
+            "aiTp": 7,
+            "realFp": 1
           },
           {
             "thr": 0.78,
             "aiRecall": 0.3333,
-            "aiHits": 7,
-            "realFpr": 0.1333,
-            "realFps": 4
+            "realFpr": 0.0333,
+            "aiTp": 7,
+            "realFp": 1
           },
           {
             "thr": 0.85,
-            "aiRecall": 0.3333,
-            "aiHits": 7,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.2857,
+            "realFpr": 0.0333,
+            "aiTp": 6,
+            "realFp": 1
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.2857,
+            "realFpr": 0.0333,
+            "aiTp": 6,
+            "realFp": 1
           },
           {
             "thr": 0.9,
-            "aiRecall": 0.1905,
-            "aiHits": 4,
+            "aiRecall": 0.2857,
             "realFpr": 0.0333,
-            "realFps": 1
+            "aiTp": 6,
+            "realFp": 1
           },
           {
             "thr": 0.94,
-            "aiRecall": 0.1905,
-            "aiHits": 4,
-            "realFpr": 0,
-            "realFps": 0
+            "aiRecall": 0.2857,
+            "realFpr": 0.0333,
+            "aiTp": 6,
+            "realFp": 1
           },
           {
             "thr": 0.965,
-            "aiRecall": 0.1905,
-            "aiHits": 4,
+            "aiRecall": 0.0952,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 2,
+            "realFp": 0
           }
         ]
       },
       "rect": {
-        "nAi": 21,
-        "nReal": 30,
-        "rocAuc": 0.7349,
-        "aiMedian": 0.5826,
-        "realMedian": 0.1947,
+        "rocAuc": 0.8151,
+        "aiMedian": 0.4512,
+        "realMedian": 0.0418,
         "thresholds": [
           {
-            "thr": 0.35,
-            "aiRecall": 0.619,
-            "aiHits": 13,
-            "realFpr": 0.3,
-            "realFps": 9
-          },
-          {
             "thr": 0.5,
-            "aiRecall": 0.5714,
-            "aiHits": 12,
-            "realFpr": 0.1667,
-            "realFps": 5
+            "aiRecall": 0.4286,
+            "realFpr": 0.0333,
+            "aiTp": 9,
+            "realFp": 1
           },
           {
-            "thr": 0.65,
-            "aiRecall": 0.4762,
-            "aiHits": 10,
-            "realFpr": 0.1667,
-            "realFps": 5
+            "thr": 0.7,
+            "aiRecall": 0.381,
+            "realFpr": 0.0333,
+            "aiTp": 8,
+            "realFp": 1
           },
           {
             "thr": 0.78,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.1,
-            "realFps": 3
+            "aiRecall": 0.381,
+            "realFpr": 0.0333,
+            "aiTp": 8,
+            "realFp": 1
           },
           {
             "thr": 0.85,
             "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "realFpr": 0.0333,
+            "aiTp": 8,
+            "realFp": 1
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.381,
+            "realFpr": 0,
+            "aiTp": 8,
+            "realFp": 0
           },
           {
             "thr": 0.9,
-            "aiRecall": 0.2857,
-            "aiHits": 6,
+            "aiRecall": 0.381,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 8,
+            "realFp": 0
           },
           {
             "thr": 0.94,
             "aiRecall": 0.2381,
-            "aiHits": 5,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 5,
+            "realFp": 0
           },
           {
             "thr": 0.965,
-            "aiRecall": 0.1905,
-            "aiHits": 4,
+            "aiRecall": 0.0952,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 2,
+            "realFp": 0
           }
         ]
       },
       "rectMultiView": {
-        "nAi": 21,
-        "nReal": 30,
-        "rocAuc": 0.7302,
-        "aiMedian": 0.5911,
-        "realMedian": 0.2014,
+        "rocAuc": 0.8206,
+        "aiMedian": 0.3562,
+        "realMedian": 0.0382,
         "thresholds": [
           {
-            "thr": 0.35,
-            "aiRecall": 0.619,
-            "aiHits": 13,
-            "realFpr": 0.2667,
-            "realFps": 8
-          },
-          {
             "thr": 0.5,
-            "aiRecall": 0.5238,
-            "aiHits": 11,
-            "realFpr": 0.1667,
-            "realFps": 5
+            "aiRecall": 0.4762,
+            "realFpr": 0.0667,
+            "aiTp": 10,
+            "realFp": 2
           },
           {
-            "thr": 0.65,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.1667,
-            "realFps": 5
+            "thr": 0.7,
+            "aiRecall": 0.381,
+            "realFpr": 0.0333,
+            "aiTp": 8,
+            "realFp": 1
           },
           {
             "thr": 0.78,
             "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "realFpr": 0.0333,
+            "aiTp": 8,
+            "realFp": 1
           },
           {
             "thr": 0.85,
             "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0333,
-            "realFps": 1
+            "realFpr": 0,
+            "aiTp": 8,
+            "realFp": 0
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.381,
+            "realFpr": 0,
+            "aiTp": 8,
+            "realFp": 0
           },
           {
             "thr": 0.9,
-            "aiRecall": 0.2381,
-            "aiHits": 5,
+            "aiRecall": 0.3333,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 7,
+            "realFp": 0
           },
           {
             "thr": 0.94,
-            "aiRecall": 0.2381,
-            "aiHits": 5,
+            "aiRecall": 0.1905,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 4,
+            "realFp": 0
           },
           {
             "thr": 0.965,
-            "aiRecall": 0.1905,
-            "aiHits": 4,
+            "aiRecall": 0.0952,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 2,
+            "realFp": 0
           }
         ]
       },
       "notchMultiView": {
-        "nAi": 21,
-        "nReal": 30,
-        "rocAuc": 0.7286,
-        "aiMedian": 0.5894,
-        "realMedian": 0.2014,
+        "rocAuc": 0.8143,
+        "aiMedian": 0.3562,
+        "realMedian": 0.0382,
         "thresholds": [
           {
-            "thr": 0.35,
-            "aiRecall": 0.619,
-            "aiHits": 13,
-            "realFpr": 0.2667,
-            "realFps": 8
-          },
-          {
             "thr": 0.5,
-            "aiRecall": 0.5238,
-            "aiHits": 11,
-            "realFpr": 0.1667,
-            "realFps": 5
+            "aiRecall": 0.4762,
+            "realFpr": 0.0667,
+            "aiTp": 10,
+            "realFp": 2
           },
           {
-            "thr": 0.65,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.1667,
-            "realFps": 5
+            "thr": 0.7,
+            "aiRecall": 0.381,
+            "realFpr": 0.0333,
+            "aiTp": 8,
+            "realFp": 1
           },
           {
             "thr": 0.78,
             "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "realFpr": 0.0333,
+            "aiTp": 8,
+            "realFp": 1
           },
           {
             "thr": 0.85,
             "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0333,
-            "realFps": 1
+            "realFpr": 0,
+            "aiTp": 8,
+            "realFp": 0
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.381,
+            "realFpr": 0,
+            "aiTp": 8,
+            "realFp": 0
           },
           {
             "thr": 0.9,
-            "aiRecall": 0.2381,
-            "aiHits": 5,
+            "aiRecall": 0.3333,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 7,
+            "realFp": 0
           },
           {
             "thr": 0.94,
-            "aiRecall": 0.2381,
-            "aiHits": 5,
+            "aiRecall": 0.1905,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 4,
+            "realFp": 0
           },
           {
             "thr": 0.965,
-            "aiRecall": 0.1905,
-            "aiHits": 4,
+            "aiRecall": 0.0952,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 2,
+            "realFp": 0
           }
         ]
       },
       "quadSubsetMultiView": {
-        "nAi": 14,
-        "nReal": 17,
-        "rocAuc": 0.7605,
-        "aiMedian": 0.4231,
-        "realMedian": 0.1819,
+        "rocAuc": 0.7857,
+        "aiMedian": 0.3284,
+        "realMedian": 0.0268,
         "thresholds": [
-          {
-            "thr": 0.35,
-            "aiRecall": 0.5714,
-            "aiHits": 8,
-            "realFpr": 0.1765,
-            "realFps": 3
-          },
           {
             "thr": 0.5,
             "aiRecall": 0.4286,
-            "aiHits": 6,
-            "realFpr": 0.0588,
-            "realFps": 1
+            "realFpr": 0.1176,
+            "aiTp": 6,
+            "realFp": 2
           },
           {
-            "thr": 0.65,
+            "thr": 0.7,
             "aiRecall": 0.2857,
-            "aiHits": 4,
             "realFpr": 0.0588,
-            "realFps": 1
+            "aiTp": 4,
+            "realFp": 1
           },
           {
             "thr": 0.78,
             "aiRecall": 0.2857,
-            "aiHits": 4,
             "realFpr": 0.0588,
-            "realFps": 1
+            "aiTp": 4,
+            "realFp": 1
           },
           {
             "thr": 0.85,
             "aiRecall": 0.2857,
-            "aiHits": 4,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 4,
+            "realFp": 0
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 4,
+            "realFp": 0
           },
           {
             "thr": 0.9,
-            "aiRecall": 0.1429,
-            "aiHits": 2,
+            "aiRecall": 0.2143,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 3,
+            "realFp": 0
           },
           {
             "thr": 0.94,
-            "aiRecall": 0.1429,
-            "aiHits": 2,
+            "aiRecall": 0.0714,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 1,
+            "realFp": 0
           },
           {
             "thr": 0.965,
-            "aiRecall": 0.0714,
-            "aiHits": 1,
+            "aiRecall": 0,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 0,
+            "realFp": 0
           }
         ]
       }
     },
     "deep": {
       "full": {
-        "nAi": 21,
-        "nReal": 30,
-        "rocAuc": 0.6571,
-        "aiMedian": 0.6832,
-        "realMedian": 0.3526,
+        "rocAuc": 0.7524,
+        "aiMedian": 0.2725,
+        "realMedian": 0.046,
         "thresholds": [
           {
-            "thr": 0.35,
-            "aiRecall": 0.7143,
-            "aiHits": 15,
-            "realFpr": 0.5333,
-            "realFps": 16
-          },
-          {
             "thr": 0.5,
-            "aiRecall": 0.5714,
-            "aiHits": 12,
-            "realFpr": 0.4,
-            "realFps": 12
+            "aiRecall": 0.381,
+            "realFpr": 0.1,
+            "aiTp": 8,
+            "realFp": 3
           },
           {
-            "thr": 0.65,
-            "aiRecall": 0.5238,
-            "aiHits": 11,
-            "realFpr": 0.2,
-            "realFps": 6
+            "thr": 0.7,
+            "aiRecall": 0.381,
+            "realFpr": 0.0333,
+            "aiTp": 8,
+            "realFp": 1
           },
           {
             "thr": 0.78,
-            "aiRecall": 0.4762,
-            "aiHits": 10,
-            "realFpr": 0.1667,
-            "realFps": 5
+            "aiRecall": 0.2857,
+            "realFpr": 0.0333,
+            "aiTp": 6,
+            "realFp": 1
           },
           {
             "thr": 0.85,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.2857,
+            "realFpr": 0.0333,
+            "aiTp": 6,
+            "realFp": 1
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.2857,
+            "realFpr": 0.0333,
+            "aiTp": 6,
+            "realFp": 1
           },
           {
             "thr": 0.9,
-            "aiRecall": 0.4286,
-            "aiHits": 9,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.1905,
+            "realFpr": 0.0333,
+            "aiTp": 4,
+            "realFp": 1
           },
           {
             "thr": 0.94,
-            "aiRecall": 0.3333,
-            "aiHits": 7,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.1905,
+            "realFpr": 0.0333,
+            "aiTp": 4,
+            "realFp": 1
           },
           {
             "thr": 0.965,
-            "aiRecall": 0.2381,
-            "aiHits": 5,
-            "realFpr": 0.0333,
-            "realFps": 1
+            "aiRecall": 0.1429,
+            "realFpr": 0,
+            "aiTp": 3,
+            "realFp": 0
           }
         ]
       },
       "rect": {
-        "nAi": 21,
-        "nReal": 30,
-        "rocAuc": 0.7492,
-        "aiMedian": 0.7376,
-        "realMedian": 0.3302,
+        "rocAuc": 0.7968,
+        "aiMedian": 0.4055,
+        "realMedian": 0.0316,
         "thresholds": [
           {
-            "thr": 0.35,
-            "aiRecall": 0.7619,
-            "aiHits": 16,
-            "realFpr": 0.4667,
-            "realFps": 14
-          },
-          {
             "thr": 0.5,
-            "aiRecall": 0.7143,
-            "aiHits": 15,
-            "realFpr": 0.2667,
-            "realFps": 8
+            "aiRecall": 0.4286,
+            "realFpr": 0.0667,
+            "aiTp": 9,
+            "realFp": 2
           },
           {
-            "thr": 0.65,
-            "aiRecall": 0.7143,
-            "aiHits": 15,
-            "realFpr": 0.1,
-            "realFps": 3
+            "thr": 0.7,
+            "aiRecall": 0.381,
+            "realFpr": 0.0333,
+            "aiTp": 8,
+            "realFp": 1
           },
           {
             "thr": 0.78,
-            "aiRecall": 0.4762,
-            "aiHits": 10,
-            "realFpr": 0.1,
-            "realFps": 3
+            "aiRecall": 0.381,
+            "realFpr": 0.0333,
+            "aiTp": 8,
+            "realFp": 1
           },
           {
             "thr": 0.85,
             "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "realFpr": 0,
+            "aiTp": 8,
+            "realFp": 0
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.3333,
+            "realFpr": 0,
+            "aiTp": 7,
+            "realFp": 0
           },
           {
             "thr": 0.9,
-            "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
           },
           {
             "thr": 0.94,
-            "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
           },
           {
             "thr": 0.965,
-            "aiRecall": 0.2857,
-            "aiHits": 6,
+            "aiRecall": 0.1905,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 4,
+            "realFp": 0
           }
         ]
       },
       "rectMultiView": {
-        "nAi": 21,
-        "nReal": 30,
-        "rocAuc": 0.7762,
-        "aiMedian": 0.7854,
-        "realMedian": 0.3176,
+        "rocAuc": 0.8286,
+        "aiMedian": 0.4248,
+        "realMedian": 0.0546,
         "thresholds": [
           {
-            "thr": 0.35,
-            "aiRecall": 0.8095,
-            "aiHits": 17,
-            "realFpr": 0.4667,
-            "realFps": 14
-          },
-          {
             "thr": 0.5,
-            "aiRecall": 0.8095,
-            "aiHits": 17,
-            "realFpr": 0.2333,
-            "realFps": 7
+            "aiRecall": 0.4286,
+            "realFpr": 0.0333,
+            "aiTp": 9,
+            "realFp": 1
           },
           {
-            "thr": 0.65,
-            "aiRecall": 0.619,
-            "aiHits": 13,
-            "realFpr": 0.1333,
-            "realFps": 4
+            "thr": 0.7,
+            "aiRecall": 0.4286,
+            "realFpr": 0,
+            "aiTp": 9,
+            "realFp": 0
           },
           {
             "thr": 0.78,
-            "aiRecall": 0.5238,
-            "aiHits": 11,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.381,
+            "realFpr": 0,
+            "aiTp": 8,
+            "realFp": 0
           },
           {
             "thr": 0.85,
             "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "realFpr": 0,
+            "aiTp": 8,
+            "realFp": 0
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.381,
+            "realFpr": 0,
+            "aiTp": 8,
+            "realFp": 0
           },
           {
             "thr": 0.9,
-            "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0333,
-            "realFps": 1
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
           },
           {
             "thr": 0.94,
             "aiRecall": 0.2857,
-            "aiHits": 6,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 6,
+            "realFp": 0
           },
           {
             "thr": 0.965,
             "aiRecall": 0.2381,
-            "aiHits": 5,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 5,
+            "realFp": 0
           }
         ]
       },
       "notchMultiView": {
-        "nAi": 21,
-        "nReal": 30,
-        "rocAuc": 0.7714,
-        "aiMedian": 0.7832,
-        "realMedian": 0.269,
+        "rocAuc": 0.8286,
+        "aiMedian": 0.4248,
+        "realMedian": 0.0519,
         "thresholds": [
           {
-            "thr": 0.35,
-            "aiRecall": 0.8095,
-            "aiHits": 17,
-            "realFpr": 0.4333,
-            "realFps": 13
-          },
-          {
             "thr": 0.5,
-            "aiRecall": 0.7619,
-            "aiHits": 16,
-            "realFpr": 0.2333,
-            "realFps": 7
+            "aiRecall": 0.4286,
+            "realFpr": 0.0333,
+            "aiTp": 9,
+            "realFp": 1
           },
           {
-            "thr": 0.65,
-            "aiRecall": 0.619,
-            "aiHits": 13,
-            "realFpr": 0.1,
-            "realFps": 3
+            "thr": 0.7,
+            "aiRecall": 0.4286,
+            "realFpr": 0,
+            "aiTp": 9,
+            "realFp": 0
           },
           {
             "thr": 0.78,
-            "aiRecall": 0.5238,
-            "aiHits": 11,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "aiRecall": 0.381,
+            "realFpr": 0,
+            "aiTp": 8,
+            "realFp": 0
           },
           {
             "thr": 0.85,
             "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0667,
-            "realFps": 2
+            "realFpr": 0,
+            "aiTp": 8,
+            "realFp": 0
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.381,
+            "realFpr": 0,
+            "aiTp": 8,
+            "realFp": 0
           },
           {
             "thr": 0.9,
-            "aiRecall": 0.381,
-            "aiHits": 8,
-            "realFpr": 0.0333,
-            "realFps": 1
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 6,
+            "realFp": 0
           },
           {
             "thr": 0.94,
             "aiRecall": 0.2857,
-            "aiHits": 6,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 6,
+            "realFp": 0
           },
           {
             "thr": 0.965,
             "aiRecall": 0.2381,
-            "aiHits": 5,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 5,
+            "realFp": 0
           }
         ]
       },
       "quadSubsetMultiView": {
-        "nAi": 14,
-        "nReal": 17,
-        "rocAuc": 0.8151,
-        "aiMedian": 0.6966,
-        "realMedian": 0.2947,
+        "rocAuc": 0.8235,
+        "aiMedian": 0.4178,
+        "realMedian": 0.0585,
         "thresholds": [
           {
-            "thr": 0.35,
-            "aiRecall": 0.8571,
-            "aiHits": 12,
-            "realFpr": 0.4706,
-            "realFps": 8
-          },
-          {
             "thr": 0.5,
-            "aiRecall": 0.8571,
-            "aiHits": 12,
-            "realFpr": 0.2353,
-            "realFps": 4
+            "aiRecall": 0.3571,
+            "realFpr": 0.0588,
+            "aiTp": 5,
+            "realFp": 1
           },
           {
-            "thr": 0.65,
-            "aiRecall": 0.5714,
-            "aiHits": 8,
-            "realFpr": 0.1176,
-            "realFps": 2
+            "thr": 0.7,
+            "aiRecall": 0.3571,
+            "realFpr": 0,
+            "aiTp": 5,
+            "realFp": 0
           },
           {
             "thr": 0.78,
-            "aiRecall": 0.4286,
-            "aiHits": 6,
-            "realFpr": 0.0588,
-            "realFps": 1
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 4,
+            "realFp": 0
           },
           {
             "thr": 0.85,
             "aiRecall": 0.2857,
-            "aiHits": 4,
-            "realFpr": 0.0588,
-            "realFps": 1
+            "realFpr": 0,
+            "aiTp": 4,
+            "realFp": 0
+          },
+          {
+            "thr": 0.88,
+            "aiRecall": 0.2857,
+            "realFpr": 0,
+            "aiTp": 4,
+            "realFp": 0
           },
           {
             "thr": 0.9,
             "aiRecall": 0.2857,
-            "aiHits": 4,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 4,
+            "realFp": 0
           },
           {
             "thr": 0.94,
-            "aiRecall": 0.2143,
-            "aiHits": 3,
+            "aiRecall": 0.2857,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 4,
+            "realFp": 0
           },
           {
             "thr": 0.965,
             "aiRecall": 0.2143,
-            "aiHits": 3,
             "realFpr": 0,
-            "realFps": 0
+            "aiTp": 3,
+            "realFp": 0
           }
         ]
       }
@@ -1342,28 +1302,28 @@
       "appliedNotches": 38,
       "scores": {
         "full": {
-          "vit": 0.0936,
-          "dino": 0.1281,
-          "deep": 0.1046,
-          "legacy": 0.1015
+          "vit": 0.0294,
+          "dino": 0.0271,
+          "deep": 0.0283,
+          "legacy": 0.0185
         },
         "rect": {
-          "vit": 0.0151,
-          "dino": 0.1231,
-          "deep": 0.0322,
-          "legacy": 0.0215
+          "vit": 0.0031,
+          "dino": 0.0212,
+          "deep": 0.0074,
+          "legacy": 0.0011
         },
         "rectMultiView": {
-          "vit": 0.0353,
-          "dino": 0.1159,
-          "deep": 0.0541,
-          "legacy": 0.027
+          "vit": 0.0156,
+          "dino": 0.0277,
+          "deep": 0.0202,
+          "legacy": 0.0017
         },
         "notchMultiView": {
-          "vit": 0.0209,
-          "dino": 0.1235,
-          "deep": 0.0397,
-          "legacy": 0.0174
+          "vit": 0.0165,
+          "dino": 0.0264,
+          "deep": 0.0204,
+          "legacy": 0.0008
         }
       }
     },
@@ -1382,28 +1342,28 @@
       "appliedNotches": 9,
       "scores": {
         "full": {
-          "vit": 0.0348,
-          "dino": 0.6436,
-          "deep": 0.1242,
-          "legacy": 0.0137
+          "vit": 0.0228,
+          "dino": 0.0166,
+          "deep": 0.0198,
+          "legacy": 0.0005
         },
         "rect": {
-          "vit": 0.5337,
-          "dino": 0.8798,
-          "deep": 0.6866,
-          "legacy": 0.4858
+          "vit": 0.0966,
+          "dino": 0.0174,
+          "deep": 0.0454,
+          "legacy": 0.4227
         },
         "rectMultiView": {
-          "vit": 0.5206,
-          "dino": 0.8572,
-          "deep": 0.6639,
-          "legacy": 0.4982
+          "vit": 0.1493,
+          "dino": 0.0178,
+          "deep": 0.0594,
+          "legacy": 0.4436
         },
         "notchMultiView": {
-          "vit": 0.5164,
-          "dino": 0.8568,
-          "deep": 0.6612,
-          "legacy": 0.4904
+          "vit": 0.1452,
+          "dino": 0.0178,
+          "deep": 0.0584,
+          "legacy": 0.4304
         }
       }
     },
@@ -1422,28 +1382,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.9956,
-          "dino": 0.9974,
-          "deep": 0.9963,
-          "legacy": 0.9992
+          "vit": 0.9964,
+          "dino": 0.9876,
+          "deep": 0.9937,
+          "legacy": 1
         },
         "rect": {
-          "vit": 0.9956,
-          "dino": 0.9974,
-          "deep": 0.9963,
-          "legacy": 0.9992
+          "vit": 0.9964,
+          "dino": 0.9876,
+          "deep": 0.9937,
+          "legacy": 1
         },
         "rectMultiView": {
-          "vit": 0.9965,
-          "dino": 0.9976,
-          "deep": 0.9969,
-          "legacy": 0.9993
+          "vit": 0.9978,
+          "dino": 0.9883,
+          "deep": 0.995,
+          "legacy": 1
         },
         "notchMultiView": {
-          "vit": 0.9965,
-          "dino": 0.9976,
-          "deep": 0.9969,
-          "legacy": 0.9993
+          "vit": 0.9978,
+          "dino": 0.9883,
+          "deep": 0.995,
+          "legacy": 1
         }
       }
     },
@@ -1462,28 +1422,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.9932,
-          "dino": 0.8888,
-          "deep": 0.9814,
-          "legacy": 0.9727
+          "vit": 0.929,
+          "dino": 0.9529,
+          "deep": 0.9409,
+          "legacy": 0.9974
         },
         "rect": {
-          "vit": 0.9932,
-          "dino": 0.8888,
-          "deep": 0.9814,
-          "legacy": 0.9727
+          "vit": 0.929,
+          "dino": 0.9529,
+          "deep": 0.9409,
+          "legacy": 0.9974
         },
         "rectMultiView": {
-          "vit": 0.9789,
-          "dino": 0.8794,
-          "deep": 0.9604,
-          "legacy": 0.932
+          "vit": 0.8197,
+          "dino": 0.9367,
+          "deep": 0.8855,
+          "legacy": 0.9866
         },
         "notchMultiView": {
-          "vit": 0.9789,
-          "dino": 0.8794,
-          "deep": 0.9604,
-          "legacy": 0.932
+          "vit": 0.8197,
+          "dino": 0.9367,
+          "deep": 0.8855,
+          "legacy": 0.9866
         }
       }
     },
@@ -1502,28 +1462,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.9814,
-          "dino": 0.7308,
-          "deep": 0.9492,
-          "legacy": 0.9537
+          "vit": 0.4721,
+          "dino": 0.3287,
+          "deep": 0.4055,
+          "legacy": 0.9933
         },
         "rect": {
-          "vit": 0.9814,
-          "dino": 0.7308,
-          "deep": 0.9492,
-          "legacy": 0.9537
+          "vit": 0.4721,
+          "dino": 0.3287,
+          "deep": 0.4055,
+          "legacy": 0.9933
         },
         "rectMultiView": {
-          "vit": 0.952,
-          "dino": 0.761,
-          "deep": 0.9127,
-          "legacy": 0.9261
+          "vit": 0.46,
+          "dino": 0.3523,
+          "deep": 0.4104,
+          "legacy": 0.9844
         },
         "notchMultiView": {
-          "vit": 0.952,
-          "dino": 0.761,
-          "deep": 0.9127,
-          "legacy": 0.9261
+          "vit": 0.46,
+          "dino": 0.3523,
+          "deep": 0.4104,
+          "legacy": 0.9844
         }
       }
     },
@@ -1542,28 +1502,28 @@
       "appliedNotches": 6,
       "scores": {
         "full": {
-          "vit": 0.9441,
-          "dino": 0.8953,
-          "deep": 0.9301,
-          "legacy": 0.651
+          "vit": 0.8246,
+          "dino": 0.9438,
+          "deep": 0.8929,
+          "legacy": 0.7026
         },
         "rect": {
-          "vit": 0.8716,
-          "dino": 0.7949,
-          "deep": 0.848,
-          "legacy": 0.6014
+          "vit": 0.8146,
+          "dino": 0.9227,
+          "deep": 0.8732,
+          "legacy": 0.6211
         },
         "rectMultiView": {
-          "vit": 0.8461,
-          "dino": 0.6321,
-          "deep": 0.7854,
-          "legacy": 0.6203
+          "vit": 0.9693,
+          "dino": 0.8864,
+          "deep": 0.9439,
+          "legacy": 0.6528
         },
         "notchMultiView": {
-          "vit": 0.8437,
-          "dino": 0.6315,
-          "deep": 0.7832,
-          "legacy": 0.6183
+          "vit": 0.969,
+          "dino": 0.8865,
+          "deep": 0.9437,
+          "legacy": 0.6494
         }
       }
     },
@@ -1582,28 +1542,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.547,
-          "dino": 0.9896,
-          "deep": 0.8477,
-          "legacy": 0.3628
+          "vit": 0.7755,
+          "dino": 0.9647,
+          "deep": 0.8976,
+          "legacy": 0.2343
         },
         "rect": {
-          "vit": 0.547,
-          "dino": 0.9896,
-          "deep": 0.8477,
-          "legacy": 0.3628
+          "vit": 0.7755,
+          "dino": 0.9647,
+          "deep": 0.8976,
+          "legacy": 0.2343
         },
         "rectMultiView": {
-          "vit": 0.4525,
-          "dino": 0.9874,
-          "deep": 0.8026,
-          "legacy": 0.2413
+          "vit": 0.7439,
+          "dino": 0.9645,
+          "deep": 0.8882,
+          "legacy": 0.1009
         },
         "notchMultiView": {
-          "vit": 0.4525,
-          "dino": 0.9874,
-          "deep": 0.8026,
-          "legacy": 0.2413
+          "vit": 0.7439,
+          "dino": 0.9645,
+          "deep": 0.8882,
+          "legacy": 0.1009
         }
       }
     },
@@ -1622,28 +1582,28 @@
       "appliedNotches": 8,
       "scores": {
         "full": {
-          "vit": 0.9971,
-          "dino": 0.9754,
-          "deep": 0.9938,
-          "legacy": 0.9981
+          "vit": 0.9924,
+          "dino": 0.9582,
+          "deep": 0.9835,
+          "legacy": 1
         },
         "rect": {
-          "vit": 0.9926,
-          "dino": 0.9718,
-          "deep": 0.9881,
-          "legacy": 0.984
+          "vit": 0.9889,
+          "dino": 0.9569,
+          "deep": 0.9795,
+          "legacy": 0.999
         },
         "rectMultiView": {
-          "vit": 0.9927,
-          "dino": 0.9687,
-          "deep": 0.9878,
-          "legacy": 0.9799
+          "vit": 0.9944,
+          "dino": 0.9609,
+          "deep": 0.9865,
+          "legacy": 0.9985
         },
         "notchMultiView": {
-          "vit": 0.9927,
-          "dino": 0.9687,
-          "deep": 0.9878,
-          "legacy": 0.9801
+          "vit": 0.9944,
+          "dino": 0.9609,
+          "deep": 0.9865,
+          "legacy": 0.9985
         }
       }
     },
@@ -1662,28 +1622,28 @@
       "appliedNotches": 100,
       "scores": {
         "full": {
-          "vit": 0.392,
-          "dino": 0.3328,
-          "deep": 0.3708,
-          "legacy": 0.3263
+          "vit": 0.102,
+          "dino": 0.6168,
+          "deep": 0.2725,
+          "legacy": 0.188
         },
         "rect": {
-          "vit": 0.0738,
-          "dino": 0.1731,
-          "deep": 0.1005,
-          "legacy": 0.0222
+          "vit": 0.029,
+          "dino": 0.1834,
+          "deep": 0.0689,
+          "legacy": 0.0012
         },
         "rectMultiView": {
-          "vit": 0.0611,
-          "dino": 0.1975,
-          "deep": 0.0939,
-          "legacy": 0.0244
+          "vit": 0.026,
+          "dino": 0.3006,
+          "deep": 0.0853,
+          "legacy": 0.0014
         },
         "notchMultiView": {
-          "vit": 0.0621,
-          "dino": 0.1869,
-          "deep": 0.0929,
-          "legacy": 0.0223
+          "vit": 0.0218,
+          "dino": 0.311,
+          "deep": 0.0794,
+          "legacy": 0.0011
         }
       }
     },
@@ -1702,28 +1662,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.0422,
-          "dino": 0.2137,
-          "deep": 0.0769,
-          "legacy": 0.0425
+          "vit": 0.01,
+          "dino": 0.0642,
+          "deep": 0.0234,
+          "legacy": 0.0038
         },
         "rect": {
-          "vit": 0.0422,
-          "dino": 0.2137,
-          "deep": 0.0769,
-          "legacy": 0.0425
+          "vit": 0.01,
+          "dino": 0.0642,
+          "deep": 0.0234,
+          "legacy": 0.0038
         },
         "rectMultiView": {
-          "vit": 0.0173,
-          "dino": 0.2639,
-          "deep": 0.0481,
-          "legacy": 0.0173
+          "vit": 0.0067,
+          "dino": 0.1936,
+          "deep": 0.0326,
+          "legacy": 0.0009
         },
         "notchMultiView": {
-          "vit": 0.0173,
-          "dino": 0.2639,
-          "deep": 0.0481,
-          "legacy": 0.0173
+          "vit": 0.0067,
+          "dino": 0.1936,
+          "deep": 0.0326,
+          "legacy": 0.0009
         }
       }
     },
@@ -1742,28 +1702,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.9979,
-          "dino": 0.978,
-          "deep": 0.9947,
-          "legacy": 0.9995
+          "vit": 0.9965,
+          "dino": 0.9652,
+          "deep": 0.9901,
+          "legacy": 1
         },
         "rect": {
-          "vit": 0.9979,
-          "dino": 0.978,
-          "deep": 0.9947,
-          "legacy": 0.9995
+          "vit": 0.9965,
+          "dino": 0.9652,
+          "deep": 0.9901,
+          "legacy": 1
         },
         "rectMultiView": {
-          "vit": 0.9971,
-          "dino": 0.9766,
-          "deep": 0.994,
-          "legacy": 0.9982
+          "vit": 0.9965,
+          "dino": 0.9701,
+          "deep": 0.9908,
+          "legacy": 1
         },
         "notchMultiView": {
-          "vit": 0.9971,
-          "dino": 0.9766,
-          "deep": 0.994,
-          "legacy": 0.9982
+          "vit": 0.9965,
+          "dino": 0.9701,
+          "deep": 0.9908,
+          "legacy": 1
         }
       }
     },
@@ -1782,28 +1742,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.5191,
-          "dino": 0.1527,
-          "deep": 0.3658,
-          "legacy": 0.6344
+          "vit": 0.1358,
+          "dino": 0.3202,
+          "deep": 0.2048,
+          "legacy": 0.676
         },
         "rect": {
-          "vit": 0.87,
-          "dino": 0.2343,
-          "deep": 0.6945,
-          "legacy": 0.8691
+          "vit": 0.7137,
+          "dino": 0.1859,
+          "deep": 0.4595,
+          "legacy": 0.9546
         },
         "rectMultiView": {
-          "vit": 0.6749,
-          "dino": 0.4154,
-          "deep": 0.5879,
-          "legacy": 0.6115
+          "vit": 0.5635,
+          "dino": 0.2472,
+          "deep": 0.4108,
+          "legacy": 0.6381
         },
         "notchMultiView": {
-          "vit": 0.6749,
-          "dino": 0.4154,
-          "deep": 0.5879,
-          "legacy": 0.6115
+          "vit": 0.5635,
+          "dino": 0.2472,
+          "deep": 0.4108,
+          "legacy": 0.6381
         }
       }
     },
@@ -1822,28 +1782,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.045,
-          "dino": 0.0646,
-          "deep": 0.0511,
-          "legacy": 0.0082
+          "vit": 0.0662,
+          "dino": 0.024,
+          "deep": 0.0422,
+          "legacy": 0.0002
         },
         "rect": {
-          "vit": 0.045,
-          "dino": 0.0646,
-          "deep": 0.0511,
-          "legacy": 0.0082
+          "vit": 0.0662,
+          "dino": 0.024,
+          "deep": 0.0422,
+          "legacy": 0.0002
         },
         "rectMultiView": {
-          "vit": 0.0194,
-          "dino": 0.0604,
-          "deep": 0.029,
-          "legacy": 0.0053
+          "vit": 0.0144,
+          "dino": 0.0208,
+          "deep": 0.017,
+          "legacy": 0
         },
         "notchMultiView": {
-          "vit": 0.0194,
-          "dino": 0.0604,
-          "deep": 0.029,
-          "legacy": 0.0053
+          "vit": 0.0144,
+          "dino": 0.0208,
+          "deep": 0.017,
+          "legacy": 0
         }
       }
     },
@@ -1862,28 +1822,28 @@
       "appliedNotches": 13,
       "scores": {
         "full": {
-          "vit": 0.7392,
-          "dino": 0.5648,
-          "deep": 0.6832,
-          "legacy": 0.7163
+          "vit": 0.1649,
+          "dino": 0.2338,
+          "deep": 0.1937,
+          "legacy": 0.7992
         },
         "rect": {
-          "vit": 0.6002,
-          "dino": 0.2151,
-          "deep": 0.4529,
-          "legacy": 0.2743
+          "vit": 0.1508,
+          "dino": 0.0624,
+          "deep": 0.1025,
+          "legacy": 0.1313
         },
         "rectMultiView": {
-          "vit": 0.7192,
-          "dino": 0.211,
-          "deep": 0.5374,
-          "legacy": 0.3792
+          "vit": 0.2154,
+          "dino": 0.0619,
+          "deep": 0.1263,
+          "legacy": 0.2568
         },
         "notchMultiView": {
-          "vit": 0.5669,
-          "dino": 0.2099,
-          "deep": 0.4283,
-          "legacy": 0.2113
+          "vit": 0.0882,
+          "dino": 0.0753,
+          "deep": 0.0822,
+          "legacy": 0.077
         }
       }
     },
@@ -1902,28 +1862,28 @@
       "appliedNotches": 3,
       "scores": {
         "full": {
-          "vit": 0.431,
-          "dino": 0.2203,
-          "deep": 0.3491,
-          "legacy": 0.3663
+          "vit": 0.0803,
+          "dino": 0.1811,
+          "deep": 0.1171,
+          "legacy": 0.239
         },
         "rect": {
-          "vit": 0.8844,
-          "dino": 0.1473,
-          "deep": 0.67,
-          "legacy": 0.8735
+          "vit": 0.1953,
+          "dino": 0.4614,
+          "deep": 0.2998,
+          "legacy": 0.9575
         },
         "rectMultiView": {
-          "vit": 0.9575,
-          "dino": 0.147,
-          "deep": 0.8036,
-          "legacy": 0.9465
+          "vit": 0.4833,
+          "dino": 0.3562,
+          "deep": 0.4248,
+          "legacy": 0.9912
         },
         "notchMultiView": {
-          "vit": 0.9575,
-          "dino": 0.147,
-          "deep": 0.8036,
-          "legacy": 0.9465
+          "vit": 0.4833,
+          "dino": 0.3562,
+          "deep": 0.4248,
+          "legacy": 0.9912
         }
       }
     },
@@ -1942,28 +1902,28 @@
       "appliedNotches": 4,
       "scores": {
         "full": {
-          "vit": 0.9924,
-          "dino": 0.8528,
-          "deep": 0.9777,
-          "legacy": 0.9744
+          "vit": 0.8226,
+          "dino": 0.5502,
+          "deep": 0.718,
+          "legacy": 0.9977
         },
         "rect": {
-          "vit": 0.998,
-          "dino": 0.9447,
-          "deep": 0.9926,
-          "legacy": 0.9993
+          "vit": 0.9786,
+          "dino": 0.9304,
+          "deep": 0.9634,
+          "legacy": 1
         },
         "rectMultiView": {
-          "vit": 0.9977,
-          "dino": 0.9511,
-          "deep": 0.9929,
-          "legacy": 0.9995
+          "vit": 0.9938,
+          "dino": 0.925,
+          "deep": 0.9806,
+          "legacy": 1
         },
         "notchMultiView": {
-          "vit": 0.9977,
-          "dino": 0.9509,
-          "deep": 0.9929,
-          "legacy": 0.9994
+          "vit": 0.9937,
+          "dino": 0.9247,
+          "deep": 0.9804,
+          "legacy": 1
         }
       }
     },
@@ -1982,28 +1942,28 @@
       "appliedNotches": 10,
       "scores": {
         "full": {
-          "vit": 0.9871,
-          "dino": 0.6526,
-          "deep": 0.9544,
-          "legacy": 0.9408
+          "vit": 0.6488,
+          "dino": 0.8054,
+          "deep": 0.7265,
+          "legacy": 0.9896
         },
         "rect": {
-          "vit": 0.9963,
-          "dino": 0.9135,
-          "deep": 0.9886,
-          "legacy": 0.9961
+          "vit": 0.985,
+          "dino": 0.9204,
+          "deep": 0.9678,
+          "legacy": 0.9999
         },
         "rectMultiView": {
-          "vit": 0.9967,
-          "dino": 0.8829,
-          "deep": 0.9881,
-          "legacy": 0.9968
+          "vit": 0.9854,
+          "dino": 0.9263,
+          "deep": 0.9694,
+          "legacy": 1
         },
         "notchMultiView": {
-          "vit": 0.9965,
-          "dino": 0.8812,
-          "deep": 0.9876,
-          "legacy": 0.9965
+          "vit": 0.9825,
+          "dino": 0.9263,
+          "deep": 0.9662,
+          "legacy": 0.9999
         }
       }
     },
@@ -2022,28 +1982,28 @@
       "appliedNotches": 7,
       "scores": {
         "full": {
-          "vit": 0.986,
-          "dino": 0.383,
-          "deep": 0.9308,
-          "legacy": 0.9719
+          "vit": 0.6482,
+          "dino": 0.0516,
+          "deep": 0.2741,
+          "legacy": 0.9972
         },
         "rect": {
-          "vit": 0.9897,
-          "dino": 0.5275,
-          "deep": 0.9528,
-          "legacy": 0.9833
+          "vit": 0.7835,
+          "dino": 0.4512,
+          "deep": 0.6501,
+          "legacy": 0.9989
         },
         "rectMultiView": {
-          "vit": 0.9823,
-          "dino": 0.285,
-          "deep": 0.9079,
-          "legacy": 0.9831
+          "vit": 0.8471,
+          "dino": 0.5071,
+          "deep": 0.722,
+          "legacy": 0.9988
         },
         "notchMultiView": {
-          "vit": 0.9823,
-          "dino": 0.285,
-          "deep": 0.9079,
-          "legacy": 0.9831
+          "vit": 0.8471,
+          "dino": 0.5071,
+          "deep": 0.722,
+          "legacy": 0.9988
         }
       }
     },
@@ -2062,28 +2022,28 @@
       "appliedNotches": 2,
       "scores": {
         "full": {
-          "vit": 0.4865,
-          "dino": 0.4284,
-          "deep": 0.466,
-          "legacy": 0.2595
+          "vit": 0.0872,
+          "dino": 0.0315,
+          "deep": 0.0556,
+          "legacy": 0.1171
         },
         "rect": {
-          "vit": 0.7655,
-          "dino": 0.5826,
-          "deep": 0.708,
-          "legacy": 0.7341
+          "vit": 0.083,
+          "dino": 0.0611,
+          "deep": 0.0724,
+          "legacy": 0.8228
         },
         "rectMultiView": {
-          "vit": 0.5873,
-          "dino": 0.5911,
-          "deep": 0.5886,
-          "legacy": 0.5542
+          "vit": 0.1766,
+          "dino": 0.1536,
+          "deep": 0.1659,
+          "legacy": 0.5402
         },
         "notchMultiView": {
-          "vit": 0.5823,
-          "dino": 0.5894,
-          "deep": 0.5848,
-          "legacy": 0.5424
+          "vit": 0.1773,
+          "dino": 0.1522,
+          "deep": 0.1656,
+          "legacy": 0.5197
         }
       }
     },
@@ -2102,28 +2062,28 @@
       "appliedNotches": 4,
       "scores": {
         "full": {
-          "vit": 0.0494,
-          "dino": 0.2609,
-          "deep": 0.0922,
-          "legacy": 0.0546
+          "vit": 0.0081,
+          "dino": 0.0472,
+          "deep": 0.018,
+          "legacy": 0.0059
         },
         "rect": {
-          "vit": 0.3988,
-          "dino": 0.1842,
-          "deep": 0.3127,
-          "legacy": 0.1865
+          "vit": 0.0154,
+          "dino": 0.0945,
+          "deep": 0.0354,
+          "legacy": 0.06
         },
         "rectMultiView": {
-          "vit": 0.8666,
-          "dino": 0.1237,
-          "deep": 0.6297,
-          "legacy": 0.7654
+          "vit": 0.1667,
+          "dino": 0.0937,
+          "deep": 0.1294,
+          "legacy": 0.8609
         },
         "notchMultiView": {
-          "vit": 0.8637,
-          "dino": 0.1243,
-          "deep": 0.6264,
-          "legacy": 0.761
+          "vit": 0.1719,
+          "dino": 0.0935,
+          "deep": 0.1316,
+          "legacy": 0.856
         }
       }
     },
@@ -2142,28 +2102,28 @@
       "appliedNotches": 3,
       "scores": {
         "full": {
-          "vit": 0.6019,
-          "dino": 0.4761,
-          "deep": 0.5585,
-          "legacy": 0.3566
+          "vit": 0.0681,
+          "dino": 0.053,
+          "deep": 0.0609,
+          "legacy": 0.226
         },
         "rect": {
-          "vit": 0.8576,
-          "dino": 0.4056,
-          "deep": 0.7376,
-          "legacy": 0.7413
+          "vit": 0.2096,
+          "dino": 0.5576,
+          "deep": 0.3484,
+          "legacy": 0.832
         },
         "rectMultiView": {
-          "vit": 0.8422,
-          "dino": 0.4307,
-          "deep": 0.7293,
-          "legacy": 0.7989
+          "vit": 0.3367,
+          "dino": 0.6673,
+          "deep": 0.4851,
+          "legacy": 0.8968
         },
         "notchMultiView": {
-          "vit": 0.8429,
-          "dino": 0.4288,
-          "deep": 0.7294,
-          "legacy": 0.7997
+          "vit": 0.3377,
+          "dino": 0.6647,
+          "deep": 0.4844,
+          "legacy": 0.8976
         }
       }
     },
@@ -2182,28 +2142,28 @@
       "appliedNotches": 8,
       "scores": {
         "full": {
-          "vit": 0.2731,
-          "dino": 0.2943,
-          "deep": 0.2804,
-          "legacy": 0.2008
+          "vit": 0.0118,
+          "dino": 0.0881,
+          "deep": 0.0297,
+          "legacy": 0.0695
         },
         "rect": {
-          "vit": 0.5866,
-          "dino": 0.4693,
-          "deep": 0.546,
-          "legacy": 0.6061
+          "vit": 0.0453,
+          "dino": 0.4136,
+          "deep": 0.1378,
+          "legacy": 0.6291
         },
         "rectMultiView": {
-          "vit": 0.5897,
-          "dino": 0.3723,
-          "deep": 0.5132,
-          "legacy": 0.6303
+          "vit": 0.0508,
+          "dino": 0.6021,
+          "deep": 0.1941,
+          "legacy": 0.6693
         },
         "notchMultiView": {
-          "vit": 0.5896,
-          "dino": 0.3713,
-          "deep": 0.5128,
-          "legacy": 0.6305
+          "vit": 0.05,
+          "dino": 0.6026,
+          "deep": 0.1928,
+          "legacy": 0.6696
         }
       }
     },
@@ -2222,28 +2182,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.6847,
-          "dino": 0.196,
-          "deep": 0.5025,
-          "legacy": 0.5458
+          "vit": 0.1422,
+          "dino": 0.0619,
+          "deep": 0.0987,
+          "legacy": 0.5256
         },
         "rect": {
-          "vit": 0.6847,
-          "dino": 0.196,
-          "deep": 0.5025,
-          "legacy": 0.5458
+          "vit": 0.1422,
+          "dino": 0.0619,
+          "deep": 0.0987,
+          "legacy": 0.5256
         },
         "rectMultiView": {
-          "vit": 0.7126,
-          "dino": 0.1739,
-          "deep": 0.5112,
-          "legacy": 0.6255
+          "vit": 0.1118,
+          "dino": 0.0475,
+          "deep": 0.0766,
+          "legacy": 0.6614
         },
         "notchMultiView": {
-          "vit": 0.7126,
-          "dino": 0.1739,
-          "deep": 0.5112,
-          "legacy": 0.6255
+          "vit": 0.1118,
+          "dino": 0.0475,
+          "deep": 0.0766,
+          "legacy": 0.6614
         }
       }
     },
@@ -2262,28 +2222,28 @@
       "appliedNotches": 67,
       "scores": {
         "full": {
-          "vit": 0.8166,
-          "dino": 0.0854,
-          "deep": 0.5352,
-          "legacy": 0.8982
+          "vit": 0.0358,
+          "dino": 0.0595,
+          "deep": 0.0451,
+          "legacy": 0.9717
         },
         "rect": {
-          "vit": 0.8135,
-          "dino": 0.0602,
-          "deep": 0.4989,
-          "legacy": 0.858
+          "vit": 0.0545,
+          "dino": 0.0179,
+          "deep": 0.0332,
+          "legacy": 0.9471
         },
         "rectMultiView": {
-          "vit": 0.9142,
-          "dino": 0.0709,
-          "deep": 0.6542,
-          "legacy": 0.8975
+          "vit": 0.1233,
+          "dino": 0.0268,
+          "deep": 0.0632,
+          "legacy": 0.9713
         },
         "notchMultiView": {
-          "vit": 0.8583,
-          "dino": 0.0701,
-          "deep": 0.5661,
-          "legacy": 0.8383
+          "vit": 0.0926,
+          "dino": 0.0279,
+          "deep": 0.0545,
+          "legacy": 0.9322
         }
       }
     },
@@ -2302,28 +2262,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.113,
-          "dino": 0.8907,
-          "deep": 0.3532,
-          "legacy": 0.3154
+          "vit": 0.006,
+          "dino": 0.0404,
+          "deep": 0.0143,
+          "legacy": 0.1753
         },
         "rect": {
-          "vit": 0.113,
-          "dino": 0.8907,
-          "deep": 0.3532,
-          "legacy": 0.3154
+          "vit": 0.006,
+          "dino": 0.0404,
+          "deep": 0.0143,
+          "legacy": 0.1753
         },
         "rectMultiView": {
-          "vit": 0.1441,
-          "dino": 0.8709,
-          "deep": 0.3799,
-          "legacy": 0.3133
+          "vit": 0.0143,
+          "dino": 0.0331,
+          "deep": 0.0209,
+          "legacy": 0.1728
         },
         "notchMultiView": {
-          "vit": 0.1441,
-          "dino": 0.8709,
-          "deep": 0.3799,
-          "legacy": 0.3133
+          "vit": 0.0143,
+          "dino": 0.0331,
+          "deep": 0.0209,
+          "legacy": 0.1728
         }
       }
     },
@@ -2342,28 +2302,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.0774,
-          "dino": 0.285,
-          "deep": 0.1264,
-          "legacy": 0.1712
+          "vit": 0.0088,
+          "dino": 0.0292,
+          "deep": 0.0151,
+          "legacy": 0.0506
         },
         "rect": {
-          "vit": 0.0774,
-          "dino": 0.285,
-          "deep": 0.1264,
-          "legacy": 0.1712
+          "vit": 0.0088,
+          "dino": 0.0292,
+          "deep": 0.0151,
+          "legacy": 0.0506
         },
         "rectMultiView": {
-          "vit": 0.0772,
-          "dino": 0.2616,
-          "deep": 0.1218,
-          "legacy": 0.1615
+          "vit": 0.0051,
+          "dino": 0.0269,
+          "deep": 0.0108,
+          "legacy": 0.0452
         },
         "notchMultiView": {
-          "vit": 0.0772,
-          "dino": 0.2616,
-          "deep": 0.1218,
-          "legacy": 0.1615
+          "vit": 0.0051,
+          "dino": 0.0269,
+          "deep": 0.0108,
+          "legacy": 0.0452
         }
       }
     },
@@ -2382,28 +2342,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.8824,
-          "dino": 0.7361,
-          "deep": 0.8414,
-          "legacy": 0.4654
+          "vit": 0.1566,
+          "dino": 0.0914,
+          "deep": 0.1235,
+          "legacy": 0.3887
         },
         "rect": {
-          "vit": 0.8824,
-          "dino": 0.7361,
-          "deep": 0.8414,
-          "legacy": 0.4654
+          "vit": 0.1566,
+          "dino": 0.0914,
+          "deep": 0.1235,
+          "legacy": 0.3887
         },
         "rectMultiView": {
-          "vit": 0.8242,
-          "dino": 0.6728,
-          "deep": 0.7784,
-          "legacy": 0.4629
+          "vit": 0.2322,
+          "dino": 0.0832,
+          "deep": 0.1496,
+          "legacy": 0.3847
         },
         "notchMultiView": {
-          "vit": 0.8242,
-          "dino": 0.6728,
-          "deep": 0.7784,
-          "legacy": 0.4629
+          "vit": 0.2322,
+          "dino": 0.0832,
+          "deep": 0.1496,
+          "legacy": 0.3847
         }
       }
     },
@@ -2422,28 +2382,28 @@
       "appliedNotches": 5,
       "scores": {
         "full": {
-          "vit": 0.9631,
-          "dino": 0.1578,
-          "deep": 0.8226,
-          "legacy": 0.9488
+          "vit": 0.1411,
+          "dino": 0.0163,
+          "deep": 0.0553,
+          "legacy": 0.992
         },
         "rect": {
-          "vit": 0.5119,
-          "dino": 0.0611,
-          "deep": 0.2839,
-          "legacy": 0.554
+          "vit": 0.0158,
+          "dino": 0.0217,
+          "deep": 0.0182,
+          "legacy": 0.5399
         },
         "rectMultiView": {
-          "vit": 0.4984,
-          "dino": 0.0625,
-          "deep": 0.2785,
-          "legacy": 0.5874
+          "vit": 0.0276,
+          "dino": 0.022,
+          "deep": 0.0249,
+          "legacy": 0.5974
         },
         "notchMultiView": {
-          "vit": 0.476,
-          "dino": 0.0629,
-          "deep": 0.2674,
-          "legacy": 0.5558
+          "vit": 0.0261,
+          "dino": 0.0223,
+          "deep": 0.0243,
+          "legacy": 0.543
         }
       }
     },
@@ -2462,28 +2422,28 @@
       "appliedNotches": 9,
       "scores": {
         "full": {
-          "vit": 0.6275,
-          "dino": 0.5243,
-          "deep": 0.5922,
-          "legacy": 0.5247
+          "vit": 0.0686,
+          "dino": 0.0292,
+          "deep": 0.0469,
+          "legacy": 0.4891
         },
         "rect": {
-          "vit": 0.1504,
-          "dino": 0.127,
-          "deep": 0.1418,
-          "legacy": 0.2197
+          "vit": 0.0037,
+          "dino": 0.0134,
+          "deep": 0.0066,
+          "legacy": 0.0833
         },
         "rectMultiView": {
-          "vit": 0.1602,
-          "dino": 0.1276,
-          "deep": 0.1481,
-          "legacy": 0.2115
+          "vit": 0.0033,
+          "dino": 0.0157,
+          "deep": 0.0067,
+          "legacy": 0.0771
         },
         "notchMultiView": {
-          "vit": 0.1566,
-          "dino": 0.1278,
-          "deep": 0.146,
-          "legacy": 0.2176
+          "vit": 0.0036,
+          "dino": 0.0158,
+          "deep": 0.007,
+          "legacy": 0.0818
         }
       }
     },
@@ -2502,28 +2462,28 @@
       "appliedNotches": 2,
       "scores": {
         "full": {
-          "vit": 0.8677,
-          "dino": 0.2256,
-          "deep": 0.688,
-          "legacy": 0.9633
+          "vit": 0.6417,
+          "dino": 0.3633,
+          "deep": 0.517,
+          "legacy": 0.9956
         },
         "rect": {
-          "vit": 0.8479,
-          "dino": 0.1334,
-          "deep": 0.6135,
-          "legacy": 0.8257
+          "vit": 0.6797,
+          "dino": 0.162,
+          "deep": 0.4193,
+          "legacy": 0.9216
         },
         "rectMultiView": {
-          "vit": 0.5144,
-          "dino": 0.1966,
-          "deep": 0.3881,
-          "legacy": 0.4512
+          "vit": 0.4357,
+          "dino": 0.3508,
+          "deep": 0.3967,
+          "legacy": 0.3654
         },
         "notchMultiView": {
-          "vit": 0.5144,
-          "dino": 0.1966,
-          "deep": 0.3881,
-          "legacy": 0.4512
+          "vit": 0.4357,
+          "dino": 0.3508,
+          "deep": 0.3967,
+          "legacy": 0.3654
         }
       }
     },
@@ -2542,28 +2502,28 @@
       "appliedNotches": 1,
       "scores": {
         "full": {
-          "vit": 0.413,
-          "dino": 0.075,
-          "deep": 0.2483,
-          "legacy": 0.4911
+          "vit": 0.1201,
+          "dino": 0.0239,
+          "deep": 0.0593,
+          "legacy": 0.4315
         },
         "rect": {
-          "vit": 0.2108,
-          "dino": 0.112,
-          "deep": 0.1704,
-          "legacy": 0.1381
+          "vit": 0.0571,
+          "dino": 0.063,
+          "deep": 0.0597,
+          "legacy": 0.0333
         },
         "rectMultiView": {
-          "vit": 0.3424,
-          "dino": 0.1249,
-          "deep": 0.2487,
-          "legacy": 0.2825
+          "vit": 0.0981,
+          "dino": 0.1212,
+          "deep": 0.108,
+          "legacy": 0.1395
         },
         "notchMultiView": {
-          "vit": 0.3275,
-          "dino": 0.1251,
-          "deep": 0.2408,
-          "legacy": 0.2753
+          "vit": 0.0932,
+          "dino": 0.1191,
+          "deep": 0.1042,
+          "legacy": 0.1322
         }
       }
     },
@@ -2582,28 +2542,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.9816,
-          "dino": 0.796,
-          "deep": 0.9553,
-          "legacy": 0.9897
+          "vit": 0.8432,
+          "dino": 0.1944,
+          "deep": 0.5709,
+          "legacy": 0.9995
         },
         "rect": {
-          "vit": 0.9816,
-          "dino": 0.796,
-          "deep": 0.9553,
-          "legacy": 0.9897
+          "vit": 0.8432,
+          "dino": 0.1944,
+          "deep": 0.5709,
+          "legacy": 0.9995
         },
         "rectMultiView": {
-          "vit": 0.9545,
-          "dino": 0.7551,
-          "deep": 0.9147,
-          "legacy": 0.9643
+          "vit": 0.7262,
+          "dino": 0.1004,
+          "deep": 0.3893,
+          "legacy": 0.9957
         },
         "notchMultiView": {
-          "vit": 0.9545,
-          "dino": 0.7551,
-          "deep": 0.9147,
-          "legacy": 0.9643
+          "vit": 0.7262,
+          "dino": 0.1004,
+          "deep": 0.3893,
+          "legacy": 0.9957
         }
       }
     },
@@ -2622,28 +2582,28 @@
       "appliedNotches": 4,
       "scores": {
         "full": {
-          "vit": 0.1313,
-          "dino": 0.1411,
-          "deep": 0.1347,
-          "legacy": 0.3602
+          "vit": 0.041,
+          "dino": 0.064,
+          "deep": 0.0502,
+          "legacy": 0.2308
         },
         "rect": {
-          "vit": 0.2033,
-          "dino": 0.1534,
-          "deep": 0.1846,
-          "legacy": 0.3581
+          "vit": 0.1105,
+          "dino": 0.058,
+          "deep": 0.0831,
+          "legacy": 0.228
         },
         "rectMultiView": {
-          "vit": 0.242,
-          "dino": 0.1523,
-          "deep": 0.207,
-          "legacy": 0.2931
+          "vit": 0.1064,
+          "dino": 0.0434,
+          "deep": 0.0716,
+          "legacy": 0.1508
         },
         "notchMultiView": {
-          "vit": 0.2417,
-          "dino": 0.1524,
-          "deep": 0.2069,
-          "legacy": 0.293
+          "vit": 0.1063,
+          "dino": 0.0434,
+          "deep": 0.0716,
+          "legacy": 0.1504
         }
       }
     },
@@ -2662,28 +2622,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.1077,
-          "dino": 0.0769,
-          "deep": 0.0958,
-          "legacy": 0.1383
+          "vit": 0.0359,
+          "dino": 0.0283,
+          "deep": 0.0323,
+          "legacy": 0.0334
         },
         "rect": {
-          "vit": 0.1077,
-          "dino": 0.0769,
-          "deep": 0.0958,
-          "legacy": 0.1383
+          "vit": 0.0359,
+          "dino": 0.0283,
+          "deep": 0.0323,
+          "legacy": 0.0334
         },
         "rectMultiView": {
-          "vit": 0.1679,
-          "dino": 0.0857,
-          "deep": 0.1337,
-          "legacy": 0.1861
+          "vit": 0.0781,
+          "dino": 0.0303,
+          "deep": 0.0513,
+          "legacy": 0.0598
         },
         "notchMultiView": {
-          "vit": 0.1679,
-          "dino": 0.0857,
-          "deep": 0.1337,
-          "legacy": 0.1861
+          "vit": 0.0781,
+          "dino": 0.0303,
+          "deep": 0.0513,
+          "legacy": 0.0598
         }
       }
     },
@@ -2702,28 +2662,28 @@
       "appliedNotches": 19,
       "scores": {
         "full": {
-          "vit": 0.3279,
-          "dino": 0.0371,
-          "deep": 0.1671,
-          "legacy": 0.2622
+          "vit": 0.0422,
+          "dino": 0.0308,
+          "deep": 0.0366,
+          "legacy": 0.1196
         },
         "rect": {
-          "vit": 0.2806,
-          "dino": 0.0335,
-          "deep": 0.1432,
-          "legacy": 0.1958
+          "vit": 0.0262,
+          "dino": 0.0212,
+          "deep": 0.0238,
+          "legacy": 0.0662
         },
         "rectMultiView": {
-          "vit": 0.71,
-          "dino": 0.0473,
-          "deep": 0.3849,
-          "legacy": 0.7249
+          "vit": 0.108,
+          "dino": 0.0268,
+          "deep": 0.0585,
+          "legacy": 0.8107
         },
         "notchMultiView": {
-          "vit": 0.5256,
-          "dino": 0.0464,
-          "deep": 0.2706,
-          "legacy": 0.5029
+          "vit": 0.0542,
+          "dino": 0.027,
+          "deep": 0.0397,
+          "legacy": 0.4516
         }
       }
     },
@@ -2742,28 +2702,28 @@
       "appliedNotches": 5,
       "scores": {
         "full": {
-          "vit": 0.5383,
-          "dino": 0.2354,
-          "deep": 0.4225,
-          "legacy": 0.6576
+          "vit": 0.0307,
+          "dino": 0.0456,
+          "deep": 0.0367,
+          "legacy": 0.713
         },
         "rect": {
-          "vit": 0.4731,
-          "dino": 0.3824,
-          "deep": 0.4408,
-          "legacy": 0.5169
+          "vit": 0.0236,
+          "dino": 0.0329,
+          "deep": 0.0274,
+          "legacy": 0.4756
         },
         "rectMultiView": {
-          "vit": 0.5693,
-          "dino": 0.2868,
-          "deep": 0.4657,
-          "legacy": 0.6449
+          "vit": 0.0587,
+          "dino": 0.0545,
+          "deep": 0.0568,
+          "legacy": 0.6928
         },
         "notchMultiView": {
-          "vit": 0.558,
-          "dino": 0.2871,
-          "deep": 0.4584,
-          "legacy": 0.6281
+          "vit": 0.0564,
+          "dino": 0.0544,
+          "deep": 0.0555,
+          "legacy": 0.6657
         }
       }
     },
@@ -2782,28 +2742,28 @@
       "appliedNotches": 18,
       "scores": {
         "full": {
-          "vit": 0.7988,
-          "dino": 0.1005,
-          "deep": 0.5322,
-          "legacy": 0.5736
+          "vit": 0.0185,
+          "dino": 0.018,
+          "deep": 0.0183,
+          "legacy": 0.5737
         },
         "rect": {
-          "vit": 0.8564,
-          "dino": 0.0904,
-          "deep": 0.5873,
-          "legacy": 0.6058
+          "vit": 0.0079,
+          "dino": 0.0187,
+          "deep": 0.0117,
+          "legacy": 0.6286
         },
         "rectMultiView": {
-          "vit": 0.6078,
-          "dino": 0.1449,
-          "deep": 0.4166,
-          "legacy": 0.3163
+          "vit": 0.0027,
+          "dino": 0.0263,
+          "deep": 0.0076,
+          "legacy": 0.1763
         },
         "notchMultiView": {
-          "vit": 0.5089,
-          "dino": 0.1435,
-          "deep": 0.3539,
-          "legacy": 0.2803
+          "vit": 0.0027,
+          "dino": 0.0288,
+          "deep": 0.0079,
+          "legacy": 0.1372
         }
       }
     },
@@ -2822,28 +2782,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.3625,
-          "dino": 0.4818,
-          "deep": 0.4031,
-          "legacy": 0.376
+          "vit": 0.3847,
+          "dino": 0.0433,
+          "deep": 0.1609,
+          "legacy": 0.2522
         },
         "rect": {
-          "vit": 0.3625,
-          "dino": 0.4818,
-          "deep": 0.4031,
-          "legacy": 0.376
+          "vit": 0.3847,
+          "dino": 0.0433,
+          "deep": 0.1609,
+          "legacy": 0.2522
         },
         "rectMultiView": {
-          "vit": 0.3106,
-          "dino": 0.3993,
-          "deep": 0.3405,
-          "legacy": 0.3639
+          "vit": 0.4805,
+          "dino": 0.0306,
+          "deep": 0.1683,
+          "legacy": 0.2357
         },
         "notchMultiView": {
-          "vit": 0.3106,
-          "dino": 0.3993,
-          "deep": 0.3405,
-          "legacy": 0.3639
+          "vit": 0.4805,
+          "dino": 0.0306,
+          "deep": 0.1683,
+          "legacy": 0.2357
         }
       }
     },
@@ -2862,28 +2822,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.1278,
-          "dino": 0.0715,
-          "deep": 0.1047,
-          "legacy": 0.36
+          "vit": 0.0144,
+          "dino": 0.0144,
+          "deep": 0.0144,
+          "legacy": 0.2306
         },
         "rect": {
-          "vit": 0.1278,
-          "dino": 0.0715,
-          "deep": 0.1047,
-          "legacy": 0.36
+          "vit": 0.0144,
+          "dino": 0.0144,
+          "deep": 0.0144,
+          "legacy": 0.2306
         },
         "rectMultiView": {
-          "vit": 0.3797,
-          "dino": 0.0717,
-          "deep": 0.2288,
-          "legacy": 0.6513
+          "vit": 0.021,
+          "dino": 0.0163,
+          "deep": 0.0187,
+          "legacy": 0.7032
         },
         "notchMultiView": {
-          "vit": 0.3797,
-          "dino": 0.0717,
-          "deep": 0.2288,
-          "legacy": 0.6513
+          "vit": 0.021,
+          "dino": 0.0163,
+          "deep": 0.0187,
+          "legacy": 0.7032
         }
       }
     },
@@ -2902,28 +2862,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.4898,
-          "dino": 0.671,
-          "deep": 0.5555,
-          "legacy": 0.5503
+          "vit": 0.0515,
+          "dino": 0.1303,
+          "deep": 0.079,
+          "legacy": 0.5333
         },
         "rect": {
-          "vit": 0.4898,
-          "dino": 0.671,
-          "deep": 0.5555,
-          "legacy": 0.5503
+          "vit": 0.0515,
+          "dino": 0.1303,
+          "deep": 0.079,
+          "legacy": 0.5333
         },
         "rectMultiView": {
-          "vit": 0.3318,
-          "dino": 0.6813,
-          "deep": 0.4529,
-          "legacy": 0.3896
+          "vit": 0.0293,
+          "dino": 0.104,
+          "deep": 0.0524,
+          "legacy": 0.2714
         },
         "notchMultiView": {
-          "vit": 0.3318,
-          "dino": 0.6813,
-          "deep": 0.4529,
-          "legacy": 0.3896
+          "vit": 0.0293,
+          "dino": 0.104,
+          "deep": 0.0524,
+          "legacy": 0.2714
         }
       }
     },
@@ -2942,28 +2902,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.0366,
-          "dino": 0.1539,
-          "deep": 0.0617,
-          "legacy": 0.0721
+          "vit": 0.0575,
+          "dino": 0.0133,
+          "deep": 0.03,
+          "legacy": 0.0098
         },
         "rect": {
-          "vit": 0.0366,
-          "dino": 0.1539,
-          "deep": 0.0617,
-          "legacy": 0.0721
+          "vit": 0.0575,
+          "dino": 0.0133,
+          "deep": 0.03,
+          "legacy": 0.0098
         },
         "rectMultiView": {
-          "vit": 0.0266,
-          "dino": 0.1492,
-          "deep": 0.0498,
-          "legacy": 0.05
+          "vit": 0.0356,
+          "dino": 0.0125,
+          "deep": 0.0223,
+          "legacy": 0.0051
         },
         "notchMultiView": {
-          "vit": 0.0266,
-          "dino": 0.1492,
-          "deep": 0.0498,
-          "legacy": 0.05
+          "vit": 0.0356,
+          "dino": 0.0125,
+          "deep": 0.0223,
+          "legacy": 0.0051
         }
       }
     },
@@ -2982,28 +2942,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.2614,
-          "dino": 0.3307,
-          "deep": 0.2846,
-          "legacy": 0.107
+          "vit": 0.0087,
+          "dino": 0.1342,
+          "deep": 0.031,
+          "legacy": 0.0204
         },
         "rect": {
-          "vit": 0.2614,
-          "dino": 0.3307,
-          "deep": 0.2846,
-          "legacy": 0.107
+          "vit": 0.0087,
+          "dino": 0.1342,
+          "deep": 0.031,
+          "legacy": 0.0204
         },
         "rectMultiView": {
-          "vit": 0.441,
-          "dino": 0.2515,
-          "deep": 0.3692,
-          "legacy": 0.2766
+          "vit": 0.0141,
+          "dino": 0.2698,
+          "deep": 0.0582,
+          "legacy": 0.1334
         },
         "notchMultiView": {
-          "vit": 0.441,
-          "dino": 0.2515,
-          "deep": 0.3692,
-          "legacy": 0.2766
+          "vit": 0.0141,
+          "dino": 0.2698,
+          "deep": 0.0582,
+          "legacy": 0.1334
         }
       }
     },
@@ -3022,28 +2982,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.2686,
-          "dino": 0.5293,
-          "deep": 0.352,
-          "legacy": 0.2552
+          "vit": 0.027,
+          "dino": 0.0208,
+          "deep": 0.024,
+          "legacy": 0.1132
         },
         "rect": {
-          "vit": 0.5405,
-          "dino": 0.1847,
-          "deep": 0.3979,
-          "legacy": 0.5625
+          "vit": 0.0148,
+          "dino": 0.0113,
+          "deep": 0.0131,
+          "legacy": 0.5544
         },
         "rectMultiView": {
-          "vit": 0.702,
-          "dino": 0.1819,
-          "deep": 0.5077,
-          "legacy": 0.718
+          "vit": 0.018,
+          "dino": 0.0118,
+          "deep": 0.0149,
+          "legacy": 0.8015
         },
         "notchMultiView": {
-          "vit": 0.702,
-          "dino": 0.1819,
-          "deep": 0.5077,
-          "legacy": 0.718
+          "vit": 0.018,
+          "dino": 0.0118,
+          "deep": 0.0149,
+          "legacy": 0.8015
         }
       }
     },
@@ -3062,28 +3022,28 @@
       "appliedNotches": 67,
       "scores": {
         "full": {
-          "vit": 0.9937,
-          "dino": 0.9118,
-          "deep": 0.9838,
-          "legacy": 0.9904
+          "vit": 0.9674,
+          "dino": 0.9492,
+          "deep": 0.9602,
+          "legacy": 0.9996
         },
         "rect": {
-          "vit": 0.9761,
-          "dino": 0.861,
-          "deep": 0.9548,
-          "legacy": 0.9599
+          "vit": 0.8247,
+          "dino": 0.8756,
+          "deep": 0.8494,
+          "legacy": 0.9948
         },
         "rectMultiView": {
-          "vit": 0.8939,
-          "dino": 0.8,
-          "deep": 0.8665,
-          "legacy": 0.8671
+          "vit": 0.5611,
+          "dino": 0.7873,
+          "deep": 0.6735,
+          "legacy": 0.9535
         },
         "notchMultiView": {
-          "vit": 0.8966,
-          "dino": 0.7996,
-          "deep": 0.8686,
-          "legacy": 0.8757
+          "vit": 0.5639,
+          "dino": 0.7877,
+          "deep": 0.6751,
+          "legacy": 0.9588
         }
       }
     },
@@ -3102,28 +3062,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.0606,
-          "dino": 0.1244,
-          "deep": 0.0784,
-          "legacy": 0.1097
+          "vit": 0.0118,
+          "dino": 0.068,
+          "deep": 0.0263,
+          "legacy": 0.0214
         },
         "rect": {
-          "vit": 0.2578,
-          "dino": 0.206,
-          "deep": 0.2387,
-          "legacy": 0.2924
+          "vit": 0.2056,
+          "dino": 0.3768,
+          "deep": 0.2749,
+          "legacy": 0.1498
         },
         "rectMultiView": {
-          "vit": 0.2312,
-          "dino": 0.2061,
-          "deep": 0.2222,
-          "legacy": 0.3325
+          "vit": 0.276,
+          "dino": 0.3387,
+          "deep": 0.3033,
+          "legacy": 0.1955
         },
         "notchMultiView": {
-          "vit": 0.2312,
-          "dino": 0.2061,
-          "deep": 0.2222,
-          "legacy": 0.3325
+          "vit": 0.276,
+          "dino": 0.3387,
+          "deep": 0.3033,
+          "legacy": 0.1955
         }
       }
     },
@@ -3142,28 +3102,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.0038,
-          "dino": 0.1934,
-          "deep": 0.016,
-          "legacy": 0.0028
+          "vit": 0.0007,
+          "dino": 0.0527,
+          "deep": 0.01,
+          "legacy": 0
         },
         "rect": {
-          "vit": 0.0038,
-          "dino": 0.1934,
-          "deep": 0.016,
-          "legacy": 0.0028
+          "vit": 0.0007,
+          "dino": 0.0527,
+          "deep": 0.01,
+          "legacy": 0
         },
         "rectMultiView": {
-          "vit": 0.0054,
-          "dino": 0.2125,
-          "deep": 0.0209,
-          "legacy": 0.0042
+          "vit": 0.0013,
+          "dino": 0.1125,
+          "deep": 0.0144,
+          "legacy": 0
         },
         "notchMultiView": {
-          "vit": 0.0054,
-          "dino": 0.2125,
-          "deep": 0.0209,
-          "legacy": 0.0042
+          "vit": 0.0013,
+          "dino": 0.1125,
+          "deep": 0.0144,
+          "legacy": 0
         }
       }
     },
@@ -3182,28 +3142,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.8507,
-          "dino": 0.786,
-          "deep": 0.8301,
-          "legacy": 0.9074
+          "vit": 0.0759,
+          "dino": 0.0299,
+          "deep": 0.0502,
+          "legacy": 0.9763
         },
         "rect": {
-          "vit": 0.36,
-          "dino": 0.2625,
-          "deep": 0.324,
-          "legacy": 0.4489
+          "vit": 0.0029,
+          "dino": 0.0107,
+          "deep": 0.0052,
+          "legacy": 0.3619
         },
         "rectMultiView": {
-          "vit": 0.2238,
-          "dino": 0.2448,
-          "deep": 0.231,
-          "legacy": 0.2824
+          "vit": 0.0012,
+          "dino": 0.0116,
+          "deep": 0.005,
+          "legacy": 0.1395
         },
         "notchMultiView": {
-          "vit": 0.2238,
-          "dino": 0.2448,
-          "deep": 0.231,
-          "legacy": 0.2824
+          "vit": 0.0012,
+          "dino": 0.0116,
+          "deep": 0.005,
+          "legacy": 0.1395
         }
       }
     },
@@ -3222,28 +3182,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.6395,
-          "dino": 0.2595,
-          "deep": 0.5014,
-          "legacy": 0.6886
+          "vit": 0.4336,
+          "dino": 0.0293,
+          "deep": 0.1516,
+          "legacy": 0.76
         },
         "rect": {
-          "vit": 0.0962,
-          "dino": 0.4965,
-          "deep": 0.1883,
-          "legacy": 0.095
+          "vit": 0.1196,
+          "dino": 0.1118,
+          "deep": 0.116,
+          "legacy": 0.0164
         },
         "rectMultiView": {
-          "vit": 0.1194,
-          "dino": 0.393,
-          "deep": 0.1899,
-          "legacy": 0.1039
+          "vit": 0.1711,
+          "dino": 0.1317,
+          "deep": 0.1523,
+          "legacy": 0.0194
         },
         "notchMultiView": {
-          "vit": 0.1194,
-          "dino": 0.393,
-          "deep": 0.1899,
-          "legacy": 0.1039
+          "vit": 0.1711,
+          "dino": 0.1317,
+          "deep": 0.1523,
+          "legacy": 0.0194
         }
       }
     },
@@ -3262,28 +3222,28 @@
       "appliedNotches": 5,
       "scores": {
         "full": {
-          "vit": 0.1511,
-          "dino": 0.208,
-          "deep": 0.1694,
-          "legacy": 0.158
+          "vit": 0.1744,
+          "dino": 0.027,
+          "deep": 0.0781,
+          "legacy": 0.0433
         },
         "rect": {
-          "vit": 0.0244,
-          "dino": 0.1644,
-          "deep": 0.049,
-          "legacy": 0.0119
+          "vit": 0.0207,
+          "dino": 0.0211,
+          "deep": 0.0209,
+          "legacy": 0.0004
         },
         "rectMultiView": {
-          "vit": 0.0156,
-          "dino": 0.1841,
-          "deep": 0.0386,
-          "legacy": 0.0056
+          "vit": 0.0114,
+          "dino": 0.0184,
+          "deep": 0.0141,
+          "legacy": 0
         },
         "notchMultiView": {
-          "vit": 0.0157,
-          "dino": 0.1841,
-          "deep": 0.0388,
-          "legacy": 0.0057
+          "vit": 0.0115,
+          "dino": 0.0184,
+          "deep": 0.0142,
+          "legacy": 0
         }
       }
     },
@@ -3302,28 +3262,28 @@
       "appliedNotches": 24,
       "scores": {
         "full": {
-          "vit": 0.2703,
-          "dino": 0.1896,
-          "deep": 0.2398,
-          "legacy": 0.38
+          "vit": 0.0113,
+          "dino": 0.0179,
+          "deep": 0.0139,
+          "legacy": 0.2578
         },
         "rect": {
-          "vit": 0.5905,
-          "dino": 0.1312,
-          "deep": 0.3956,
-          "legacy": 0.5845
+          "vit": 0.0095,
+          "dino": 0.0207,
+          "deep": 0.0135,
+          "legacy": 0.5923
         },
         "rectMultiView": {
-          "vit": 0.4191,
-          "dino": 0.1316,
-          "deep": 0.2947,
-          "legacy": 0.3407
+          "vit": 0.006,
+          "dino": 0.0192,
+          "deep": 0.0101,
+          "legacy": 0.2056
         },
         "notchMultiView": {
-          "vit": 0.3171,
-          "dino": 0.1261,
-          "deep": 0.2357,
-          "legacy": 0.2628
+          "vit": 0.0052,
+          "dino": 0.0197,
+          "deep": 0.0095,
+          "legacy": 0.1203
         }
       }
     },
@@ -3342,28 +3302,28 @@
       "appliedNotches": 0,
       "scores": {
         "full": {
-          "vit": 0.4195,
-          "dino": 0.2078,
-          "deep": 0.3364,
-          "legacy": 0.1367
+          "vit": 0.0645,
+          "dino": 0.0436,
+          "deep": 0.0541,
+          "legacy": 0.0327
         },
         "rect": {
-          "vit": 0.4195,
-          "dino": 0.2078,
-          "deep": 0.3364,
-          "legacy": 0.1367
+          "vit": 0.0645,
+          "dino": 0.0436,
+          "deep": 0.0541,
+          "legacy": 0.0327
         },
         "rectMultiView": {
-          "vit": 0.1787,
-          "dino": 0.2288,
-          "deep": 0.1952,
-          "legacy": 0.0622
+          "vit": 0.0377,
+          "dino": 0.0613,
+          "deep": 0.047,
+          "legacy": 0.0075
         },
         "notchMultiView": {
-          "vit": 0.1787,
-          "dino": 0.2288,
-          "deep": 0.1952,
-          "legacy": 0.0622
+          "vit": 0.0377,
+          "dino": 0.0613,
+          "deep": 0.047,
+          "legacy": 0.0075
         }
       }
     }

@@ -486,7 +486,7 @@ export function VisualModelPanel({
                   className="button"
                   disabled={!blob || disabled}
                   onClick={() => void handleRun("deep")}
-                  title="Runs a second orthogonal on-device neural architecture (DINOv2-Base) alongside ViT-384 for an independent second opinion"
+                  title="Runs a second orthogonal on-device neural architecture (SigLIP-Base/384) alongside ViT-384 for an independent second opinion"
                 >
                   Run Deep Scan (+{formatModelSize(deepExtraBytes)} once)
                 </button>

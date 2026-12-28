@@ -168,9 +168,11 @@ async function main() {
     wb.buffer.slice(wb.byteOffset, wb.byteOffset + wb.byteLength),
   );
 
-  // Load LIVE ViT-384 v3 + LIVE DINOv2-Base 336 v2 Q4 (SHA-256 verified from public/models) + Legacy CommFor base
+  // Load LIVE Standard + LIVE Deep Scan Orthogonal Partner (SHA-256 verified from public/models) + Legacy CommFor base
   const vitSpec = ACTIVE_VISUAL_PROFILE.models[0];
   const dinoSpec = DEEP_VISUAL_PROFILE.models[1];
+  const vitWeight = DEEP_VISUAL_PROFILE.models[0].weight;
+  const orthoWeight = DEEP_VISUAL_PROFILE.models[1].weight;
   const ortOpts = { executionProviders: ["cpu"], intraOpNumThreads: 4 };
 
   console.log("Loading verified self-hosted ONNX shards...");
@@ -181,7 +183,7 @@ async function main() {
     ort.InferenceSession.create(dinoBytes, ortOpts),
     existsSync(LEGACY_ONNX_PATH) ? ort.InferenceSession.create(LEGACY_ONNX_PATH, ortOpts) : null,
   ]);
-  console.log("Loaded ViT-384 v3, DINOv2-Base 336 v2 Q4, and legacy CommFor base.");
+  console.log(`Loaded ${vitSpec.label}, ${dinoSpec.label}, and legacy CommFor base.`);
 
   async function scoreWith(session, spec, raster) {
     const pre = preprocessRgbaToNchw(raster.data, raster.width, raster.height, spec.preprocess);
@@ -208,8 +210,8 @@ async function main() {
     const dino = await scoreWith(dinoSession, dinoSpec, raster);
     const deep = Number(
       combineEnsembleLogOdds([
-        { score: vit, weight: 0.65 },
-        { score: dino, weight: 0.35 },
+        { score: vit, weight: vitWeight },
+        { score: dino, weight: orthoWeight },
       ]).toFixed(4),
     );
     const legacy = legacySession ? await scoreWith(legacySession, vitSpec, raster) : null;
@@ -221,8 +223,8 @@ async function main() {
     const dino = await scoreWithMultiView(dinoSession, dinoSpec, raster, isStraightened);
     const deep = Number(
       combineEnsembleLogOdds([
-        { score: vit, weight: 0.65 },
-        { score: dino, weight: 0.35 },
+        { score: vit, weight: vitWeight },
+        { score: dino, weight: orthoWeight },
       ]).toFixed(4),
     );
     const legacy = legacySession
@@ -388,9 +390,9 @@ async function main() {
   const fmtPct = (v) => `${(v * 100).toFixed(1)}%`;
   const modelNames = {
     legacy: "Legacy `commfor-lowq-2026-fp16`",
-    vit: "LIVE Standard `ViT-384 v3` (Print-Invariant)",
-    dino: "DINOv2-Base 336 v2 Q4 (solo)",
-    deep: "LIVE Deep Scan (`0.65 ViT-384 v3 + 0.35 DINOv2 v2`)",
+    vit: `LIVE Standard \`${vitSpec.label}\``,
+    dino: `${dinoSpec.label} (solo)`,
+    deep: `LIVE Deep Scan (\`${vitWeight.toFixed(2)} ${vitSpec.id} + ${orthoWeight.toFixed(2)} ${dinoSpec.id}\`)`,
   };
 
   const lines = [

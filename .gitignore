@@ -18,6 +18,10 @@ user-uploads/
 .cache/validation-results/
 .cache/provenance-corpus/
 .cache/realworld-eval/
+.cache/hillclimb-data/
+.cache/physical-print-*/
+.cache/poster-real-*/
+*.tar.gz
 public/models/
 __pycache__/
 

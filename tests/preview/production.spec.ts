@@ -71,13 +71,13 @@ test("built Worker serves sharded same-origin visual model and runs real on-devi
   });
   page.on("response", (resp) => {
     const url = resp.url();
-    if (url.includes("/models/slop-check-vit384-v3-fp16/")) {
+    if (url.includes("/models/slop-check-vit384-v8-fp16/")) {
       modelPartResponses.push({
         url,
         status: resp.status(),
         cacheControl: resp.headers()["cache-control"] ?? "",
       });
-    } else if (url.includes("/models/slop-check-dinov2-b336-v2-q4/")) {
+    } else if (url.includes("/models/slop-check-siglip-b384-v6b-q4/")) {
       dinoPartResponses.push({ url, status: resp.status() });
     }
   });
@@ -108,15 +108,15 @@ test("built Worker serves sharded same-origin visual model and runs real on-devi
   // Open details and verify our newly trained model label & revision rendered
   await resultCard.locator("details.visual-details summary").click();
   await expect(resultCard.locator("details.visual-details")).toContainText(
-    "Slop Check ViT-384 v3 (Print-Invariant · FP16)",
+    "Slop Check ViT-384 v8 (Distilled · FP16)",
   );
-  await expect(resultCard.locator("details.visual-details")).toContainText("e6c2b18ee1b7");
+  await expect(resultCard.locator("details.visual-details")).toContainText("6cada4651a1a");
 
   expect(modelPartResponses.map((r) => r.status)).toEqual([200, 200]);
   expect(modelPartResponses.some((r) => r.url.endsWith(".part0"))).toBe(true);
   expect(modelPartResponses.some((r) => r.url.endsWith(".part1"))).toBe(true);
 
-  // Now click opt-in Deep Scan (+59.8 MB once) and verify real 2-model orthogonal inference (ViT-384 v3 + DINOv2-Base 336 v2 Q4)
+  // Now click opt-in Deep Scan (+62.1 MB once) and verify real 2-model orthogonal inference (ViT-384 v8 + SigLIP-Base 384 v6b Q4)
   const deepBtn = page
     .locator("#visual-model-panel")
     .getByRole("button", { name: /run deep scan/i });
@@ -129,13 +129,13 @@ test("built Worker serves sharded same-origin visual model and runs real on-devi
     timeout: 90_000,
   });
   await expect(resultCard.locator(".visual-ensemble-breakdown")).toContainText(
-    "Slop Check ViT-384 v3",
+    "Slop Check ViT-384 v8",
   );
   await expect(resultCard.locator(".visual-ensemble-breakdown")).toContainText(
-    "Slop Check DINOv2-Base 336 v2",
+    "Slop Check SigLIP-Base 384 v6b",
   );
 
-  // Only the 3 new DINOv2 shards should be downloaded; ViT-384 stayed warm in memory (still 2 responses)!
+  // Only the 3 new SigLIP shards should be downloaded; ViT-384 stayed warm in memory (still 2 responses)!
   expect(modelPartResponses).toHaveLength(2);
   expect(dinoPartResponses.map((r) => r.status)).toEqual([200, 200, 200]);
   expect(dinoPartResponses.some((r) => r.url.endsWith(".part0"))).toBe(true);
