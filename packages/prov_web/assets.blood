@@ -1,0 +1,295 @@
+namespace prov_web
+
+// Strict allowlisted static asset routes for the interactive SPA shell at `/app`.
+// Every route maps to an exact known filename or server-held asset bytes — no
+// caller-supplied filesystem path is ever accepted, so path traversal is impossible.
+
+pub const ROUTE_APP: u32 = 30u32
+pub const ROUTE_APP_CSS: u32 = 31u32
+pub const ROUTE_APP_JS: u32 = 32u32
+pub const ROUTE_WASM_JS: u32 = 33u32
+pub const ROUTE_THEME_JS: u32 = 34u32
+pub const ROUTE_DOM_JS: u32 = 35u32
+pub const ROUTE_ICONS_JS: u32 = 36u32
+pub const ROUTE_INTAKE_JS: u32 = 37u32
+pub const ROUTE_SESSION_JS: u32 = 38u32
+pub const ROUTE_RESULT_JS: u32 = 39u32
+pub const ROUTE_FORENSICS_JS: u32 = 40u32
+pub const ROUTE_LOUPE_JS: u32 = 41u32
+pub const ROUTE_COMPARE_JS: u32 = 42u32
+pub const ROUTE_DRAWERS_JS: u32 = 43u32
+pub const ROUTE_PRIVACY_JS: u32 = 44u32
+pub const ROUTE_KEYBOARD_JS: u32 = 45u32
+pub const ROUTE_PWA_JS: u32 = 46u32
+pub const ROUTE_APP_WASM: u32 = 47u32
+pub const ROUTE_APP_TRUST_PEM: u32 = 48u32
+pub const ROUTE_APP_POSTER_WEIGHTS: u32 = 49u32
+pub const ROUTE_MANIFEST: u32 = 50u32
+pub const ROUTE_SW: u32 = 51u32
+pub const ROUTE_FAVICON: u32 = 52u32
+pub const ROUTE_ICON_192: u32 = 53u32
+pub const ROUTE_ICON_512: u32 = 54u32
+pub const ROUTE_ICON_MASKABLE: u32 = 55u32
+pub const ROUTE_ICON_APPLE: u32 = 56u32
+
+pub const APP_WASM_BUILD_HINT: str = "Interactive app Wasm is not staged on this server yet. Build it with: blood build prov_wasm --target wasm32-unknown-unknown --emit cdylib --release -o assets/wasm/prov_wasm.wasm (or set PROV_WASM_PATH)."
+
+pub fn resolve_client_asset_name(raw: str) -> Option<str> {
+    let name = raw.trim()
+    if name == "app.css" { return .Some("app.css") }
+    if name == "app.js" { return .Some("app.js") }
+    if name == "wasm.js" { return .Some("wasm.js") }
+    if name == "theme.js" { return .Some("theme.js") }
+    if name == "dom.js" { return .Some("dom.js") }
+    if name == "icons.js" { return .Some("icons.js") }
+    if name == "intake.js" { return .Some("intake.js") }
+    if name == "session.js" { return .Some("session.js") }
+    if name == "result.js" { return .Some("result.js") }
+    if name == "forensics.js" { return .Some("forensics.js") }
+    if name == "loupe.js" { return .Some("loupe.js") }
+    if name == "compare.js" { return .Some("compare.js") }
+    if name == "drawers.js" { return .Some("drawers.js") }
+    if name == "privacy.js" { return .Some("privacy.js") }
+    if name == "keyboard.js" { return .Some("keyboard.js") }
+    if name == "pwa.js" { return .Some("pwa.js") }
+    .None
+}
+
+pub fn client_asset_mime(safe_name: str) -> str {
+    if safe_name == "app.css" {
+        return "text/css; charset=utf-8"
+    }
+    "text/javascript; charset=utf-8"
+}
+
+pub fn register_asset_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(http.Method.Get, "/app", ROUTE_APP)?
+    b.add(http.Method.Get, "/app/app.css", ROUTE_APP_CSS)?
+    b.add(http.Method.Get, "/app/app.js", ROUTE_APP_JS)?
+    b.add(http.Method.Get, "/app/wasm.js", ROUTE_WASM_JS)?
+    b.add(http.Method.Get, "/app/theme.js", ROUTE_THEME_JS)?
+    b.add(http.Method.Get, "/app/dom.js", ROUTE_DOM_JS)?
+    b.add(http.Method.Get, "/app/icons.js", ROUTE_ICONS_JS)?
+    b.add(http.Method.Get, "/app/intake.js", ROUTE_INTAKE_JS)?
+    b.add(http.Method.Get, "/app/session.js", ROUTE_SESSION_JS)?
+    b.add(http.Method.Get, "/app/result.js", ROUTE_RESULT_JS)?
+    b.add(http.Method.Get, "/app/forensics.js", ROUTE_FORENSICS_JS)?
+    b.add(http.Method.Get, "/app/loupe.js", ROUTE_LOUPE_JS)?
+    b.add(http.Method.Get, "/app/compare.js", ROUTE_COMPARE_JS)?
+    b.add(http.Method.Get, "/app/drawers.js", ROUTE_DRAWERS_JS)?
+    b.add(http.Method.Get, "/app/privacy.js", ROUTE_PRIVACY_JS)?
+    b.add(http.Method.Get, "/app/keyboard.js", ROUTE_KEYBOARD_JS)?
+    b.add(http.Method.Get, "/app/pwa.js", ROUTE_PWA_JS)?
+    b.add(http.Method.Get, "/app/prov_wasm.wasm", ROUTE_APP_WASM)?
+    b.add(http.Method.Get, "/app/trust.pem", ROUTE_APP_TRUST_PEM)?
+    b.add(http.Method.Get, "/app/poster-quad-v1.bin", ROUTE_APP_POSTER_WEIGHTS)?
+    b.add(http.Method.Get, "/manifest.webmanifest", ROUTE_MANIFEST)?
+    b.add(http.Method.Get, "/sw.js", ROUTE_SW)?
+    b.add(http.Method.Get, "/favicon.svg", ROUTE_FAVICON)?
+    b.add(http.Method.Get, "/icons/icon-192.png", ROUTE_ICON_192)?
+    b.add(http.Method.Get, "/icons/icon-512.png", ROUTE_ICON_512)?
+    b.add(http.Method.Get, "/icons/maskable-512.png", ROUTE_ICON_MASKABLE)?
+    b.add(http.Method.Get, "/icons/apple-touch-icon.png", ROUTE_ICON_APPLE)?
+}
+
+pub fn is_asset_route(route_id: u32) -> bool {
+    route_id >= ROUTE_APP && route_id <= ROUTE_ICON_APPLE
+}
+
+pub fn handle_asset_route(route_id: u32, state: WebState) -> http.Response needs { std.sys.Fs } {
+    if route_id == ROUTE_APP {
+        return handle_app_page(state)
+    }
+    if route_id == ROUTE_APP_CSS {
+        return handle_client_asset(state, "app.css")
+    }
+    if route_id == ROUTE_APP_JS {
+        return handle_client_asset(state, "app.js")
+    }
+    if route_id == ROUTE_WASM_JS {
+        return handle_client_asset(state, "wasm.js")
+    }
+    if route_id == ROUTE_THEME_JS {
+        return handle_client_asset(state, "theme.js")
+    }
+    if route_id == ROUTE_DOM_JS {
+        return handle_client_asset(state, "dom.js")
+    }
+    if route_id == ROUTE_ICONS_JS {
+        return handle_client_asset(state, "icons.js")
+    }
+    if route_id == ROUTE_INTAKE_JS {
+        return handle_client_asset(state, "intake.js")
+    }
+    if route_id == ROUTE_SESSION_JS {
+        return handle_client_asset(state, "session.js")
+    }
+    if route_id == ROUTE_RESULT_JS {
+        return handle_client_asset(state, "result.js")
+    }
+    if route_id == ROUTE_FORENSICS_JS {
+        return handle_client_asset(state, "forensics.js")
+    }
+    if route_id == ROUTE_LOUPE_JS {
+        return handle_client_asset(state, "loupe.js")
+    }
+    if route_id == ROUTE_COMPARE_JS {
+        return handle_client_asset(state, "compare.js")
+    }
+    if route_id == ROUTE_DRAWERS_JS {
+        return handle_client_asset(state, "drawers.js")
+    }
+    if route_id == ROUTE_PRIVACY_JS {
+        return handle_client_asset(state, "privacy.js")
+    }
+    if route_id == ROUTE_KEYBOARD_JS {
+        return handle_client_asset(state, "keyboard.js")
+    }
+    if route_id == ROUTE_PWA_JS {
+        return handle_client_asset(state, "pwa.js")
+    }
+    if route_id == ROUTE_APP_WASM {
+        return handle_app_wasm(state)
+    }
+    if route_id == ROUTE_APP_TRUST_PEM {
+        return handle_app_trust_pem(state)
+    }
+    if route_id == ROUTE_APP_POSTER_WEIGHTS {
+        return handle_app_poster_weights(state)
+    }
+    if route_id == ROUTE_MANIFEST {
+        return handle_public_asset(state, "manifest.webmanifest", "application/manifest+json", "no-cache")
+    }
+    if route_id == ROUTE_SW {
+        return handle_service_worker_asset(state)
+    }
+    if route_id == ROUTE_FAVICON {
+        return handle_public_asset(state, "favicon.svg", "image/svg+xml", "public, max-age=3600")
+    }
+    if route_id == ROUTE_ICON_192 {
+        return handle_public_asset(state, "icons/icon-192.png", "image/png", "public, max-age=3600")
+    }
+    if route_id == ROUTE_ICON_512 {
+        return handle_public_asset(state, "icons/icon-512.png", "image/png", "public, max-age=3600")
+    }
+    if route_id == ROUTE_ICON_MASKABLE {
+        return handle_public_asset(state, "icons/maskable-512.png", "image/png", "public, max-age=3600")
+    }
+    if route_id == ROUTE_ICON_APPLE {
+        return handle_public_asset(state, "icons/apple-touch-icon.png", "image/png", "public, max-age=3600")
+    }
+    asset_error(404u16, "Asset not found.")
+}
+
+priv fn asset_error(status: u16, message: str) -> http.Response {
+    let res = http.Response.text(status, message.clone())
+        .with_content_type("text/plain; charset=utf-8")
+    apply_security_headers_with_cache(move res, APP_CSP, "no-store")
+}
+
+priv fn asset_bytes(status: u16, move body: Vec<u8>, content_type: str, cache_control: str) -> http.Response {
+    let res = http.Response.bytes(status, move body)
+        .with_content_type(content_type)
+    apply_security_headers_with_cache(move res, APP_CSP, cache_control)
+}
+
+pub fn handle_app_page(state: WebState) -> http.Response {
+    let csp = app_csp_for_state(state)
+    let page = render_app_page()
+    let res = http.Response.html(200u16, move page)
+    apply_security_headers(move res, csp)
+}
+
+pub fn handle_client_asset(state: WebState, raw_name: str) -> http.Response needs { std.sys.Fs } {
+    let .Some(safe_name) = resolve_client_asset_name(raw_name) else {
+        return asset_error(404u16, "Client asset not found.")
+    }
+    let full_path = std.path.join(state.client_dir, safe_name)
+    let file_bytes: Vec<u8> = try {
+        std.sys.Fs.read(full_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return asset_error(404u16, "Client asset is not available on this server.")
+        }
+    }
+    let mime = client_asset_mime(safe_name)
+    asset_bytes(200u16, move file_bytes, mime, "no-cache")
+}
+
+pub fn handle_app_wasm(state: WebState) -> http.Response needs { std.sys.Fs } {
+    let candidates: Vec<str> = []
+    match state.wasm_path {
+        .Some(configured) => {
+            let t = configured.trim()
+            if !t.is_empty() {
+                candidates.push(t.clone())
+            }
+        }
+        .None => {
+            candidates.push("assets/wasm/prov_wasm.wasm")
+            candidates.push("/tmp/prov_wasm.wasm")
+        }
+    }
+    if candidates.is_empty() {
+        candidates.push("assets/wasm/prov_wasm.wasm")
+        candidates.push("/tmp/prov_wasm.wasm")
+    }
+    for candidate_path in candidates {
+        let bytes_res: Result<Vec<u8>, str> = try {
+            let raw = std.sys.Fs.read(candidate_path)?
+            .Ok(raw)
+        } catch {
+            std.sys.IoError { .. } => .Err("unavailable")
+        }
+        if bytes_res is .Ok(bytes) {
+            return asset_bytes(200u16, move bytes, "application/wasm", "no-cache")
+        }
+    }
+    let res = http.Response.text(503u16, APP_WASM_BUILD_HINT.clone())
+        .with_content_type("text/plain; charset=utf-8")
+    apply_security_headers_with_cache(move res, APP_CSP, "no-store")
+}
+
+pub fn handle_app_trust_pem(state: WebState) -> http.Response {
+    let bytes = state.trust_pem_bytes.clone()
+    if bytes.is_empty() {
+        return asset_error(404u16, "Trust snapshot is unavailable.")
+    }
+    asset_bytes(200u16, move bytes, "application/x-pem-file", "no-cache")
+}
+
+pub fn handle_app_poster_weights(state: WebState) -> http.Response {
+    match state.poster_quad_weights_bytes {
+        .Some(weights_ref) => {
+            let weights = weights_ref.clone()
+            if weights.is_empty() {
+                asset_error(404u16, "Poster geometry weights are unavailable.")
+            } else {
+                asset_bytes(200u16, move weights, "application/octet-stream", "public, max-age=3600")
+            }
+        }
+        .None => asset_error(404u16, "Poster geometry weights are unavailable.")
+    }
+}
+
+pub fn handle_service_worker_asset(state: WebState) -> http.Response needs { std.sys.Fs } {
+    let res = handle_public_asset(state, "sw.js", "text/javascript; charset=utf-8", "no-cache")
+    res.with_header("Service-Worker-Allowed", "/")
+}
+
+pub fn handle_public_asset(
+    state: WebState,
+    relative_name: str,
+    content_type: str,
+    cache_control: str,
+) -> http.Response needs { std.sys.Fs } {
+    let full_path = std.path.join(state.public_dir, relative_name)
+    let file_bytes: Vec<u8> = try {
+        std.sys.Fs.read(full_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return asset_error(404u16, "Static asset is unavailable.")
+        }
+    }
+    asset_bytes(200u16, move file_bytes, content_type, cache_control)
+}

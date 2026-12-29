@@ -62,6 +62,7 @@ priv fn render_page_shell(title: str, content: html.Html) -> html.Html {
               <meta name="theme-color" content="#0e0e0c">
               <title>$full_title</title>
               <link rel="stylesheet" href="/styles.css">
+              <link rel="icon" href="/favicon.svg" type="image/svg+xml">
             </head>
             <body>
               <div class="app">
@@ -74,6 +75,7 @@ priv fn render_page_shell(title: str, content: html.Html) -> html.Html {
                     <span class="pf-stamp" role="status"><i aria-hidden="true"></i>LOCAL · BLOOD · ZERO JS</span>
                     <nav class="header-actions" aria-label="Primary">
                       <a class="ghost-link" href="/">New check</a>
+                      <a class="ghost-link" href="/app">Interactive App</a>
                       <a class="ghost-link" href="#coverage-info">Coverage</a>
                       <a class="ghost-link" href="#privacy-info">Privacy</a>
                       <label for="pf-theme-toggle" class="pf-theme-btn" title="Switch Light / Dark theme">

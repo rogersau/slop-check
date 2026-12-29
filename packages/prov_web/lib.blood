@@ -16,6 +16,8 @@ pub struct WebConfig {
     pub allowed_origins: Vec<str> = []
     pub trust_proxy_headers: bool = false
     pub poster_quad_weights_path: str = "assets/weights/poster-quad-v1.bin"
+    pub client_dir: str = "packages/prov_web/client"
+    pub public_dir: str = "public"
 }
 
 /// Parses an IPv4 bind host ("127.0.0.1", "localhost", "0.0.0.0", or dotted-quad IPv4)
@@ -84,6 +86,7 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(http.Method.Post, "/loupe", ROUTE_LOUPE)?
     b.add(http.Method.Post, "/rectify", ROUTE_RECTIFY)?
     b.add(http.Method.Post, "/crop-screenshot", ROUTE_CROP_SCREENSHOT)?
+    register_asset_routes(mut b)?
 }
 
 /// Compiles a standalone `http.Router` for the full `prov_web` route table.
@@ -663,7 +666,12 @@ pub layer ProvWebApp(move state: WebState): http.App needs {
         let eval_epoch_secs = current_utc_epoch_secs()
         let eval_epoch_ms = current_utc_epoch_ms()
 
-        match req.route_id() {
+        let route_id = req.route_id()
+        if is_asset_route(route_id) {
+            return handle_asset_route(route_id, state)
+        }
+
+        match route_id {
             ROUTE_HOME => html_response(200u16, render_home_page())
             ROUTE_STYLES => {
                 let res = http.Response.text(200u16, stylesheet_css())
@@ -776,6 +784,24 @@ pub fn apply_env_to_web_state(mut state: WebState) needs { std.sys.Env } {
         state.trust_proxy_headers = true
     }
     state.remote_env = load_remote_env()
+    if std.sys.Env.var("PROV_CLIENT_DIR") is .Some(dir_raw) {
+        let dir = dir_raw.trim()
+        if !dir.is_empty() {
+            state.client_dir = dir.clone()
+        }
+    }
+    if std.sys.Env.var("PROV_PUBLIC_DIR") is .Some(pub_raw) {
+        let dir = pub_raw.trim()
+        if !dir.is_empty() {
+            state.public_dir = dir.clone()
+        }
+    }
+    if std.sys.Env.var("PROV_WASM_PATH") is .Some(wasm_raw) {
+        let p = wasm_raw.trim()
+        if !p.is_empty() {
+            state.wasm_path = .Some(p.clone())
+        }
+    }
 }
 
 /// Bounded HTTP head/header limits roomy enough for cloud reverse proxies (Azure App Service,

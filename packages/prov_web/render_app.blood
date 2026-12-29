@@ -1,0 +1,75 @@
+namespace prov_web
+
+// Accessible Swiss HTML5 shell for the optional interactive SPA at `/app`.
+// Zero inline scripts, zero inline styles, zero `style="..."` attributes.
+// All behavior loads from same-origin `/app/app.js` as an ES module.
+// The zero-JS workbench at `/` remains completely JavaScript-free.
+
+pub fn render_app_page() -> html.Html {
+    let version = prov_types.APP_VERSION
+    let caveat = prov_types.NEGATIVE_CAVEAT
+    // Static, trusted shell markup: no untrusted interpolation is accepted here.
+    let page = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0e0e0c">
+  <meta name="description" content="Interactive local image provenance workbench powered by Blood WebAssembly. Exact image bytes stay on your device.">
+  <title>Slop Check · Provenance Facts · Interactive App</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="/app/app.css">
+  <script type="module" src="/app/app.js"></script>
+</head>
+<body>
+  <div class="app">
+    <header class="site-header-bar">
+      <div class="site-header">
+        <a class="brand-link" href="/app" aria-label="Slop Check — Provenance Facts interactive app">
+          <span class="pf-mark">SLOP CHECK<small>PROVENANCE FACTS</small></span>
+        </a>
+        <span class="pf-stamp" id="app-status-stamp" role="status"><i aria-hidden="true"></i>LOCAL · BLOOD WASM · ZERO UPLOAD</span>
+        <nav class="header-actions" aria-label="Primary">
+          <a class="ghost-link" href="/">Zero-JS Workbench</a>
+          <span id="app-header-tools" class="header-tools"></span>
+        </nav>
+      </div>
+    </header>
+    <main id="app">
+      <section class="app-boot" aria-live="polite">
+        <h1 class="pf-lbl-h">Loading local provenance workbench…</h1>
+        <p class="muted">Starting the Blood WebAssembly core and interface modules. Everything runs locally in your browser.</p>
+        <noscript>
+          <div class="noscript-banner">
+            <strong>JavaScript is disabled or blocked.</strong>
+            <p>The interactive app requires same-origin ES modules to run the local Blood WebAssembly core. Continue to <a href="/">the full zero-JavaScript workbench</a> to inspect images with server-rendered forms.</p>
+          </div>
+        </noscript>
+      </section>
+    </main>
+    <div class="page-footer-wrap">
+      <details class="pf-details">
+        <summary><span class="pf-sum-left">Privacy &amp; Safety Guarantees</span><span class="pf-badge pf-badge-ok">Local-first · No upload · Zero third-party requests</span></summary>
+        <div class="pf-details-body">
+          <ul class="small">
+            <li>Exact received bytes are inspected in memory inside the sans-IO Blood WebAssembly core and never persisted to disk, databases, or caches.</li>
+            <li>Local checks issue zero outbound network requests — embedded C2PA remote manifest URLs, certificate AIA/OCSP endpoints, and metadata links are never fetched.</li>
+            <li>Default results and exports omit filenames, source URLs, raw GPS coordinates, prompts, and printable strings. Sensitive details are revealed only on explicit local opt-in.</li>
+            <li>Optional remote provider checks stay fail-closed unless all activation gates and explicit consent are satisfied.</li>
+          </ul>
+        </div>
+      </details>
+      <footer class="page-footer">
+        <span class="privacy-line">Checked locally · Image Provenance ($version) · Trust list ${prov_types.TRUST_SNAPSHOT_DATE}</span>
+        <span>$caveat</span>
+      </footer>
+    </div>
+  </div>
+</body>
+</html>
+"""
+    html.Html.raw_trusted(page)
+}
