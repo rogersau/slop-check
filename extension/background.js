@@ -75,13 +75,11 @@ function isBlockedHostname(hostname) {
     if (a === 192 && b === 168) return true;
     if (a === 100 && b >= 64 && b <= 127) return true;
   }
-  // Reject IPv6 link-local (fe80::/10) and unique-local (fc00::/7) literals.
+  // Reject IPv6 link-local (fe80::/10), unique-local (fc00::/7), and ALL IPv4-mapped IPv6
+  // forms (both dotted `::ffff:127.0.0.1` and hex-normalized `::ffff:7f00:1`).
   if (host.includes(":")) {
-    if (
-      /^(?:fe[89ab]|fc|fd|::ffff:127\.|::ffff:10\.|::ffff:192\.168\.|::ffff:169\.254\.)/i.test(
-        host,
-      )
-    ) {
+    const cleanV6 = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+    if (/^(?:fe[89ab]|fc|fd|::ffff:|0:0:0:0:0:ffff:)/i.test(cleanV6)) {
       return true;
     }
   }
@@ -111,7 +109,15 @@ function decodeDataUrl(rawUrl) {
       };
     }
     try {
-      const binary = atob(payload.replace(/\s+/g, ""));
+      const cleaned = payload.replace(/\s+/g, "");
+      if (Math.ceil((cleaned.length * 3) / 4) > MAX_BYTES + 4) {
+        return {
+          ok: false,
+          reason: "too_large",
+          message: "That embedded image exceeds the 10 MB quick-inspect limit.",
+        };
+      }
+      const binary = atob(cleaned);
       if (binary.length > MAX_BYTES) {
         return {
           ok: false,
@@ -133,28 +139,62 @@ function decodeDataUrl(rawUrl) {
     }
   }
 
-  try {
-    const decoded = decodeURIComponent(payload);
-    const bytes = new TextEncoder().encode(decoded);
-    if (bytes.byteLength > MAX_BYTES) {
+  // Non-base64 data: URLs — enforce pre-cap and decode percent-encoded raw bytes directly
+  // (never decodeURIComponent + TextEncoder, which throws/mangles arbitrary binary bytes).
+  if (payload.length > MAX_BYTES * 3) {
+    return {
+      ok: false,
+      reason: "too_large",
+      message: "That embedded image exceeds the 10 MB quick-inspect limit.",
+    };
+  }
+  const out = [];
+  for (let i = 0; i < payload.length; i += 1) {
+    if (out.length > MAX_BYTES) {
       return {
         ok: false,
         reason: "too_large",
         message: "That embedded image exceeds the 10 MB quick-inspect limit.",
       };
     }
-    return { ok: true, buffer: bytes.buffer, hostLabel: "Embedded data URL" };
-  } catch {
-    return {
-      ok: false,
-      reason: "malformed",
-      message: "That embedded data URL could not be decoded.",
-    };
+    const ch = payload.charCodeAt(i);
+    if (ch === 0x25 /* '%' */) {
+      if (i + 2 >= payload.length) {
+        return {
+          ok: false,
+          reason: "malformed",
+          message: "That embedded data URL could not be decoded.",
+        };
+      }
+      const hex = payload.slice(i + 1, i + 3);
+      if (!/^[0-9a-fA-F]{2}$/.test(hex)) {
+        return {
+          ok: false,
+          reason: "malformed",
+          message: "That embedded data URL could not be decoded.",
+        };
+      }
+      out.push(Number.parseInt(hex, 16));
+      i += 2;
+    } else if (ch <= 0xff) {
+      out.push(ch);
+    } else {
+      return {
+        ok: false,
+        reason: "malformed",
+        message: "That embedded data URL could not be decoded.",
+      };
+    }
   }
+  return { ok: true, buffer: new Uint8Array(out).buffer, hostLabel: "Embedded data URL" };
 }
 
 function decodeBase64ToArrayBuffer(base64) {
-  const binary = atob(base64);
+  const cleaned = String(base64 || "").replace(/\s+/g, "");
+  if (Math.ceil((cleaned.length * 3) / 4) > MAX_BYTES + 4) {
+    throw new Error("too_large");
+  }
+  const binary = atob(cleaned);
   if (binary.length > MAX_BYTES) {
     throw new Error("too_large");
   }
@@ -223,25 +263,71 @@ async function readBoundedResponse(response) {
 }
 
 async function fetchDirectBytes(urlString) {
+  const MAX_REDIRECTS = 5;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const response = await fetch(urlString, {
-      method: "GET",
-      mode: "cors",
-      credentials: "omit",
-      referrerPolicy: "no-referrer",
-      cache: "no-store",
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      return {
-        ok: false,
-        reason: "http_error",
-        message: `The image host responded with status ${response.status}. Save the image and drop it into the Slop Check popup instead.`,
-      };
+    let currentUrl = urlString;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      const response = await fetch(currentUrl, {
+        method: "GET",
+        mode: "cors",
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+        cache: "no-store",
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+        const loc = response.headers.get("location");
+        if (!loc || hop === MAX_REDIRECTS) {
+          return {
+            ok: false,
+            reason: "redirect_blocked",
+            message:
+              "The image link redirected in a way the extension could not safely verify. Save the image and drop it into the popup instead.",
+          };
+        }
+        let nextUrl;
+        try {
+          nextUrl = new URL(loc, currentUrl);
+        } catch {
+          return {
+            ok: false,
+            reason: "redirect_blocked",
+            message: "The redirect target was not a valid URL.",
+          };
+        }
+        if (
+          (nextUrl.protocol !== "https:" && nextUrl.protocol !== "http:") ||
+          nextUrl.username ||
+          nextUrl.password ||
+          isBlockedHostname(nextUrl.hostname)
+        ) {
+          return {
+            ok: false,
+            reason: "blocked_host",
+            message:
+              "For safety, redirects to local/private network addresses or credentialed URLs are blocked.",
+          };
+        }
+        currentUrl = nextUrl.href;
+        continue;
+      }
+      if (!response.ok) {
+        return {
+          ok: false,
+          reason: "http_error",
+          message: `The image host responded with status ${response.status}. Save the image and drop it into the Slop Check popup instead.`,
+        };
+      }
+      return await readBoundedResponse(response);
     }
-    return await readBoundedResponse(response);
+    return {
+      ok: false,
+      reason: "redirect_blocked",
+      message: "Too many redirects while reading that image.",
+    };
   } catch (err) {
     if (err && typeof err === "object" && err.name === "AbortError") {
       return {

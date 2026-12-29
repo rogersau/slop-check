@@ -167,8 +167,14 @@ function applyAppUrl(value) {
   }
 }
 
+const MAX_LOCAL_FILE_BYTES = 10 * 1024 * 1024;
+
 async function inspectLocalFile(file, options = {}) {
   setDropError("");
+  if (typeof file?.size === "number" && file.size > MAX_LOCAL_FILE_BYTES) {
+    setDropError("That image exceeds the 10 MB quick-inspect limit.");
+    return;
+  }
   try {
     const buffer = await file.arrayBuffer();
     const raw = await quickInspect(new Uint8Array(buffer));
