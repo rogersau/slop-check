@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Slop Check — Local Image Provenance</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup-shell">
+      <header class="popup-header">
+        <div class="brand-group">
+          <svg
+            class="brand-mark"
+            xmlns="http://www.w3.org/2000/svg"
+            viewBox="0 0 64 64"
+            width="28"
+            height="28"
+            role="img"
+            aria-label="Slop Check"
+          >
+            <rect width="64" height="64" rx="16" fill="#fff9eb" />
+            <g
+              transform="translate(8 8) scale(1.5)"
+              stroke="#322419"
+              stroke-width="2"
+              stroke-linecap="round"
+            >
+              <circle cx="16" cy="16" r="10" fill="#ffcf3e" />
+              <path
+                d="M16 1v2M16 29v2M1 16h2M29 16h2M5.4 5.4l1.4 1.4M25.2 25.2l1.4 1.4M26.6 5.4l-1.4 1.4M6.8 25.2l-1.4 1.4"
+              />
+              <path d="M13 14v1m6-1v1m-6 3q3 4 6 0" fill="none" />
+            </g>
+          </svg>
+          <div>
+            <h1 class="brand-title">Slop Check</h1>
+            <p class="brand-subtitle">Local Blood Wasm check · zero uploads</p>
+          </div>
+        </div>
+        <a
+          id="header-app-link"
+          class="header-lab-link"
+          href="https://slop-check-blood.azurewebsites.net/app"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Open in Slop Check ↗
+        </a>
+      </header>
+
+      <section id="result-section" class="result-section" aria-live="polite" hidden>
+        <div id="result-bar" class="result-bar"></div>
+        <div class="result-body">
+          <div id="result-verdict" class="verdict-box">
+            <span id="result-badge" class="verdict-pill"></span>
+            <h2 id="result-headline" class="verdict-headline"></h2>
+            <p id="result-summary" class="verdict-summary"></p>
+          </div>
+
+          <p id="result-meta" class="meta-line" hidden></p>
+          <p id="result-sha256" class="sha-line" hidden></p>
+          <p id="clipboard-note" class="clipboard-note" hidden>
+            Pasting can remove original metadata. Checking the original downloaded file may find
+            more information.
+          </p>
+
+          <ul id="clue-list" class="clue-list" hidden></ul>
+
+          <p id="result-caveat" class="caveat-box"></p>
+
+          <div class="result-actions">
+            <a
+              id="result-app-link"
+              class="btn-primary"
+              href="https://slop-check-blood.azurewebsites.net/app"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Open in Slop Check ↗
+            </a>
+            <button type="button" id="clear-btn" class="btn-secondary">Clear</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="empty-hint" class="empty-hint">
+        <p>
+          Right-click any web image and choose
+          <strong>Inspect image provenance with Slop Check</strong>, or drop a local image below.
+        </p>
+      </section>
+
+      <section class="drop-section" aria-label="Inspect a local image file">
+        <div id="drop-zone" class="drop-zone">
+          <p class="drop-title">Drop or paste an image here</p>
+          <p class="drop-sub">JPEG, PNG, WebP, or AVIF · up to 10 MB · stays on your device</p>
+          <label class="file-label" for="file-input">Choose image</label>
+          <input
+            id="file-input"
+            class="file-input"
+            type="file"
+            accept="image/jpeg,image/png,image/webp,image/avif,.jpg,.jpeg,.png,.webp,.avif"
+          />
+          <p id="drop-error" class="drop-error" role="alert" hidden></p>
+        </div>
+      </section>
+
+      <section class="settings-section" aria-label="Extension settings">
+        <label class="toggle-row" for="hover-toggle">
+          <span class="toggle-copy">
+            <span class="toggle-title">Hover Check pill on images</span>
+            <span class="toggle-desc">
+              Opt-in pill on images ≥ 180×180px. Only inspects after you click; zero background
+              scanning.
+            </span>
+          </span>
+          <input id="hover-toggle" class="toggle-input" type="checkbox" />
+        </label>
+      </section>
+
+      <footer class="popup-footer">
+        <p>
+          100% local inspection via the bundled Blood <code>prov_wasm</code> core. No analytics,
+          accounts, or silent uploads. Deep pixel forensics and watermark checks live in the
+          <a
+            id="footer-app-link"
+            href="https://slop-check-blood.azurewebsites.net/app"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Slop Check app</a
+          >.
+        </p>
+      </footer>
+    </main>
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
