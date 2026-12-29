@@ -1,0 +1,5 @@
+{
+  "name": "slop-check-extension",
+  "private": true,
+  "type": "module"
+}

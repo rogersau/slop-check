@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "Slop Check — Local Image Provenance",
+  "short_name": "Slop Check",
+  "version": "0.2.0",
+  "description": "Local-first image provenance check powered by pure-Blood prov_wasm: C2PA, AI metadata clues, and privacy flags — zero silent uploads.",
+  "permissions": ["contextMenus", "storage", "activeTab"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Slop Check — Local image provenance check",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*/*", "http://*/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["content.css"],
+      "matches": ["https://*/*", "http://*/*"]
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  }
+}
