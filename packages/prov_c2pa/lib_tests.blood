@@ -1,14 +1,699 @@
 namespace prov_c2pa
 
-test "prov_c2pa smoke: cbor + tls in-memory DerReader & TrustStore.new" {
+priv fn read_fixture_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?
+}
+
+priv fn contains_str(xs: [str], want: str) -> bool {
+    for x in xs {
+        if x == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn any_str_contains(xs: [str], sub: str) -> bool {
+    for x in xs {
+        if std.text.contains(x, sub) {
+            return true
+        }
+    }
+    false
+}
+
+test "prov_c2pa smoke: empty_report, cbor & tls primitives" {
     let rep = empty_report()
     assert !rep.manifest_present
+    assert !rep.remote_manifest_referenced
     assert rep.trust_status == prov_types.C2paTrustStatus.NotPresent
+    assert rep.findings.len() == 1
+    assert rep.findings[0].detection == .NotDetected
+    assert rep.findings[0].validation == .NotPresent
+    assert !rep.limitations.is_empty()
+
     let enc = cbor.Encoder.new()
     enc.u64(42u64)
     let raw = enc.finish()
     let doc = cbor.Doc.parse(raw)?
     assert doc.as_u64(doc.root()) == .Some(42u64)
-    let store = tls.TrustStore.new()
-    assert store.len() == 0u64
+}
+
+test "trust list PEM parsing: 30 prod certs and 2 test roots" {
+    provide { std.sys.SystemFs } {
+        let prod_pem = read_fixture_bytes("assets/trust/c2pa-trust-list.pem")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+        assert parse_pem_certificate_count(prod_pem) == 30u32
+        assert parse_pem_certificate_count(test_pem) == 2u32
+    }
+}
+
+test "fixture: no-manifest.png with both test and prod trust anchors" {
+    provide { std.sys.SystemFs } {
+        let img = read_fixture_bytes("tests/fixtures/images/no-manifest.png")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+        let prod_pem = read_fixture_bytes("assets/trust/c2pa-trust-list.pem")?
+
+        let (r_test, c_test) = check_c2pa("scan-no-manifest-1", img, test_pem)
+        assert !r_test.manifest_present
+        assert !r_test.remote_manifest_referenced
+        assert r_test.trust_status == .NotPresent
+        assert r_test.active_label is .None
+        assert c_test.status == .Completed
+        assert c_test.checker_id == "local-c2pa"
+        assert c_test.reason_code is .None
+        assert r_test.findings.len() == 1
+        assert r_test.findings[0].detection == .NotDetected
+        assert r_test.findings[0].validation == .NotPresent
+
+        let r_prod = analyze_c2pa(img, prod_pem)
+        assert !r_prod.manifest_present
+        assert r_prod.trust_status == .NotPresent
+    }
+}
+
+test "fixture: ai-claim-test-root.png trusted with test roots, valid_untrusted with prod roots" {
+    provide { std.sys.SystemFs } {
+        let img = read_fixture_bytes("tests/fixtures/images/ai-claim-test-root.png")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+        let prod_pem = read_fixture_bytes("assets/trust/c2pa-trust-list.pem")?
+
+        let (r_test, c_test) = check_c2pa("scan-ai-test", img, test_pem)
+        assert r_test.manifest_present
+        assert !r_test.remote_manifest_referenced
+        assert r_test.active_label == .Some("urn:uuid:a70fff2c-3ddd-4af4-9b37-c2daf6e9a2ea")
+        assert r_test.trust_status == .Trusted
+        assert contains_str(r_test.validation_codes.success, "claimSignature.validated")
+        assert contains_str(r_test.validation_codes.success, "assertion.dataHash.match")
+        assert contains_str(r_test.validation_codes.success, "assertion.hashedURI.match")
+        assert contains_str(r_test.validation_codes.success, "signingCredential.trusted")
+        assert r_test.validation_codes.failure.is_empty()
+        assert r_test.actions.len() == 1
+        assert r_test.actions[0].action == "c2pa.created"
+        assert r_test.actions[0].scope == .Generation
+        assert r_test.actions[0].ai_related
+        assert r_test.actions[0].digital_source_type == .Some(AI_GEN_URI)
+        assert r_test.signature is .Some(_)
+        if r_test.signature is .Some(sig_info) {
+            assert sig_info.alg == .Some("Es256")
+            assert sig_info.issuer == .Some("C2PA Test Signing Cert")
+            assert sig_info.common_name == .Some("C2PA Signer")
+        }
+        assert any_str_contains(r_test.limitations, "pre-alpha")
+        assert c_test.status == .Completed
+        assert c_test.findings.len() == 2
+        assert c_test.findings[1].ai_related
+        assert c_test.findings[1].scope == .Generation
+        assert c_test.findings[1].validation == .Trusted
+
+        // Same image against production trust list: signature & hash valid, signer untrusted!
+        let (r_prod, c_prod) = check_c2pa("scan-ai-prod", img, prod_pem)
+        assert r_prod.manifest_present
+        assert r_prod.trust_status == .ValidUntrusted
+        assert contains_str(r_prod.validation_codes.success, "claimSignature.validated")
+        assert contains_str(r_prod.validation_codes.success, "assertion.dataHash.match")
+        assert contains_str(r_prod.validation_codes.failure, "signingCredential.untrusted")
+        assert c_prod.findings.len() == 2
+        assert c_prod.findings[0].validation == .ValidUntrusted
+        assert c_prod.findings[1].validation == .ValidUntrusted
+        assert c_prod.findings[1].ai_related
+    }
+}
+
+test "fixture: capture-claim-test-root.png detects digitalCapture with test & prod roots" {
+    provide { std.sys.SystemFs } {
+        let img = read_fixture_bytes("tests/fixtures/images/capture-claim-test-root.png")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+        let prod_pem = read_fixture_bytes("assets/trust/c2pa-trust-list.pem")?
+
+        let r_test = analyze_c2pa(img, test_pem)
+        assert r_test.manifest_present
+        assert r_test.trust_status == .Trusted
+        assert contains_str(r_test.validation_codes.success, "claimSignature.validated")
+        assert contains_str(r_test.validation_codes.success, "assertion.dataHash.match")
+        assert contains_str(r_test.validation_codes.success, "signingCredential.trusted")
+        assert r_test.actions.len() == 1
+        assert r_test.actions[0].scope == .Capture
+        assert !r_test.actions[0].ai_related
+        assert r_test.actions[0].digital_source_type == .Some(CAPTURE_DIG_URI)
+        let has_capture_finding = false
+        let has_ai_finding = false
+        for f in r_test.findings {
+            if f.scope == .Capture && f.validation == .Trusted { has_capture_finding = true }
+            if f.ai_related { has_ai_finding = true }
+        }
+        assert has_capture_finding
+        assert !has_ai_finding
+
+        let r_prod = analyze_c2pa(img, prod_pem)
+        assert r_prod.trust_status == .ValidUntrusted
+        assert contains_str(r_prod.validation_codes.failure, "signingCredential.untrusted")
+    }
+}
+
+test "fixture: corrupted-asset.png fails data hash integrity with both trust bundles" {
+    provide { std.sys.SystemFs } {
+        let img = read_fixture_bytes("tests/fixtures/images/corrupted-asset.png")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+        let prod_pem = read_fixture_bytes("assets/trust/c2pa-trust-list.pem")?
+
+        let r_test = analyze_c2pa(img, test_pem)
+        assert r_test.manifest_present
+        assert r_test.trust_status == .Invalid
+        assert contains_str(r_test.validation_codes.failure, "assertion.dataHash.mismatch")
+        assert contains_str(r_test.validation_codes.success, "claimSignature.validated")
+        assert !r_test.findings.is_empty()
+        for f in r_test.findings {
+            assert f.validation == .Invalid
+        }
+
+        let r_prod = analyze_c2pa(img, prod_pem)
+        assert r_prod.manifest_present
+        assert r_prod.trust_status == .Invalid
+        assert contains_str(r_prod.validation_codes.failure, "assertion.dataHash.mismatch")
+    }
+}
+
+test "fixture: contradictory-claim-test-root.png flags capture + AI generation contradiction" {
+    provide { std.sys.SystemFs } {
+        let img = read_fixture_bytes("tests/fixtures/images/contradictory-claim-test-root.png")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+        let prod_pem = read_fixture_bytes("assets/trust/c2pa-trust-list.pem")?
+
+        let r_test = analyze_c2pa(img, test_pem)
+        assert r_test.manifest_present
+        assert r_test.trust_status == .Trusted
+        assert contains_str(r_test.validation_codes.informational, "claim.actions.contradictory")
+        assert r_test.actions.len() == 2
+        let saw_cap = false
+        let saw_ai = false
+        for f in r_test.findings {
+            if f.scope == .Capture && f.validation == .Trusted { saw_cap = true }
+            if f.scope == .Generation && f.ai_related && f.validation == .Trusted { saw_ai = true }
+        }
+        assert saw_cap
+        assert saw_ai
+
+        let r_prod = analyze_c2pa(img, prod_pem)
+        assert r_prod.trust_status == .ValidUntrusted
+        assert contains_str(r_prod.validation_codes.informational, "claim.actions.contradictory")
+    }
+}
+
+test "fixture: remote-manifest.png blocks remote manifest without fetching or leaking URL" {
+    provide { std.sys.SystemFs } {
+        let img = read_fixture_bytes("tests/fixtures/images/remote-manifest.png")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+        let prod_pem = read_fixture_bytes("assets/trust/c2pa-trust-list.pem")?
+
+        assert detect_remote_manifest_reference(img)
+
+        let (r_prod, c_prod) = check_c2pa("scan-remote-prod", img, prod_pem)
+        assert !r_prod.manifest_present
+        assert r_prod.remote_manifest_referenced
+        assert r_prod.trust_status == .Incomplete
+        assert c_prod.status == .Completed
+        assert c_prod.reason_code == .Some("remote_manifest_blocked")
+        assert r_prod.findings.len() == 1
+        assert r_prod.findings[0].detection == .Inconclusive
+        assert r_prod.findings[0].validation == .Incomplete
+        assert !std.text.contains(r_prod.findings[0].summary, "example.invalid")
+        assert !any_str_contains(r_prod.limitations, "example.invalid")
+
+        let r_test = analyze_c2pa(img, test_pem)
+        assert !r_test.manifest_present
+        assert r_test.remote_manifest_referenced
+        assert r_test.trust_status == .Incomplete
+    }
+}
+
+test "example: signed-photo.jpg APP11 reassembly, PS256 4096-bit verify, ingredient & trust" {
+    provide { std.sys.SystemFs } {
+        let img = read_fixture_bytes("public/examples/signed-photo.jpg")?
+        let prod_pem = read_fixture_bytes("assets/trust/c2pa-trust-list.pem")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+
+        // Against production trust list: real C2PA test cert -> ValidUntrusted (sig + hash verified!)
+        let (r_prod, c_prod) = check_c2pa("scan-signed-photo-prod", img, prod_pem)
+        assert r_prod.manifest_present
+        assert r_prod.active_label == .Some("contentauth:urn:uuid:04cdf4ec-f713-4e47-a8d6-7af56501ce4b")
+        assert r_prod.trust_status == .ValidUntrusted
+        assert contains_str(r_prod.validation_codes.success, "claimSignature.validated")
+        assert contains_str(r_prod.validation_codes.success, "assertion.dataHash.match")
+        assert contains_str(r_prod.validation_codes.success, "assertion.hashedURI.match")
+        assert contains_str(r_prod.validation_codes.failure, "signingCredential.untrusted")
+        assert c_prod.status == .Completed
+
+        // Signature metadata including 4096-bit PS256 and RFC 3161 sigTst timestamp
+        assert r_prod.signature is .Some(_)
+        if r_prod.signature is .Some(sig_info) {
+            assert sig_info.alg == .Some("Ps256")
+            assert sig_info.issuer == .Some("C2PA Test Signing Cert")
+            assert sig_info.common_name == .Some("C2PA Signer")
+            assert sig_info.time == .Some("2023-01-24T14:48:56Z")
+        }
+
+        // Claim generator, actions, ingredients, and CreativeWork assertion
+        assert !r_prod.claim_generators.is_empty()
+        assert std.text.contains(r_prod.claim_generators[0], "make_test_images")
+        assert r_prod.actions.len() == 2
+        assert r_prod.actions[0].action == "c2pa.opened"
+        assert r_prod.actions[0].scope == .Edit
+        assert !r_prod.actions[0].ai_related
+        assert r_prod.actions[1].action == "c2pa.color_adjustments"
+        assert r_prod.ingredients.len() == 1
+        assert r_prod.ingredients[0].title == .Some("A.jpg")
+        assert r_prod.ingredients[0].relationship == .Some("parentOf")
+        assert !r_prod.ingredients[0].ai_related
+
+        let saw_cw = false
+        for a in r_prod.assertions {
+            if a.label == "stds.schema-org.CreativeWork" && std.text.contains(a.summary, "Adobe make_test") {
+                saw_cw = true
+            }
+        }
+        assert saw_cw
+
+        // Against test-roots.pem (contains the 4096-bit RSASSA-PSS Root CA): chains all the way to Trusted!
+        let r_test = analyze_c2pa(img, test_pem)
+        assert r_test.manifest_present
+        assert r_test.trust_status == .Trusted
+        assert contains_str(r_test.validation_codes.success, "claimSignature.validated")
+        assert contains_str(r_test.validation_codes.success, "assertion.dataHash.match")
+        assert contains_str(r_test.validation_codes.success, "signingCredential.trusted")
+        assert r_test.validation_codes.failure.is_empty()
+    }
+}
+
+test "tamper detection: flipped signature byte and flipped assertion byte fail verification" {
+    provide { std.sys.SystemFs } {
+        let orig = read_fixture_bytes("tests/fixtures/images/ai-claim-test-root.png")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+
+        // 1. Flip a byte inside the COSE signature area near the end of caBX
+        let bad_sig = orig.clone()
+        // In ai-claim-test-root.png, caBX runs 0x21..0x4438; signature bytes sit around offset 0x1600
+        let ext = extract_container_c2pa(orig)
+        assert ext.has_jumbf
+        let parsed = parse_jumbf_boxes(ext.jumbf_bytes)
+        let .Some(sidx) = find_c2pa_store_box(parsed.boxes) else { assert false; return }
+        let store = parsed.boxes[sidx]
+        let mbox = store.children[1]
+        let md = parse_manifest_data(mbox, ext.jumbf_bytes, orig, ext.excluded_ranges, true)
+        assert md.has_sig
+        // caBX body starts at 0x21 + 8 = 41
+        let sig_byte_pos = 41 + md.sig_cbor_end - 10
+        bad_sig[sig_byte_pos] = bad_sig[sig_byte_pos] ^ 0xffu8
+        let r_bad_sig = analyze_c2pa(bad_sig, test_pem)
+        assert r_bad_sig.trust_status == .Invalid
+        assert contains_str(r_bad_sig.validation_codes.failure, "claimSignature.mismatch")
+
+        // 2. Flip a byte inside the c2pa.actions CBOR assertion payload (breaks assertion hash!)
+        let bad_assert = orig.clone()
+        // Find "trainedAlgorithmicMedia" inside bad_assert and flip one letter
+        let needle = b"trainedAlgorithmicMedia"
+        let .Some(hit) = find_bytes_from(bad_assert, needle, 0) else { assert false; return }
+        bad_assert[hit] = 'X'
+        let r_bad_assert = analyze_c2pa(bad_assert, test_pem)
+        assert r_bad_assert.trust_status == .Invalid
+        assert contains_str(r_bad_assert.validation_codes.failure, "assertion.hashedURI.mismatch")
+    }
+}
+
+test "synthetic containers: WebP C2PA/XMP, AVIF uuid JUMBF/XMP, and JPEG remote XMP" {
+    provide { std.sys.SystemFs } {
+        let png_img = read_fixture_bytes("tests/fixtures/images/ai-claim-test-root.png")?
+        let ext_png = extract_container_c2pa(png_img)
+        assert ext_png.has_jumbf
+
+        // 1. Synthetic WebP with C2PA RIFF chunk carrying real JUMBF store
+        let webp = std.bytes.Bytes.new()
+        webp.push_bytes(b"RIFF")
+        webp.push_u32_le(0u32) // placeholder size
+        webp.push_bytes(b"WEBP")
+        webp.push_bytes(b"C2PA")
+        webp.push_u32_le(ext_png.jumbf_bytes.len().to_u32())
+        webp.push_bytes(ext_png.jumbf_bytes)
+        if (ext_png.jumbf_bytes.len() & 1) == 1 {
+            webp.push_byte(0u8)
+        }
+        let riff_size = (webp.len() - 8).to_u32()
+        webp.put_u32_le(4, riff_size)
+        let webp_ext = extract_container_c2pa(webp.view_of())
+        assert webp_ext.format == .Webp
+        assert webp_ext.has_jumbf
+        assert std.bytes.eq(webp_ext.jumbf_bytes, ext_png.jumbf_bytes)
+        assert webp_ext.excluded_ranges.len() == 1
+        assert webp_ext.excluded_ranges[0].start == 12
+
+        // 2. Synthetic WebP with remote manifest in XMP chunk
+        let xmp_str = "<x:xmpmeta><rdf:RDF><rdf:Description c2pa:manifest=\"https://example.invalid/w.c2pa\"/></rdf:RDF></x:xmpmeta>"
+        let webp_rem = std.bytes.Bytes.new()
+        webp_rem.push_bytes(b"RIFF")
+        webp_rem.push_u32_le((4 + 8 + xmp_str.len() + (xmp_str.len() & 1)).to_u32())
+        webp_rem.push_bytes(b"WEBP")
+        webp_rem.push_bytes(b"XMP ")
+        webp_rem.push_u32_le(xmp_str.len().to_u32())
+        webp_rem.push_str(xmp_str)
+        if (xmp_str.len() & 1) == 1 { webp_rem.push_byte(0u8) }
+        let webp_rem_rep = analyze_c2pa(webp_rem.view_of(), b"")
+        assert !webp_rem_rep.manifest_present
+        assert webp_rem_rep.remote_manifest_referenced
+        assert webp_rem_rep.trust_status == .Incomplete
+
+        // 3. Synthetic AVIF with ISOBMFF uuid JUMBF box (FullBox + "manifest\0" + JUMBF)
+        let avif = std.bytes.Bytes.new()
+        // ftyp box (16 bytes)
+        avif.push_u32_be(16u32)
+        avif.push_bytes(b"ftyp")
+        avif.push_bytes(b"avif")
+        avif.push_u32_be(0u32)
+        // uuid box: header(8) + uuid(16) + fullbox(4) + "manifest\0"(9) + jumbf
+        let uuid_total = 8 + 16 + 4 + 9 + ext_png.jumbf_bytes.len()
+        avif.push_u32_be(uuid_total.to_u32())
+        avif.push_bytes(b"uuid")
+        avif.push_bytes(UUID_BMFF_JUMBF)
+        avif.push_u32_be(0u32)
+        avif.push_bytes(b"manifest\x00")
+        avif.push_bytes(ext_png.jumbf_bytes)
+        let avif_ext = extract_container_c2pa(avif.view_of())
+        assert avif_ext.format == .Avif
+        assert avif_ext.has_jumbf
+        assert std.bytes.eq(avif_ext.jumbf_bytes, ext_png.jumbf_bytes)
+        assert avif_ext.excluded_ranges.len() == 1
+        assert avif_ext.excluded_ranges[0].start == 16
+
+        // 4. Synthetic AVIF with remote manifest in XMP uuid box
+        let xmp_elem = "<x:xmpmeta><rdf:RDF><rdf:Description><dcterms:provenance>https://example.invalid/a.c2pa</dcterms:provenance></rdf:Description></rdf:RDF></x:xmpmeta>"
+        let avif_rem = std.bytes.Bytes.new()
+        avif_rem.push_u32_be(16u32)
+        avif_rem.push_bytes(b"ftyp")
+        avif_rem.push_bytes(b"avif")
+        avif_rem.push_u32_be(0u32)
+        avif_rem.push_u32_be((8 + 16 + xmp_elem.len()).to_u32())
+        avif_rem.push_bytes(b"uuid")
+        avif_rem.push_bytes(UUID_BMFF_XMP)
+        avif_rem.push_str(xmp_elem)
+        assert detect_remote_manifest_reference(avif_rem.view_of())
+
+        // 5. Synthetic JPEG APP1 XMP remote manifest
+        let jpeg_rem = std.bytes.Bytes.new()
+        jpeg_rem.push_byte(0xffu8)
+        jpeg_rem.push_byte(0xd8u8)
+        let app1_hdr = b"http://ns.adobe.com/xap/1.0/\x00"
+        let app1_len = (2 + app1_hdr.len() + xmp_str.len()).to_u16()
+        jpeg_rem.push_byte(0xffu8)
+        jpeg_rem.push_byte(0xe1u8)
+        jpeg_rem.push_u16_be(app1_len)
+        jpeg_rem.push_bytes(app1_hdr)
+        jpeg_rem.push_str(xmp_str)
+        jpeg_rem.push_byte(0xffu8)
+        jpeg_rem.push_byte(0xd9u8)
+        assert detect_remote_manifest_reference(jpeg_rem.view_of())
+    }
+}
+
+test "c2pa.actions.v2 templates: wildcard, exact template, and explicit action precedence" {
+    let enc = cbor.Encoder.new()
+    enc.map(2)
+    // templates: [ { action: "*", digitalSourceType: digitalCapture }, { action: "c2pa.edited", digitalSourceType: compositeWithTrainedAlgorithmicMedia } ]
+    enc.text("templates")
+    enc.array(2)
+    enc.map(2)
+    enc.text("action")
+    enc.text("*")
+    enc.text("digitalSourceType")
+    enc.text(CAPTURE_DIG_URI)
+    enc.map(2)
+    enc.text("action")
+    enc.text("c2pa.edited")
+    enc.text("digitalSourceType")
+    enc.text(AI_EDIT_COMP_URI)
+
+    // actions: [
+    //   { action: "c2pa.created" }, -> inherits "*" -> Capture
+    //   { action: "c2pa.edited" },  -> inherits exact template -> Edit (AI)
+    //   { action: "c2pa.edited", digitalSourceType: trainedAlgorithmicMedia } -> explicit overrides -> Generation (AI)
+    // ]
+    enc.text("actions")
+    enc.array(3)
+    enc.map(1)
+    enc.text("action")
+    enc.text("c2pa.created")
+    enc.map(1)
+    enc.text("action")
+    enc.text("c2pa.edited")
+    enc.map(2)
+    enc.text("action")
+    enc.text("c2pa.edited")
+    enc.text("digitalSourceType")
+    enc.text(AI_GEN_URI)
+
+    let raw = enc.finish()
+    let acts = parse_actions_cbor(raw, "c2pa.actions.v2", true)
+    assert acts.len() == 3
+    assert acts[0].scope == .Capture
+    assert !acts[0].ai_related
+    assert acts[1].scope == .Edit
+    assert acts[1].ai_related
+    assert acts[2].scope == .Generation
+    assert acts[2].ai_related
+}
+
+test "ingredient ancestor traversal: AI ancestor emits ingredient scope + cycle guard + partial history" {
+    let anc_a = ParsedManifestData {
+        label: .Some("urn:uuid:anc-a")
+        actions: [
+            prov_types.C2paAction {
+                action: "c2pa.created"
+                digital_source_type: .Some(AI_GEN_URI)
+                ai_related: true
+                scope: .Generation
+            }
+        ]
+        ingredient_refs: [
+            // Cycle back to active manifest must terminate safely
+            IngredientRef { title: .Some("cycle"), active_manifest_label: .Some("urn:uuid:active") }
+        ]
+    }
+    let active_m = ParsedManifestData {
+        label: .Some("urn:uuid:active")
+        ingredient_refs: [
+            IngredientRef {
+                title: .Some("source-ai.png")
+                relationship: .Some("componentOf")
+                active_manifest_label: .Some("urn:uuid:anc-a")
+            }
+            IngredientRef {
+                title: .Some("missing-external.png")
+                relationship: .Some("componentOf")
+                active_manifest_label: .Some("urn:uuid:not-in-store")
+            }
+        ]
+    }
+    let refs = active_m.ingredient_refs.clone()
+    let all: Vec<ParsedManifestData> = [move anc_a, move active_m]
+    let res = resolve_ingredients(.Some("urn:uuid:active"), refs, all)
+    assert res.ingredients.len() == 2
+    assert res.ingredients[0].ai_related
+    assert res.ingredients[0].digital_source_type == .Some(AI_GEN_URI)
+    assert !res.ingredients[1].ai_related
+    assert res.history_is_partial
+    assert res.ingredient_findings.len() == 1
+    assert std.text.contains(res.ingredient_findings[0].field_path, "c2pa.ingredients[0]->manifest.actions[0]")
+}
+
+test "ES512 / P-521 reports honest unsupported algorithm without faking verification" {
+    provide { std.sys.SystemFs } {
+        // Reuse a valid test leaf cert DER from ai-claim-test-root.png, but sign header with ES512 (-36)
+        let img = read_fixture_bytes("tests/fixtures/images/ai-claim-test-root.png")?
+        let ext = extract_container_c2pa(img)
+        let parsed = parse_jumbf_boxes(ext.jumbf_bytes)
+        let .Some(sidx) = find_c2pa_store_box(parsed.boxes) else { assert false; return }
+        let mbox = parsed.boxes[sidx].children[1]
+        let md = parse_manifest_data(mbox, ext.jumbf_bytes, img, ext.excluded_ranges, false)
+        let sig_slice = ext.jumbf_bytes[md.sig_cbor_start..md.sig_cbor_end]
+        let doc = cbor.Doc.parse_with(sig_slice, cbor_safe_opts())?
+        let .Some(arr) = doc.tag_child(doc.root()) else { assert false; return }
+        let it = doc.array_iter(arr)
+        let .Some(prot_id) = it.next(doc) else { assert false; return }
+        let .Some(prot_raw) = doc.as_bytes(prot_id, sig_slice) else { assert false; return }
+        let pdoc = cbor.Doc.parse_with(prot_raw, cbor_safe_opts())?
+        let .Some(x5_node) = pdoc.get_u64(pdoc.root(), 33) else { assert false; return }
+        let certs: Vec<Vec<u8>> = []
+        collect_x5chain(pdoc, x5_node, prot_raw, mut certs)
+        assert !certs.is_empty()
+
+        // Encode protected header { 1: -36 (ES512), 33: [leaf_cert] }
+        let penc = cbor.Encoder.new()
+        penc.map(2)
+        penc.u64(1u64)
+        penc.i64(-36)
+        penc.u64(33u64)
+        penc.array(1)
+        penc.bytes(certs[0])
+        let fake_prot = penc.finish()
+
+        // Encode Tag(18, [fake_prot, {}, null, 132-byte dummy sig])
+        let senc = cbor.Encoder.new()
+        senc.tag(18u64)
+        senc.array(4)
+        senc.bytes(fake_prot)
+        senc.map(0)
+        senc.null()
+        let dummy_sig = std.bytes.Bytes.zeroed(132)
+        senc.bytes(dummy_sig.view_of())
+        let fake_cose = senc.finish()
+
+        let vres = verify_cose_and_chain(fake_cose, b"dummy-claim", b"")
+        assert vres.sig_outcome == .UnsupportedAlgorithm
+        assert vres.unsupported_detail is .Some(_)
+    }
+}
+
+test "malformed, truncated, and empty inputs fail safely without panic" {
+    let empty_rep = analyze_c2pa(b"", b"")
+    assert !empty_rep.manifest_present
+    assert empty_rep.trust_status == .NotPresent
+
+    let garbage_rep = analyze_c2pa(b"not an image at all 12345", b"invalid pem")
+    assert !garbage_rep.manifest_present
+    assert garbage_rep.trust_status == .NotPresent
+
+    // Truncated PNG with bogus caBX length
+    let trunc_png = std.bytes.Bytes.new()
+    trunc_png.push_bytes(PNG_SIG)
+    trunc_png.push_u32_be(99999u32)
+    trunc_png.push_bytes(b"caBX")
+    trunc_png.push_bytes(b"short")
+    let trunc_rep = analyze_c2pa(trunc_png.view_of(), b"")
+    assert !trunc_rep.manifest_present
+    assert trunc_rep.trust_status == .NotPresent
+}
+
+test "XMP comment suppression, compressed PNG iTXt remote XMP, and c2pa.hash.bmff.v2" {
+    // 1. Commented-out dcterms:provenance must NOT trigger remote manifest detection
+    let commented = b"<x:xmpmeta><rdf:RDF><!-- dcterms:provenance=\"https://example.invalid/x.c2pa\" --><rdf:Description/></rdf:RDF></x:xmpmeta>"
+    assert !xmp_has_remote_manifest_ref(commented)
+
+    // 2. Compressed PNG iTXt XMP carrying dcterms:provenance
+    let raw_xmp = b"<x:xmpmeta><rdf:RDF><rdf:Description dcterms:provenance=\"https://example.invalid/z.c2pa\"/></rdf:RDF></x:xmpmeta>"
+    let compressed = std.compress.deflate.deflate_zlib(raw_xmp)
+    let itxt_body = std.bytes.Bytes.new()
+    itxt_body.push_bytes(b"XML:com.adobe.xmp\x00")
+    itxt_body.push_byte(1u8) // compressed
+    itxt_body.push_byte(0u8) // deflate
+    itxt_body.push_byte(0u8) // empty lang
+    itxt_body.push_byte(0u8) // empty translated keyword
+    itxt_body.push_bytes(compressed)
+    assert check_png_itxt_remote_xmp(itxt_body.view_of())
+
+    // 3. c2pa.hash.bmff.v2 over synthetic ISOBMFF boxes: matching vs tampered byte
+    let bmff = std.bytes.Bytes.new()
+    // Box 0: ftyp (16 bytes at offset 0)
+    bmff.push_u32_be(16u32)
+    bmff.push_bytes(b"ftyp")
+    bmff.push_bytes(b"avif")
+    bmff.push_u32_be(0u32)
+    // Box 1: uuid (excluded, 24 bytes at offset 16)
+    bmff.push_u32_be(24u32)
+    bmff.push_bytes(b"uuid")
+    bmff.push_bytes(UUID_BMFF_JUMBF)
+    // Box 2: mdat (12 bytes at offset 40)
+    bmff.push_u32_be(12u32)
+    bmff.push_bytes(b"mdat")
+    bmff.push_bytes(b"ABCD")
+    let bmff_vec = bmff.into_vec()
+
+    // Expected BMFF v2 hash over ftyp (offset 0) + mdat (offset 40), excluding /uuid
+    let to_hash = std.bytes.Bytes.new()
+    to_hash.push_u64_be(0u64)
+    to_hash.push_bytes(bmff_vec[0..16])
+    to_hash.push_u64_be(40u64)
+    to_hash.push_bytes(bmff_vec[40..52])
+    let digest = std.crypto.sha256(to_hash.view_of())
+
+    let enc = cbor.Encoder.new()
+    enc.map(3)
+    enc.text("alg")
+    enc.text("sha256")
+    enc.text("exclusions")
+    enc.array(1)
+    enc.map(1)
+    enc.text("xpath")
+    enc.text("/uuid")
+    enc.text("hash")
+    enc.bytes(digest)
+    let bmff_cbor = enc.finish()
+
+    let (ok1, mal1, _) = verify_bmff_hash_cbor(bmff_cbor, "sha256", bmff_vec)
+    assert ok1
+    assert !mal1
+
+    // Flip 1 byte in mdat -> must fail integrity!
+    let tampered = bmff_vec.clone()
+    tampered[50] = 'Z'
+    let (ok2, mal2, _) = verify_bmff_hash_cbor(bmff_cbor, "sha256", tampered)
+    assert !ok2
+    assert !mal2
+}
+
+test "c2pa.claim.v2 CBOR parsing and stds.iptc.photo-metadata summary" {
+    let enc = cbor.Encoder.new()
+    enc.map(5)
+    enc.text("dc:title")
+    enc.text("V2 Claim Sample")
+    enc.text("alg")
+    enc.text("sha384")
+    enc.text("claim_generator_info")
+    enc.array(1)
+    enc.map(2)
+    enc.text("name")
+    enc.text("BloodC2paTest")
+    enc.text("version")
+    enc.text("2.0")
+    enc.text("created_assertions")
+    enc.array(1)
+    enc.map(2)
+    enc.text("url")
+    enc.text("self#jumbf=c2pa.assertions/c2pa.actions.v2")
+    let h48 = std.bytes.Bytes.zeroed(48)
+    enc.text("hash")
+    enc.bytes(h48.view_of())
+    enc.text("gathered_assertions")
+    enc.array(0)
+    let raw = enc.finish()
+
+    let .Some(pc) = parse_claim_cbor(raw, true) else { assert false; return }
+    assert pc.is_v2
+    assert pc.title == .Some("V2 Claim Sample")
+    assert pc.alg == "sha384"
+    assert pc.claim_generators.len() == 1
+    assert pc.claim_generators[0] == "BloodC2paTest/2.0"
+    assert pc.assertion_refs.len() == 1
+    assert pc.assertion_refs[0].alg == "sha384"
+
+    let iptc_json = b"{\"Iptc4xmpExt:DigitalSourceType\":\"http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture\"}"
+    let s = summarize_iptc_metadata(iptc_json, b"json")
+    assert std.text.contains(s, "DigitalSourceType")
+}
+
+test "non-C2PA example & fixture images cleanly report NotPresent" {
+    provide { std.sys.SystemFs } {
+        let prod_pem = read_fixture_bytes("assets/trust/c2pa-trust-list.pem")?
+        let paths: Vec<str> = [
+            "public/examples/ai-metadata.webp"
+            "public/examples/unmarked-ai.webp"
+            "public/examples/unmarked-photo.png"
+            "tests/fixtures/images/avif-exif-midjourney.avif"
+            "tests/fixtures/images/jpeg-camera-leica-gps.jpg"
+        ]
+        for path in paths {
+            let bytes = read_fixture_bytes(path)?
+            let rep = analyze_c2pa(bytes, prod_pem)
+            assert !rep.manifest_present
+            assert !rep.remote_manifest_referenced
+            assert rep.trust_status == .NotPresent
+        }
+    }
 }
