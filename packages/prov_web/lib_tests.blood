@@ -73,15 +73,17 @@ priv fn assert_zero_js_html(html_body: str) {
 }
 
 priv fn assert_resp_security_headers(res: http.Response, expected_csp: str) {
+    let expected_ref = if expected_csp == HTML_CSP { "same-origin" } else { "no-referrer" }
     assert res.header("Content-Security-Policy") == .Some(expected_csp.clone())
     assert res.header("Cache-Control") == .Some("no-store")
     assert res.header("X-Content-Type-Options") == .Some("nosniff")
-    assert res.header("Referrer-Policy") == .Some("no-referrer")
+    assert res.header("Referrer-Policy") == .Some(expected_ref)
     assert res.header("Cross-Origin-Resource-Policy") == .Some("same-origin")
     assert res.header("X-Frame-Options") == .Some("DENY")
 }
 
 priv fn assert_test_res_security_headers(res: http.TestRes, expected_csp: str) {
+    let expected_ref = if expected_csp == HTML_CSP { "same-origin" } else { "no-referrer" }
     let csp = match res.header("content-security-policy") {
         .Some(v) => v.to_owned()
         .None => ""
@@ -89,7 +91,7 @@ priv fn assert_test_res_security_headers(res: http.TestRes, expected_csp: str) {
     assert csp == expected_csp
     assert res.header("cache-control") is .Some(v) && v == "no-store"
     assert res.header("x-content-type-options") is .Some(v) && v == "nosniff"
-    assert res.header("referrer-policy") is .Some(v) && v == "no-referrer"
+    assert res.header("referrer-policy") is .Some(v) && v == expected_ref
     assert res.header("cross-origin-resource-policy") is .Some(v) && v == "same-origin"
     assert res.header("x-frame-options") is .Some(v) && v == "DENY"
 }

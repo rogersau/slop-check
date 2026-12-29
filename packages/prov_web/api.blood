@@ -11,13 +11,17 @@ pub const MAX_NDJSON_LINE_BYTES: u64 = 262_144u64
 pub const MAX_NDJSON_TOTAL_BYTES: u64 = 1_048_576u64
 
 /// Applies the full zero-JS security header suite with an explicit `Cache-Control` directive.
+/// HTML documents use `Referrer-Policy: same-origin` (zero off-site referrer leakage, while
+/// preventing browsers from stripping same-origin `<form method="POST">` `Origin` headers to `null`
+/// per WHATWG Fetch Standard §4.7). API/asset responses retain `no-referrer`.
 pub fn apply_security_headers_with_cache(move res: http.Response, csp: str, cache_control: str) -> http.Response {
+    let ref_policy = if csp == HTML_CSP { "same-origin" } else { "no-referrer" }
     res
         .with_header("Content-Security-Policy", csp)
         .with_header("Cache-Control", cache_control)
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("X-Frame-Options", "DENY")
-        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Referrer-Policy", ref_policy)
         .with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), usb=()")
         .with_header("Cross-Origin-Resource-Policy", "same-origin")
         .with_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
@@ -287,16 +291,51 @@ priv fn api_error(status: u16, code: str, message: str, remote_enabled: bool = f
 
 /// Validates `Sec-Fetch-Site` and exact `Origin` against `Host` / configured `allowed_origins`.
 pub fn check_origin_and_fetch_site(req: http.Request, allowed_origins: [str]) -> Result<(), str> {
-    if req.header("sec-fetch-site") is .Some(sfs) {
-        let low = std.text.ascii_lower_str(sfs.trim())
-        if low != "same-origin" && low != "none" {
-            return .Err("Cross-site requests are blocked by Sec-Fetch-Site policy.")
+    let sfs_is_same_origin = match req.header("sec-fetch-site") {
+        .Some(sfs) => {
+            let low = std.text.ascii_lower_str(sfs.trim())
+            if low == "same-origin" {
+                true
+            } else if low == "none" {
+                false
+            } else {
+                return .Err("Cross-site requests are blocked by Sec-Fetch-Site policy.")
+            }
         }
+        .None => false
     }
     if req.header("origin") is .Some(raw_origin) {
         let orig = std.text.ascii_lower_str(raw_origin.trim())
         if orig.is_empty() || orig == "null" {
-            return .Err("Origin header is missing or null.")
+            // Per WHATWG Fetch Standard, privacy browsers / WebViews / `no-referrer` modes
+            // can send `Origin: null` on same-origin `<form method="POST">` navigations while
+            // still asserting the browser-forbidden header `Sec-Fetch-Site: same-origin`.
+            if !sfs_is_same_origin {
+                return .Err("Origin header is missing or null.")
+            }
+            if !allowed_origins.is_empty() {
+                let host = match req.header("host") {
+                    .Some(h) => std.text.ascii_lower_str(h.trim())
+                    .None => return .Err("Missing Host header for same-origin validation.")
+                }
+                if host.is_empty() {
+                    return .Err("Empty Host header for same-origin validation.")
+                }
+                let expected_http = "http://$host"
+                let expected_https = "https://$host"
+                let host_allowed = for ao in allowed_origins {
+                    let norm = std.text.ascii_lower_str(ao.trim())
+                    if norm == expected_http || norm == expected_https {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !host_allowed {
+                    return .Err("Host is not in the configured allowlist.")
+                }
+            }
+            return .Ok(())
         }
         if !allowed_origins.is_empty() {
             let matched = for ao in allowed_origins {
