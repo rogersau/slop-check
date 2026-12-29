@@ -68,7 +68,7 @@ priv const ROUTE_VISUAL_CHECK: u32 = 26u32
 
 /// Registers all `prov_web` routes into `b`.
 pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    b.add(http.Method.Get, "/", ROUTE_HOME)?
+    b.add(http.Method.Get, "/zero-js", ROUTE_HOME)?
     b.add(http.Method.Get, "/styles.css", ROUTE_STYLES)?
     b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
     b.add(http.Method.Get, "/api/capabilities", ROUTE_API_CAPABILITIES)?

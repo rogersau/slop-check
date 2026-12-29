@@ -1,14 +1,15 @@
-import { h, clear } from "./dom.js";
+import { h, clear, setStatus } from "./dom.js";
 import { icon } from "./icons.js";
 import { initTheme, buildThemeToggle, toggleTheme } from "./theme.js";
 import { loadProvWasm } from "./wasm.js";
-import { createIntake } from "./intake.js";
+import { createIntake, fetchImageFromUrl } from "./intake.js";
 import { SessionStore, renderSessionQueue } from "./session.js";
 import { renderResultView } from "./result.js";
 import { renderCompareView } from "./compare.js";
 import { installKeyboardShortcuts } from "./keyboard.js";
 import { initPwa } from "./pwa.js";
 import { openShortcutsDialog, closeActiveDialog } from "./drawers.js";
+import { createCoverageDialogButton, createPrivacyDialogButton } from "./dialogs.js";
 
 const MAX_BYTES = 10 * 1024 * 1024;
 
@@ -35,33 +36,52 @@ let renderScheduled = false;
 let noticeTimer = null;
 
 const main = document.querySelector("main");
-const headerTools = document.getElementById("app-header-tools");
+const headerNav = document.getElementById("app-header-nav");
+const headerTheme = document.getElementById("app-header-theme");
+const brandResetBtn = document.getElementById("brand-reset-btn");
+const footerPrivacyLine = document.getElementById("footer-privacy-line");
 const themeToggle = buildThemeToggle();
 
-clear(main);
-const noticeSlot = h("div", { class: "app-notice", id: "app-notice", role: "status", "aria-live": "polite", hidden: true });
-const intakeHost = h("div", { class: "intake-host", id: "intake-host" });
-const compactHost = h("div", { class: "compact-host", id: "compact-host" });
-const sessionHost = h("div", { class: "session-host", id: "session-host" });
-const resultHost = h("div", { class: "result-host", id: "result-host" });
-main.append(noticeSlot, intakeHost, compactHost, sessionHost, resultHost);
+if (footerPrivacyLine) {
+  clear(footerPrivacyLine);
+  footerPrivacyLine.append(icon("lock"), " Checked locally · never uploaded");
+}
 
-if (headerTools) {
+if (brandResetBtn) {
+  brandResetBtn.addEventListener("click", () => {
+    if (store && (store.items.length > 0 || state.viewMode === "compare")) {
+      ctx.clearSession();
+    }
+  });
+}
+
+if (headerNav) {
   const shortcutsBtn = h(
     "button",
     {
       type: "button",
-      class: "ghost-button",
+      class: "ghost-button shortcuts-trigger",
       id: "shortcuts-btn",
       title: "Keyboard shortcuts (?)",
       "aria-label": "Keyboard shortcuts",
       onClick: () => openShortcutsDialog(),
     },
-    icon("keyboard"),
-    h("span", {}, "Shortcuts"),
+    "Shortcuts",
   );
-  headerTools.append(themeToggle.el, shortcutsBtn);
+  headerNav.append(createCoverageDialogButton(), createPrivacyDialogButton(), shortcutsBtn);
 }
+
+if (headerTheme) {
+  headerTheme.append(themeToggle.el);
+}
+
+clear(main);
+const noticeSlot = h("div", { class: "inline-error app-notice", id: "app-notice", role: "status", "aria-live": "polite", hidden: true });
+const intakeHost = h("div", { class: "intake-host", id: "intake-host" });
+const compactHost = h("div", { class: "compact-host", id: "compact-host" });
+const sessionHost = h("div", { class: "session-host", id: "session-host" });
+const resultHost = h("div", { class: "result-host", id: "result-host" });
+main.append(noticeSlot, intakeHost, compactHost, sessionHost, resultHost);
 
 function showNotice(message, tone = "neutral") {
   if (!message) {
@@ -110,47 +130,77 @@ function destroyActiveViews() {
   }
 }
 
-function renderCompareButton() {
-  return h(
-    "button",
-    {
-      type: "button",
-      class: "button button-small",
-      id: "compact-compare-btn",
-      disabled: (store?.items.length || 0) < 2,
-      onClick: () => ctx.openCompare(),
-    },
-    icon("compare"),
-    "Compare",
-  );
-}
-
 function renderCompactBar() {
   clear(compactHost);
-  compactHost.appendChild(
+  const compactUrlInput = h("input", {
+    id: "compact-url-input",
+    type: "url",
+    inputmode: "url",
+    autocomplete: "off",
+    spellcheck: "false",
+    placeholder: "…or paste an image link",
+    "aria-label": "Or paste a direct image link",
+  });
+  const compactUrlBtn = h("button", { type: "submit", class: "button", id: "compact-url-btn" }, "Check");
+  const compactStatus = h("p", { class: "inline-status", role: "status", "aria-live": "polite", hidden: true });
+
+  const compactUrlForm = h(
+    "form",
+    {
+      class: "url-field",
+      onSubmit: async (event) => {
+        event.preventDefault();
+        compactUrlBtn.disabled = true;
+        try {
+          await fetchImageFromUrl(
+            ctx,
+            compactUrlInput.value,
+            (msg, tone) => {
+              if (!msg) {
+                compactStatus.hidden = true;
+                return;
+              }
+              compactStatus.hidden = false;
+              setStatus(compactStatus, msg, tone);
+            },
+            (g) => {
+              if (g && g.message) showNotice(g.message, "caution");
+            },
+          );
+        } finally {
+          compactUrlBtn.disabled = false;
+        }
+      },
+    },
+    h("label", { for: "compact-url-input", class: "visually-hidden" }, "Or paste a direct image link"),
     h(
       "div",
-      { class: "intake-compact", id: "intake-compact" },
+      { class: "url-row" },
+      h("div", { class: "url-input-wrap" }, icon("link"), compactUrlInput),
+      compactUrlBtn,
+    ),
+    compactStatus,
+  );
+
+  compactHost.appendChild(
+    h(
+      "section",
+      { class: "intake intake-compact", id: "intake-compact", "aria-label": "Slop Check — Check another image" },
       h(
         "div",
-        { class: "drop-zone-compact" },
+        { id: "compact-intake-fields", class: "intake-fields" },
         h(
-          "button",
-          { type: "button", class: "button-primary", id: "compact-add-btn", onClick: () => ctx.openFilePicker() },
-          icon("upload"),
-          "Add image",
+          "div",
+          { class: "drop-zone drop-zone-compact" },
+          h(
+            "button",
+            { type: "button", class: "button-primary", id: "compact-add-btn", onClick: () => ctx.openFilePicker() },
+            icon("image"),
+            "Choose image",
+          ),
+          h("span", { class: "drop-compact-note" }, "Drop or paste anywhere"),
         ),
-        h("span", { class: "drop-compact-note" }, "Drop anywhere or paste · exact bytes stay on device"),
-      ),
-      h(
-        "div",
-        { class: "compact-actions" },
-        renderCompareButton(),
-        h(
-          "button",
-          { type: "button", class: "button button-small", id: "compact-new-check-btn", onClick: () => ctx.clearSession() },
-          "New check",
-        ),
+        compactUrlForm,
       ),
     ),
   );
@@ -173,9 +223,10 @@ function render() {
     return;
   }
 
-  if (items.length > 0 || inCompare) renderCompactBar();
+  renderCompactBar();
 
-  if (items.length > 0) {
+  // Keep single-image results uncluttered like slop.maybalco.com; show queue bar once 2+ images or comparing.
+  if (items.length >= 2 || inCompare) {
     renderSessionQueue(sessionHost, ctx);
   }
 
@@ -243,17 +294,12 @@ async function performInspect(item, options = {}) {
     store.fail(item.id, "The Wasm core is not loaded yet.");
     return;
   }
-  const deep = Boolean(options.deep);
+  // Run deep pixel forensics automatically (matching slop.maybalco.com Layer 3 auto-run).
+  const deep = options.deep !== undefined ? Boolean(options.deep) : true;
+  item.deep = deep;
   if (!options.rerun) {
     item.status = "checking";
-    item.deep = deep;
-  } else {
-    item.deep = deep;
   }
-  if (options.rerun) {
-    showNotice(deep ? "Re-running inspection with deep pixel forensics (FLAG_DEEP_FORENSICS=2)…" : "Re-running local inspection…", "neutral");
-  }
-  // Let the checking state paint on first ingestion.
   await new Promise((resolve) => setTimeout(resolve, 0));
   if (!store.get(item.id)) return;
   try {
@@ -261,7 +307,9 @@ async function performInspect(item, options = {}) {
     const info = report.image_info || {};
     let previewUrl = null;
     if (!item.previewUrl) {
-      previewUrl = URL.createObjectURL(new Blob([item.bytes], { type: info.mime || item.mime || "application/octet-stream" }));
+      previewUrl = URL.createObjectURL(
+        new Blob([item.bytes], { type: info.mime || item.mime || "application/octet-stream" }),
+      );
     }
     if (!store.get(item.id)) {
       if (previewUrl) URL.revokeObjectURL(previewUrl);
@@ -272,14 +320,6 @@ async function performInspect(item, options = {}) {
       previewUrl,
       deep,
     });
-    if (options.rerun) {
-      showNotice(
-        deep
-          ? `Deep forensics completed locally for ${item.label}.`
-          : `Local inspection re-run complete for ${item.label}.`,
-        "ok",
-      );
-    }
   } catch (err) {
     const msg = err && err.message ? err.message : "Image could not be inspected.";
     store.fail(item.id, msg);
@@ -339,7 +379,7 @@ const ctx = {
     }
     if (!options.noSelect) store.activeId = item.id;
     scheduleRender();
-    await performInspect(item, { deep: Boolean(options.deep), rerun: false });
+    await performInspect(item, { deep: options.deep !== undefined ? Boolean(options.deep) : true, rerun: false });
     return item.id;
   },
 
@@ -369,7 +409,9 @@ const ctx = {
           : file.name && file.name.trim().length > 0
             ? file.name.trim()
             : "Selected file";
-      if (kind === "paste") showNotice("Pasted image accepted. Pasting can strip metadata; drop the original file for full checks.", "caution");
+      if (kind === "paste") {
+        showNotice("Pasted image accepted. Pasting can strip metadata; drop the original file for full checks.", "caution");
+      }
       await ctx.addBytes(bytes, label, kind, { preserveView: state.viewMode === "compare" });
     }
   },
@@ -401,7 +443,7 @@ const ctx = {
   rerunInspect(id, options = {}) {
     const item = store.get(id);
     if (!item) return;
-    item.deep = Boolean(options.deep);
+    item.deep = options.deep !== undefined ? Boolean(options.deep) : true;
     void performInspect(item, { deep: item.deep, rerun: true });
   },
 
@@ -464,9 +506,6 @@ const ctx = {
     state.comparePair = next;
     if (next[0] && next[1] && next[0] !== next[1]) {
       state.viewMode = "compare";
-      showNotice(`Picked Compare A and B. Opening Compare view.`, "ok");
-    } else {
-      showNotice(`Picked image as Compare ${slot.toUpperCase()}. Pick the other slot to compare.`, "neutral");
     }
     scheduleRender();
   },
@@ -485,10 +524,6 @@ const ctx = {
     state.viewMode = "dossier";
     active.uiTab = "privacy";
     scheduleRender();
-    setTimeout(() => {
-      const target = document.getElementById("scrubber-card");
-      if (target && typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "start", behavior: "smooth" });
-    }, 0);
   },
 
   toggleTheme() {
@@ -542,17 +577,16 @@ initPwa({
 });
 void loadCapabilities();
 
-// Boot the local Wasm core and mount the intake UI.
 (async () => {
   const loadingCard = h(
     "section",
-    { class: "card boot-card", id: "boot-card", role: "status", "aria-live": "polite" },
-    h("span", { class: "eyebrow" }, icon("shield"), "Local Blood WebAssembly"),
-    h("h1", { class: "pf-lbl-h" }, "Starting the provenance workbench…"),
+    { class: "status-bar", id: "boot-card", role: "status", "aria-live": "polite" },
+    h("span", { class: "spinner", "aria-hidden": "true" }),
     h(
-      "p",
-      { class: "section-sub" },
-      "Loading the zero-host-import Blood WebAssembly core and local trust snapshot. Image bytes never leave your device.",
+      "div",
+      {},
+      h("strong", {}, "Starting Image Facts…"),
+      h("p", {}, "Loading the local Blood WebAssembly core and trust snapshot."),
     ),
   );
   resultHost.appendChild(loadingCard);
@@ -576,19 +610,9 @@ void loadCapabilities();
       h(
         "section",
         { class: "card boot-error", role: "alert" },
-        h("span", { class: "eyebrow" }, icon("alert"), "Local engine unavailable"),
-        h("h1", { class: "pf-lbl-h" }, "The interactive Wasm core could not load"),
-        h("p", { class: "section-sub" }, state.wasmError),
-        h(
-          "p",
-          { class: "small muted" },
-          "You can still inspect images with the full server-rendered zero-JavaScript workbench, or ask the operator to stage assets/wasm/prov_wasm.wasm (or set PROV_WASM_PATH).",
-        ),
-        h(
-          "p",
-          {},
-          h("a", { class: "button-primary", href: "/" }, "Open the Zero-JS Workbench"),
-        ),
+        h("h2", {}, "The interactive Wasm core could not load"),
+        h("p", {}, state.wasmError),
+        h("p", {}, h("a", { class: "button-primary", href: "/zero-js" }, "Open the Zero-JS Workbench")),
       ),
     );
   }

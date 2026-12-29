@@ -47,6 +47,9 @@ pub const ROUTE_ORT_ASYNCIFY_JS: u32 = 71u32
 pub const ROUTE_ORT_ASYNCIFY_WASM: u32 = 72u32
 pub const ROUTE_ORT_JSPI_JS: u32 = 73u32
 pub const ROUTE_ORT_JSPI_WASM: u32 = 74u32
+pub const ROUTE_APP_ROOT: u32 = 75u32
+pub const ROUTE_SPOTTER_JS: u32 = 76u32
+pub const ROUTE_DIALOGS_JS: u32 = 77u32
 
 pub const APP_WASM_BUILD_HINT: str = "Interactive app Wasm is not staged on this server yet. Build it with: blood build prov_wasm --target wasm32-unknown-unknown --emit cdylib --release -o assets/wasm/prov_wasm.wasm (or set PROV_WASM_PATH)."
 
@@ -69,6 +72,8 @@ pub fn resolve_client_asset_name(raw: str) -> Option<str> {
     if name == "keyboard.js" { return .Some("keyboard.js") }
     if name == "pwa.js" { return .Some("pwa.js") }
     if name == "visual-model.js" { return .Some("visual-model.js") }
+    if name == "spotter.js" { return .Some("spotter.js") }
+    if name == "dialogs.js" { return .Some("dialogs.js") }
     .None
 }
 
@@ -80,7 +85,10 @@ pub fn client_asset_mime(safe_name: str) -> str {
 }
 
 pub fn register_asset_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(http.Method.Get, "/", ROUTE_APP_ROOT)?
     b.add(http.Method.Get, "/app", ROUTE_APP)?
+    b.add(http.Method.Get, "/app/spotter.js", ROUTE_SPOTTER_JS)?
+    b.add(http.Method.Get, "/app/dialogs.js", ROUTE_DIALOGS_JS)?
     b.add(http.Method.Get, "/app/app.css", ROUTE_APP_CSS)?
     b.add(http.Method.Get, "/app/app.js", ROUTE_APP_JS)?
     b.add(http.Method.Get, "/app/wasm.js", ROUTE_WASM_JS)?
@@ -147,12 +155,18 @@ pub fn register_asset_routes(mut b: http.RouterBuilder) fails { http.RouteConfli
 
 pub fn is_asset_route(route_id: u32) -> bool {
     (route_id >= ROUTE_APP && route_id <= ROUTE_VISUAL_MODEL_JS)
-        || (route_id >= ROUTE_MODEL_VIT_PART0 && route_id <= ROUTE_ORT_JSPI_WASM)
+        || (route_id >= ROUTE_MODEL_VIT_PART0 && route_id <= ROUTE_DIALOGS_JS)
 }
 
 pub fn handle_asset_route(route_id: u32, state: WebState) -> http.Response needs { std.sys.Fs } {
-    if route_id == ROUTE_APP {
+    if route_id == ROUTE_APP || route_id == ROUTE_APP_ROOT {
         return handle_app_page(state)
+    }
+    if route_id == ROUTE_SPOTTER_JS {
+        return handle_client_asset(state, "spotter.js")
+    }
+    if route_id == ROUTE_DIALOGS_JS {
+        return handle_client_asset(state, "dialogs.js")
     }
     if route_id == ROUTE_APP_CSS {
         return handle_client_asset(state, "app.css")

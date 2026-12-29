@@ -247,11 +247,11 @@ test "prov_web multipart: exact binary byte preservation and hard resource bound
     assert hdr_err is .Err(MultipartError { code: .HeadersTooLarge, .. })
 }
 
-test "prov_web GET / and /health and /styles.css: zero-JS HTML and strict CSP headers" {
+test "prov_web GET /zero-js and / and /health and /styles.css: zero-JS HTML and strict CSP headers" {
     provide { std.sys.SystemFs, FixedTestClock(1_000_000u64) } {
         let state = make_test_state()
         provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
-            let res = http.call(http.Method.Get, "/")
+            let res = http.call(http.Method.Get, "/zero-js")
             assert res.status == 200u16
             assert_resp_security_headers(res, HTML_CSP)
             let body = std.bytes.to_str(res.body.as_bytes())?
@@ -266,6 +266,14 @@ test "prov_web GET / and /health and /styles.css: zero-JS HTML and strict CSP he
             assert body.contains("action=\"/compare\"")
             assert body.contains("action=\"/scrub\"")
             assert body.contains(prov_types.NEGATIVE_CAVEAT)
+
+            let root = http.call(http.Method.Get, "/")
+            assert root.status == 200u16
+            assert_resp_security_headers(root, APP_CSP)
+            let root_body = std.bytes.to_str(root.body.as_bytes())?
+            assert root_body.contains("Slop Check")
+            assert root_body.contains("/app/app.js")
+            assert root_body.contains("href=\"/zero-js\"")
 
             let health = http.call(http.Method.Get, "/health")
             assert health.status == 200u16
@@ -898,8 +906,8 @@ test "prov_web Swiss Provenance Facts UI: tokens, pure-CSS theme toggle, sample 
             assert css.contains("#rv-tab-guide:checked ~ .rv-panel-guide")
             assert css.contains("#rv-tab-technical:checked ~ .rv-panel-technical")
 
-            // 2. Landing view renders stark black Swiss header, pure-CSS theme toggle, and 4 real sample thumbnails
-            let home_res = http.call(http.Method.Get, "/")
+            // 2. Zero-JS landing view renders stark black Swiss header, pure-CSS theme toggle, and 4 real sample thumbnails
+            let home_res = http.call(http.Method.Get, "/zero-js")
             assert home_res.status == 200u16
             assert_resp_security_headers(home_res, HTML_CSP)
             let home = std.bytes.to_str(home_res.body.as_bytes())?

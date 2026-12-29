@@ -8,7 +8,7 @@ export function initPwa(ctx = {}) {
     const offline = typeof navigator !== "undefined" && navigator.onLine === false;
     document.body.dataset.offline = offline ? "true" : "false";
     if (statusEl) {
-      const base = offline ? "OFFLINE · LOCAL WASM" : "LOCAL · BLOOD WASM · ZERO UPLOAD";
+      const base = offline ? "Offline · local checks ready" : "On this device · 0 bytes sent";
       statusEl.lastChild.textContent = base;
       statusEl.classList.toggle("offline-chip", offline);
     }

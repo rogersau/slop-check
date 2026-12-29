@@ -1,8 +1,9 @@
 // Static-shell-only Service Worker for offline local provenance checks.
 // Privacy guarantee: NEVER caches /api/*, POSTs, Turnstile, user images, or scan results.
 // Only the same-origin static app shell and public icons are cached.
-const CACHE_NAME = "slop-check-app-shell-v1";
+const CACHE_NAME = "slop-check-app-shell-v2";
 const PRECACHE_URLS = [
+  "/",
   "/app",
   "/app/app.css",
   "/app/app.js",
@@ -21,6 +22,8 @@ const PRECACHE_URLS = [
   "/app/keyboard.js",
   "/app/pwa.js",
   "/app/visual-model.js",
+  "/app/spotter.js",
+  "/app/dialogs.js",
   "/manifest.webmanifest",
   "/favicon.svg",
   "/icons/icon-192.png",
@@ -69,7 +72,7 @@ function isCacheableStatic(url) {
   // responses in the shell cache. `visual-model.js` owns its dedicated Cache
   // API store (`slop-check-visual-models-v2`) for verified model bytes.
   if (p.startsWith("/models/") || p.startsWith("/app/ort/") || p.startsWith("/api/")) return false;
-  if (p === "/app" || p === "/manifest.webmanifest" || p === "/favicon.svg") return true;
+  if (p === "/" || p === "/app" || p === "/manifest.webmanifest" || p === "/favicon.svg") return true;
   if (p.startsWith("/app/")) {
     // Never cache Wasm/trust PEM bytes through the generic shell cache:
     // only the static JS/CSS shell files are precached on demand here.
@@ -90,9 +93,10 @@ self.addEventListener("fetch", (event) => {
   if (url.pathname === "/health" || url.pathname.startsWith("/sample")) return;
 
   if (request.mode === "navigate") {
-    // Only the interactive app shell at /app is cached; / and all other
+    // Only the interactive app shell at / and /app is cached; /zero-js and all
     // server-rendered pages are left strictly network-only.
-    if (url.pathname !== "/app") return;
+    if (url.pathname !== "/" && url.pathname !== "/app") return;
+    const cacheKey = url.pathname === "/app" ? "/app" : "/";
     event.respondWith(
       fetch(request)
         .then((response) => {
@@ -101,7 +105,7 @@ self.addEventListener("fetch", (event) => {
             event.waitUntil(
               caches
                 .open(CACHE_NAME)
-                .then((cache) => cache.put("/app", copy))
+                .then((cache) => cache.put(cacheKey, copy))
                 .catch(() => undefined),
             );
           }
@@ -109,7 +113,7 @@ self.addEventListener("fetch", (event) => {
         })
         .catch(() =>
           caches
-            .match("/app")
+            .match(cacheKey)
             .then((cached) => cached || offlineResponse())
             .catch(() => offlineResponse()),
         ),

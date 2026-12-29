@@ -4,33 +4,31 @@ import { icon } from "./icons.js";
 const MAX_BYTES = 10 * 1024 * 1024;
 const MAX_URL_LENGTH = 2048;
 const URL_TIMEOUT_MS = 15_000;
-const NEGATIVE_CAVEAT =
-  "No detection does not prove an image is human-made. Images may be unmarked, altered, or made with unsupported tools.";
 
 const SAMPLES = [
   {
     name: "signed-photo.jpg",
     shortLabel: "Signed photo",
-    hint: "Has a C2PA digital record",
-    alt: "Signed photo sample thumbnail",
+    hint: "Has a digital record",
+    alt: "Real photograph with signed Content Credentials and edit history",
   },
   {
     name: "ai-metadata.webp",
     shortLabel: "AI tags in file",
-    hint: "Stable Diffusion metadata",
-    alt: "AI metadata WebP sample thumbnail",
+    hint: "Stable Diffusion art",
+    alt: "Stable Diffusion artwork with unsigned AI tool metadata",
   },
   {
     name: "unmarked-ai.webp",
     shortLabel: "Unmarked AI",
     hint: "No labels at all",
-    alt: "Unmarked AI WebP sample thumbnail",
+    alt: "Photorealistic AI image with no embedded credentials or AI metadata",
   },
   {
     name: "unmarked-photo.png",
     shortLabel: "Unmarked photo",
-    hint: "A real photo, no record",
-    alt: "Unmarked photo PNG sample thumbnail",
+    hint: "A real cat, no record",
+    alt: "Real photograph with no Content Credentials or AI metadata",
   },
 ];
 
@@ -84,9 +82,134 @@ async function readResponseCapped(response, maxBytes) {
   return out;
 }
 
+export async function fetchImageFromUrl(ctx, rawValue, onStatus, onGuidance) {
+  const raw = String(rawValue || "").trim();
+  if (onGuidance) onGuidance(null);
+  if (!raw) {
+    if (onStatus) onStatus("Paste a link to an image first.", "error");
+    return false;
+  }
+  if (raw.length > MAX_URL_LENGTH) {
+    if (onStatus) onStatus("That link is too long.", "error");
+    return false;
+  }
+  if (!ctx.wasm) {
+    if (onStatus) onStatus("The local engine is still loading. Try again in a moment.", "error");
+    return false;
+  }
+  let check;
+  try {
+    check = ctx.wasm.validateUrlJson(raw);
+  } catch (err) {
+    if (onStatus) onStatus(err && err.message ? err.message : "That link could not be validated.", "error");
+    return false;
+  }
+  if (!check || !check.ok) {
+    if (onStatus) onStatus(check && check.error_message ? check.error_message : "That link cannot be fetched.", "error");
+    if (check && check.social_guidance && onGuidance) onGuidance(check.social_guidance);
+    return false;
+  }
+  if (check.social_guidance) {
+    if (onStatus) onStatus(check.social_guidance.message, "caution");
+    if (onGuidance) onGuidance(check.social_guidance);
+    return false;
+  }
+
+  const targetUrl = check.normalized_url || raw;
+  const host = check.host || "link";
+  if (onStatus) onStatus("Fetching image directly in your browser…", "neutral");
+
+  let directBytes = null;
+  let directError = null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), URL_TIMEOUT_MS);
+  try {
+    const response = await fetch(targetUrl, {
+      mode: "cors",
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      cache: "no-store",
+      redirect: "error",
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error(
+        "This site does not allow us to read the original image directly.",
+      );
+    }
+    const bytes = await readResponseCapped(response, MAX_BYTES);
+    if (bytes.length === 0) throw new Error("That download was empty.");
+    directBytes = bytes;
+  } catch (err) {
+    directError = err;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (directBytes) {
+    if (onStatus) onStatus(`Loaded ${host} directly. Running checks…`, "ok");
+    await ctx.addBytes(directBytes, `Direct link: ${host}`, "url");
+    if (onStatus) onStatus("", "neutral");
+    return true;
+  }
+
+  if (directError && directError.code === "too_large") {
+    if (onStatus) onStatus(directError.message, "error");
+    return false;
+  }
+
+  // Fallback to SSRF-hardened same-origin /api/fetch-url proxy when browser CORS blocks direct fetch.
+  if (onStatus) onStatus("Browser CORS blocked direct fetch — fetching via server…", "neutral");
+  const proxyController = new AbortController();
+  const proxyTimer = setTimeout(() => proxyController.abort(), URL_TIMEOUT_MS + 3_000);
+  try {
+    const proxyRes = await fetch("/api/fetch-url", {
+      method: "POST",
+      mode: "same-origin",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: targetUrl }),
+      signal: proxyController.signal,
+    });
+    if (!proxyRes.ok) {
+      let msg = "This site did not return a readable image. Download it and drop the file here instead.";
+      let guidance = null;
+      try {
+        const body = await proxyRes.json();
+        if (body && body.error) msg = body.error;
+        if (body && body.guidance) guidance = body.guidance;
+      } catch {
+        // Ignore non-JSON error body.
+      }
+      if (guidance && onGuidance) onGuidance(guidance);
+      if (onStatus) onStatus(msg, "error");
+      return false;
+    }
+    const bytes = await readResponseCapped(proxyRes, MAX_BYTES);
+    if (bytes.length === 0) {
+      if (onStatus) onStatus("That download was empty.", "error");
+      return false;
+    }
+    const finalHost = proxyRes.headers.get("X-Fetched-Final-Url-Host") || host;
+    if (onStatus) onStatus("", "neutral");
+    await ctx.addBytes(bytes, `Direct link: ${finalHost}`, "url");
+    return true;
+  } catch (proxyErr) {
+    const msg =
+      proxyErr && proxyErr.name === "AbortError"
+        ? "That image download timed out after 15 seconds. Download it and drop the file here instead."
+        : "This site does not allow us to read the original image. Download it and drop the file here instead.";
+    if (onStatus) onStatus(msg, "error");
+    return false;
+  } finally {
+    clearTimeout(proxyTimer);
+  }
+}
+
 export function createIntake(ctx) {
   const input = h("input", {
-    id: "image-file",
+    id: "image-input",
     class: "visually-hidden",
     type: "file",
     accept: "image/jpeg,image/png,image/webp,image/avif",
@@ -110,41 +233,64 @@ export function createIntake(ctx) {
     "Choose image",
   );
 
-  const zone = h(
+  const blankSub = h(
+    "span",
+    {},
+    "Drop a photo, screenshot or poster on this label and we'll fill it in — in plain words.",
+  );
+
+  const dropZone = h(
     "div",
     {
-      class: "pf-upload-zone dropzone",
+      class: "drop-zone",
       id: "dropzone",
       role: "region",
-      "aria-label": "Image upload and drop zone",
-      tabindex: "0",
-      onKeyDown: (event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          input.click();
-        }
-      },
+      "aria-label": "Image Facts drop zone",
     },
-    input,
     h(
       "div",
-      { class: "pf-cta-row" },
-      chooseButton,
+      { class: "pf-blank-label" },
+      h("h1", { id: "hero-title", class: "pf-lbl-h" }, "Image Facts"),
       h(
-        "span",
-        { class: "pf-paste-hint" },
-        "or drop an image here · ",
-        h("kbd", {}, "Ctrl"),
-        " + ",
-        h("kbd", {}, "V"),
-        " to paste",
+        "div",
+        { class: "pf-lbl-serving" },
+        h("b", {}, "Serving size"),
+        " 1 image (yours) · stays on this device",
+      ),
+      h("div", { class: "pf-rule-xl", "aria-hidden": "true" }),
+      h(
+        "div",
+        { class: "pf-blank-q" },
+        h("strong", {}, "Was AI involved?"),
+        blankSub,
+      ),
+      h("div", { class: "pf-rule-m", "aria-hidden": "true" }),
+      h(
+        "ul",
+        { class: "pf-blank-rows", "aria-hidden": "true" },
+        ["Digital signature", "File tags", "Pixel check", "Visual AI scan", "Location tag"].map((name) =>
+          h(
+            "li",
+            { class: "pf-row" },
+            h("span", { class: "pf-row-name" }, name),
+            h("span", { class: "pf-blank-line" }),
+          ),
+        ),
+      ),
+      h("div", { class: "pf-rule-xl", "aria-hidden": "true" }),
+      h(
+        "div",
+        { class: "pf-cta-row" },
+        chooseButton,
+        h(
+          "span",
+          { class: "pf-paste-hint sunny-hint-desktop" },
+          "or drop · or paste ",
+          h("kbd", {}, "ctrl V"),
+        ),
       ),
     ),
-    h(
-      "p",
-      { class: "field-help clipboard-warning" },
-      "Pasting can strip metadata. Drop the original file for full checks.",
-    ),
+    input,
   );
 
   const urlInput = h("input", {
@@ -152,36 +298,27 @@ export function createIntake(ctx) {
     type: "url",
     inputmode: "url",
     autocomplete: "off",
-    placeholder: "https://example.com/photo.jpg",
-    "aria-label": "Direct image URL",
+    spellcheck: "false",
+    placeholder: "…or paste an image link",
+    "aria-label": "Or paste a direct image link",
   });
-  const urlStatus = h("p", { class: "inline-status", id: "url-status", role: "status", "aria-live": "polite" });
-  const guidanceBox = h("div", { class: "url-guidance", id: "url-guidance", hidden: true });
   const urlButton = h(
     "button",
     { type: "submit", class: "button", id: "url-check-btn" },
-    "Fetch & check",
+    "Check",
   );
-  const urlForm = h(
-    "form",
-    {
-      class: "url-field",
-      id: "url-form",
-      onSubmit: (event) => {
-        event.preventDefault();
-        void handleUrlSubmit(urlInput.value);
-      },
-    },
-    h("label", { for: "url-input", class: "field-label" }, "Direct image link (optional)"),
-    h("div", { class: "url-row" }, urlInput, urlButton),
-    h(
-      "p",
-      { class: "field-help" },
-      "Validated offline first; tried directly in your browser (CORS, 15 s timeout, 10 MiB cap), then fetched via this site's SSRF-hardened same-origin /api/fetch-url proxy only if CORS blocks it. Only exact original image bytes are accepted.",
-    ),
-    urlStatus,
-    guidanceBox,
-  );
+  const urlStatus = h("p", { class: "inline-status", id: "url-status", role: "status", "aria-live": "polite", hidden: true });
+  const guidanceBox = h("p", { class: "clipboard-warning url-social-guidance", id: "url-guidance", role: "status", "aria-live": "polite", hidden: true });
+
+  function showUrlStatus(msg, tone) {
+    if (!msg) {
+      urlStatus.hidden = true;
+      urlStatus.textContent = "";
+      return;
+    }
+    urlStatus.hidden = false;
+    setStatus(urlStatus, msg, tone);
+  }
 
   function showGuidance(guidance) {
     clear(guidanceBox);
@@ -191,302 +328,168 @@ export function createIntake(ctx) {
     }
     guidanceBox.hidden = false;
     guidanceBox.append(
-      h("strong", {}, `${guidance.platform_name || "Social platform"} link`),
-      h("p", {}, guidance.message || guidance.tip || "Download the image and drop the file here instead."),
-      guidance.tip ? h("p", { class: "small muted" }, `Tip: ${guidance.tip}`) : null,
+      icon("info"),
+      h("span", {}, guidance.message || guidance.tip || "Download the image and drop the file here instead."),
     );
   }
 
-  async function handleUrlSubmit(rawValue) {
-    const raw = String(rawValue || "").trim();
-    clear(urlStatus);
-    showGuidance(null);
-    urlStatus.dataset.tone = "neutral";
-    if (!raw) {
-      setStatus(urlStatus, "Paste a link to an image first.", "error");
-      return;
-    }
-    if (raw.length > MAX_URL_LENGTH) {
-      setStatus(urlStatus, "That link is too long.", "error");
-      return;
-    }
-    if (!ctx.wasm) {
-      setStatus(urlStatus, "The local Wasm core is still loading. Try again in a moment.", "error");
-      return;
-    }
-    let check;
-    try {
-      check = ctx.wasm.validateUrlJson(raw);
-    } catch (err) {
-      setStatus(urlStatus, err && err.message ? err.message : "That link could not be validated.", "error");
-      return;
-    }
-    if (!check || !check.ok) {
-      setStatus(urlStatus, check && check.error_message ? check.error_message : "That link cannot be fetched.", "error");
-      if (check && check.social_guidance) showGuidance(check.social_guidance);
-      return;
-    }
-    if (check.social_guidance) {
-      setStatus(urlStatus, check.social_guidance.message, "caution");
-      showGuidance(check.social_guidance);
-      return;
-    }
-    if (check.normalized_url && check.normalized_url !== raw) urlInput.value = check.normalized_url;
-
-    const targetUrl = check.normalized_url || raw;
-    const host = check.host || "link";
-    urlButton.disabled = true;
-    setStatus(urlStatus, "Fetching image directly in your browser…", "neutral");
-    let directBytes = null;
-    let directError = null;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), URL_TIMEOUT_MS);
-    try {
-      const response = await fetch(targetUrl, {
-        mode: "cors",
-        credentials: "omit",
-        referrerPolicy: "no-referrer",
-        cache: "no-store",
-        redirect: "error",
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        throw new Error(
-          "This site does not allow us to read the original image. Download it and drop the file here instead.",
-        );
-      }
-      const bytes = await readResponseCapped(response, MAX_BYTES);
-      if (bytes.length === 0) throw new Error("That download was empty.");
-      directBytes = bytes;
-    } catch (err) {
-      directError = err;
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (directBytes) {
-      try {
-        setStatus(urlStatus, `Downloaded ${directBytes.length.toLocaleString("en-US")} bytes from ${host} locally.`, "ok");
-        await ctx.addBytes(directBytes, "Downloaded image", "url");
-      } finally {
-        urlButton.disabled = false;
-      }
-      return;
-    }
-
-    if (directError && directError.code === "too_large") {
-      setStatus(urlStatus, directError.message || "That image is too big (over 10 MiB).", "error");
-      urlButton.disabled = false;
-      return;
-    }
-
-    // Browser CORS / redirect / network failure: fall back to the same-origin
-    // SSRF-hardened server fetch, which returns only exact untouched image bytes.
-    setStatus(urlStatus, "Browser CORS blocked direct reading — fetching via same-origin /api/fetch-url…", "neutral");
-    const serverController = new AbortController();
-    const serverTimer = setTimeout(() => serverController.abort(), URL_TIMEOUT_MS + 5_000);
-    try {
-      const res = await fetch("/api/fetch-url", {
-        method: "POST",
-        mode: "same-origin",
-        credentials: "same-origin",
-        cache: "no-store",
-        headers: { "Content-Type": "application/json", Accept: "image/*, application/json" },
-        body: JSON.stringify({ url: targetUrl }),
-        signal: serverController.signal,
-      });
-      const ctype = (res.headers.get("content-type") || "").toLowerCase();
-      if (res.ok && ctype.startsWith("image/")) {
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        if (bytes.length === 0) throw new Error("That download was empty.");
-        const finalHost = res.headers.get("x-fetched-final-url-host") || host;
-        setStatus(
-          urlStatus,
-          `Fetched ${bytes.length.toLocaleString("en-US")} exact image bytes from ${finalHost} via same-origin proxy.`,
-          "ok",
-        );
-        await ctx.addBytes(bytes, "Downloaded image", "url");
-        return;
-      }
-      let payload = null;
-      try {
-        payload = await res.json();
-      } catch {
-        payload = null;
-      }
-      const message =
-        (payload && payload.error) ||
-        `That link could not be fetched as an image (HTTP ${res.status}). Download the file and drop it here instead.`;
-      if (payload && payload.guidance) {
-        showGuidance(payload.guidance);
-      }
-      setStatus(urlStatus, message, "error");
-    } catch (err) {
-      if (err && err.name === "AbortError") {
-        setStatus(
-          urlStatus,
-          "That download took too long. Download the file and drop it here instead.",
-          "error",
-        );
-      } else {
-        setStatus(
-          urlStatus,
-          err && err.message ? err.message : "The image could not be fetched from that link.",
-          "error",
-        );
-      }
-    } finally {
-      clearTimeout(serverTimer);
-      urlButton.disabled = false;
-    }
-  }
-
-  const sampleGrid = h("ul", { class: "sample-grid", role: "list" });
-  for (const sample of SAMPLES) {
-    const button = h(
-      "button",
-      {
-        type: "button",
-        class: "sample-card",
-        dataset: { sample: sample.name },
-        "aria-label": `${sample.shortLabel} sample: ${sample.hint}`,
-        onClick: () => {
-          void ctx.loadSample(sample.name, sample.shortLabel);
-        },
+  const urlForm = h(
+    "form",
+    {
+      class: "url-field",
+      id: "url-form",
+      onSubmit: async (event) => {
+        event.preventDefault();
+        urlButton.disabled = true;
+        try {
+          await fetchImageFromUrl(ctx, urlInput.value, showUrlStatus, showGuidance);
+        } finally {
+          urlButton.disabled = false;
+        }
       },
-      h(
-        "span",
-        { class: "sample-thumb-wrap", "aria-hidden": "true" },
-        h("img", {
-          src: `/sample-asset?name=${encodeURIComponent(sample.name)}`,
-          alt: "",
-          class: "sample-thumb",
-          loading: "lazy",
-          decoding: "async",
-        }),
-      ),
-      h(
-        "span",
-        { class: "sample-card-body" },
-        h("span", { class: "sample-card-title" }, sample.shortLabel),
-        h("span", { class: "sample-card-hint" }, sample.hint),
-      ),
-    );
-    sampleGrid.appendChild(h("li", {}, button));
-  }
-
-  const card = h(
-    "section",
-    { class: "intake-card pf-label-blank", "aria-labelledby": "hero-title" },
-    h("h1", { id: "hero-title", class: "pf-lbl-h" }, "Provenance Facts"),
+    },
+    h("label", { for: "url-input", class: "visually-hidden" }, "Or paste a direct image link"),
     h(
       "div",
-      { class: "pf-lbl-serving" },
-      h("b", {}, "Serving size"),
-      " 1 still image (JPEG, PNG, WebP, AVIF · max 10 MiB, 40 MP) · local only",
+      { class: "url-row" },
+      h("div", { class: "url-input-wrap" }, icon("link"), urlInput),
+      urlButton,
     ),
-    h("div", { class: "pf-rule-xl", "aria-hidden": "true" }),
     h(
-      "div",
-      { class: "pf-blank-q" },
-      h("strong", {}, "Was AI involved?"),
-      h(
-        "span",
-        {},
-        "Choose a photo, screenshot, or artwork and inspect it privately on this device — exact received bytes, instant answers, no upload.",
-      ),
+      "p",
+      { id: "url-help", class: "field-help" },
+      "Links are only fetched when you press Check. We check exact file bytes — never a resized preview.",
     ),
-    h("div", { class: "pf-rule-m", "aria-hidden": "true" }),
-    zone,
-    urlForm,
-    h("div", { class: "pf-rule-m", "aria-hidden": "true" }),
-    h(
-      "ul",
-      { class: "pf-blank-rows", "aria-hidden": "true" },
-      ["Digital signature (C2PA)", "File tags & software clues", "Pixel & frequency forensics", "Location & privacy tags"].map(
-        (label) =>
-          h(
-            "li",
-            { class: "pf-row" },
-            h("span", { class: "pf-row-name" }, label),
-            h("span", { class: "pf-blank-line" }),
-          ),
-      ),
-    ),
-    h("div", { class: "pf-rule-xl", "aria-hidden": "true" }),
+    urlStatus,
+    guidanceBox,
   );
 
-  const sampleSection = h(
+  const labelCard = h(
+    "div",
+    { id: "compact-intake-fields", class: "intake-card pf-label-blank" },
+    dropZone,
+    urlForm,
+  );
+
+  const sampleList = h(
+    "ul",
+    { class: "sample-grid", role: "list" },
+    SAMPLES.map((sample) =>
+      h(
+        "li",
+        {},
+        h(
+          "button",
+          {
+            type: "button",
+            class: "sample-card",
+            dataset: { sample: sample.name },
+            "aria-label": `${sample.shortLabel} example`,
+            onClick: () => ctx.loadSample(sample.name, sample.shortLabel),
+          },
+          h(
+            "span",
+            { class: "sample-thumb-wrap", "aria-hidden": "true" },
+            h("img", {
+              src: `/sample-asset?name=${encodeURIComponent(sample.name)}`,
+              alt: "",
+              class: "sample-thumb",
+              loading: "lazy",
+              decoding: "async",
+            }),
+          ),
+          h(
+            "span",
+            { class: "sample-card-body" },
+            h("span", { class: "sample-card-title" }, h("span", {}, sample.shortLabel)),
+            h("span", { class: "sample-card-hint" }, sample.hint),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  const samplePicker = h(
     "section",
     { class: "sample-picker", "aria-labelledby": "sample-picker-heading" },
     h(
       "div",
       { class: "sample-header" },
-      h("h2", { id: "sample-picker-heading", class: "sample-strip-label" }, "No image handy? Try a real specimen"),
-      h("p", { class: "sample-picker-disclosure" }, "Four bundled public samples checked locally in your browser."),
+      h("h2", { id: "sample-picker-heading", class: "sample-strip-label" }, "No image handy? Try a real one"),
+      h("p", { class: "sample-picker-disclosure" }, "Bundled samples checked locally."),
     ),
-    sampleGrid,
+    sampleList,
   );
 
   const promises = h(
     "ul",
     { class: "pf-promises", "aria-label": "Privacy and honesty guarantees" },
-    h("li", { class: "pf-promise" }, h("b", {}, "Private"), "Exact bytes stay on your device. Zero uploads to our server, zero third-party requests for local checks."),
-    h("li", { class: "pf-promise" }, h("b", {}, "Honest"), "No fabricated AI percentages. Every line distinguishes verified Proof from editable Clues."),
-    h("li", { class: "pf-promise" }, h("b", {}, "Careful"), NEGATIVE_CAVEAT),
+    h(
+      "li",
+      { class: "pf-promise" },
+      h("b", {}, "Private"),
+      "Checks run in your browser. Nothing is uploaded unless you tick a box asking us to.",
+    ),
+    h(
+      "li",
+      { class: "pf-promise" },
+      h("b", {}, "Honest"),
+      "No made-up accuracy scores. Every line says if it's proof, a clue, or nothing.",
+    ),
+    h(
+      "li",
+      { class: "pf-promise" },
+      h("b", {}, "Careful"),
+      "Finding nothing doesn't mean a person made it. Many AI images carry no labels.",
+    ),
   );
 
   const el = h(
     "section",
-    { class: "intake-landing", "aria-label": "Image intake" },
-    h("div", { class: "pf-drop-grid" }, card, sampleSection),
+    { class: "intake", id: "intake-section", "aria-labelledby": "hero-title" },
+    h("div", { class: "pf-drop-grid" }, labelCard, samplePicker),
     promises,
   );
 
-  // Global drag-and-drop with page-wide overlay feedback.
   let dragDepth = 0;
-  const clearDrag = () => {
-    dragDepth = 0;
-    document.body.classList.remove("image-drop-active");
-    zone.classList.remove("drop-zone-active");
-  };
-  const hasFiles = (event) => {
-    const types = event.dataTransfer && event.dataTransfer.types;
-    return Boolean(types && Array.from(types).includes("Files"));
-  };
-  document.addEventListener("dragenter", (event) => {
-    if (!hasFiles(event)) return;
+  function setDragging(active) {
+    dropZone.dataset.dragging = active ? "true" : "false";
+    labelCard.classList.toggle("is-dragging", active);
+    blankSub.textContent = active
+      ? "Drop your image on this label to fill it in."
+      : "Drop a photo, screenshot or poster on this label and we'll fill it in — in plain words.";
+  }
+
+  window.addEventListener("dragenter", (event) => {
+    if (!event.dataTransfer || !Array.from(event.dataTransfer.types || []).includes("Files")) return;
+    event.preventDefault();
     dragDepth += 1;
-    document.body.classList.add("image-drop-active");
-    zone.classList.add("drop-zone-active");
+    setDragging(true);
   });
-  document.addEventListener("dragover", (event) => {
-    if (!hasFiles(event) && isEditableTarget(event.target)) return;
+  window.addEventListener("dragover", (event) => {
+    if (!event.dataTransfer || !Array.from(event.dataTransfer.types || []).includes("Files")) return;
     event.preventDefault();
-    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    event.dataTransfer.dropEffect = "copy";
   });
-  document.addEventListener("dragleave", (event) => {
-    if (!hasFiles(event)) return;
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0 || event.relatedTarget === null) clearDrag();
-  });
-  document.addEventListener("drop", (event) => {
-    const fileDrop = hasFiles(event);
-    if (!fileDrop && isEditableTarget(event.target)) return;
-    clearDrag();
-    if (!fileDrop) return;
-    event.preventDefault();
-    const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []);
-    if (files.length === 0) {
-      setStatus(urlStatus, "No image found in that drop.", "error");
-      return;
+  window.addEventListener("dragleave", (event) => {
+    if (event.relatedTarget === null) {
+      dragDepth = 0;
+      setDragging(false);
+    } else if (dragDepth > 0) {
+      dragDepth -= 1;
+      if (dragDepth === 0) setDragging(false);
     }
+  });
+  window.addEventListener("drop", (event) => {
+    if (!event.dataTransfer) return;
+    const files = Array.from(event.dataTransfer.files || []);
+    dragDepth = 0;
+    setDragging(false);
+    if (files.length === 0) return;
+    event.preventDefault();
     ctx.ingestFiles(files, "file");
   });
-  window.addEventListener("blur", clearDrag);
-  document.addEventListener("dragend", clearDrag);
 
-  // Ctrl+V image and URL paste.
   document.addEventListener("paste", (event) => {
     const data = event.clipboardData;
     if (!data) return;
@@ -509,9 +512,10 @@ export function createIntake(ctx) {
     if (!text || isEditableTarget(event.target)) return;
     if (/^https?:\/\//i.test(text)) {
       event.preventDefault();
-      urlInput.value = text;
-      urlInput.focus();
-      ctx.onPasteNotice("Link pasted into the URL box. Click Check URL to validate it locally.");
+      const activeUrlIn = document.querySelector("#compact-url-input") || urlInput;
+      activeUrlIn.value = text;
+      activeUrlIn.focus();
+      ctx.onPasteNotice("Link pasted into the URL box. Click Check to validate and fetch it.");
     }
   });
 
@@ -525,7 +529,7 @@ export function createIntake(ctx) {
       input.click();
     },
     focusDrop() {
-      zone.focus();
+      dropZone.focus();
     },
   };
 }

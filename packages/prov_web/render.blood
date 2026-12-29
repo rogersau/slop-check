@@ -69,13 +69,13 @@ priv fn render_page_shell(title: str, content: html.Html) -> html.Html {
                 <input type="checkbox" id="pf-theme-toggle" class="sr-only" aria-label="Toggle Light and Dark theme">
                 <header class="site-header-bar">
                   <div class="site-header">
-                    <a class="brand-link" href="/" aria-label="Slop Check — Provenance Facts home">
+                    <a class="brand-link" href="/zero-js" aria-label="Slop Check — Provenance Facts zero-JS workbench">
                       <span class="pf-mark">SLOP CHECK<small>PROVENANCE FACTS</small></span>
                     </a>
                     <span class="pf-stamp" role="status"><i aria-hidden="true"></i>LOCAL · BLOOD · ZERO JS</span>
                     <nav class="header-actions" aria-label="Primary">
-                      <a class="ghost-link" href="/">New check</a>
-                      <a class="ghost-link" href="/app">Interactive App</a>
+                      <a class="ghost-link" href="/zero-js">New check</a>
+                      <a class="ghost-link" href="/">Interactive App</a>
                       <a class="ghost-link" href="#coverage-info">Coverage</a>
                       <a class="ghost-link" href="#privacy-info">Privacy</a>
                       <label for="pf-theme-toggle" class="pf-theme-btn" title="Switch Light / Dark theme">
@@ -755,7 +755,7 @@ pub fn render_inspection_page(bundle: InspectionBundle) -> html.Html {
 
               <div class="actions">
                 <div class="actions-primary">
-                  <a class="button-primary" href="/">$refresh_ic<span>Check another image</span></a>
+                  <a class="button-primary" href="/zero-js">$refresh_ic<span>Check another image</span></a>
                   $deep_sample_btn
                 </div>
                 <span class="mono small muted">Scan ${report.scan_id} · ${report.scanned_at_utc}</span>
@@ -919,7 +919,7 @@ pub fn render_compare_page(bundle: CompareBundle) -> html.Html {
                     <span class="pf-card-eyebrow">Field-by-Field Diff</span>
                     <h3 class="pf-card-title">Provenance &amp; Metadata Delta</h3>
                   </div>
-                  <a class="button button-small" href="/">Back to workbench</a>
+                  <a class="button button-small" href="/zero-js">Back to workbench</a>
                 </div>
                 <div class="table-wrap">
                   <table class="compare-table">
@@ -970,7 +970,7 @@ pub fn render_url_check_page(raw_url: str) -> html.Html {
                         <p class="pf-headline-sub">This checker never proxies remote URLs or accesses local/private/IP-literal addresses. ${prov_formats.URL_DOWNLOAD_FALLBACK_PHRASE}.</p>
                       </div>
                       $social_extra
-                      <div class="pf-cta-row"><a class="button-primary" href="/">Upload a local image instead</a></div>
+                      <div class="pf-cta-row"><a class="button-primary" href="/zero-js">Upload a local image instead</a></div>
                     </section>
                     """?
             } catch {
@@ -992,7 +992,7 @@ pub fn render_url_check_page(raw_url: str) -> html.Html {
                       </div>
                       <div class="pf-caveat-band"><strong>How to check it:</strong> ${sg.tip}</div>
                       <p class="small muted">This zero-JS local server never scrapes social pages or fetches external links. Save the image to your device and upload it on the workbench.</p>
-                      <div class="pf-cta-row"><a class="button-primary" href="/">Upload saved image</a></div>
+                      <div class="pf-cta-row"><a class="button-primary" href="/zero-js">Upload saved image</a></div>
                     </section>
                     """?
             } catch {
@@ -1014,7 +1014,7 @@ pub fn render_url_check_page(raw_url: str) -> html.Html {
                         <dt>Host</dt><dd class="mono">${vurl.host}</dd>
                         <dt>Path</dt><dd class="mono">${vurl.path}</dd>
                       </dl>
-                      <div class="pf-cta-row"><a class="button-primary" href="/">Upload downloaded image</a></div>
+                      <div class="pf-cta-row"><a class="button-primary" href="/zero-js">Upload downloaded image</a></div>
                     </section>
                     """?
             } catch {
@@ -1095,7 +1095,7 @@ pub fn render_batch_page(bundle: BatchInspectionBundle) -> html.Html {
                     <span class="pf-card-eyebrow">Anonymized Specimen Index (Zero Filenames)</span>
                     <h3 id="batch-table-heading" class="pf-card-title">Batch Results Table</h3>
                   </div>
-                  <a class="button button-small" href="/">New batch</a>
+                  <a class="button button-small" href="/zero-js">New batch</a>
                 </div>
                 <div class="table-wrap">
                   <table>
@@ -1223,7 +1223,7 @@ pub fn render_scrub_summary_page(mode_label: str, out: prov_types.ScrubOutput) -
                     <span class="pf-card-eyebrow">Stripped Metadata Details</span>
                     <h3 id="scrub-blocks-heading" class="pf-card-title">Removed Container Blocks (${r.removed_blocks.len()})</h3>
                   </div>
-                  <a class="button button-small" href="/">Back to workbench</a>
+                  <a class="button button-small" href="/zero-js">Back to workbench</a>
                 </div>
                 $blocks_html
                 $preview_block
@@ -1254,7 +1254,7 @@ pub fn render_error_page(title: str, badge: str, message: str, tip: Option<str> 
                 <p class="speech-answer">$message</p>
               </div>
               $tip_html
-              <div class="pf-cta-row"><a class="button-primary" href="/">Return to workbench</a></div>
+              <div class="pf-cta-row"><a class="button-primary" href="/zero-js">Return to workbench</a></div>
             </section>
             """?
     } catch {
@@ -1307,7 +1307,7 @@ pub fn render_url_fetch_error_page(
                 <dt>Submitted URL</dt><dd class="mono small">$raw_url</dd>
               </dl>
               <div class="pf-cta-row">
-                <a class="button-primary" href="/">Upload an image file instead</a>
+                <a class="button-primary" href="/zero-js">Upload an image file instead</a>
               </div>
             </section>
             """?
@@ -1449,7 +1449,7 @@ pub fn render_visual_check_result_page(result: VisualCheckPayload) -> html.Html 
                 <h4>Honest caveats</h4>
                 <ul class="small">$caveats_html</ul>
                 <div class="pf-cta-row">
-                  <a class="button-primary" href="/">Back to provenance workbench</a>
+                  <a class="button-primary" href="/zero-js">Back to provenance workbench</a>
                 </div>
               </section>
               $hotspot_html
@@ -1482,7 +1482,7 @@ pub fn render_visual_check_unavailable_page(message: str) -> html.Html {
                 <li>The interactive <code>/app</code> page can run the same model locally in your browser when ONNX Runtime Web is staged with <code>scripts/stage-ort-web.sh</code>.</li>
               </ul>
               <div class="pf-cta-row">
-                <a class="button-primary" href="/">Back to provenance workbench</a>
+                <a class="button-primary" href="/zero-js">Back to provenance workbench</a>
               </div>
             </section>
             """?

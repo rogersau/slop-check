@@ -138,10 +138,168 @@ function getState(item) {
       hotspotOpacity: 65,
       hotspotResult: null,
       hotspotsRunning: false,
+      canUseServerFallback: false,
+      lastWantHotspots: false,
+      listeners: new Set(),
     };
     states.set(item, st);
   }
   return st;
+}
+
+function notifyState(item) {
+  const st = states.get(item);
+  if (!st || !st.listeners) return;
+  for (const fn of Array.from(st.listeners)) {
+    try {
+      fn(st);
+    } catch {
+      // Isolate listener errors.
+    }
+  }
+}
+
+export function getVisualScanState(item) {
+  return getState(item);
+}
+
+export function subscribeVisualState(item, listener) {
+  const st = getState(item);
+  if (typeof listener === "function") {
+    st.listeners.add(listener);
+  }
+  return () => {
+    st.listeners.delete(listener);
+  };
+}
+
+export function cancelVisualScan(item) {
+  const st = getState(item);
+  if (st.controller) {
+    st.controller.abort();
+    st.controller = null;
+  }
+  if (st.status === "running") {
+    st.status = "cancelled";
+    st.progress = null;
+    st.error = null;
+    notifyState(item);
+  }
+}
+
+export async function triggerServerVisualScan(ctx, item, mode = "standard", wantHotspots = false) {
+  const st = getState(item);
+  if (!item || !item.bytes || st.status === "running") return st.result;
+  if (st.controller) st.controller.abort();
+  const controller = new AbortController();
+  st.controller = controller;
+  st.selectedMode = mode;
+  st.lastWantHotspots = Boolean(wantHotspots);
+  st.canUseServerFallback = false;
+  st.status = "running";
+  st.error = null;
+  st.progress = {
+    phase: "inferring",
+    percent: 50,
+    detail: "Running server native ONNX Runtime (opt-in upload)…",
+  };
+  notifyState(item);
+  try {
+    const result = await callNativeVisualCheck(item, mode, wantHotspots, controller.signal);
+    if (controller.signal.aborted) return null;
+    st.result = result;
+    st.status = "completed";
+    st.progress = null;
+    st.error = null;
+    if (wantHotspots && result.hotspot && result.hotspot.heatmapDataUrl) {
+      st.hotspotResult = result.hotspot;
+    }
+    st.controller = null;
+    notifyState(item);
+    return result;
+  } catch (err) {
+    st.controller = null;
+    st.status = err && err.name === "AbortError" ? "cancelled" : "error";
+    st.progress = null;
+    st.error =
+      err && err.name === "AbortError"
+        ? null
+        : (err && err.message) || "Server Visual AI scan failed.";
+    notifyState(item);
+    return null;
+  }
+}
+
+export async function triggerVisualScan(ctx, item, mode = "standard", wantHotspots = false) {
+  const st = getState(item);
+  if (!item || !item.bytes || st.status === "running") return st.result;
+  if (st.controller) st.controller.abort();
+  const controller = new AbortController();
+  st.controller = controller;
+  st.selectedMode = mode;
+  st.lastWantHotspots = Boolean(wantHotspots);
+  st.canUseServerFallback = false;
+  st.status = "running";
+  st.error = null;
+  st.progress = { phase: "initializing", percent: 0, detail: "Preparing Visual AI scan…" };
+  if (!wantHotspots) st.hotspotResult = null;
+  notifyState(item);
+  const onProgress = (p) => {
+    if (controller.signal.aborted) return;
+    st.progress = p;
+    notifyState(item);
+  };
+  try {
+    let result;
+    try {
+      result = await runBrowserScan(ctx, item, mode, wantHotspots, controller.signal, onProgress);
+    } catch (browserErr) {
+      if (browserErr && browserErr.name === "AbortError") throw browserErr;
+      const health = await fetchHealth();
+      const reason =
+        browserErr && browserErr.message ? browserErr.message : "ONNX Runtime Web failed.";
+      if (health && health.onnx_native_available) {
+        st.canUseServerFallback = true;
+        const err = new Error(
+          `${reason} Browser ONNX failed; your image was NOT uploaded automatically. Click below to explicitly run it on this server's native ONNX Runtime instead.`,
+        );
+        err.code = "visual_browser_failed";
+        throw err;
+      }
+      const err = new Error(
+        `${reason} Same-origin server native ONNX Runtime is also unavailable. Stage /app/ort/ with scripts/stage-ort-web.sh, stage verified model shards under public/models/, or install libonnxruntime.so on the server (PROV_ONNX_LIB).`,
+      );
+      err.code = "visual_unavailable";
+      throw err;
+    }
+    if (controller.signal.aborted) throw abortError();
+    st.result = result;
+    st.status = "completed";
+    st.progress = null;
+    st.error = null;
+    if (wantHotspots && result.hotspot && result.hotspot.heatmapDataUrl) {
+      st.hotspotResult = result.hotspot;
+    }
+    st.controller = null;
+    notifyState(item);
+    return result;
+  } catch (err) {
+    st.controller = null;
+    if (err && err.name === "AbortError") {
+      st.status = "cancelled";
+      st.progress = null;
+      st.error = null;
+    } else {
+      st.status = "error";
+      st.progress = null;
+      st.error =
+        err && err.message
+          ? err.message
+          : "The local visual AI scan could not complete. Retry to try again.";
+    }
+    notifyState(item);
+    return null;
+  }
 }
 
 function abortError() {
@@ -1271,7 +1429,8 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress)
   });
 }
 
-export function mountVisualModelPanel(container, ctx, item) {
+export function mountVisualModelPanel(container, ctx, item, options = {}) {
+  const compact = Boolean(options && options.compact);
   const st = getState(item);
   let objectPreviewUrl = null;
   let mounted = true;
@@ -1288,7 +1447,7 @@ export function mountVisualModelPanel(container, ctx, item) {
   }
   const basePreviewUrl = item.previewUrl || objectPreviewUrl || "";
 
-  const heading = h("h4", { id: "visual-model-heading" }, "Visual AI Scan");
+  const heading = h("h4", { id: compact ? "visual-model-compact-heading" : "visual-model-heading" }, "Visual AI Scan");
   const progressBox = h("div", { class: "visual-progress-box", role: "status", "aria-live": "polite", hidden: true });
   const progressLabel = h("span", { class: "visual-progress-label" }, "");
   const progressPct = h("span", { class: "visual-progress-pct" }, "0%");
@@ -1299,8 +1458,8 @@ export function mountVisualModelPanel(container, ctx, item) {
     {
       type: "button",
       class: "button button-small",
-      id: "visual-cancel-btn",
-      onClick: () => cancelScan(),
+      id: compact ? "visual-compact-cancel-btn" : "visual-cancel-btn",
+      onClick: () => cancelVisualScan(item),
     },
     "Cancel",
   );
@@ -1310,14 +1469,14 @@ export function mountVisualModelPanel(container, ctx, item) {
     h("div", { class: "visual-progress-meta" }, progressMeta, cancelBtn),
   );
 
-  const statusNote = h("p", { class: "inline-status visual-status-note", id: "visual-status-note", role: "status", "aria-live": "polite" });
+  const statusNote = h("p", { class: "inline-status visual-status-note", role: "status", "aria-live": "polite" });
   const errorBox = h("div", { class: "visual-error-box", role: "alert", hidden: true });
   const resultHost = h("div", { class: "visual-result-host" });
   const hotspotHost = h("div", { class: "visual-hotspot-host" });
 
   const modeSelect = h(
     "select",
-    { id: "visual-scan-mode", "aria-label": "Visual scan tier and mode" },
+    { id: compact ? "visual-compact-scan-mode" : "visual-scan-mode", "aria-label": "Visual scan tier and mode" },
     h("option", { value: "standard" }, "Standard (ViT-384 v10 · 42 MB once)"),
     h("option", { value: "deep" }, "Deep Ensemble (ViT-384 + SigLIP2-SRM v7 · 107 MB once)"),
     h("option", { value: "poster" }, "Printed Poster mode (wide abstention band)"),
@@ -1332,8 +1491,8 @@ export function mountVisualModelPanel(container, ctx, item) {
     {
       type: "button",
       class: "button-primary",
-      id: "visual-run-btn",
-      onClick: () => void startScan(modeSelect.value, false),
+      id: compact ? "visual-compact-run-btn" : "visual-run-btn",
+      onClick: () => void triggerVisualScan(ctx, item, modeSelect.value, false),
     },
     icon("shield"),
     "Run Visual AI Scan",
@@ -1342,25 +1501,25 @@ export function mountVisualModelPanel(container, ctx, item) {
     "button",
     {
       type: "button",
-      class: "button",
-      id: "visual-deep-btn",
+      class: "button button-small",
+      id: compact ? "visual-compact-deep-btn" : "visual-deep-btn",
       onClick: () => {
         modeSelect.value = "deep";
         st.selectedMode = "deep";
-        void startScan("deep", false);
+        void triggerVisualScan(ctx, item, "deep", false);
       },
     },
-    "Deep Ensemble (+65 MB once)",
+    "Deep Scan (2 models · +65 MB)",
   );
   const hotspotBtn = h(
     "button",
     {
       type: "button",
       class: "button button-small",
-      id: "visual-hotspot-btn",
+      id: compact ? "visual-compact-hotspot-btn" : "visual-hotspot-btn",
       onClick: () => {
         const mode = modeSelect.value === "deep" ? "standard" : modeSelect.value;
-        void startScan(mode, true);
+        void triggerVisualScan(ctx, item, mode, true);
       },
     },
     "3×3 Hotspot Heatmap",
@@ -1375,53 +1534,68 @@ export function mountVisualModelPanel(container, ctx, item) {
     h("li", {}, "Model weights: CC-BY-NC-4.0 (never committed to this repository; SHA-256 verified before ONNX Runtime)."),
   );
 
-  const panel = h(
-    "section",
-    {
-      class: "visual-model-panel card",
-      id: "visual-model-panel",
-      "aria-labelledby": "visual-model-heading",
-    },
-    h(
-      "div",
-      { class: "visual-model-head" },
-      h(
-        "div",
-        { class: "card-head-copy" },
-        h("span", { class: "eyebrow" }, "Layer 4 · On-Device Visual AI"),
-        heading,
+  const panel = compact
+    ? h(
+        "section",
+        {
+          class: "visual-model-panel visual-model-panel-compact",
+          id: "visual-model-compact-panel",
+          "aria-label": "Visual AI scan result",
+        },
+        progressBox,
+        statusNote,
+        errorBox,
+        resultHost,
+        hotspotHost,
+        h("div", { class: "visual-model-actions-row" }, deepBtn, hotspotBtn),
+      )
+    : h(
+        "section",
+        {
+          class: "visual-model-panel card",
+          id: "visual-model-panel",
+          "aria-labelledby": "visual-model-heading",
+        },
+        h(
+          "div",
+          { class: "visual-model-head" },
+          h(
+            "div",
+            { class: "card-head-copy" },
+            h("span", { class: "eyebrow" }, "Layer 4 · On-Device Visual AI"),
+            heading,
+            h(
+              "p",
+              { class: "section-sub" },
+              "Looks for visual patterns common in AI-generated images. Runs privately in your browser with verified models; your image is never uploaded unless you click the opt-in server fallback.",
+            ),
+          ),
+          h(
+            "div",
+            { class: "visual-model-chips" },
+            h("span", { class: "pill" }, "42 MB standard · 107 MB deep (once)"),
+            h("span", { class: "pill" }, "On-device"),
+          ),
+        ),
+        h(
+          "div",
+          { class: "visual-model-controls" },
+          h("label", { for: "visual-scan-mode", class: "field-label" }, "Mode"),
+          modeSelect,
+          h("div", { class: "visual-model-actions-row" }, runBtn, deepBtn, hotspotBtn),
+        ),
+        progressBox,
+        statusNote,
+        errorBox,
+        resultHost,
+        hotspotHost,
+        caveatsList,
         h(
           "p",
-          { class: "section-sub" },
-          "Looks for visual patterns common in AI-generated images. Runs privately in your browser with verified same-origin models; your image is never uploaded unless you fall back to the same-origin server ONNX endpoint.",
+          { class: "small muted visual-privacy-hint" },
+          "Learned pattern indicator — NOT a calibrated probability · Never overrides C2PA · No strong signal does not prove human authorship · CC-BY-NC-4.0",
         ),
-      ),
-      h(
-        "div",
-        { class: "visual-model-chips" },
-        h("span", { class: "pill" }, "42 MB standard · 107 MB deep (once)"),
-        h("span", { class: "pill" }, "On-device"),
-      ),
-    ),
-    h(
-      "div",
-      { class: "visual-model-controls" },
-      h("label", { for: "visual-scan-mode", class: "field-label" }, "Mode"),
-      modeSelect,
-      h("div", { class: "visual-model-actions-row" }, runBtn, deepBtn, hotspotBtn),
-    ),
-    progressBox,
-    statusNote,
-    errorBox,
-    resultHost,
-    hotspotHost,
-    caveatsList,
-    h(
-      "p",
-      { class: "small muted visual-privacy-hint" },
-      "Learned pattern indicator — NOT a calibrated probability · Never overrides C2PA · No strong signal does not prove human authorship · CC-BY-NC-4.0",
-    ),
-  );
+      );
 
   container.appendChild(panel);
 
@@ -1670,6 +1844,7 @@ export function mountVisualModelPanel(container, ctx, item) {
     runBtn.disabled = running;
     deepBtn.disabled = running;
     hotspotBtn.disabled = running;
+    modeSelect.value = st.selectedMode || "standard";
     statusNote.hidden = st.status !== "cancelled" && !st.error;
     if (st.status === "cancelled") {
       setStatus(statusNote, "Visual AI scan cancelled.", "neutral");
@@ -1686,7 +1861,8 @@ export function mountVisualModelPanel(container, ctx, item) {
               type: "button",
               class: "button button-small",
               id: "visual-server-fallback-btn",
-              onClick: () => void startServerScan(st.selectedMode || "standard", Boolean(st.lastWantHotspots)),
+              onClick: () =>
+                void triggerServerVisualScan(ctx, item, st.selectedMode || "standard", Boolean(st.lastWantHotspots)),
             },
             "Upload image to server ONNX instead",
           ),
@@ -1699,141 +1875,34 @@ export function mountVisualModelPanel(container, ctx, item) {
     }
   }
 
-  function cancelScan() {
-    if (st.controller) {
-      st.controller.abort();
-      st.controller = null;
-    }
-  }
-
-  async function startServerScan(mode, wantHotspots) {
-    if (!item.bytes || st.status === "running") return;
-    if (st.controller) st.controller.abort();
-    const controller = new AbortController();
-    st.controller = controller;
-    st.selectedMode = mode;
-    st.lastWantHotspots = wantHotspots;
-    st.canUseServerFallback = false;
-    st.status = "running";
-    st.error = null;
-    st.progress = { phase: "inferring", percent: 50, detail: "Running server native ONNX Runtime (opt-in upload)…" };
+  let lastResultRef = null;
+  let lastHotspotRef = null;
+  function syncFromState() {
+    if (!mounted) return;
     updateControls();
     updateProgressUI();
-    try {
-      const result = await callNativeVisualCheck(item, mode, wantHotspots, controller.signal);
-      if (controller.signal.aborted || !mounted) return;
-      st.result = result;
-      st.status = "completed";
-      st.progress = null;
-      st.error = null;
-      if (wantHotspots && result.hotspot && result.hotspot.heatmapDataUrl) {
-        st.hotspotResult = result.hotspot;
-      }
-      st.controller = null;
-      updateControls();
-      updateProgressUI();
+    if (st.result !== lastResultRef) {
+      lastResultRef = st.result;
+      lastHotspotRef = st.hotspotResult || (st.result && st.result.hotspot) || null;
       renderResult();
-    } catch (err) {
-      if (!mounted) return;
-      st.controller = null;
-      st.status = err && err.name === "AbortError" ? "cancelled" : "error";
-      st.progress = null;
-      st.error = err && err.name === "AbortError" ? null : (err && err.message) || "Server Visual AI scan failed.";
-      updateControls();
-      updateProgressUI();
+    } else {
+      const curHs = st.hotspotResult || (st.result && st.result.hotspot) || null;
+      if (curHs !== lastHotspotRef) {
+        lastHotspotRef = curHs;
+        renderHotspotViewer();
+      }
     }
   }
 
-  async function startScan(mode, wantHotspots) {
-    if (!item.bytes || st.status === "running") return;
-    if (st.controller) st.controller.abort();
-    const controller = new AbortController();
-    st.controller = controller;
-    st.selectedMode = mode;
-    st.lastWantHotspots = wantHotspots;
-    st.canUseServerFallback = false;
-    st.status = "running";
-    st.error = null;
-    st.progress = { phase: "initializing", percent: 0, detail: "Preparing Visual AI scan…" };
-    if (!wantHotspots) st.hotspotResult = null;
-    updateControls();
-    updateProgressUI();
-    renderResult();
-    const onProgress = (p) => {
-      if (controller.signal.aborted || !mounted) return;
-      st.progress = p;
-      updateProgressUI();
-    };
-    try {
-      let result;
-      try {
-        result = await runBrowserScan(ctx, item, mode, wantHotspots, controller.signal, onProgress);
-      } catch (browserErr) {
-        if (browserErr && browserErr.name === "AbortError") throw browserErr;
-        const health = await fetchHealth();
-        const reason = browserErr && browserErr.message ? browserErr.message : "ONNX Runtime Web failed.";
-        if (health && health.onnx_native_available) {
-          st.canUseServerFallback = true;
-          const err = new Error(
-            `${reason} Browser ONNX failed; your image was NOT uploaded automatically. Click below to explicitly run it on this server's native ONNX Runtime instead.`,
-          );
-          err.code = "visual_browser_failed";
-          throw err;
-        }
-        const err = new Error(
-          `${reason} Same-origin server native ONNX Runtime is also unavailable. Stage /app/ort/ with scripts/stage-ort-web.sh, stage verified model shards under public/models/, or install libonnxruntime.so on the server (PROV_ONNX_LIB).`,
-        );
-        err.code = "visual_unavailable";
-        throw err;
-      }
-      if (controller.signal.aborted) throw abortError();
-      if (!mounted) return;
-      st.result = result;
-      st.status = "completed";
-      st.progress = null;
-      st.error = null;
-      if (wantHotspots && result.hotspot && result.hotspot.heatmapDataUrl) {
-        st.hotspotResult = result.hotspot;
-      }
-      st.controller = null;
-      updateControls();
-      updateProgressUI();
-      renderResult();
-    } catch (err) {
-      if (!mounted) return;
-      st.controller = null;
-      if (err && err.name === "AbortError") {
-        st.status = "cancelled";
-        st.progress = null;
-        st.error = null;
-      } else {
-        st.status = "error";
-        st.progress = null;
-        st.error = err && err.message ? err.message : "The local visual AI scan could not complete. Retry to try again.";
-      }
-      updateControls();
-      updateProgressUI();
-      renderResult();
-    }
-  }
-
-  // Restore a completed result for this item across tab switches.
-  updateControls();
-  updateProgressUI();
-  renderResult();
+  const unsubscribe = subscribeVisualState(item, syncFromState);
+  // Restore current state for this item across tab switches.
+  syncFromState();
 
   return {
     el: panel,
     destroy() {
       mounted = false;
-      if (st.controller) {
-        st.controller.abort();
-        st.controller = null;
-      }
-      if (st.status === "running") {
-        st.status = "idle";
-        st.progress = null;
-      }
+      unsubscribe();
       if (objectPreviewUrl) {
         URL.revokeObjectURL(objectPreviewUrl);
         objectPreviewUrl = null;

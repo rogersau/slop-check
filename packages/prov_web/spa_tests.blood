@@ -20,7 +20,7 @@ priv fn spa_header_is(res: http.Response, name: str, expected: str) -> bool {
     }
 }
 
-test "prov_web SPA: CSP constants, /app shell, and zero-JS / preserved" {
+test "prov_web SPA: CSP constants, / and /app shells, and zero-JS /zero-js preserved" {
     assert HTML_CSP == "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src 'none'"
     assert API_CSP == "default-src 'none'; script-src 'none'; frame-ancestors 'none'"
     assert HTML_CSP.contains("script-src 'none'")
@@ -54,13 +54,21 @@ test "prov_web SPA: CSP constants, /app shell, and zero-JS / preserved" {
 
         let state = spa_load_state()
         provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
-            let home = http.call(http.Method.Get, "/")
-            assert home.status == 200u16
-            let home_body = std.bytes.to_str(home.body.as_bytes())?
-            assert spa_header_is(home, "content-security-policy", HTML_CSP)
-            assert home_body.contains("href=\"/app\"")
-            assert home_body.contains("Interactive App")
-            assert !home_body.contains("<script")
+            let zero_js = http.call(http.Method.Get, "/zero-js")
+            assert zero_js.status == 200u16
+            let zero_body = std.bytes.to_str(zero_js.body.as_bytes())?
+            assert spa_header_is(zero_js, "content-security-policy", HTML_CSP)
+            assert zero_body.contains("href=\"/\"")
+            assert zero_body.contains("Interactive App")
+            assert !zero_body.contains("<script")
+
+            let root = http.call(http.Method.Get, "/")
+            assert root.status == 200u16
+            assert spa_header_is(root, "content-security-policy", APP_CSP)
+            let root_body = std.bytes.to_str(root.body.as_bytes())?
+            assert root_body.contains("Image Facts")
+            assert root_body.contains("/app/app.js")
+            assert root_body.contains("href=\"/zero-js\"")
 
             let app = http.call(http.Method.Get, "/app")
             assert app.status == 200u16
@@ -77,7 +85,7 @@ test "prov_web SPA: CSP constants, /app shell, and zero-JS / preserved" {
             assert app_body.contains("/app/app.js")
             assert app_body.contains("type=\"module\"")
             assert app_body.contains("<noscript>")
-            assert app_body.contains("href=\"/\"")
+            assert app_body.contains("href=\"/zero-js\"")
             assert app_body.contains("zero-JavaScript workbench")
             assert !app_body.contains("style=\"")
             assert !app_body.contains("style='")
@@ -86,6 +94,11 @@ test "prov_web SPA: CSP constants, /app shell, and zero-JS / preserved" {
             assert !std.text.ascii_lower_str(app_body).contains("onclick=")
             assert !std.text.ascii_lower_str(app_body).contains("onload=")
             assert !std.text.ascii_lower_str(app_body).contains("javascript:")
+
+            let spotter_js = http.call(http.Method.Get, "/app/spotter.js")
+            assert spotter_js.status == 200u16
+            let dialogs_js = http.call(http.Method.Get, "/app/dialogs.js")
+            assert dialogs_js.status == 200u16
         }
     }
 }
@@ -137,7 +150,7 @@ test "prov_web SPA: allowlisted static routes, MIME types, honest wasm 503, trav
             let man_ct = manifest.header("content-type") ?? ""
             assert man_ct.contains("application/manifest+json")
             let man_body = std.bytes.to_str(manifest.body.as_bytes())?
-            assert man_body.contains("\"start_url\": \"/app\"")
+            assert man_body.contains("\"start_url\": \"/\"")
             assert man_body.contains("\"scope\": \"/\"")
             assert man_body.contains("file_handlers")
 
