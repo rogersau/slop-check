@@ -2029,7 +2029,13 @@ pub fn visual_preprocess_f32_bytes(
     crop_h: u32,
 ) -> Result<Vec<u8>, str> {
     let img = decode_visual_image(img_bytes)?
-    let work: image.Image = if crop_w > 0u32 && crop_h > 0u32 {
+    let no_crop = crop_x == 0u32 && crop_y == 0u32 && crop_w == 0u32 && crop_h == 0u32
+    let work: image.Image = if no_crop {
+        img
+    } else {
+        if crop_w == 0u32 || crop_h == 0u32 {
+            return .Err("visual preprocess crop rectangle must have positive width and height")
+        }
         let w64 = img.w.to_u64()
         let h64 = img.h.to_u64()
         let x64 = crop_x.to_u64()
@@ -2046,8 +2052,6 @@ pub fn visual_preprocess_f32_bytes(
             crop_w,
             crop_h,
         )?
-    } else {
-        img
     }
     let tensor = prov_visual.preprocess_image_to_nchw(work)?
     let count = tensor.data.len()

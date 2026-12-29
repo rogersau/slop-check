@@ -140,22 +140,28 @@ pub fn compute_shortest_edge_dimensions(
     }
     if src_width <= src_height {
         if src_width == shortest_edge {
+            if src_height.to_u64() > 16_384u64 || src_width.to_u64() * src_height.to_u64() > 16_777_216u64 {
+                return .Err("Resized dimensions exceed safe pixel bounds.")
+            }
             return .Ok((src_width, src_height))
         }
         let new_h_u64 = (src_height.to_u64() * shortest_edge.to_u64()) / src_width.to_u64()
         let new_h = if new_h_u64 < 1u64 { 1u64 } else { new_h_u64 }
-        if new_h > std.u32.MAX {
-            return .Err("Resized height exceeds u32 bounds.")
+        if new_h > 16_384u64 || shortest_edge.to_u64() * new_h > 16_777_216u64 {
+            return .Err("Resized dimensions exceed safe aspect-ratio and pixel bounds.")
         }
         return .Ok((shortest_edge, new_h.to_u32()))
     }
     if src_height == shortest_edge {
+        if src_width.to_u64() > 16_384u64 || src_width.to_u64() * src_height.to_u64() > 16_777_216u64 {
+            return .Err("Resized dimensions exceed safe pixel bounds.")
+        }
         return .Ok((src_width, src_height))
     }
     let new_w_u64 = (src_width.to_u64() * shortest_edge.to_u64()) / src_height.to_u64()
     let new_w = if new_w_u64 < 1u64 { 1u64 } else { new_w_u64 }
-    if new_w > std.u32.MAX {
-        return .Err("Resized width exceeds u32 bounds.")
+    if new_w > 16_384u64 || new_w * shortest_edge.to_u64() > 16_777_216u64 {
+        return .Err("Resized dimensions exceed safe aspect-ratio and pixel bounds.")
     }
     .Ok((new_w.to_u32(), shortest_edge))
 }
@@ -171,6 +177,11 @@ pub fn resample_rgba_to_rgb_bicubic(
 ) -> Result<Vec<u8>, str> {
     if src_width == 0u32 || src_height == 0u32 || dst_width == 0u32 || dst_height == 0u32 {
         return .Err("Resample dimensions must be positive.")
+    }
+    let dw_check = dst_width.to_u64()
+    let dh_check = dst_height.to_u64()
+    if dw_check > 16_384u64 || dh_check > 16_384u64 || dw_check * dh_check > 16_777_216u64 {
+        return .Err("Resample target dimensions exceed safe pixel bounds.")
     }
     let sw = src_width.to_u64()
     let sh = src_height.to_u64()
