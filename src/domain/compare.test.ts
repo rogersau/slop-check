@@ -1,5 +1,14 @@
-import { describe, expect, it } from "vite-plus/test";
-import { buildComparison, buildMarkdownSummary, type CompareItem } from "./compare";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { CompareView } from "../app/CompareView";
+import {
+  buildComparison,
+  buildComparisonRows,
+  buildMarkdownSummary,
+  type CompareItem,
+  type CompareLayerSummariesMap,
+} from "./compare";
 import { buildSanitisedReport } from "./report";
 
 function sampleItem(overrides: Partial<CompareItem> = {}): CompareItem {
@@ -98,6 +107,220 @@ describe("buildComparison", () => {
     const diff = buildComparison(a, b);
     expect(diff.identicalBytes).toBe(true);
     expect(diff.takeaway).toMatch(/identical file/i);
+  });
+
+  it("adds L1 watermark, L2 JPEG fingerprint, L3 pixel forensics, and L4 visual AI rows via layerSummaries", () => {
+    const a = sampleItem({ id: "scan-a" });
+    const b = sampleItem({
+      id: "scan-b",
+      hashSha256: "b".repeat(64),
+      hasC2pa: false,
+      c2paValidationState: null,
+      forensics: {
+        camera: null,
+        software: [],
+        digitalSourceType: null,
+        privacy: { hasGps: false, redactedFieldCount: 0 },
+        colorProfile: null,
+        dpi: null,
+        deliveryClues: [],
+      },
+    });
+
+    const layerSummaries: CompareLayerSummariesMap = {
+      "scan-a": {
+        watermarks: {
+          checked: ["stealth-pnginfo", "sd-dwtdct"],
+          hits: [
+            {
+              technique: "sd-dwtdct",
+              label: "Stable Diffusion DwtDct watermark",
+              confidence: "strong",
+              summary: "Matched SDV2 bits",
+              aiRelated: true,
+            },
+          ],
+        },
+        jpegFingerprint: {
+          estimatedQuality: 92,
+          subsampling: "4:4:4",
+          matchesStandardAnnexK: true,
+          encoderHint: "software-libjpeg-pillow",
+          doubleCompressionSuspected: false,
+          notes: [],
+        },
+        pixelMetrics: {
+          overallAnomalyLevel: "notable",
+          indicators: [
+            {
+              id: "ela-splice",
+              label: "Compression check (ELA)",
+              status: "elevated",
+              score: 0.85,
+              summary: "Elevated ELA variance",
+            },
+            {
+              id: "noise-inconsistency",
+              label: "Grain consistency (Noise)",
+              status: "typical",
+              score: 0.2,
+              summary: "Even noise",
+            },
+            {
+              id: "fft-periodic",
+              label: "Grid artifacts (2D FFT)",
+              status: "typical",
+              score: 0.1,
+              summary: "Smooth spectrum",
+            },
+            {
+              id: "cfa-demosaic",
+              label: "Camera sensor (CFA)",
+              status: "inconclusive",
+              score: 0.0,
+              summary: "Not applicable",
+            },
+          ],
+          recapture: {
+            likelihoodTier: "likely-print-recapture",
+            surfaceClassification: "likely-print",
+            summary: "Halftone pattern found.",
+            screenVsPrintNote: "Looks printed.",
+          },
+        },
+        visualResult: {
+          modelId: "slop-check-vit384-v8-fp16",
+          modelLabel: "Slop Check ViT-384 v8",
+          backend: "wasm",
+          scanTier: "deep",
+          scanMode: "printed-poster",
+          aiScore: 0.942,
+          verdict: "strong-ai-visual",
+          verdictLabel: "Strong visual AI pattern (poster scan)",
+          summary: "Heuristic pattern match.",
+        },
+      },
+      "scan-b": {
+        watermarks: { checked: ["stealth-pnginfo", "sd-dwtdct"], hits: [] },
+        jpegFingerprint: {
+          estimatedQuality: 70,
+          subsampling: "4:2:0",
+          matchesStandardAnnexK: true,
+          encoderHint: "recompressed-low-quality",
+          doubleCompressionSuspected: true,
+          notes: [],
+        },
+        pixelMetrics: {
+          overallAnomalyLevel: "none",
+          indicators: [
+            {
+              id: "ela-splice",
+              label: "Compression check (ELA)",
+              status: "typical",
+              score: 0.12,
+              summary: "Consistent",
+            },
+          ],
+        },
+        visualResult: {
+          modelId: "slop-check-vit384-v8-fp16",
+          modelLabel: "Slop Check ViT-384 v8",
+          backend: "wasm",
+          scanTier: "standard",
+          aiScore: 0.132,
+          verdict: "no-strong-ai-visual",
+          verdictLabel: "No strong AI pattern",
+          summary: "No strong pattern.",
+        },
+      },
+    };
+
+    const rows = buildComparisonRows(a, b, { layerSummaries });
+
+    // L1 watermark stripped
+    const wmRow = rows.find((r) => r.id === "watermarks");
+    expect(wmRow?.a).toBe("Stable Diffusion DwtDct watermark (strong)");
+    expect(wmRow?.b).toBeNull();
+    expect(wmRow?.diff).toBe("stripped");
+
+    // L2 JPEG fingerprint + quality delta
+    const jpegRow = rows.find((r) => r.id === "jpeg-fingerprint");
+    expect(jpegRow?.group).toBe("File");
+    expect(jpegRow?.a).toContain("~Q92");
+    expect(jpegRow?.b).toContain("~Q70");
+    expect(jpegRow?.b).toContain("re-saved?");
+    expect(jpegRow?.delta).toBe("−22 Q");
+    expect(jpegRow?.diff).toBe("changed");
+
+    // L3 Pixel forensics rows
+    expect(rows.find((r) => r.id === "pixel-overall")).toMatchObject({
+      group: "Pixel Forensics",
+      a: "Notable anomalies",
+      b: "Typical",
+      diff: "changed",
+    });
+    expect(rows.find((r) => r.id === "pixel-ela")?.a).toBe("Flagged");
+    expect(rows.find((r) => r.id === "pixel-ela")?.b).toBe("Normal");
+    expect(rows.find((r) => r.id === "pixel-capture-context")?.a).toBe("Photo of print");
+
+    // L4 Visual AI rows (raw 0..1 heuristic score, NEVER formatted as %)
+    const scoreRow = rows.find((r) => r.id === "visual-score");
+    expect(scoreRow).toMatchObject({
+      group: "Visual AI Scan",
+      a: "0.942",
+      b: "0.132",
+      diff: "changed",
+      delta: "−0.810",
+    });
+    expect(scoreRow?.a).not.toContain("%");
+    expect(rows.find((r) => r.id === "visual-mode")?.a).toBe("Deep Scan · Printed poster");
+
+    // Verify CompareView renders all L1-L4 groups, 3 visual modes, pickers, swap button, and .compare-table
+    const html = renderToStaticMarkup(
+      createElement(CompareView, {
+        a,
+        b,
+        allItems: [a, b],
+        onPick: vi.fn(),
+        onSwap: vi.fn(),
+        layerSummaries,
+      }),
+    );
+    expect(html).toContain('class="compare-table"');
+    expect(html).toContain("Side by side");
+    expect(html).toContain("Split slider");
+    expect(html).toContain("Pixel diff");
+    expect(html).toContain("Pixel Loupe");
+    expect(html).toContain("Swap A and B");
+    expect(html).toContain("⇄");
+    expect(html).toContain("Pixel Forensics");
+    expect(html).toContain("Visual AI Scan");
+    expect(html).toContain("0.942");
+  });
+
+  it("marks one-sided L4 scan cleanly without falsely highlighting it as stripped", () => {
+    const a = sampleItem({ id: "a" });
+    const b = sampleItem({ id: "b", hashSha256: "b".repeat(64) });
+    const rows = buildComparisonRows(a, b, {
+      layerSummaries: {
+        a: {
+          visualResult: {
+            modelId: "vit",
+            modelLabel: "ViT",
+            backend: "wasm",
+            aiScore: 0.88,
+            verdict: "strong-ai-visual",
+            verdictLabel: "Strong visual AI pattern",
+            summary: "Clue",
+          },
+        },
+      },
+    });
+    const verdictRow = rows.find((r) => r.id === "visual-verdict");
+    expect(verdictRow?.a).toBe("Strong visual AI pattern");
+    expect(verdictRow?.b).toBe("Not run");
+    expect(verdictRow?.diff).toBe("changed");
+    expect(rows.find((r) => r.id === "visual-score")?.delta).toBe("Not run on B");
   });
 });
 

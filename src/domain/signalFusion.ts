@@ -384,6 +384,13 @@ function pixelRowMeta(ind: FusionPixelIndicator): { label: string; tech?: string
   return { label: ind.label };
 }
 
+function friendlyPixelIndicatorName(ind: FusionPixelIndicator): string {
+  const known = PIXEL_FRIENDLY_NAMES[ind.id];
+  if (known) return known.label.toLowerCase();
+  const stripped = ind.label.replace(/\s*\([^)]*\)\s*/g, "").trim();
+  return (stripped || ind.label).toLowerCase();
+}
+
 function pixelStatusMeta(status: FusionPixelIndicator["status"]): {
   label: string;
   tone: FusionDetailTone;
@@ -626,7 +633,7 @@ function buildProvenanceLayer(input: SignalFusionInput, s: ExtractedSignals): Fu
     status = "ai-clue";
     badge = "Open watermark found";
     const labels = s.strongOpenWatermarks.map((h) => h.label);
-    summary = `Open AI watermark detected (${formatList(labels)}). Non-cryptographic.`;
+    summary = `Open AI watermark detected (${formatList(labels)}). Not a verified signature.`;
   } else if (
     s.stealthWatermarks.length > 0 ||
     s.moderateOpenWatermarks.length > 0 ||
@@ -1471,12 +1478,12 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
     if (hasStrongOpenWatermark) nonCryptoConflicts.push("a strong open AI watermark");
     if (hasStealthWatermark) nonCryptoConflicts.push("stealth AI parameters");
     if (hasUnsignedAiMetadata) nonCryptoConflicts.push("unsigned AI metadata");
-    if (hasActionablePixelAnomaly) nonCryptoConflicts.push("a notable pixel-forensic anomaly");
+    if (hasActionablePixelAnomaly) nonCryptoConflicts.push("notable pixel anomalies");
     if (hasStrongVisualAi) {
       nonCryptoConflicts.push(
         isPosterScanMode || isLikelyPrintRecapture
-          ? "a strong Poster-Mode visual AI model clue"
-          : "a strong visual AI model signal",
+          ? "a strong poster visual AI clue"
+          : "a strong visual AI scan clue",
       );
     }
     if (hasStrongRemoteStatisticalAi) {
@@ -1553,31 +1560,29 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
   }
 
   if (hasActionablePixelAnomaly) {
-    const elevatedLabels = (input.pixelMetrics?.indicators ?? [])
+    const elevatedNames = (input.pixelMetrics?.indicators ?? [])
       .filter((i) => i.status === "elevated")
-      .map((i) => i.label);
+      .map((i) => friendlyPixelIndicatorName(i));
     nonCryptoLayerTriggers.push({
       layerId: "pixel-forensics",
       label:
-        elevatedLabels.length > 0
-          ? `notable pixel-forensic anomalies (${formatList(elevatedLabels)})`
-          : "a notable pixel-forensic anomaly",
+        elevatedNames.length > 0
+          ? `pixel clues in ${formatList(elevatedNames)}`
+          : "notable pixel anomalies",
     });
   }
 
   if (hasStrongVisualAi) {
     nonCryptoLayerTriggers.push({
       layerId: "visual-model",
-      label: isPosterScanMode
-        ? "a strong Poster-Mode visual AI model clue"
-        : "a strong local visual AI model signal",
+      label: isPosterScanMode ? "a strong poster visual AI clue" : "a strong visual AI scan clue",
     });
   } else if (hasModerateVisualAi) {
     nonCryptoLayerTriggers.push({
       layerId: "visual-model",
       label: isPosterScanMode
-        ? "a moderate Poster-Mode visual AI model clue"
-        : "a moderate local visual AI model signal",
+        ? "a moderate poster visual AI clue"
+        : "a moderate visual AI scan clue",
     });
   } else if (hasStrongRemoteStatisticalAi) {
     nonCryptoLayerTriggers.push({
@@ -1597,9 +1602,12 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
     return {
       tier: "strong-ai-signals",
       title: "Strong AI signals found",
-      subtitle: `Flagged ${triggerText}. Strong non-cryptographic clues — not a cryptographically verified signature.${unrunLayerNote(layers)}`,
-      strengthLabel: "Strong non-cryptographic clues",
-      caveat: "Strong leads when layers agree, but not cryptographic proof.",
+      subtitle: `Flagged ${triggerText}. Strong clues, but not a verified digital signature.${unrunLayerNote(layers)}`,
+      strengthLabel:
+        hasStrongVisualAi || hasModerateVisualAi
+          ? "Visual clues · not signed proof"
+          : "Strong clues · not signed proof",
+      caveat: "Strong leads when checks agree, but not verified digital proof.",
       layers,
     };
   }
@@ -1612,7 +1620,7 @@ export function fuseDetectionSignals(input: SignalFusionInput): SignalFusionSumm
       title: "Possible AI signals found",
       subtitle: `Flagged ${trigger.label}. Single clue — not proof.${unrunLayerNote(layers)}`,
       strengthLabel: "Single clue",
-      caveat: "A single non-cryptographic clue can be edited or triggered by non-AI edits.",
+      caveat: "A single visual or file clue can be edited or triggered by normal photo edits.",
       layers,
     };
   }

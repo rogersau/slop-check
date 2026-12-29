@@ -29,5 +29,16 @@
       "sizes": "any",
       "type": "image/svg+xml"
     }
+  ],
+  "file_handlers": [
+    {
+      "action": "/",
+      "accept": {
+        "image/jpeg": [".jpg", ".jpeg", ".jpe"],
+        "image/png": [".png"],
+        "image/webp": [".webp"],
+        "image/avif": [".avif"]
+      }
+    }
   ]
 }

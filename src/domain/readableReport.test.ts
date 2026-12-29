@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import { buildSanitisedReport } from "./report";
-import { buildReadableReport, buildSummaryText } from "./readableReport";
+import { buildMarkdownReport, buildReadableReport, buildSummaryText } from "./readableReport";
+import { fuseDetectionSignals } from "./signalFusion";
 
 function report() {
   return buildSanitisedReport({
@@ -39,6 +40,48 @@ function report() {
     },
     limitations: ["The signature check did not finish."],
     trustSnapshot: { retrievedAt: "2026-09-15", sha256: "b".repeat(64) },
+  });
+}
+
+function visualAiFusion() {
+  return fuseDetectionSignals({
+    outcomes: [
+      {
+        checkerId: "local-c2pa",
+        label: "Content Credentials",
+        status: "completed",
+        reasonCode: null,
+        findings: [],
+      },
+      {
+        checkerId: "local-metadata",
+        label: "File details",
+        status: "completed",
+        reasonCode: null,
+        findings: [],
+      },
+    ],
+    pixelMetrics: {
+      overallAnomalyLevel: "notable",
+      indicators: [
+        {
+          id: "noise-inconsistency",
+          label: "Noise",
+          status: "elevated",
+          score: 0.85,
+          summary: "Uneven noise profile.",
+        },
+      ],
+    },
+    visualResult: {
+      modelId: "vit-384",
+      modelLabel: "ViT-384",
+      backend: "wasm",
+      aiScore: 0.95,
+      verdict: "strong-ai-visual",
+      verdictLabel: "Strong visual AI clue",
+      summary: "Strong visual AI patterns detected.",
+    },
   });
 }
 
@@ -124,5 +167,87 @@ describe("readable reports", () => {
     expect(html).toContain("Image cropped");
     expect(html).toContain("2 additional action declarations were omitted");
     expect(html).toContain("Source files were not downloaded");
+  });
+
+  it("reflects unified Layer 3/4 verdicts in text, HTML, and Markdown exports without leaking hashes", () => {
+    const fusion = visualAiFusion();
+    const baseNoSignals = buildSanitisedReport({
+      generatedAt: new Date("2026-09-18T11:00:00Z"),
+      scannedAt: "2026-09-18T10:59:00.000Z",
+      inputMethod: "file",
+      image: { format: "webp", mime: "image/webp", width: 1024, height: 1024, bytes: 95_000 },
+      sha256: "f".repeat(64),
+      headline: {
+        kind: "no-signals",
+        title: "No background information found",
+        detail: "No signed record or AI metadata found.",
+      },
+      evidence: {
+        kind: "no-signals",
+        strength: "none",
+        label: "No supported signal found",
+        explanation: "No provenance or metadata signals found.",
+        nextStep: "Try visual scan.",
+      },
+      findings: [],
+      coverage: {
+        completed: ["Content Credentials", "File details"],
+        failed: [],
+        unavailable: [],
+        notRun: [],
+      },
+      limitations: [],
+      trustSnapshot: { retrievedAt: "2026-09-15", sha256: "b".repeat(64) },
+    });
+
+    // Passing signalSummary directly to readableReport helpers unifies on the fly
+    const text = buildSummaryText(baseNoSignals, fusion);
+    expect(text).toContain("Slop Check — Strong AI signals found");
+    expect(text).not.toContain("Slop Check — No background information found");
+    expect(text).toContain("Visual AI Model (Clue): Strong visual AI clue");
+    expect(text).toContain("Pixel Forensics (Clue): Notable anomalies");
+    expect(text).toContain("does not prove");
+    expect(text).not.toContain("f".repeat(64));
+
+    const html = buildReadableReport(baseNoSignals, fusion);
+    expect(html).toContain("<h1>Strong AI signals found</h1>");
+    expect(html).toContain("Multi-layer check summary");
+    expect(html).toContain("Strong visual AI clue");
+    expect(html).toContain("does not prove");
+    expect(html).not.toMatch(/<(?:img|script|iframe|link)\b|\b(?:src|href)=/i);
+
+    const md = buildMarkdownReport(baseNoSignals, {
+      signalSummary: fusion,
+      forensics: {
+        camera: null,
+        software: [],
+        digitalSourceType: null,
+        privacy: { hasGps: true, redactedFieldCount: 1 },
+        colorProfile: null,
+        dpi: null,
+        deliveryClues: [],
+      },
+    });
+    expect(md).toContain("### Slop Check — Strong AI signals found");
+    expect(md).toContain("Visual AI Model");
+    expect(md).toContain("coordinates omitted");
+    expect(md).toContain("does not prove");
+    expect(md).not.toContain("f".repeat(64));
+  });
+
+  it("escapes malicious strings inside signalSummary in the offline HTML report", () => {
+    const fusion = visualAiFusion();
+    fusion.title = '<script>alert("xss")</script>';
+    fusion.layers[3].badge = '<img src=x onerror="evil()">';
+    fusion.layers[3].summary = '<iframe src="https://evil.invalid"></iframe>';
+
+    const html = buildReadableReport(report(), fusion);
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("<iframe");
+    expect(html).not.toContain("<link");
+    expect(html).toContain("&lt;script&gt;alert");
+    expect(html).toContain("&lt;img src=x");
+    expect(html).toContain("&lt;iframe src=");
   });
 });

@@ -7,9 +7,29 @@ type DropZoneProps = {
   compact?: boolean;
 };
 
+function useIsTouchDevice(): boolean {
+  const [isTouch, setIsTouch] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(hover: none)").matches
+      : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia("(hover: none)");
+    const update = () => setIsTouch(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+
+  return isTouch;
+}
+
 export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) {
   const [zoneDragging, setZoneDragging] = useState(false);
   const [pageDragging, setPageDragging] = useState(false);
+  const isTouch = useIsTouchDevice();
   const dragDepth = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const zoneRef = useRef<HTMLDivElement>(null);
@@ -131,7 +151,7 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
     <div
       ref={zoneRef}
       className={`drop-zone${dragging ? " drop-zone-active" : ""}${
-        compact ? " drop-zone-compact" : " sunny-hero"
+        compact ? " drop-zone-compact" : " sunny-hero sunny-drop-framed"
       }`}
       onDragOver={onDragOver}
       onDragEnter={onDragEnter}
@@ -149,7 +169,9 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
             <PictureIcon />
             Choose image
           </button>
-          <p className="drop-compact-note">Drop or paste anywhere</p>
+          <p className={`drop-compact-note ${isTouch ? "sunny-hint-touch" : "sunny-hint-desktop"}`}>
+            {isTouch ? "Pick a photo from your library" : "Drop or paste anywhere"}
+          </p>
         </>
       ) : (
         <>
@@ -162,6 +184,10 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
                 <CoralUnderline className="sunny-swoosh" />
               </span>
             </h1>
+            <p className="sunny-drop-hint sunny-subtitle">
+              Check photos, screenshots, or posters for AI clues — free and 100% private on your
+              device.
+            </p>
             <div className="sunny-cta-row">
               <button
                 type="button"
@@ -176,7 +202,17 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
               </span>
             </div>
             <p className="sunny-drop-hint">
-              {dragging ? "Drop to check" : "Drop a file anywhere — drop two to compare."}
+              {dragging ? (
+                "Drop to check"
+              ) : isTouch ? (
+                <span className="sunny-hint-touch">
+                  Pick a photo from your library — or choose two to compare.
+                </span>
+              ) : (
+                <span className="sunny-hint-desktop">
+                  Drop a file anywhere — drop two to compare.
+                </span>
+              )}
             </p>
           </div>
           <SunnyMascot className="sunny-mascot" />

@@ -2,6 +2,41 @@ import type { MetadataReport } from "./metadata";
 import type { C2paReport } from "./c2paReport";
 import { inspectJpegFingerprint, type JpegFingerprint } from "./jpegFingerprint.ts";
 
+export const REDACTED_VALUE = "[Redacted for privacy]" as const;
+export const MAX_SAFE_METADATA_ENTRIES = 80;
+
+export type SafeMetadataCategory =
+  | "file"
+  | "camera"
+  | "software"
+  | "iptc"
+  | "xmp"
+  | "png"
+  | "container";
+
+export type SafeMetadataRedactionKind = "gps" | "prompt" | "pii" | "sensitive";
+
+export type SafeMetadataEntry = {
+  id: string;
+  category: SafeMetadataCategory;
+  source: string;
+  key: string;
+  label: string;
+  value: string;
+  redacted: boolean;
+  redactionKind?: SafeMetadataRedactionKind;
+  bytes?: number;
+};
+
+export type ForensicContainerBlocks = {
+  hasExif: boolean;
+  hasXmp: boolean;
+  hasIcc: boolean;
+  hasIptc: boolean;
+  hasPngText: boolean;
+  metadataBlockCount: number;
+};
+
 export type ForensicCamera = {
   make: string | null;
   model: string | null;
@@ -29,16 +64,68 @@ export type ForensicContext = {
   privacy: {
     hasGps: boolean;
     redactedFieldCount: number;
+    piiFieldCount?: number;
+    hasTimestamps?: boolean;
   };
   colorProfile: string | null;
   dpi: number | null;
   deliveryClues: ForensicDeliveryClue[];
   jpegFingerprint?: JpegFingerprint | null;
+  containerBlocks?: ForensicContainerBlocks;
+  metadataInventory?: SafeMetadataEntry[];
 };
 
 const textDecoder = new TextDecoder();
 const MAX_FIELD_LEN = 120;
+const MAX_XMP_SCAN_BYTES = 1024 * 1024;
+const MAX_BMFF_BOXES = 512;
 const PLATFORM_LONG_EDGES = new Set([960, 1080, 1200, 1280, 1440, 1600, 2048]);
+
+// Adobe standard XMP UUID in ISO BMFF (BE7ACFCB-97A9-42E8-9C71-999491E3AFAC)
+const ADOBE_XMP_UUID = [
+  0xbe, 0x7a, 0xcf, 0xcb, 0x97, 0xa9, 0x42, 0xe8, 0x9c, 0x71, 0x99, 0x94, 0x91, 0xe3, 0xaf, 0xac,
+];
+
+const ORIENTATION_LABELS: Record<number, string> = {
+  1: "Normal (1)",
+  2: "Flipped horizontally (2)",
+  3: "Rotated 180° (3)",
+  4: "Flipped vertically (4)",
+  5: "Rotated 90° CCW & flipped (5)",
+  6: "Rotated 90° CW (6)",
+  7: "Rotated 90° CW & flipped (7)",
+  8: "Rotated 90° CCW (8)",
+};
+
+const EXIF_PII_TAGS: Record<number, { key: string; label: string }> = {
+  0x013b: { key: "EXIF:Artist", label: "Artist / author" },
+  0x013c: { key: "EXIF:HostComputer", label: "Host computer / device" },
+  0x8298: { key: "EXIF:Copyright", label: "Copyright notice" },
+  0x9c9c: { key: "EXIF:XPComment", label: "Windows comment" },
+  0x9c9d: { key: "EXIF:XPAuthor", label: "Windows author" },
+  0xa420: { key: "EXIF:ImageUniqueID", label: "Image unique ID" },
+  0xa430: { key: "EXIF:CameraOwnerName", label: "Camera owner name" },
+  0xa431: { key: "EXIF:BodySerialNumber", label: "Camera serial number" },
+  0xa435: { key: "EXIF:LensSerialNumber", label: "Lens serial number" },
+};
+
+const AI_PROMPT_FIELDS = new Set([
+  "parameters",
+  "workflow",
+  "prompt",
+  "prompt:comfyui-graph",
+  "comment:novelai-params",
+  "description:midjourney-job",
+  "usercomment:ai-parameters",
+  "invokeai_metadata",
+  "invokeai_graph",
+  "sd-metadata",
+  "dream",
+  "sui_image_params",
+  "generation_data",
+  "novelai_metadata",
+  "comfyui",
+]);
 
 function cleanString(value: string): string | null {
   let out = "";
@@ -81,6 +168,38 @@ function readU32(data: Uint8Array, offset: number, le: boolean): number | null {
     data[offset + 2]! * 0x100 +
     data[offset + 3]!
   );
+}
+
+function readUintBE(data: Uint8Array, offset: number, size: number): number | null {
+  if (size === 0) return 0;
+  if (size < 0 || size > 8 || !canRead(data, offset, size)) return null;
+  let value = 0;
+  for (let i = 0; i < size; i += 1) {
+    value = value * 256 + data[offset + i]!;
+    if (!Number.isSafeInteger(value)) return null;
+  }
+  return value;
+}
+
+function findByte(
+  data: Uint8Array,
+  target: number,
+  start: number,
+  limit = data.byteLength,
+): number {
+  const end = Math.min(limit, data.byteLength);
+  for (let index = start; index < end; index += 1) {
+    if (data[index] === target) return index;
+  }
+  return -1;
+}
+
+function matchesBytes(data: Uint8Array, offset: number, expected: number[]): boolean {
+  if (!canRead(data, offset, expected.length)) return false;
+  for (let i = 0; i < expected.length; i += 1) {
+    if (data[offset + i] !== expected[i]) return false;
+  }
+  return true;
 }
 
 function readAsciiTag(
@@ -147,20 +266,47 @@ function formatExposure(parts: {
   return out.length > 0 ? out.join(" · ") : null;
 }
 
+type RedactedExifTag = {
+  key: string;
+  label: string;
+  kind: SafeMetadataRedactionKind;
+  bytes?: number;
+};
+
 type TiffScan = {
   camera: ForensicCamera | null;
   hasGps: boolean;
+  orientation: string | null;
+  software: string | null;
+  hasDateTime: boolean;
+  redactedTags: RedactedExifTag[];
 };
 
+function tiffTypeUnitSize(type: number): number {
+  if (type === 1 || type === 2 || type === 6 || type === 7) return 1;
+  if (type === 3 || type === 8) return 2;
+  if (type === 4 || type === 9 || type === 11) return 4;
+  if (type === 5 || type === 10 || type === 12) return 8;
+  return 1;
+}
+
 function scanTiff(tiff: Uint8Array): TiffScan {
-  if (tiff.byteLength < 8) return { camera: null, hasGps: false };
+  const empty: TiffScan = {
+    camera: null,
+    hasGps: false,
+    orientation: null,
+    software: null,
+    hasDateTime: false,
+    redactedTags: [],
+  };
+  if (tiff.byteLength < 8) return empty;
   const le = tiff[0] === 0x49 && tiff[1] === 0x49;
   const be = tiff[0] === 0x4d && tiff[1] === 0x4d;
-  if (!le && !be) return { camera: null, hasGps: false };
+  if (!le && !be) return empty;
   const magic = readU16(tiff, 2, le);
   const ifd0 = readU32(tiff, 4, le);
   if (magic !== 42 || ifd0 === null || !canRead(tiff, ifd0, 2)) {
-    return { camera: null, hasGps: false };
+    return empty;
   }
   const count0 = readU16(tiff, ifd0, le) ?? 0;
   const start0 = ifd0 + 2;
@@ -174,17 +320,56 @@ function scanTiff(tiff: Uint8Array): TiffScan {
   let fNumber: [number, number] | null = null;
   let iso: number | null = null;
   let focalLength: [number, number] | null = null;
+  let orientation: string | null = null;
+  let software: string | null = null;
+  let hasDateTime = false;
   let exifIfdOffset: number | null = null;
   let hasGps = false;
+  const redactedTags: RedactedExifTag[] = [];
+  const seenRedacted = new Set<string>();
+
+  const recordRedacted = (tagInfo: RedactedExifTag) => {
+    if (seenRedacted.has(tagInfo.key) || redactedTags.length >= 24) return;
+    seenRedacted.add(tagInfo.key);
+    redactedTags.push(tagInfo);
+  };
 
   for (let i = 0; i < max0; i += 1) {
     const entry = start0 + i * 12;
     const tag = readU16(tiff, entry, le);
     const type = readU16(tiff, entry + 2, le);
     const count = readU32(tiff, entry + 4, le) ?? 0;
-    if (tag === 0x010f && type === 2) make = readAsciiTag(tiff, entry, le, count);
-    else if (tag === 0x0110 && type === 2) model = readAsciiTag(tiff, entry, le, count);
-    else if (tag === 0x8769 && type === 4 && count === 1) {
+    if (tag === null || type === null) continue;
+
+    if (tag === 0x010f && type === 2) {
+      make = readAsciiTag(tiff, entry, le, count);
+    } else if (tag === 0x0110 && type === 2) {
+      model = readAsciiTag(tiff, entry, le, count);
+    } else if (tag === 0x0112 && type === 3 && count >= 1) {
+      const orientCode = readU16(tiff, entry + 8, le);
+      if (orientCode !== null && ORIENTATION_LABELS[orientCode]) {
+        orientation = ORIENTATION_LABELS[orientCode]!;
+      }
+    } else if (tag === 0x0131 && type === 2) {
+      software = readAsciiTag(tiff, entry, le, count);
+    } else if (tag === 0x0132 && type === 2 && count > 0) {
+      hasDateTime = true;
+    } else if (tag === 0x010e && count > 0) {
+      recordRedacted({
+        key: "EXIF:ImageDescription",
+        label: "Image description",
+        kind: "sensitive",
+        bytes: Math.min(count * tiffTypeUnitSize(type), MAX_XMP_SCAN_BYTES),
+      });
+    } else if (tag in EXIF_PII_TAGS && count > 0) {
+      const piiDef = EXIF_PII_TAGS[tag]!;
+      recordRedacted({
+        key: piiDef.key,
+        label: piiDef.label,
+        kind: "pii",
+        bytes: Math.min(count * tiffTypeUnitSize(type), MAX_XMP_SCAN_BYTES),
+      });
+    } else if (tag === 0x8769 && type === 4 && count === 1) {
       const ptr = readU32(tiff, entry + 8, le);
       if (ptr !== null && ptr !== ifd0 && canRead(tiff, ptr, 2)) exifIfdOffset = ptr;
     } else if (tag === 0x8825 && type === 4 && count === 1) {
@@ -206,9 +391,16 @@ function scanTiff(tiff: Uint8Array): TiffScan {
       const tag = readU16(tiff, entry, le);
       const type = readU16(tiff, entry + 2, le);
       const count = readU32(tiff, entry + 4, le) ?? 0;
+      if (tag === null || type === null) continue;
+
       if (tag === 0x9003 && type === 2) {
         const rawDate = readAsciiTag(tiff, entry, le, count);
-        if (rawDate) capturedAt = formatExifDate(rawDate);
+        if (rawDate) {
+          capturedAt = formatExifDate(rawDate);
+          hasDateTime = true;
+        }
+      } else if (tag === 0x9004 && type === 2 && count > 0) {
+        hasDateTime = true;
       } else if (tag === 0xa434 && type === 2) {
         lens = readAsciiTag(tiff, entry, le, count);
       } else if (tag === 0x829a && type === 5 && count === 1) {
@@ -219,6 +411,21 @@ function scanTiff(tiff: Uint8Array): TiffScan {
         iso = readU16(tiff, entry + 8, le);
       } else if (tag === 0x920a && type === 5 && count === 1) {
         focalLength = readRational(tiff, entry, le);
+      } else if (tag === 0x9286 && count > 0) {
+        recordRedacted({
+          key: "EXIF:UserComment",
+          label: "User comment",
+          kind: "sensitive",
+          bytes: Math.min(count * tiffTypeUnitSize(type), MAX_XMP_SCAN_BYTES),
+        });
+      } else if (tag in EXIF_PII_TAGS && count > 0) {
+        const piiDef = EXIF_PII_TAGS[tag]!;
+        recordRedacted({
+          key: piiDef.key,
+          label: piiDef.label,
+          kind: "pii",
+          bytes: Math.min(count * tiffTypeUnitSize(type), MAX_XMP_SCAN_BYTES),
+        });
       }
     }
   }
@@ -229,7 +436,7 @@ function scanTiff(tiff: Uint8Array): TiffScan {
       ? { make, model, lens, capturedAt, exposure }
       : null;
 
-  return { camera, hasGps };
+  return { camera, hasGps, orientation, software, hasDateTime, redactedTags };
 }
 
 function readIccProfileDescription(icc: Uint8Array): string | null {
@@ -282,10 +489,33 @@ function readIccProfileDescription(icc: Uint8Array): string | null {
   return null;
 }
 
-function hasXmpGps(packet: Uint8Array): boolean {
-  if (packet.byteLength > 1024 * 1024) return false;
+function decodeNclxColorProfile(primaries: number | null, transfer: number | null): string | null {
+  if (primaries === 12) return "Display P3";
+  if (primaries === 9) {
+    if (transfer === 16) return "Rec. 2020 (PQ)";
+    if (transfer === 18) return "Rec. 2020 (HLG)";
+    return "Rec. 2020";
+  }
+  if (primaries === 1) {
+    return transfer === 13 ? "sRGB" : "Rec. 709";
+  }
+  return null;
+}
+
+function scanXmpFlags(packet: Uint8Array): { hasGps: boolean; hasPii: boolean } {
+  if (packet.byteLength === 0 || packet.byteLength > MAX_XMP_SCAN_BYTES) {
+    return { hasGps: false, hasPii: false };
+  }
   const text = textDecoder.decode(packet);
-  return /\bexif:GPSLatitude\b/i.test(text) && /\bexif:GPSLongitude\b/i.test(text);
+  const hasGps =
+    (/\b(?:[a-z0-9_-]+:)?GPSLatitude\b/i.test(text) &&
+      /\b(?:[a-z0-9_-]+:)?GPSLongitude\b/i.test(text)) ||
+    /\b(?:[a-z0-9_-]+:)?GPSPosition\b/i.test(text);
+  const hasPii =
+    /\b(?:dc:creator|xmpRights:Owner|Iptc4xmpCore:CreatorContactInfo|photoshop:AuthorsPosition|tiff:Artist)\b/i.test(
+      text,
+    );
+  return { hasGps, hasPii };
 }
 
 function decodeDigitalSourceType(raw: string): ForensicDigitalSource {
@@ -306,20 +536,363 @@ function decodeDigitalSourceType(raw: string): ForensicDigitalSource {
   return { code, label: `${code} (IPTC)`, category: "other" };
 }
 
-function inspectContainerDetails(bytes: Uint8Array): {
+function isAvifBytes(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 16 || textDecoder.decode(bytes.subarray(4, 8)) !== "ftyp") {
+    return false;
+  }
+  const size = readU32(bytes, 0, false);
+  if (size === null || size < 16 || size > bytes.byteLength) return false;
+  const major = textDecoder.decode(bytes.subarray(8, 12));
+  if (major === "avif" || major === "avis") return true;
+  for (let offset = 16; offset + 4 <= size; offset += 4) {
+    const brand = textDecoder.decode(bytes.subarray(offset, offset + 4));
+    if (brand === "avif" || brand === "avis") return true;
+  }
+  return false;
+}
+
+function readBmffBoxBounds(
+  data: Uint8Array,
+  offset: number,
+  limit: number,
+): { type: string; dataStart: number; end: number } | null {
+  if (!canRead(data, offset, 8) || offset + 8 > limit) return null;
+  const size32 = readU32(data, offset, false);
+  if (size32 === null) return null;
+  const type = textDecoder.decode(data.subarray(offset + 4, offset + 8));
+  if (size32 === 0) return { type, dataStart: offset + 8, end: limit };
+  if (size32 === 1) {
+    if (!canRead(data, offset, 16) || offset + 16 > limit) return null;
+    const size64 = readUintBE(data, offset + 8, 8);
+    if (size64 === null || size64 < 16 || offset + size64 > limit) return null;
+    return { type, dataStart: offset + 16, end: offset + size64 };
+  }
+  if (size32 < 8 || offset + size32 > limit) return null;
+  return { type, dataStart: offset + 8, end: offset + size32 };
+}
+
+type ContainerDetails = {
+  containerKind: "png" | "jpeg" | "webp" | "avif" | "unknown";
   camera: ForensicCamera | null;
+  orientation: string | null;
+  exifSoftware: string | null;
+  hasDateTime: boolean;
   hasGps: boolean;
+  hasExifGps: boolean;
+  hasXmpGps: boolean;
+  hasXmpPii: boolean;
   colorProfile: string | null;
   dpi: number | null;
   hasExifSegment: boolean;
   hasXmpSegment: boolean;
-} {
-  let camera: ForensicCamera | null = null;
-  let hasGps = false;
-  let colorProfile: string | null = null;
-  let dpi: number | null = null;
-  let hasExifSegment = false;
-  let hasXmpSegment = false;
+  hasIccProfile: boolean;
+  hasIptcSegment: boolean;
+  hasPngText: boolean;
+  jpegCommentBytes: number | null;
+  metadataBlockCount: number;
+  exifRedactedTags: RedactedExifTag[];
+  extraPngTextChunks: { keyword: string; bytes: number }[];
+};
+
+function createEmptyContainerDetails(): ContainerDetails {
+  return {
+    containerKind: "unknown",
+    camera: null,
+    orientation: null,
+    exifSoftware: null,
+    hasDateTime: false,
+    hasGps: false,
+    hasExifGps: false,
+    hasXmpGps: false,
+    hasXmpPii: false,
+    colorProfile: null,
+    dpi: null,
+    hasExifSegment: false,
+    hasXmpSegment: false,
+    hasIccProfile: false,
+    hasIptcSegment: false,
+    hasPngText: false,
+    jpegCommentBytes: null,
+    metadataBlockCount: 0,
+    exifRedactedTags: [],
+    extraPngTextChunks: [],
+  };
+}
+
+function applyTiffScan(details: ContainerDetails, tiff: Uint8Array): void {
+  const scan = scanTiff(tiff);
+  if (scan.camera && !details.camera) details.camera = scan.camera;
+  if (scan.orientation && !details.orientation) details.orientation = scan.orientation;
+  if (scan.software && !details.exifSoftware) details.exifSoftware = scan.software;
+  if (scan.hasDateTime) details.hasDateTime = true;
+  if (scan.hasGps) {
+    details.hasGps = true;
+    details.hasExifGps = true;
+  }
+  for (const tag of scan.redactedTags) {
+    if (
+      details.exifRedactedTags.length < 24 &&
+      !details.exifRedactedTags.some((existing) => existing.key === tag.key)
+    ) {
+      details.exifRedactedTags.push(tag);
+    }
+  }
+}
+
+function applyXmpScan(details: ContainerDetails, packet: Uint8Array): void {
+  const flags = scanXmpFlags(packet);
+  if (flags.hasGps) {
+    details.hasGps = true;
+    details.hasXmpGps = true;
+  }
+  if (flags.hasPii) {
+    details.hasXmpPii = true;
+  }
+}
+
+function inspectAvifContainer(bytes: Uint8Array, details: ContainerDetails): void {
+  details.containerKind = "avif";
+  const itemKinds = new Map<number, "exif" | "xmp">();
+  const itemLocations = new Map<
+    number,
+    { offset: number; length: number; constructionMethod: 0 | 1 }
+  >();
+  let idatRange: { start: number; end: number } | null = null;
+  let iccProfile: string | null = null;
+  let nclxProfile: string | null = null;
+
+  let cursor = 0;
+  let boxesSeen = 0;
+
+  while (cursor < bytes.byteLength && boxesSeen < MAX_BMFF_BOXES) {
+    const box = readBmffBoxBounds(bytes, cursor, bytes.byteLength);
+    if (!box) break;
+    boxesSeen += 1;
+
+    if (box.type === "uuid" && box.end - box.dataStart > 16) {
+      if (matchesBytes(bytes, box.dataStart, ADOBE_XMP_UUID)) {
+        details.hasXmpSegment = true;
+        details.metadataBlockCount += 1;
+        applyXmpScan(details, bytes.subarray(box.dataStart + 16, box.end));
+      }
+    } else if (box.type === "meta" && box.dataStart + 4 <= box.end) {
+      let inner = box.dataStart + 4;
+      let innerBoxes = 0;
+      while (inner < box.end && innerBoxes < 256 && boxesSeen < MAX_BMFF_BOXES) {
+        const child = readBmffBoxBounds(bytes, inner, box.end);
+        if (!child) break;
+        innerBoxes += 1;
+        boxesSeen += 1;
+
+        if (child.type === "uuid" && child.end - child.dataStart > 16) {
+          if (matchesBytes(bytes, child.dataStart, ADOBE_XMP_UUID)) {
+            details.hasXmpSegment = true;
+            details.metadataBlockCount += 1;
+            applyXmpScan(details, bytes.subarray(child.dataStart + 16, child.end));
+          }
+        } else if (child.type === "idat") {
+          idatRange = { start: child.dataStart, end: child.end };
+        } else if (child.type === "iinf" && child.dataStart + 6 <= child.end) {
+          const version = bytes[child.dataStart]!;
+          const countOffset = child.dataStart + 4;
+          const entryCount =
+            version === 0 ? readU16(bytes, countOffset, false) : readU32(bytes, countOffset, false);
+          let infeCursor = countOffset + (version === 0 ? 2 : 4);
+          const maxEntries = Math.min(entryCount ?? 0, 256);
+          for (let i = 0; i < maxEntries && infeCursor < child.end; i += 1) {
+            const infe = readBmffBoxBounds(bytes, infeCursor, child.end);
+            if (!infe) break;
+            infeCursor = infe.end;
+            if (infe.type !== "infe" || infe.dataStart + 8 > infe.end) continue;
+            const infeVersion = bytes[infe.dataStart]!;
+            if (infeVersion !== 2 && infeVersion !== 3) continue;
+            const idSize = infeVersion === 2 ? 2 : 4;
+            const itemId = readUintBE(bytes, infe.dataStart + 4, idSize);
+            const typeOffset = infe.dataStart + 4 + idSize + 2;
+            if (itemId === null || typeOffset + 4 > infe.end) continue;
+            const itemType = textDecoder.decode(bytes.subarray(typeOffset, typeOffset + 4));
+            if (itemType === "Exif") {
+              itemKinds.set(itemId, "exif");
+            } else if (itemType === "mime") {
+              const nameEnd = findByte(bytes, 0, typeOffset + 4, infe.end);
+              if (nameEnd >= 0 && nameEnd + 1 < infe.end) {
+                const mimeEnd = findByte(bytes, 0, nameEnd + 1, infe.end);
+                const mimeSlice = bytes.subarray(
+                  nameEnd + 1,
+                  mimeEnd >= 0 && mimeEnd < infe.end ? mimeEnd : infe.end,
+                );
+                const mime = textDecoder.decode(mimeSlice).toLowerCase();
+                if (mime === "application/rdf+xml") {
+                  itemKinds.set(itemId, "xmp");
+                }
+              }
+            }
+          }
+        } else if (child.type === "iloc" && child.dataStart + 8 <= child.end) {
+          const version = bytes[child.dataStart]!;
+          if (version <= 2) {
+            const sizes0 = bytes[child.dataStart + 4]!;
+            const sizes1 = bytes[child.dataStart + 5]!;
+            const offsetSize = (sizes0 >> 4) & 0x0f;
+            const lengthSize = sizes0 & 0x0f;
+            const baseOffsetSize = (sizes1 >> 4) & 0x0f;
+            const indexSize = version === 1 || version === 2 ? sizes1 & 0x0f : 0;
+            const countOffset = child.dataStart + 6;
+            const itemCount =
+              version < 2 ? readU16(bytes, countOffset, false) : readU32(bytes, countOffset, false);
+            let pos = countOffset + (version < 2 ? 2 : 4);
+            const maxItems = Math.min(itemCount ?? 0, 256);
+            for (let i = 0; i < maxItems && pos < child.end; i += 1) {
+              const idSize = version < 2 ? 2 : 4;
+              const itemId = readUintBE(bytes, pos, idSize);
+              if (itemId === null) break;
+              pos += idSize;
+              let constructionMethod = 0;
+              if (version === 1 || version === 2) {
+                if (pos + 2 > child.end) break;
+                constructionMethod = bytes[pos + 1]! & 0x0f;
+                pos += 2;
+              }
+              if (pos + 2 > child.end) break;
+              pos += 2; // data_reference_index
+              const baseOffset = readUintBE(bytes, pos, baseOffsetSize);
+              if (baseOffset === null) break;
+              pos += baseOffsetSize;
+              const extentCount = readU16(bytes, pos, false);
+              if (extentCount === null || extentCount > 64) break;
+              pos += 2;
+              let singleStart: number | null = null;
+              let singleLength: number | null = null;
+              for (let e = 0; e < extentCount; e += 1) {
+                if (indexSize > 0) {
+                  if (pos + indexSize > child.end) {
+                    pos = child.end;
+                    break;
+                  }
+                  pos += indexSize;
+                }
+                const extOffset = readUintBE(bytes, pos, offsetSize);
+                if (extOffset === null) {
+                  pos = child.end;
+                  break;
+                }
+                pos += offsetSize;
+                const extLength = readUintBE(bytes, pos, lengthSize);
+                if (extLength === null) {
+                  pos = child.end;
+                  break;
+                }
+                pos += lengthSize;
+                if (
+                  e === 0 &&
+                  extentCount === 1 &&
+                  (constructionMethod === 0 || constructionMethod === 1)
+                ) {
+                  singleStart = baseOffset + extOffset;
+                  singleLength = extLength;
+                }
+              }
+              if (
+                singleStart !== null &&
+                singleLength !== null &&
+                singleLength > 0 &&
+                (constructionMethod === 0 || constructionMethod === 1)
+              ) {
+                itemLocations.set(itemId, {
+                  offset: singleStart,
+                  length: singleLength,
+                  constructionMethod,
+                });
+              }
+            }
+          }
+        } else if (child.type === "iprp") {
+          let iprpCursor = child.dataStart;
+          let iprpBoxes = 0;
+          while (iprpCursor < child.end && iprpBoxes < 64 && boxesSeen < MAX_BMFF_BOXES) {
+            const propContainer = readBmffBoxBounds(bytes, iprpCursor, child.end);
+            if (!propContainer) break;
+            iprpBoxes += 1;
+            boxesSeen += 1;
+            if (propContainer.type === "ipco") {
+              let ipcoCursor = propContainer.dataStart;
+              let ipcoBoxes = 0;
+              while (
+                ipcoCursor < propContainer.end &&
+                ipcoBoxes < 128 &&
+                boxesSeen < MAX_BMFF_BOXES
+              ) {
+                const prop = readBmffBoxBounds(bytes, ipcoCursor, propContainer.end);
+                if (!prop) break;
+                ipcoBoxes += 1;
+                boxesSeen += 1;
+                if (prop.type === "colr" && prop.end - prop.dataStart >= 4) {
+                  const colourType = textDecoder.decode(
+                    bytes.subarray(prop.dataStart, prop.dataStart + 4),
+                  );
+                  if (colourType === "rICC" || colourType === "prof") {
+                    details.hasIccProfile = true;
+                    const iccPayload = bytes.subarray(prop.dataStart + 4, prop.end);
+                    const desc = readIccProfileDescription(iccPayload);
+                    iccProfile ??= desc ?? "Embedded ICC profile";
+                  } else if (colourType === "nclx" && prop.end - prop.dataStart >= 11) {
+                    const primaries = readU16(bytes, prop.dataStart + 4, false);
+                    const transfer = readU16(bytes, prop.dataStart + 6, false);
+                    nclxProfile ??= decodeNclxColorProfile(primaries, transfer);
+                  }
+                }
+                ipcoCursor = prop.end;
+              }
+            }
+            iprpCursor = propContainer.end;
+          }
+        }
+
+        inner = child.end;
+      }
+    }
+
+    cursor = box.end;
+  }
+
+  for (const [itemId, kind] of itemKinds.entries()) {
+    const loc = itemLocations.get(itemId);
+    if (!loc || loc.length > MAX_XMP_SCAN_BYTES) continue;
+    let absOffset = loc.offset;
+    let maxEnd = bytes.byteLength;
+    if (loc.constructionMethod === 1) {
+      if (!idatRange) continue;
+      absOffset = idatRange.start + loc.offset;
+      maxEnd = idatRange.end;
+    }
+    if (!canRead(bytes, absOffset, loc.length) || absOffset + loc.length > maxEnd) continue;
+    const slice = bytes.subarray(absOffset, absOffset + loc.length);
+
+    if (kind === "exif") {
+      details.hasExifSegment = true;
+      details.metadataBlockCount += 1;
+      if (slice.byteLength >= 12) {
+        const tiffOffset = readU32(slice, 0, false);
+        if (tiffOffset !== null && 4 + tiffOffset < slice.byteLength) {
+          applyTiffScan(details, slice.subarray(4 + tiffOffset));
+        } else if (matchesBytes(slice, 0, [0x45, 0x78, 0x69, 0x66, 0, 0])) {
+          applyTiffScan(details, slice.subarray(6));
+        }
+      }
+    } else if (kind === "xmp") {
+      details.hasXmpSegment = true;
+      details.metadataBlockCount += 1;
+      applyXmpScan(details, slice);
+    }
+  }
+
+  if (!details.colorProfile) {
+    details.colorProfile = iccProfile ?? nclxProfile;
+  }
+}
+
+function inspectContainerDetails(bytes: Uint8Array): ContainerDetails {
+  const details = createEmptyContainerDetails();
 
   // PNG
   if (
@@ -329,6 +902,7 @@ function inspectContainerDetails(bytes: Uint8Array): {
     bytes[2] === 0x4e &&
     bytes[3] === 0x47
   ) {
+    details.containerKind = "png";
     let offset = 8;
     let chunks = 0;
     while (offset + 12 <= bytes.byteLength && chunks < 4096) {
@@ -339,25 +913,54 @@ function inspectContainerDetails(bytes: Uint8Array): {
       const data = bytes.subarray(offset + 8, offset + 8 + len);
 
       if (type === "eXIf") {
-        hasExifSegment = true;
-        const scan = scanTiff(data);
-        if (scan.camera && !camera) camera = scan.camera;
-        if (scan.hasGps) hasGps = true;
-      } else if (type === "iCCP" && !colorProfile) {
-        const sep = data.indexOf(0);
-        if (sep > 0 && sep <= 80) {
-          colorProfile = cleanString(textDecoder.decode(data.subarray(0, sep)));
+        details.hasExifSegment = true;
+        details.metadataBlockCount += 1;
+        applyTiffScan(details, data);
+      } else if (type === "iCCP") {
+        details.hasIccProfile = true;
+        if (!details.colorProfile) {
+          const sep = data.indexOf(0);
+          if (sep > 0 && sep <= 80) {
+            details.colorProfile = cleanString(textDecoder.decode(data.subarray(0, sep)));
+          }
         }
-      } else if (type === "sRGB" && !colorProfile) {
-        colorProfile = "sRGB";
+      } else if (type === "sRGB" && !details.colorProfile) {
+        details.colorProfile = "sRGB";
       } else if (type === "pHYs" && len >= 9 && data[8] === 1) {
         const ppmX = readU32(data, 0, false);
-        if (ppmX && ppmX > 0) dpi = Math.round(ppmX * 0.0254);
+        if (ppmX && ppmX > 0) details.dpi = Math.round(ppmX * 0.0254);
       } else if (type === "iTXt") {
         const sep = data.indexOf(0);
-        if (sep > 0 && textDecoder.decode(data.subarray(0, sep)) === "XML:com.adobe.xmp") {
-          hasXmpSegment = true;
-          if (data[sep + 1] === 0 && hasXmpGps(data.subarray(sep + 5))) hasGps = true;
+        const keyword = sep > 0 && sep <= 80 ? textDecoder.decode(data.subarray(0, sep)) : null;
+        if (keyword === "XML:com.adobe.xmp") {
+          details.hasXmpSegment = true;
+          details.metadataBlockCount += 1;
+          if (sep + 5 <= data.byteLength && data[sep + 1] === 0) {
+            applyXmpScan(details, data.subarray(sep + 5));
+          }
+        } else if (keyword) {
+          details.hasPngText = true;
+          details.metadataBlockCount += 1;
+          const cleanKw = cleanString(keyword);
+          if (cleanKw && details.extraPngTextChunks.length < 32) {
+            details.extraPngTextChunks.push({
+              keyword: cleanKw,
+              bytes: Math.max(0, data.byteLength - sep - 1),
+            });
+          }
+        }
+      } else if (type === "tEXt" || type === "zTXt") {
+        details.hasPngText = true;
+        details.metadataBlockCount += 1;
+        const sep = data.indexOf(0);
+        if (sep > 0 && sep <= 80) {
+          const cleanKw = cleanString(textDecoder.decode(data.subarray(0, sep)));
+          if (cleanKw && details.extraPngTextChunks.length < 32) {
+            details.extraPngTextChunks.push({
+              keyword: cleanKw,
+              bytes: Math.max(0, data.byteLength - sep - 1),
+            });
+          }
         }
       } else if (type === "IEND") {
         break;
@@ -366,6 +969,7 @@ function inspectContainerDetails(bytes: Uint8Array): {
     }
   } else if (bytes.byteLength >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     // JPEG
+    details.containerKind = "jpeg";
     let offset = 2;
     let segments = 0;
     while (offset + 2 < bytes.byteLength && segments < 4096) {
@@ -388,31 +992,41 @@ function inspectContainerDetails(bytes: Uint8Array): {
       ) {
         const unit = seg[7]!;
         const xDens = readU16(seg, 8, false) ?? 0;
-        if (unit === 1 && xDens > 0) dpi = xDens;
-        else if (unit === 2 && xDens > 0) dpi = Math.round(xDens * 2.54);
+        if (unit === 1 && xDens > 0) details.dpi = xDens;
+        else if (unit === 2 && xDens > 0) details.dpi = Math.round(xDens * 2.54);
       } else if (marker === 0xe1) {
         if (seg.byteLength >= 14 && textDecoder.decode(seg.subarray(0, 6)) === "Exif\0\0") {
-          hasExifSegment = true;
-          const scan = scanTiff(seg.subarray(6));
-          if (scan.camera && !camera) camera = scan.camera;
-          if (scan.hasGps) hasGps = true;
+          details.hasExifSegment = true;
+          details.metadataBlockCount += 1;
+          applyTiffScan(details, seg.subarray(6));
         } else if (
           seg.byteLength > 29 &&
           textDecoder.decode(seg.subarray(0, 29)) === "http://ns.adobe.com/xap/1.0/\0"
         ) {
-          hasXmpSegment = true;
-          if (hasXmpGps(seg.subarray(29))) hasGps = true;
+          details.hasXmpSegment = true;
+          details.metadataBlockCount += 1;
+          applyXmpScan(details, seg.subarray(29));
         }
       } else if (
         marker === 0xe2 &&
-        !colorProfile &&
         seg.byteLength > 14 &&
         textDecoder.decode(seg.subarray(0, 12)) === "ICC_PROFILE\0"
       ) {
+        details.hasIccProfile = true;
         // First chunk (seq == 1) contains the ICC header and usually the desc tag.
-        if (seg[12] === 1) {
-          colorProfile = readIccProfileDescription(seg.subarray(14));
+        if (!details.colorProfile && seg[12] === 1) {
+          details.colorProfile = readIccProfileDescription(seg.subarray(14));
         }
+      } else if (
+        marker === 0xed &&
+        seg.byteLength >= 14 &&
+        textDecoder.decode(seg.subarray(0, 14)) === "Photoshop 3.0\0"
+      ) {
+        details.hasIptcSegment = true;
+        details.metadataBlockCount += 1;
+      } else if (marker === 0xfe && seg.byteLength > 0) {
+        details.metadataBlockCount += 1;
+        details.jpegCommentBytes = (details.jpegCommentBytes ?? 0) + seg.byteLength;
       }
       offset += segLen;
     }
@@ -422,6 +1036,7 @@ function inspectContainerDetails(bytes: Uint8Array): {
     textDecoder.decode(bytes.subarray(8, 12)) === "WEBP"
   ) {
     // WebP
+    details.containerKind = "webp";
     const riffSize = readU32(bytes, 4, true) ?? 0;
     const riffEnd = Math.min(bytes.byteLength, 8 + riffSize);
     let offset = 12;
@@ -433,21 +1048,539 @@ function inspectContainerDetails(bytes: Uint8Array): {
       const type = textDecoder.decode(bytes.subarray(offset, offset + 4));
       const payload = bytes.subarray(offset + 8, offset + 8 + chunkLen);
       if (type === "EXIF") {
-        hasExifSegment = true;
-        const scan = scanTiff(payload);
-        if (scan.camera && !camera) camera = scan.camera;
-        if (scan.hasGps) hasGps = true;
+        details.hasExifSegment = true;
+        details.metadataBlockCount += 1;
+        const tiffPayload = matchesBytes(payload, 0, [0x45, 0x78, 0x69, 0x66, 0, 0])
+          ? payload.subarray(6)
+          : payload;
+        applyTiffScan(details, tiffPayload);
       } else if (type === "XMP ") {
-        hasXmpSegment = true;
-        if (hasXmpGps(payload)) hasGps = true;
-      } else if (type === "ICCP" && !colorProfile) {
-        colorProfile = readIccProfileDescription(payload);
+        details.hasXmpSegment = true;
+        details.metadataBlockCount += 1;
+        applyXmpScan(details, payload);
+      } else if (type === "ICCP") {
+        details.hasIccProfile = true;
+        if (!details.colorProfile) {
+          details.colorProfile = readIccProfileDescription(payload);
+        }
       }
       offset += 8 + chunkLen + (chunkLen % 2);
     }
+  } else if (isAvifBytes(bytes)) {
+    // AVIF (ISOBMFF)
+    inspectAvifContainer(bytes, details);
   }
 
-  return { camera, hasGps, colorProfile, dpi, hasExifSegment, hasXmpSegment };
+  return details;
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatMimeLabel(mime: string): string {
+  if (mime === "image/jpeg") return "JPEG (image/jpeg)";
+  if (mime === "image/png") return "PNG (image/png)";
+  if (mime === "image/webp") return "WebP (image/webp)";
+  if (mime === "image/avif") return "AVIF (image/avif)";
+  return cleanString(mime) ?? "Unknown";
+}
+
+function redactKindForField(field: string): SafeMetadataRedactionKind {
+  const lower = field.toLowerCase();
+  const local = lower.slice(lower.lastIndexOf(":") + 1);
+  if (AI_PROMPT_FIELDS.has(lower) || AI_PROMPT_FIELDS.has(local)) return "prompt";
+  if (local === "datetime") return "sensitive";
+  return "sensitive";
+}
+
+function friendlyMetadataFieldLabel(field: string): string {
+  const lower = field.toLowerCase();
+  if (lower === "software") return "Software";
+  if (lower === "xmp:creatortool" || lower === "creatortool") return "Creator tool";
+  if (lower === "generator") return "Generator";
+  if (lower === "iptcext:digitalsourcetype" || lower === "digitalsourcetype") {
+    return "IPTC digital source type";
+  }
+  if (lower === "iptc:credit") return "IPTC credit";
+  if (lower === "iptc:source") return "IPTC source";
+  if (lower === "parameters") return "AI generation parameters";
+  if (lower === "workflow") return "AI workflow graph";
+  if (lower === "prompt" || lower === "prompt:comfyui-graph") return "AI prompt / graph";
+  if (lower === "comment:novelai-params") return "NovelAI generation parameters";
+  if (lower === "description:midjourney-job") return "Midjourney job description";
+  if (lower === "usercomment:ai-parameters") return "EXIF AI generation parameters";
+  if (lower === "datetime") return "File timestamp (EXIF DateTime)";
+  if (lower === "comment") return "Embedded comment";
+  if (lower === "description") return "Embedded description";
+  const cleaned = cleanString(field);
+  return cleaned ?? "Metadata field";
+}
+
+function buildMetadataInventory(params: {
+  details: ContainerDetails;
+  format: string;
+  width?: number;
+  height?: number;
+  fileBytes?: number;
+  metadata: MetadataReport | null;
+  c2pa: C2paReport | null;
+  digitalSourceType: ForensicDigitalSource | null;
+  jpegFingerprint: JpegFingerprint | null;
+}): SafeMetadataEntry[] {
+  const items: SafeMetadataEntry[] = [];
+  const seenKeys = new Set<string>();
+
+  const push = (entry: Omit<SafeMetadataEntry, "id">) => {
+    if (items.length >= MAX_SAFE_METADATA_ENTRIES) return;
+    const dedupeKey = `${entry.category}|${entry.source}|${entry.key.toLowerCase()}|${entry.redacted ? "R" : entry.value.toLowerCase()}`;
+    if (seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+    const safeValue = entry.redacted ? REDACTED_VALUE : (cleanString(entry.value) ?? "");
+    if (!entry.redacted && safeValue.length === 0) return;
+    items.push({
+      ...entry,
+      id: `meta-${items.length + 1}`,
+      key: cleanString(entry.key) ?? "field",
+      label: cleanString(entry.label) ?? "Metadata field",
+      value: safeValue,
+    });
+  };
+
+  // 1. File overview
+  push({
+    category: "file",
+    source: "file",
+    key: "File:Format",
+    label: "Image format",
+    value: formatMimeLabel(params.format),
+    redacted: false,
+  });
+  if (
+    typeof params.width === "number" &&
+    typeof params.height === "number" &&
+    params.width > 0 &&
+    params.height > 0
+  ) {
+    push({
+      category: "file",
+      source: "file",
+      key: "File:Dimensions",
+      label: "Dimensions",
+      value: `${params.width.toLocaleString()} × ${params.height.toLocaleString()} px`,
+      redacted: false,
+    });
+  }
+  if (typeof params.fileBytes === "number" && params.fileBytes > 0) {
+    push({
+      category: "file",
+      source: "file",
+      key: "File:Size",
+      label: "File size",
+      value: `${formatByteSize(params.fileBytes)} (${params.fileBytes.toLocaleString()} bytes)`,
+      redacted: false,
+    });
+  }
+
+  // 2. Camera & EXIF
+  const exifSource =
+    params.details.containerKind === "unknown" ? "exif" : `${params.details.containerKind}-exif`;
+  if (params.details.camera) {
+    const cam = params.details.camera;
+    if (cam.make) {
+      push({
+        category: "camera",
+        source: exifSource,
+        key: "EXIF:Make",
+        label: "Camera make",
+        value: cam.make,
+        redacted: false,
+      });
+    }
+    if (cam.model) {
+      push({
+        category: "camera",
+        source: exifSource,
+        key: "EXIF:Model",
+        label: "Camera model",
+        value: cam.model,
+        redacted: false,
+      });
+    }
+    if (cam.lens) {
+      push({
+        category: "camera",
+        source: exifSource,
+        key: "EXIF:LensModel",
+        label: "Lens model",
+        value: cam.lens,
+        redacted: false,
+      });
+    }
+    if (cam.capturedAt) {
+      push({
+        category: "camera",
+        source: exifSource,
+        key: "EXIF:DateTimeOriginal",
+        label: "Captured timestamp",
+        value: cam.capturedAt,
+        redacted: false,
+      });
+    }
+    if (cam.exposure) {
+      push({
+        category: "camera",
+        source: exifSource,
+        key: "EXIF:Exposure",
+        label: "Exposure settings",
+        value: cam.exposure,
+        redacted: false,
+      });
+    }
+  }
+  if (params.details.orientation) {
+    push({
+      category: "camera",
+      source: exifSource,
+      key: "EXIF:Orientation",
+      label: "Orientation",
+      value: params.details.orientation,
+      redacted: false,
+    });
+  }
+  if (params.details.hasExifGps) {
+    push({
+      category: "camera",
+      source: exifSource,
+      key: "EXIF:GPSInfo",
+      label: "GPS coordinates",
+      value: REDACTED_VALUE,
+      redacted: true,
+      redactionKind: "gps",
+    });
+  }
+  const hasMidjourneyExifDesc = (params.metadata?.entries ?? []).some(
+    (entry) => entry.field.toLowerCase() === "description:midjourney-job",
+  );
+  const hasAiUserComment = (params.metadata?.entries ?? []).some(
+    (entry) => entry.field.toLowerCase() === "usercomment:ai-parameters",
+  );
+  for (const tag of params.details.exifRedactedTags) {
+    if (tag.key === "EXIF:ImageDescription" && hasMidjourneyExifDesc) continue;
+    if (tag.key === "EXIF:UserComment" && hasAiUserComment) continue;
+    push({
+      category: "camera",
+      source: exifSource,
+      key: tag.key,
+      label: tag.label,
+      value: REDACTED_VALUE,
+      redacted: true,
+      redactionKind: tag.kind,
+      bytes: tag.bytes,
+    });
+  }
+
+  // 3. MetadataReport entries (Software, IPTC, XMP, PNG, EXIF redacted)
+  const seenPngKeywords = new Set<string>();
+  for (const entry of params.metadata?.entries ?? []) {
+    const local = entry.field.slice(entry.field.lastIndexOf(":") + 1).toLowerCase();
+    if (entry.source === "png-text") {
+      seenPngKeywords.add(entry.field.toLowerCase());
+      const baseKw = entry.field.split(":")[0]?.toLowerCase();
+      if (baseKw) seenPngKeywords.add(baseKw);
+    }
+
+    if (entry.value === null) {
+      const cat: SafeMetadataCategory =
+        entry.source === "png-text"
+          ? "png"
+          : entry.source.endsWith("-xmp")
+            ? "xmp"
+            : entry.source === "jpeg-iptc"
+              ? "iptc"
+              : "camera";
+      push({
+        category: cat,
+        source: entry.source,
+        key: entry.field,
+        label: friendlyMetadataFieldLabel(entry.field),
+        value: REDACTED_VALUE,
+        redacted: true,
+        redactionKind: redactKindForField(entry.field),
+        bytes: entry.bytes,
+      });
+      continue;
+    }
+
+    if (local === "digitalsourcetype") {
+      const decoded = params.digitalSourceType ?? decodeDigitalSourceType(entry.value);
+      push({
+        category: "iptc",
+        source: entry.source,
+        key: entry.field,
+        label: "IPTC digital source type",
+        value: `${decoded.label} (${decoded.code})`,
+        redacted: false,
+        bytes: entry.bytes,
+      });
+    } else if (entry.source === "jpeg-iptc") {
+      push({
+        category: "iptc",
+        source: entry.source,
+        key: entry.field,
+        label: friendlyMetadataFieldLabel(entry.field),
+        value: entry.value,
+        redacted: false,
+        bytes: entry.bytes,
+      });
+    } else if (local === "software" || local === "creatortool" || local === "generator") {
+      push({
+        category: entry.source.endsWith("-xmp") ? "xmp" : "software",
+        source: entry.source,
+        key: entry.field,
+        label: friendlyMetadataFieldLabel(entry.field),
+        value: entry.value,
+        redacted: false,
+        bytes: entry.bytes,
+      });
+    } else if (entry.source === "png-text") {
+      push({
+        category: "png",
+        source: entry.source,
+        key: entry.field,
+        label: friendlyMetadataFieldLabel(entry.field),
+        value: entry.value,
+        redacted: false,
+        bytes: entry.bytes,
+      });
+    }
+  }
+
+  // Include EXIF Software discovered in container if not already captured via MetadataReport
+  if (
+    params.details.exifSoftware &&
+    !items.some(
+      (item) =>
+        item.category === "software" &&
+        item.value.toLowerCase() === params.details.exifSoftware!.toLowerCase(),
+    )
+  ) {
+    push({
+      category: "software",
+      source: exifSource,
+      key: "EXIF:Software",
+      label: "Software",
+      value: params.details.exifSoftware,
+      redacted: false,
+    });
+  }
+
+  // Include C2PA claim generators as software entries
+  for (const gen of params.c2pa?.claimGenerator ?? []) {
+    const cleaned = cleanString(gen);
+    if (cleaned) {
+      push({
+        category: "software",
+        source: "c2pa",
+        key: "C2PA:ClaimGenerator",
+        label: "C2PA claim generator",
+        value: cleaned,
+        redacted: false,
+      });
+    }
+  }
+
+  // Surface any additional unclassified PNG text chunks strictly redacted (never expose raw values)
+  for (const chunk of params.details.extraPngTextChunks) {
+    if (seenPngKeywords.has(chunk.keyword.toLowerCase())) continue;
+    push({
+      category: "png",
+      source: "png-text",
+      key: `PNG:${chunk.keyword}`,
+      label: `PNG text chunk (${chunk.keyword})`,
+      value: REDACTED_VALUE,
+      redacted: true,
+      redactionKind: redactKindForField(chunk.keyword),
+      bytes: chunk.bytes,
+    });
+  }
+
+  // 4. XMP privacy/presence entries
+  const xmpSource =
+    params.details.containerKind === "unknown" ? "xmp" : `${params.details.containerKind}-xmp`;
+  if (params.details.hasXmpGps) {
+    push({
+      category: "xmp",
+      source: xmpSource,
+      key: "XMP:GPSCoordinates",
+      label: "XMP GPS location",
+      value: REDACTED_VALUE,
+      redacted: true,
+      redactionKind: "gps",
+    });
+  }
+  if (params.details.hasXmpPii) {
+    push({
+      category: "xmp",
+      source: xmpSource,
+      key: "XMP:CreatorPII",
+      label: "XMP author / owner details",
+      value: REDACTED_VALUE,
+      redacted: true,
+      redactionKind: "pii",
+    });
+  }
+  if (params.details.hasXmpSegment && !items.some((i) => i.category === "xmp")) {
+    push({
+      category: "xmp",
+      source: xmpSource,
+      key: "XMP:Packet",
+      label: "Embedded XMP packet",
+      value: "Present in container",
+      redacted: false,
+    });
+  }
+
+  // 5. Container & colour profile & JPEG/C2PA structure
+  if (params.details.colorProfile) {
+    push({
+      category: "container",
+      source: "container",
+      key: "Container:ColorProfile",
+      label: "Colour profile",
+      value: params.details.colorProfile,
+      redacted: false,
+    });
+  }
+  if (params.details.dpi !== null) {
+    push({
+      category: "container",
+      source: "container",
+      key: "Container:DPI",
+      label: "Declared resolution",
+      value: `${params.details.dpi} DPI`,
+      redacted: false,
+    });
+  }
+  if (params.details.jpegCommentBytes !== null && params.details.jpegCommentBytes > 0) {
+    push({
+      category: "container",
+      source: "jpeg-com",
+      key: "JPEG:COM",
+      label: "JPEG comment segment",
+      value: REDACTED_VALUE,
+      redacted: true,
+      redactionKind: "sensitive",
+      bytes: params.details.jpegCommentBytes,
+    });
+  }
+  if (params.jpegFingerprint && params.jpegFingerprint.dqtTableCount > 0) {
+    const fp = params.jpegFingerprint;
+    const parts: string[] = [];
+    if (fp.estimatedQuality !== null) parts.push(`~Q${fp.estimatedQuality}`);
+    if (fp.subsampling !== "unknown") parts.push(fp.subsampling);
+    parts.push(fp.progressive ? "Progressive" : "Baseline");
+    parts.push(fp.matchesStandardAnnexK ? "Standard Annex-K DQT" : "Custom DQT");
+    if (fp.doubleCompressionSuspected) parts.push("Re-encoding suspected");
+    push({
+      category: "container",
+      source: "jpeg-dqt",
+      key: "JPEG:Encoding",
+      label: "JPEG encoding structure",
+      value: parts.join(" · "),
+      redacted: false,
+    });
+  }
+
+  const detectedBlocks: string[] = [];
+  if (params.details.hasExifSegment) detectedBlocks.push("EXIF");
+  if (params.details.hasXmpSegment) detectedBlocks.push("XMP");
+  if (params.details.hasIptcSegment) detectedBlocks.push("IPTC");
+  if (params.details.hasIccProfile) detectedBlocks.push("ICC profile");
+  if (params.details.hasPngText) detectedBlocks.push("PNG text");
+  if (params.c2pa?.manifestPresent) detectedBlocks.push("C2PA");
+
+  push({
+    category: "container",
+    source: "container",
+    key: "Container:Blocks",
+    label: "Embedded metadata blocks",
+    value: detectedBlocks.length > 0 ? detectedBlocks.join(", ") : "None detected",
+    redacted: false,
+  });
+
+  if (params.c2pa?.manifestPresent) {
+    const stateLabel =
+      params.c2pa.validationState === "Trusted"
+        ? "Verified signature & trusted signer"
+        : params.c2pa.validationState === "Valid"
+          ? "Valid signature (untrusted signer)"
+          : params.c2pa.validationState === "Invalid"
+            ? "Failed verification"
+            : "Incomplete verification";
+    push({
+      category: "container",
+      source: "c2pa",
+      key: "C2PA:Validation",
+      label: "Content Credentials status",
+      value: stateLabel,
+      redacted: false,
+    });
+    if (params.c2pa.signature?.issuer) {
+      push({
+        category: "container",
+        source: "c2pa",
+        key: "C2PA:Issuer",
+        label: "Credential issuer",
+        value: params.c2pa.signature.issuer,
+        redacted: false,
+      });
+    }
+  }
+
+  return items;
+}
+
+export function extractSafeMetadataInventory(
+  bytes: ArrayBuffer,
+  options: {
+    format: string;
+    width?: number;
+    height?: number;
+    fileBytes?: number;
+    metadata: MetadataReport | null;
+    c2pa: C2paReport | null;
+  },
+): SafeMetadataEntry[] {
+  const data = new Uint8Array(bytes);
+  const details = inspectContainerDetails(data);
+  let digitalSourceType: ForensicDigitalSource | null = null;
+  for (const entry of options.metadata?.entries ?? []) {
+    const local = entry.field.slice(entry.field.lastIndexOf(":") + 1).toLowerCase();
+    if (local === "digitalsourcetype" && entry.value) {
+      digitalSourceType = decodeDigitalSourceType(entry.value);
+      break;
+    }
+  }
+  const jpegFingerprint =
+    options.format === "image/jpeg" ||
+    (data.byteLength >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff)
+      ? inspectJpegFingerprint(data)
+      : null;
+
+  return buildMetadataInventory({
+    details,
+    format: options.format,
+    width: options.width,
+    height: options.height,
+    fileBytes: options.fileBytes ?? data.byteLength,
+    metadata: options.metadata,
+    c2pa: options.c2pa,
+    digitalSourceType,
+    jpegFingerprint,
+  });
 }
 
 export function inspectForensicContext(
@@ -466,6 +1599,7 @@ export function inspectForensicContext(
   const softwareSet = new Set<string>();
   let digitalSourceType: ForensicDigitalSource | null = null;
   let redactedFieldCount = 0;
+  let hasMetadataTimestamp = false;
 
   for (const entry of options.metadata?.entries ?? []) {
     const local = entry.field.slice(entry.field.lastIndexOf(":") + 1).toLowerCase();
@@ -479,7 +1613,13 @@ export function inspectForensicContext(
       if (cleaned) softwareSet.add(cleaned);
     } else if (entry.value === null) {
       redactedFieldCount += 1;
+      if (local === "datetime") hasMetadataTimestamp = true;
     }
+  }
+
+  // Also lift EXIF Software discovered directly from container if not already present
+  if (details.exifSoftware) {
+    softwareSet.add(details.exifSoftware);
   }
 
   // Also lift C2PA claimGenerator if present and not redundant
@@ -545,6 +1685,31 @@ export function inspectForensicContext(
       ? inspectJpegFingerprint(data)
       : null;
 
+  const piiFieldCount =
+    details.exifRedactedTags.filter((tag) => tag.kind === "pii").length +
+    (details.hasXmpPii ? 1 : 0);
+
+  const containerBlocks: ForensicContainerBlocks = {
+    hasExif: details.hasExifSegment,
+    hasXmp: details.hasXmpSegment,
+    hasIcc: details.hasIccProfile,
+    hasIptc: details.hasIptcSegment,
+    hasPngText: details.hasPngText,
+    metadataBlockCount: details.metadataBlockCount + (hasC2pa ? 1 : 0),
+  };
+
+  const metadataInventory = buildMetadataInventory({
+    details,
+    format: options.format,
+    width: options.width,
+    height: options.height,
+    fileBytes: data.byteLength,
+    metadata: options.metadata,
+    c2pa: options.c2pa,
+    digitalSourceType,
+    jpegFingerprint,
+  });
+
   return {
     camera: details.camera,
     software: [...softwareSet].slice(0, 6),
@@ -552,10 +1717,15 @@ export function inspectForensicContext(
     privacy: {
       hasGps: details.hasGps,
       redactedFieldCount,
+      piiFieldCount,
+      hasTimestamps:
+        details.hasDateTime || hasMetadataTimestamp || Boolean(details.camera?.capturedAt),
     },
     colorProfile: details.colorProfile,
     dpi: details.dpi,
     deliveryClues,
     jpegFingerprint,
+    containerBlocks,
+    metadataInventory,
   };
 }

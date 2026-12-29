@@ -1,5 +1,7 @@
 import type { Finding, FindingScope } from "./analysis";
-import { deriveHeadline, type CheckOutcome, type HeadlineKind } from "./headline";
+import { deriveHeadline, type CheckOutcome, type HeadlineKind, type VerdictTone } from "./headline";
+
+export type { VerdictTone };
 
 /**
  * A qualitative description of what the available evidence can support.
@@ -32,58 +34,88 @@ export type EvidenceGuide = {
   label: string;
   explanation: string;
   nextStep: string;
+  /** True when a signed record is present but its signer is outside the trust list. */
+  isUntrustedSigner?: boolean;
+  /** Semantic color tone so untrusted/unverified signers style as amber caution, never green. */
+  verdictTone?: VerdictTone;
 };
 
-type GuideCopy = Pick<EvidenceGuide, "strength" | "label" | "nextStep">;
+type GuideCopy = Pick<
+  EvidenceGuide,
+  "strength" | "label" | "nextStep" | "isUntrustedSigner" | "verdictTone"
+>;
 
 const GUIDE_COPY: Record<EvidenceGuideKind, GuideCopy> = {
   "trusted-ai": {
     strength: "strong",
     label: "Trusted AI provenance",
     nextStep: "Review the recorded scope and history below.",
+    isUntrustedSigner: false,
+    verdictTone: "ai",
   },
   "provider-ai": {
     strength: "strong",
     label: "Provider AI signal",
     nextStep: "Review the provider finding and scope below.",
+    isUntrustedSigner: false,
+    verdictTone: "ai",
   },
   "unverified-ai": {
     strength: "limited",
     label: "Unverified AI clue",
     nextStep: "Treat as a lead and check the original file.",
+    isUntrustedSigner: false,
+    verdictTone: "ai",
   },
   "trusted-credentials": {
     strength: "supporting",
     label: "Verified content record",
     nextStep: "Review the capture or edit history below.",
+    isUntrustedSigner: false,
+    verdictTone: "verified",
   },
   "untrusted-credentials": {
     strength: "limited",
     label: "Signed record, signer unverified",
     nextStep: "Use as context only; check the original source.",
+    isUntrustedSigner: true,
+    verdictTone: "caution",
   },
   "invalid-or-incomplete": {
     strength: "incomplete",
     label: "Could not verify the record",
     nextStep: "Retry with the original file.",
+    isUntrustedSigner: false,
+    verdictTone: "caution",
   },
   incomplete: {
     strength: "incomplete",
     label: "Checks incomplete",
     nextStep: "Retry with the original image.",
+    isUntrustedSigner: false,
+    verdictTone: "caution",
   },
   "no-signals": {
     strength: "none",
     label: "No supported signal found",
     nextStep:
       "Treat as unknown, not proof of human authorship. Try the pixel or visual scans below.",
+    isUntrustedSigner: false,
+    verdictTone: "neutral",
   },
   conflicting: {
     strength: "conflicting",
     label: "Conflicting signals",
     nextStep: "Review each finding and check the original source.",
+    isUntrustedSigner: false,
+    verdictTone: "conflict",
   },
 };
+
+export function getEvidenceVerdictTone(evidence: EvidenceGuide): VerdictTone {
+  if (evidence.verdictTone) return evidence.verdictTone;
+  return GUIDE_COPY[evidence.kind].verdictTone ?? "neutral";
+}
 
 function findingsFrom(outcomes: readonly CheckOutcome[]): Finding[] {
   return outcomes.flatMap((outcome) => (outcome.status === "completed" ? outcome.findings : []));
@@ -296,6 +328,8 @@ export function deriveEvidenceGuide(outcomes: readonly CheckOutcome[]): Evidence
       label: "Checks in progress",
       explanation: "Some checks are still running.",
       nextStep: "Wait for remaining checks, or cancel.",
+      isUntrustedSigner: false,
+      verdictTone: "caution",
     };
   }
   return guide(classify(headline.kind, findings), findings);

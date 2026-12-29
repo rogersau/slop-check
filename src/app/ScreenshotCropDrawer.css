@@ -391,10 +391,28 @@
   border-top: 1px solid var(--line);
 }
 
+@media (hover: none) {
+  .screenshot-keyboard-only {
+    display: none;
+  }
+
+  .screenshot-preset-btn,
+  .screenshot-close-btn {
+    min-height: 44px;
+    padding: 0 14px;
+  }
+}
+
 /* ---------- Responsive (320px -> desktop) ---------- */
 @media (max-width: 44rem) {
   .screenshot-drawer {
     padding: 14px;
+  }
+
+  .screenshot-preset-btn,
+  .screenshot-close-btn {
+    min-height: 44px;
+    padding: 0 14px;
   }
 
   .screenshot-workspace {

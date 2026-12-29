@@ -9,10 +9,16 @@ export type HeadlineKind =
   | "incomplete"
   | "review";
 
+export type VerdictTone = "ai" | "verified" | "caution" | "neutral" | "conflict";
+
 export type Headline = {
   kind: HeadlineKind;
   title: string;
   detail: string;
+  /** True when a signed record is present but its signer is not confirmed by the trust list. */
+  isUntrustedSigner?: boolean;
+  /** Semantic color tone so unverified/untrusted signers style as amber caution, never green. */
+  verdictTone?: VerdictTone;
 };
 
 export type CoverageSummary = {
@@ -65,8 +71,31 @@ const HEADLINES: Record<HeadlineKind, { title: string; detail: string }> = {
   },
 };
 
+const DEFAULT_HEADLINE_TONE: Record<HeadlineKind, VerdictTone> = {
+  "ai-provenance": "ai",
+  "ai-related": "ai",
+  credentials: "verified",
+  "unverified-credentials": "caution",
+  "no-signals": "neutral",
+  incomplete: "caution",
+  review: "conflict",
+};
+
+export function getHeadlineVerdictTone(headlineValue: Headline): VerdictTone {
+  if (headlineValue.verdictTone) return headlineValue.verdictTone;
+  if (headlineValue.kind === "credentials" && headlineValue.isUntrustedSigner) {
+    return "caution";
+  }
+  return DEFAULT_HEADLINE_TONE[headlineValue.kind];
+}
+
 function headline(kind: HeadlineKind, overrides: Partial<Omit<Headline, "kind">> = {}): Headline {
-  return { kind, ...HEADLINES[kind], ...overrides };
+  const verdictTone =
+    overrides.verdictTone ??
+    (kind === "credentials" && overrides.isUntrustedSigner
+      ? "caution"
+      : DEFAULT_HEADLINE_TONE[kind]);
+  return { kind, ...HEADLINES[kind], verdictTone, ...overrides };
 }
 
 function pendingHeadline(): Headline {
@@ -210,9 +239,11 @@ export function deriveHeadline(outcomes: CheckOutcome[]): Headline {
   if (established.length > 0) {
     const trustedRecord = established.some((finding) => finding.validation === "trusted");
     return trustedRecord
-      ? headline("credentials")
+      ? headline("credentials", { isUntrustedSigner: false, verdictTone: "verified" })
       : headline("credentials", {
           detail: "Signed record found, but the signer is not confirmed by the trust list.",
+          isUntrustedSigner: true,
+          verdictTone: "caution",
         });
   }
 

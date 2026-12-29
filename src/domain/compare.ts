@@ -1,9 +1,28 @@
 import type { ForensicContext } from "../analysis/forensicContext";
 import { METADATA_RULES } from "../analysis/metadataRules";
+import type { PixelForensicsMetrics } from "../analysis/pixelForensics";
+import type { VisualModelResult } from "../analysis/visualModel";
 import type { ImageInfo } from "../acquisition/imageInfo";
 import type { Finding } from "./analysis";
 import type { Headline } from "./headline";
 import type { SanitisedReport } from "./report";
+import type {
+  FusionJpegFingerprint,
+  FusionPixelMetrics,
+  FusionVisualResult,
+  FusionWatermarkReport,
+} from "./signalFusion";
+
+export type CompareLayerSummary = {
+  watermarks?: FusionWatermarkReport | null;
+  jpegFingerprint?: FusionJpegFingerprint | null;
+  pixelMetrics?: PixelForensicsMetrics | FusionPixelMetrics | null;
+  pixelPhase?: "deferred" | "running" | "ready" | "error";
+  visualResult?: VisualModelResult | FusionVisualResult | null;
+  visualStatus?: "idle" | "running" | "completed" | "cancelled" | "error";
+};
+
+export type CompareLayerSummariesMap = Record<string, CompareLayerSummary | undefined>;
 
 export type CompareItem = {
   id: string;
@@ -16,9 +35,19 @@ export type CompareItem = {
   hasC2pa: boolean;
   c2paValidationState: string | null;
   forensics: ForensicContext | null;
+  /** Optional L1–L4 enrichments (100% backward-compatible). */
+  watermarks?: FusionWatermarkReport | null;
+  pixelMetrics?: PixelForensicsMetrics | FusionPixelMetrics | null;
+  visualResult?: VisualModelResult | FusionVisualResult | null;
 };
 
-export type CompareGroup = "Content Credentials" | "Metadata" | "File";
+export type CompareGroup =
+  | "Content Credentials"
+  | "Metadata"
+  | "Pixel Forensics"
+  | "Visual AI Scan"
+  | "File";
+
 export type CompareDiff = "kept" | "stripped" | "changed" | "added" | "absent";
 
 export type CompareRow = {
@@ -29,6 +58,12 @@ export type CompareRow = {
   b: string | null;
   diff: CompareDiff;
   delta?: string;
+};
+
+export type BuildComparisonOptions = {
+  leftLayers?: CompareLayerSummary | null;
+  rightLayers?: CompareLayerSummary | null;
+  layerSummaries?: CompareLayerSummariesMap | null;
 };
 
 export type ComparisonReport = {
@@ -77,6 +112,13 @@ function signalDiff(a: string | null, b: string | null): CompareDiff {
   return a === b ? "kept" : "changed";
 }
 
+function comparisonDiffNoStrip(a: string | null, b: string | null): CompareDiff {
+  if (a === null && b === null) return "absent";
+  if (a === null && b !== null) return "added";
+  if (a !== null && b === null) return "changed";
+  return a === b ? "kept" : "changed";
+}
+
 function pctDelta(a: number, b: number, unit: string): string | undefined {
   if (a <= 0 || a === b) return undefined;
   const pct = Math.round(((b - a) / a) * 100);
@@ -85,18 +127,181 @@ function pctDelta(a: number, b: number, unit: string): string | undefined {
   return `${sign}${Math.abs(pct)}% ${unit}`;
 }
 
-export function buildComparison(left: CompareItem, right: CompareItem): ComparisonReport {
+export function formatWatermarkSummary(
+  watermarks?: FusionWatermarkReport | null,
+  findings?: readonly Finding[],
+): string | null {
+  const labels: string[] = [];
+  const seen = new Set<string>();
+
+  for (const hit of watermarks?.hits ?? []) {
+    const entry = `${hit.label} (${hit.confidence})`;
+    if (!seen.has(entry)) {
+      seen.add(entry);
+      labels.push(entry);
+    }
+  }
+
+  for (const finding of findings ?? []) {
+    if (finding.kind !== "watermark" || finding.detection !== "detected") continue;
+    const entry = finding.issuer
+      ? `${finding.issuer} (${finding.technique})`
+      : `Watermark (${finding.technique})`;
+    if (!seen.has(entry)) {
+      seen.add(entry);
+      labels.push(entry);
+    }
+  }
+
+  return labels.length > 0 ? labels.join("; ") : null;
+}
+
+export function formatJpegFingerprintShort(
+  fp: FusionJpegFingerprint | null | undefined,
+): string | null {
+  if (!fp) return null;
+  const parts: string[] = [];
+  if (fp.estimatedQuality !== null) parts.push(`~Q${fp.estimatedQuality}`);
+  if (fp.subsampling && fp.subsampling !== "unknown") parts.push(fp.subsampling);
+  parts.push(fp.matchesStandardAnnexK ? "Standard tables" : "Custom tables");
+  if (fp.doubleCompressionSuspected) parts.push("re-saved?");
+  return parts.join(" · ");
+}
+
+function hasFullPixelMetrics(
+  metrics: PixelForensicsMetrics | FusionPixelMetrics | null | undefined,
+): metrics is PixelForensicsMetrics {
+  return Boolean(metrics && "ela" in metrics && "noise" in metrics && "fft" in metrics);
+}
+
+function formatOverallPixel(
+  metrics: PixelForensicsMetrics | FusionPixelMetrics | null | undefined,
+  phase?: CompareLayerSummary["pixelPhase"],
+): string | null {
+  if (metrics) {
+    if (metrics.overallAnomalyLevel === "notable") return "Notable anomalies";
+    if (metrics.overallAnomalyLevel === "mild") return "Mild variations";
+    return "Typical";
+  }
+  if (phase === "running") return "Running…";
+  if (phase === "deferred") return "Paused (large image)";
+  if (phase === "error") return "Error";
+  return null;
+}
+
+function statusWord(status: "elevated" | "typical" | "inconclusive"): string {
+  if (status === "elevated") return "Flagged";
+  if (status === "typical") return "Normal";
+  return "Unclear";
+}
+
+function formatPixelIndicator(
+  metrics: PixelForensicsMetrics | FusionPixelMetrics | null | undefined,
+  ids: readonly string[],
+): string | null {
+  if (!metrics) return null;
+  const matched = metrics.indicators.filter((ind) => ids.includes(ind.id));
+  if (matched.length === 0) return null;
+  const elevated = matched.find((ind) => ind.status === "elevated");
+  const primary = elevated ?? matched.find((ind) => ind.status === "typical") ?? matched[0]!;
+  let text = statusWord(primary.status);
+
+  if (hasFullPixelMetrics(metrics)) {
+    if (primary.id === "ela-splice") {
+      text = `${text} (${metrics.ela.regionVarianceRatio.toFixed(1)}×)`;
+    } else if (primary.id === "noise-inconsistency") {
+      text = `${text} (${metrics.noise.varianceRatio.toFixed(1)}×)`;
+    } else if (primary.id === "fft-periodic" || primary.id === "fft-rolloff") {
+      text = `${text} (${metrics.fft.periodicSpikeRatio.toFixed(1)}× peak)`;
+    } else if (primary.id === "cfa-demosaic") {
+      text = metrics.cfa.applicable
+        ? `${text} (${metrics.cfa.bayerScore.toFixed(2)})`
+        : "Not applicable";
+    }
+  }
+
+  return text;
+}
+
+function formatCaptureMedium(
+  metrics: PixelForensicsMetrics | FusionPixelMetrics | null | undefined,
+): string | null {
+  if (!metrics) return null;
+  const parts: string[] = [];
+  if (metrics.recapture && metrics.recapture.likelihoodTier !== "none") {
+    if (metrics.recapture.surfaceClassification === "likely-print") {
+      parts.push("Photo of print");
+    } else if (metrics.recapture.surfaceClassification === "likely-screen") {
+      parts.push("Photo of screen");
+    } else {
+      parts.push("Possible print/screen photo");
+    }
+  }
+  if (metrics.screenshotCrop?.detected) {
+    parts.push("Phone screenshot framing");
+  }
+  return parts.length > 0 ? parts.join("; ") : null;
+}
+
+function formatVisualVerdict(
+  result: VisualModelResult | FusionVisualResult | null | undefined,
+  status?: CompareLayerSummary["visualStatus"],
+): string | null {
+  if (result) return result.verdictLabel;
+  if (status === "running") return "Running…";
+  if (status === "error") return "Error";
+  if (status === "cancelled") return "Cancelled";
+  return null;
+}
+
+function formatVisualMode(
+  result: VisualModelResult | FusionVisualResult | null | undefined,
+): string | null {
+  if (!result) return null;
+  const parts: string[] = [];
+  parts.push(result.scanTier === "deep" ? "Deep Scan" : "Standard");
+  if (result.scanMode === "printed-poster") parts.push("Printed poster");
+  if (result.croppedRegion) parts.push("Cropped screenshot");
+  return parts.join(" · ");
+}
+
+function resolveItemLayers(
+  item: CompareItem,
+  explicit: CompareLayerSummary | null | undefined,
+  map: CompareLayerSummariesMap | null | undefined,
+): CompareLayerSummary {
+  const fromMap = map?.[item.id];
+  return {
+    watermarks: explicit?.watermarks ?? fromMap?.watermarks ?? item.watermarks ?? null,
+    jpegFingerprint:
+      explicit?.jpegFingerprint ??
+      fromMap?.jpegFingerprint ??
+      item.forensics?.jpegFingerprint ??
+      null,
+    pixelMetrics: explicit?.pixelMetrics ?? fromMap?.pixelMetrics ?? item.pixelMetrics ?? null,
+    pixelPhase: explicit?.pixelPhase ?? fromMap?.pixelPhase,
+    visualResult: explicit?.visualResult ?? fromMap?.visualResult ?? item.visualResult ?? null,
+    visualStatus: explicit?.visualStatus ?? fromMap?.visualStatus,
+  };
+}
+
+export function buildComparisonRows(
+  left: CompareItem,
+  right: CompareItem,
+  options: BuildComparisonOptions = {},
+): CompareRow[] {
   const identicalBytes =
     left.hashSha256 !== null && right.hashSha256 !== null && left.hashSha256 === right.hashSha256;
-  const sizeDeltaPercent =
-    left.info.bytes > 0
-      ? Math.round(((right.info.bytes - left.info.bytes) / left.info.bytes) * 100)
-      : null;
+
+  const leftLayers = resolveItemLayers(left, options.leftLayers, options.layerSummaries);
+  const rightLayers = resolveItemLayers(right, options.rightLayers, options.layerSummaries);
 
   const leftC2pa = left.hasC2pa ? "Present" : null;
   const rightC2pa = right.hasC2pa ? "Present" : null;
   const leftTrust = left.hasC2pa ? (left.c2paValidationState ?? "Unverified") : null;
   const rightTrust = right.hasC2pa ? (right.c2paValidationState ?? "Unverified") : null;
+  const leftWatermarks = formatWatermarkSummary(leftLayers.watermarks, left.findings);
+  const rightWatermarks = formatWatermarkSummary(rightLayers.watermarks, right.findings);
 
   const leftIptc = left.forensics?.digitalSourceType?.label ?? null;
   const rightIptc = right.forensics?.digitalSourceType?.label ?? null;
@@ -122,8 +327,28 @@ export function buildComparison(left: CompareItem, right: CompareItem): Comparis
   const leftProfile = left.forensics?.colorProfile ?? null;
   const rightProfile = right.forensics?.colorProfile ?? null;
 
+  const leftJpegFp = leftLayers.jpegFingerprint ?? null;
+  const rightJpegFp = rightLayers.jpegFingerprint ?? null;
+  const leftJpegText = formatJpegFingerprintShort(leftJpegFp);
+  const rightJpegText = formatJpegFingerprintShort(rightJpegFp);
+  let jpegDelta: string | undefined;
+  if (
+    leftJpegFp?.estimatedQuality !== null &&
+    leftJpegFp?.estimatedQuality !== undefined &&
+    rightJpegFp?.estimatedQuality !== null &&
+    rightJpegFp?.estimatedQuality !== undefined &&
+    leftJpegFp.estimatedQuality !== rightJpegFp.estimatedQuality
+  ) {
+    const dq = rightJpegFp.estimatedQuality - leftJpegFp.estimatedQuality;
+    jpegDelta = `${dq > 0 ? "+" : "−"}${Math.abs(dq)} Q`;
+  } else if (leftJpegText && !rightJpegText && right.info.format !== "jpeg") {
+    jpegDelta = `Re-encoded as ${rightFmt}`;
+  } else if (!leftJpegText && rightJpegText && left.info.format !== "jpeg") {
+    jpegDelta = `Re-encoded from ${leftFmt}`;
+  }
+
   const rows: CompareRow[] = [
-    // Content Credentials
+    // Layer 1: Content Credentials & Watermarks
     {
       id: "c2pa-manifest",
       group: "Content Credentials",
@@ -140,7 +365,15 @@ export function buildComparison(left: CompareItem, right: CompareItem): Comparis
       b: rightTrust,
       diff: signalDiff(leftTrust, rightTrust),
     },
-    // Metadata
+    {
+      id: "watermarks",
+      group: "Content Credentials",
+      label: "Watermarks (open / provider)",
+      a: leftWatermarks,
+      b: rightWatermarks,
+      diff: signalDiff(leftWatermarks, rightWatermarks),
+    },
+    // Layer 2: Metadata
     {
       id: "iptc-dst",
       group: "Metadata",
@@ -205,15 +438,174 @@ export function buildComparison(left: CompareItem, right: CompareItem): Comparis
       b: rightPrompt,
       diff: signalDiff(leftPrompt, rightPrompt),
     },
-    // File
-    {
-      id: "format",
+  ];
+
+  // Layer 3: Pixel Forensics (included when either side has L3 data or phase)
+  const hasPixelInfo = Boolean(
+    leftLayers.pixelMetrics ||
+    rightLayers.pixelMetrics ||
+    leftLayers.pixelPhase ||
+    rightLayers.pixelPhase,
+  );
+  if (hasPixelInfo) {
+    const leftOverall = formatOverallPixel(leftLayers.pixelMetrics, leftLayers.pixelPhase);
+    const rightOverall = formatOverallPixel(rightLayers.pixelMetrics, rightLayers.pixelPhase);
+    const leftEla = formatPixelIndicator(leftLayers.pixelMetrics, ["ela-splice"]);
+    const rightEla = formatPixelIndicator(rightLayers.pixelMetrics, ["ela-splice"]);
+    const leftNoise = formatPixelIndicator(leftLayers.pixelMetrics, ["noise-inconsistency"]);
+    const rightNoise = formatPixelIndicator(rightLayers.pixelMetrics, ["noise-inconsistency"]);
+    const leftFft = formatPixelIndicator(leftLayers.pixelMetrics, ["fft-periodic", "fft-rolloff"]);
+    const rightFft = formatPixelIndicator(rightLayers.pixelMetrics, [
+      "fft-periodic",
+      "fft-rolloff",
+    ]);
+    const leftCfa = formatPixelIndicator(leftLayers.pixelMetrics, ["cfa-demosaic"]);
+    const rightCfa = formatPixelIndicator(rightLayers.pixelMetrics, ["cfa-demosaic"]);
+    const leftCapture = formatCaptureMedium(leftLayers.pixelMetrics);
+    const rightCapture = formatCaptureMedium(rightLayers.pixelMetrics);
+
+    rows.push(
+      {
+        id: "pixel-overall",
+        group: "Pixel Forensics",
+        label: "Pixel forensics overall",
+        a: leftOverall,
+        b: rightOverall,
+        diff: comparisonDiffNoStrip(leftOverall, rightOverall),
+      },
+      {
+        id: "pixel-ela",
+        group: "Pixel Forensics",
+        label: "Compression check (ELA)",
+        a: leftEla,
+        b: rightEla,
+        diff: comparisonDiffNoStrip(leftEla, rightEla),
+      },
+      {
+        id: "pixel-noise",
+        group: "Pixel Forensics",
+        label: "Grain consistency (Noise)",
+        a: leftNoise,
+        b: rightNoise,
+        diff: comparisonDiffNoStrip(leftNoise, rightNoise),
+      },
+      {
+        id: "pixel-fft",
+        group: "Pixel Forensics",
+        label: "Grid & sharpness (2D FFT)",
+        a: leftFft,
+        b: rightFft,
+        diff: comparisonDiffNoStrip(leftFft, rightFft),
+      },
+      {
+        id: "pixel-cfa",
+        group: "Pixel Forensics",
+        label: "Camera sensor (Bayer CFA)",
+        a: leftCfa,
+        b: rightCfa,
+        diff: comparisonDiffNoStrip(leftCfa, rightCfa),
+      },
+    );
+
+    if (leftCapture || rightCapture) {
+      rows.push({
+        id: "pixel-capture-context",
+        group: "Pixel Forensics",
+        label: "Capture medium clues",
+        a: leftCapture,
+        b: rightCapture,
+        diff: comparisonDiffNoStrip(leftCapture, rightCapture),
+      });
+    }
+  }
+
+  // Layer 4: Visual AI Scan (included when either side has L4 data or status)
+  const hasVisualInfo = Boolean(
+    leftLayers.visualResult ||
+    rightLayers.visualResult ||
+    (leftLayers.visualStatus && leftLayers.visualStatus !== "idle") ||
+    (rightLayers.visualStatus && rightLayers.visualStatus !== "idle"),
+  );
+  if (hasVisualInfo) {
+    const leftVerdict = formatVisualVerdict(leftLayers.visualResult, leftLayers.visualStatus);
+    const rightVerdict = formatVisualVerdict(rightLayers.visualResult, rightLayers.visualStatus);
+    const leftScore =
+      leftLayers.visualResult && Number.isFinite(leftLayers.visualResult.aiScore)
+        ? leftLayers.visualResult.aiScore
+        : null;
+    const rightScore =
+      rightLayers.visualResult && Number.isFinite(rightLayers.visualResult.aiScore)
+        ? rightLayers.visualResult.aiScore
+        : null;
+    const leftScoreText = leftScore !== null ? leftScore.toFixed(3) : null;
+    const rightScoreText = rightScore !== null ? rightScore.toFixed(3) : null;
+    let scoreDelta: string | undefined;
+    if (leftScore !== null && rightScore !== null) {
+      const diffScore = rightScore - leftScore;
+      if (Math.abs(diffScore) >= 0.001) {
+        scoreDelta = `${diffScore > 0 ? "+" : "−"}${Math.abs(diffScore).toFixed(3)}`;
+      }
+    } else if (leftScore !== null && rightScore === null) {
+      scoreDelta = "Not run on B";
+    } else if (leftScore === null && rightScore !== null) {
+      scoreDelta = "Not run on A";
+    }
+
+    const leftMode = formatVisualMode(leftLayers.visualResult);
+    const rightMode = formatVisualMode(rightLayers.visualResult);
+
+    rows.push(
+      {
+        id: "visual-verdict",
+        group: "Visual AI Scan",
+        label: "Visual AI verdict",
+        a: leftVerdict ?? "Not run",
+        b: rightVerdict ?? "Not run",
+        diff: comparisonDiffNoStrip(leftVerdict, rightVerdict),
+      },
+      {
+        id: "visual-score",
+        group: "Visual AI Scan",
+        label: "Visual score (heuristic, 0–1)",
+        a: leftScoreText,
+        b: rightScoreText,
+        diff: comparisonDiffNoStrip(leftScoreText, rightScoreText),
+        delta: scoreDelta,
+      },
+      {
+        id: "visual-mode",
+        group: "Visual AI Scan",
+        label: "Visual scan mode",
+        a: leftMode,
+        b: rightMode,
+        diff: comparisonDiffNoStrip(leftMode, rightMode),
+      },
+    );
+  }
+
+  // File & Container
+  rows.push({
+    id: "format",
+    group: "File",
+    label: "Format",
+    a: leftFmt,
+    b: rightFmt,
+    diff: leftFmt === rightFmt ? "kept" : "changed",
+  });
+
+  if (leftJpegText !== null || rightJpegText !== null) {
+    rows.push({
+      id: "jpeg-fingerprint",
       group: "File",
-      label: "Format",
-      a: leftFmt,
-      b: rightFmt,
-      diff: leftFmt === rightFmt ? "kept" : "changed",
-    },
+      label: "JPEG fingerprint",
+      a: leftJpegText,
+      b: rightJpegText,
+      diff: comparisonDiffNoStrip(leftJpegText, rightJpegText),
+      delta: jpegDelta,
+    });
+  }
+
+  rows.push(
     {
       id: "icc",
       group: "File",
@@ -253,9 +645,34 @@ export function buildComparison(left: CompareItem, right: CompareItem): Comparis
       diff: identicalBytes ? "kept" : "absent",
       delta: identicalBytes ? "Identical file" : "Different bytes",
     },
-  ];
+  );
 
-  const signalRows = rows.filter((r) => r.group !== "File");
+  return rows;
+}
+
+export function buildComparison(
+  left: CompareItem,
+  right: CompareItem,
+  options: BuildComparisonOptions = {},
+): ComparisonReport {
+  const identicalBytes =
+    left.hashSha256 !== null && right.hashSha256 !== null && left.hashSha256 === right.hashSha256;
+  const sizeDeltaPercent =
+    left.info.bytes > 0
+      ? Math.round(((right.info.bytes - left.info.bytes) / left.info.bytes) * 100)
+      : null;
+
+  const rows = buildComparisonRows(left, right, options);
+
+  const leftDims = `${left.info.width} × ${left.info.height}`;
+  const rightDims = `${right.info.width} × ${right.info.height}`;
+  const leftFmt = left.info.format.toUpperCase();
+  const rightFmt = right.info.format.toUpperCase();
+
+  // Only count L1 provenance & L2 metadata survival for the stripped-signals takeaway.
+  const signalRows = rows.filter(
+    (r) => r.group === "Content Credentials" || r.group === "Metadata",
+  );
   const totalInA = signalRows.filter((r) => r.a !== null).length;
   const keptCount = signalRows.filter((r) => r.a !== null && r.diff === "kept").length;
   const strippedLabels = signalRows

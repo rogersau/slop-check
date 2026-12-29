@@ -24,30 +24,45 @@ export type PixelForensicsController = {
   trigger: () => void;
 };
 
+export function shouldDeferPixelForensics(
+  info: ImageInfo | null,
+  hasBlob: boolean,
+  hasScanId: boolean,
+): boolean {
+  if (!hasBlob || !info || !hasScanId) return true;
+  return info.width * info.height > PREVIEW_PIXEL_LIMIT;
+}
+
 export function usePixelForensicsController(
   blob: Blob | null,
   info: ImageInfo | null,
   scanId: string | null,
-  offline: boolean,
+  _offline = false,
 ): PixelForensicsController {
-  const isLargeImage = info ? info.width * info.height > PREVIEW_PIXEL_LIMIT : false;
-  const shouldDefer = !blob || !info || !scanId || isLargeImage || offline;
+  // Layer 3 pixel forensics is 100% local and runs offline too; only very large images defer.
+  void _offline;
+  const hasInputs = Boolean(blob && info && scanId);
+  const shouldDefer = shouldDeferPixelForensics(info, Boolean(blob), Boolean(scanId));
 
   const [state, setState] = useState<{
     key: string | null;
+    blob: Blob | null;
+    hasInputs: boolean;
     phase: PixelLabPhase;
     result: PixelForensicsResult | null;
     errorMessage: string | null;
     runNonce: number;
   }>(() => ({
     key: scanId,
+    blob,
+    hasInputs,
     phase: shouldDefer ? "deferred" : "running",
     result: null,
     errorMessage: null,
     runNonce: shouldDefer ? 0 : 1,
   }));
 
-  const matchesScan = state.key === scanId;
+  const matchesScan = state.key === scanId && state.blob === blob && state.hasInputs === hasInputs;
   const phase: PixelLabPhase = matchesScan ? state.phase : shouldDefer ? "deferred" : "running";
   const result = matchesScan ? state.result : null;
   const errorMessage = matchesScan ? state.errorMessage : null;
@@ -57,15 +72,20 @@ export function usePixelForensicsController(
     if (!blob || !scanId) return;
     setState((prev) => ({
       key: scanId,
+      blob,
+      hasInputs: Boolean(blob && info && scanId),
       phase: "running",
       result: null,
       errorMessage: null,
-      runNonce: (prev.key === scanId ? prev.runNonce : 0) + 1,
+      runNonce:
+        prev.key === scanId && prev.blob === blob && prev.hasInputs === hasInputs
+          ? prev.runNonce + 1
+          : 1,
     }));
-  }, [blob, scanId]);
+  }, [blob, hasInputs, info, scanId]);
 
   useEffect(() => {
-    if (!blob || !scanId || runNonce === 0) return;
+    if (!blob || !scanId || !info || runNonce === 0) return;
 
     const controller = new AbortController();
     let ownedResult: PixelForensicsResult | null = null;
@@ -80,10 +100,13 @@ export function usePixelForensicsController(
         ownedResult = forensicResult;
         setState((prev) => ({
           key: scanId,
+          blob,
+          hasInputs: true,
           phase: "ready",
           result: forensicResult,
           errorMessage: null,
-          runNonce: prev.key === scanId ? prev.runNonce : runNonce,
+          runNonce:
+            prev.key === scanId && prev.blob === blob && prev.hasInputs ? prev.runNonce : runNonce,
         }));
       })
       .catch((error: unknown) => {
@@ -94,10 +117,13 @@ export function usePixelForensicsController(
             : "Local pixel checks could not complete on this image.";
         setState((prev) => ({
           key: scanId,
+          blob,
+          hasInputs: true,
           phase: "error",
           result: null,
           errorMessage: message,
-          runNonce: prev.key === scanId ? prev.runNonce : runNonce,
+          runNonce:
+            prev.key === scanId && prev.blob === blob && prev.hasInputs ? prev.runNonce : runNonce,
         }));
       });
 
@@ -109,7 +135,7 @@ export function usePixelForensicsController(
         ownedResult = null;
       }
     };
-  }, [blob, scanId, runNonce]);
+  }, [blob, info, scanId, runNonce]);
 
   return { phase, result, errorMessage, trigger };
 }
@@ -156,13 +182,15 @@ export function useVisualScanController(
   });
 
   const abortRef = useRef<AbortController | null>(null);
+  const activeTargetKeyRef = useRef<string | Blob | null>(targetKey);
 
   useEffect(() => {
+    activeTargetKeyRef.current = targetKey;
     return () => {
       abortRef.current?.abort();
       abortRef.current = null;
     };
-  }, [blob, scanId]);
+  }, [blob, scanId, targetKey]);
 
   const matches = state.targetKey === targetKey;
   const status: VisualScanStatus = matches ? state.status : "idle";
@@ -227,13 +255,13 @@ export function useVisualScanController(
         ...(cropSource !== undefined ? { cropSource } : {}),
         signal: controller.signal,
         onProgress: (next) => {
-          if (!controller.signal.aborted) {
+          if (!controller.signal.aborted && activeTargetKeyRef.current === targetKey) {
             setState((prev) => (prev.targetKey === targetKey ? { ...prev, progress: next } : prev));
           }
         },
       })
         .then((scanResult) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || activeTargetKeyRef.current !== targetKey) return;
           setState({
             targetKey,
             status: "completed",
@@ -243,6 +271,7 @@ export function useVisualScanController(
           });
         })
         .catch((error: unknown) => {
+          if (activeTargetKeyRef.current !== targetKey) return;
           if (error instanceof VisualModelCancelledError || controller.signal.aborted) {
             setState((prev) => ({
               targetKey,

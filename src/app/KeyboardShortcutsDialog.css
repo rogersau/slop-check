@@ -1,0 +1,93 @@
+/* ==========================================================================
+   Keyboard Shortcuts Help Dialog — Sunny Design System (Light & Dark)
+   Responsive down to 320px with zero horizontal overflow; strict style-src 'self'
+   ========================================================================== */
+
+.shortcuts-dialog {
+  width: min(32rem, calc(100vw - 2rem));
+  max-width: min(32rem, calc(100vw - 2rem));
+  overflow-x: clip;
+}
+
+.shortcuts-dialog-body {
+  display: grid;
+  gap: 10px;
+}
+
+.shortcuts-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.shortcuts-dialog .shortcuts-list li + li {
+  margin-top: 0;
+}
+
+.shortcuts-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+
+.shortcuts-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.shortcuts-text strong {
+  font-size: 0.88rem;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+.shortcuts-desc {
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.shortcuts-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.shortcuts-kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 30px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: var(--bubble);
+  color: var(--ink);
+  border: 1.5px solid var(--line-strong);
+  box-shadow: 0 2px 0 var(--line-strong);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.shortcuts-close-btn {
+  min-height: 44px;
+}
+
+@media (max-width: 24rem) {
+  .shortcuts-row {
+    align-items: flex-start;
+    padding: 8px 10px;
+    gap: 8px;
+  }
+}

@@ -1,7 +1,10 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vite-plus/test";
+import { EmptyDiagnostic } from "../app/EmptyDiagnostic";
 import { SignalBreakdown } from "../app/SignalBreakdown";
+import { VisualModelPanel } from "../app/VisualModelPanel";
+import type { VisualModelResult } from "../analysis/visualModel";
 import type { Finding, RunStatus } from "./analysis";
 import { NEGATIVE_CAVEAT, type CheckOutcome } from "./headline";
 import {
@@ -486,8 +489,10 @@ describe("fuseDetectionSignals", () => {
       expect(result.tier).toBe("strong-ai-signals");
       expect(result.layers[0].status).toBe("ai-clue");
       expect(result.layers[0].status).not.toBe("ai-verified");
-      expect(result.strengthLabel.toLowerCase()).toContain("non-cryptographic");
-      expect(result.subtitle).toContain("not a cryptographically verified signature");
+      expect(result.strengthLabel.toLowerCase()).toContain("not signed proof");
+      expect(result.strengthLabel.toLowerCase()).not.toContain("non-cryptographic");
+      expect(result.subtitle).toContain("not a verified digital signature");
+      expect(result.subtitle.toLowerCase()).not.toContain("non-cryptographic");
       assertNoFakeProbabilities(result);
     });
 
@@ -502,8 +507,9 @@ describe("fuseDetectionSignals", () => {
       expect(result.tier).toBe("strong-ai-signals");
       expect(result.layers[1].status).toBe("ai-clue");
       expect(result.layers[3].status).toBe("ai-clue");
+      expect(result.strengthLabel).toBe("Visual clues · not signed proof");
       expect(result.subtitle).toContain("unsigned AI metadata");
-      expect(result.subtitle).toContain("visual AI model");
+      expect(result.subtitle).toContain("visual AI scan clue");
       assertNoFakeProbabilities(result);
     });
 
@@ -517,7 +523,7 @@ describe("fuseDetectionSignals", () => {
       expect(result.layers[0].status).toBe("ai-clue");
       expect(result.layers[3].status).toBe("ai-clue");
       expect(result.subtitle).toContain("stealth PNG info");
-      expect(result.subtitle).toContain("visual AI model");
+      expect(result.subtitle).toContain("visual AI scan clue");
     });
 
     it("maps unsigned AI metadata + notable pixel splice anomaly to strong-ai-signals", () => {
@@ -599,14 +605,17 @@ describe("fuseDetectionSignals", () => {
       expect(moderateAlone.layers[3].status).toBe("ai-clue");
     });
 
-    it("maps notable pixel-forensic splice anomaly alone to possible-ai-signals", () => {
+    it("maps notable pixel-forensic splice anomaly alone to possible-ai-signals without nested parentheses", () => {
       const result = fuseDetectionSignals({
         outcomes: cleanOutcomes,
         pixelMetrics: notablePixelSplice,
       });
       expect(result.tier).toBe("possible-ai-signals");
       expect(result.layers[2].status).toBe("anomaly");
-      expect(result.subtitle).toContain("Error Level Analysis (ELA)");
+      expect(result.subtitle).toContain("compression check");
+      expect(result.subtitle).toContain("grain consistency");
+      expect(result.subtitle).not.toContain("((");
+      expect(result.subtitle).not.toContain("))");
     });
 
     it("maps untrusted C2PA AI claim alone to possible-ai-signals", () => {
@@ -634,7 +643,7 @@ describe("fuseDetectionSignals", () => {
       expect(result.layers[0].status).toBe("authentic-signal");
       expect(result.layers[3].status).toBe("ai-clue");
       expect(result.subtitle).toContain("camera capture");
-      expect(result.subtitle).toContain("visual AI model");
+      expect(result.subtitle).toContain("visual AI");
       assertNoFakeProbabilities(result);
     });
 
@@ -650,7 +659,7 @@ describe("fuseDetectionSignals", () => {
       expect(result.layers[0].status).toBe("authentic-signal");
       expect(result.layers[2].status).toBe("anomaly");
       expect(result.subtitle).toContain("camera capture");
-      expect(result.subtitle).toContain("pixel-forensic anomaly");
+      expect(result.subtitle).toContain("pixel anomalies");
     });
 
     it("surfaces conflicting when trusted camera capture coexists with strong open watermark, stealth PNG info, or unsigned AI metadata", () => {
@@ -1365,5 +1374,100 @@ describe("SignalBreakdown component", () => {
     expect(lowOnly.tier).toBe("no-signals");
     expect(lowOnly.layers[3].status).toBe("clean");
     expect(lowOnly.caveat).toBe(NEGATIVE_CAVEAT);
+  });
+
+  it("never emits double parentheses when pixel indicator labels include parenthetical tech tags", () => {
+    const result = fuseDetectionSignals({
+      outcomes: cleanOutcomes,
+      pixelMetrics: {
+        overallAnomalyLevel: "notable",
+        indicators: [
+          {
+            id: "noise-inconsistency",
+            label: "Grain consistency (Noise)",
+            status: "elevated",
+            score: 0.91,
+            summary: "Uneven grain.",
+          },
+        ],
+      },
+      visualResult: strongVisualAi,
+    });
+
+    expect(result.subtitle).toContain("grain consistency");
+    expect(result.subtitle).not.toContain("((");
+    expect(result.subtitle).not.toContain("))");
+    expect(result.subtitle.toLowerCase()).not.toContain("non-cryptographic");
+    expect(result.strengthLabel.toLowerCase()).not.toContain("non-cryptographic");
+  });
+
+  it("renders beginner-friendly EmptyDiagnostic copy in simple mode and technical details in technical mode", () => {
+    const clues = [
+      {
+        id: "stripped-reencode" as const,
+        title: "Metadata appears stripped or re-saved",
+        detail: "No EXIF, XMP or Content Credentials blocks remain in this WEBP file.",
+      },
+    ];
+    const simpleHtml = renderToStaticMarkup(createElement(EmptyDiagnostic, { clues }));
+    expect(simpleHtml).toContain("No camera or app tags are inside this file");
+    expect(simpleHtml).not.toContain("EXIF, XMP");
+
+    const techHtml = renderToStaticMarkup(
+      createElement(EmptyDiagnostic, { clues, detailMode: "technical" }),
+    );
+    expect(techHtml).toContain(
+      "No EXIF, XMP or Content Credentials blocks remain in this WEBP file.",
+    );
+  });
+
+  it("fixes nested landmark region, hides developer jargon, and offers Deep Scan CTA in compact VisualModelPanel", () => {
+    const sampleResult: VisualModelResult = {
+      modelId: "vit-384",
+      modelLabel: "Slop Check ViT-384",
+      revision: "6cada4651a1a1234",
+      backend: "wasm",
+      scanTier: "standard",
+      aiScore: 0.912,
+      verdict: "strong-ai-visual",
+      verdictLabel: "Strong visual AI pattern",
+      summary: "Visual patterns strongly match AI-generated images.",
+      loadMs: 0,
+      inferenceMs: 240,
+      preprocessingParity: "384x384 center",
+      multiCrop: {
+        viewCount: 4,
+        patchCount: 3,
+        globalScore: 0.91,
+        nativeMedianScore: 0.9,
+        nativeMaxScore: 0.95,
+      },
+      benchmarkSummary: {
+        corpusSize: 58,
+        aiRecall: 0.95,
+        nonAiFpr: 0.03,
+        evaluatedAt: "2026-09-18",
+      },
+      limitations: ["Heuristic model."],
+    };
+
+    const compactHtml = renderToStaticMarkup(
+      createElement(VisualModelPanel, {
+        blob: new Blob([new Uint8Array([1, 2, 3])]),
+        scanId: "scan-compact",
+        compact: true,
+        result: sampleResult,
+      }),
+    );
+
+    // No nested role="region" inside <section aria-label="Visual AI scan result">
+    expect(compactHtml).toContain('aria-label="Visual AI scan result"');
+    expect(compactHtml).not.toContain('role="region"');
+    // Hides developer jargon in compact Simple mode
+    expect(compactHtml).not.toContain("4 views · 1:1 patches");
+    expect(compactHtml).not.toContain("0.912");
+    // Keeps qualitative meter + friendly second-opinion Deep Scan CTA
+    expect(compactHtml).toContain('role="meter"');
+    expect(compactHtml).toContain("Get a second AI opinion (Run Deep Scan)");
   });
 });

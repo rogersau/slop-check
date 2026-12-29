@@ -295,6 +295,33 @@ function renderLayerAction(layer: FusionLayerSummary, props: SignalBreakdownProp
   return null;
 }
 
+const SIMPLE_SUMMARY_OVERRIDES: Record<string, string> = {
+  "No Content Credentials or watermarks found.": "No digital signature or AI watermark found.",
+  "Trusted Content Credential declares AI generation.":
+    "A trusted digital signature says AI made this picture.",
+  "Trusted Content Credential declares AI editing.":
+    "A trusted digital signature says AI edited part of this picture.",
+  "Trusted Content Credential for camera capture.":
+    "A trusted digital signature confirms a camera took this photo.",
+  "Signed record found, but signer isn't in the trust list.":
+    "A digital signature is attached, but the signer isn't verified.",
+  "Content Credentials present, but validation failed.":
+    "A digital signature was found, but couldn't be confirmed.",
+  "No AI tags in EXIF, XMP, IPTC, or PNG.": "No AI tool tags found in this file's details.",
+  "No AI tags; JPEG tables suggest re-saving.":
+    "No AI tool tags found; the file looks re-saved or compressed.",
+  "Editing or camera tags found; no AI fields.":
+    "Camera or editing app details found, with no AI tool tags.",
+  "ELA, noise, FFT, and Bayer checks haven't run yet.": "Visual pixel checks haven't run yet.",
+  "No notable pixel or frequency anomalies.": "Nothing unusual spotted in the picture's pixels.",
+  "Opt-in on-device scan. Click below to run.":
+    "Runs privately on your device to look for visual AI patterns.",
+};
+
+function simpleLayerSummary(layer: FusionLayerSummary): string {
+  return SIMPLE_SUMMARY_OVERRIDES[layer.summary] ?? layer.summary;
+}
+
 function TrustLadder() {
   return (
     <aside className="signal-trust-ladder" aria-label="How much to trust each check">
@@ -305,7 +332,7 @@ function TrustLadder() {
         </div>
         <div className="trust-ladder-item" data-level="clue">
           <span className="trust-ladder-tag">Clues</span>
-          <p>File tags, pixel heatmaps &amp; AI scans — helpful leads, not 100% certain.</p>
+          <p>File tags, pixel heatmaps &amp; AI scans — helpful leads, never final proof.</p>
         </div>
         <div className="trust-ladder-item" data-level="limit">
           <span className="trust-ladder-tag">Important</span>
@@ -386,7 +413,7 @@ export function SignalBreakdown(props: SignalBreakdownProps) {
                   </span>
                 </div>
                 <div className="signal-simple-bottom">
-                  <p className="signal-layer-summary">{layer.summary}</p>
+                  <p className="signal-layer-summary">{simpleLayerSummary(layer)}</p>
                   {renderLayerAction(layer, props, true)}
                 </div>
               </li>

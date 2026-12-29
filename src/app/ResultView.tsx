@@ -5,38 +5,68 @@ import { TRUST_SNAPSHOT } from "../analysis/trust/snapshot";
 import type { VisualCropSource } from "../analysis/visualModel";
 import type { RemoteCapabilities } from "../../shared/remote";
 import type { CredentialValidation, Detection, Finding, FindingScope } from "../domain/analysis";
-import { buildMarkdownSummary } from "../domain/compare";
-import { deriveHeadline, summarizeCoverage } from "../domain/headline";
+import { deriveCredentialChecks } from "../domain/credentialChecks";
 import { deriveEvidenceGuide } from "../domain/evidenceGuide";
+import {
+  deriveHeadline,
+  getHeadlineVerdictTone,
+  summarizeCoverage,
+  type VerdictTone,
+} from "../domain/headline";
 import { localEvidence } from "../domain/localEvidence";
+import {
+  buildChatSummary,
+  buildPlainExplanation,
+  type ActionCardId,
+} from "../domain/plainExplainer";
+import {
+  buildMarkdownReport,
+  buildReadableReport,
+  buildSummaryText,
+} from "../domain/readableReport";
+import { deriveRecordedHistory } from "../domain/recordedHistory";
 import { buildSanitisedReport } from "../domain/report";
-import { buildReadableReport, buildSummaryText } from "../domain/readableReport";
 import { hasRemoteConsent, type ScanState } from "../domain/scan";
 import { fuseDetectionSignals, type FusionLayerId } from "../domain/signalFusion";
+import { formatTechnicalDetails } from "../domain/technicalDetails";
+import { ActionCards } from "./ActionCards";
+import { AiSpotterChecklist } from "./AiSpotterChecklist";
 import { CredentialChecks } from "./CredentialChecks";
 import { EmptyDiagnostic } from "./EmptyDiagnostic";
 import { ForensicLab } from "./ForensicLab";
 import { ForensicLedger, toForensicSummaryView } from "./ForensicLedger";
-import { ImagePreview } from "./ImagePreview";
 import { ImageFingerprint } from "./ImageFingerprint";
+import { ImageJourney } from "./ImageJourney";
+import { ImagePreview } from "./ImagePreview";
+import { MetadataTable } from "./MetadataTable";
 import { PosterRectifyDrawer } from "./PosterRectifyDrawer";
+import { PrivacyScrubberCard } from "./PrivacyScrubberCard";
 import { RecordedHistory } from "./RecordedHistory";
 import { ScreenshotCropDrawer } from "./ScreenshotCropDrawer";
 import { SignalBreakdown } from "./SignalBreakdown";
 import { TurnstileWidget } from "./TurnstileWidget";
+import {
+  usePixelForensicsController,
+  useVisualScanController,
+  type PixelForensicsController,
+  type VisualScanController,
+} from "./useDetectionLayers";
+import { VerdictCardButton } from "./VerdictCardButton";
 import { VisualModelPanel } from "./VisualModelPanel";
-import { usePixelForensicsController, useVisualScanController } from "./useDetectionLayers";
-import { deriveRecordedHistory } from "../domain/recordedHistory";
-import { deriveCredentialChecks } from "../domain/credentialChecks";
-import { formatTechnicalDetails } from "../domain/technicalDetails";
 import { DownloadIcon, InfoIcon, RefreshIcon, SunnyMascot } from "./icons";
 import "./App.css";
 
-type ResultViewProps = {
+export type DetailMode = "simple" | "technical";
+
+export type ResultViewProps = {
   state: ScanState;
   capabilities: RemoteCapabilities | null;
   capabilitiesLoading: boolean;
   offline?: boolean;
+  detailMode?: DetailMode;
+  onDetailModeChange?: (mode: DetailMode) => void;
+  pixelController?: PixelForensicsController;
+  visualController?: VisualScanController;
   onRefreshCapabilities: () => void;
   onReset: () => void;
   onRetryLocal: () => void;
@@ -44,8 +74,6 @@ type ResultViewProps = {
   onRunRemote: (providerId: string, turnstileToken?: string) => void;
   onCancelRemote: () => void;
 };
-
-type DetailMode = "simple" | "technical";
 
 const DETECTION_LABELS: Record<Detection, string> = {
   detected: "Found",
@@ -140,6 +168,10 @@ export function ResultView({
   capabilities,
   capabilitiesLoading,
   offline = false,
+  detailMode: controlledDetailMode,
+  onDetailModeChange,
+  pixelController: externalPixelController,
+  visualController: externalVisualController,
   onRefreshCapabilities,
   onReset,
   onRetryLocal,
@@ -147,8 +179,22 @@ export function ResultView({
   onRunRemote,
   onCancelRemote,
 }: ResultViewProps) {
-  const [detailMode, setDetailMode] = useState<DetailMode>("simple");
-  const [copyState, setCopyState] = useState<"idle" | "copied" | "copied-md" | "manual">("idle");
+  const [uncontrolledDetailMode, setUncontrolledDetailMode] = useState<DetailMode>("simple");
+  const detailMode = controlledDetailMode ?? uncontrolledDetailMode;
+  const setDetailMode = useCallback(
+    (next: DetailMode) => {
+      if (onDetailModeChange) {
+        onDetailModeChange(next);
+      } else {
+        setUncontrolledDetailMode(next);
+      }
+    },
+    [onDetailModeChange],
+  );
+
+  const [copyState, setCopyState] = useState<
+    "idle" | "copied" | "copied-chat" | "copied-md" | "card-saved" | "manual"
+  >("idle");
   const [manualSummary, setManualSummary] = useState("");
   const [findingPage, setFindingPage] = useState(0);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
@@ -168,13 +214,25 @@ export function ResultView({
   const visualPanelRef = useRef<HTMLDivElement>(null);
   const posterDrawerRef = useRef<HTMLDivElement>(null);
   const screenshotDrawerRef = useRef<HTMLDivElement>(null);
+  const privacyDetailsRef = useRef<HTMLDetailsElement>(null);
   const pendingScrollRef = useRef<FusionLayerId | null>(null);
 
   const { info, localCheck } = state;
 
-  // Lift Layer 3 & Layer 4 controllers so Simple/Technical view switches stay instant & synchronized.
-  const pixelController = usePixelForensicsController(state.bytes, info, state.scanId, offline);
-  const visualController = useVisualScanController(state.bytes, state.scanId);
+  // Use hoisted session-cached L3/L4 controllers from App.tsx when provided,
+  // with safe local fallbacks for standalone usage.
+  const fallbackPixel = usePixelForensicsController(
+    externalPixelController ? null : state.bytes,
+    externalPixelController ? null : info,
+    externalPixelController ? null : state.scanId,
+    offline,
+  );
+  const fallbackVisual = useVisualScanController(
+    externalVisualController ? null : state.bytes,
+    externalVisualController ? null : state.scanId,
+  );
+  const pixelController = externalPixelController ?? fallbackPixel;
+  const visualController = externalVisualController ?? fallbackVisual;
 
   const local =
     (localCheck && "local" in localCheck ? localCheck.local : null) ?? state.localProgress;
@@ -256,6 +314,21 @@ export function ResultView({
       handleOpenScreenshotDrawer();
     }
   }, [handleOpenScreenshotDrawer, screenshotDrawerOpen, setScreenshotDrawerOpen]);
+
+  const handleOpenPrivacyScrubber = useCallback(() => {
+    const details = privacyDetailsRef.current;
+    if (details) {
+      details.open = true;
+      requestAnimationFrame(() => {
+        const behavior: ScrollBehavior =
+          typeof window !== "undefined" &&
+          window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+            ? "auto"
+            : "smooth";
+        details.scrollIntoView({ behavior, block: "nearest" });
+      });
+    }
+  }, []);
 
   const canAutoStraightenPoster =
     recapture?.likelihoodTier === "likely-print-recapture" && Boolean(posterQuad?.detected);
@@ -364,7 +437,7 @@ export function ResultView({
       }
       scrollToLayer(layerId);
     },
-    [detailMode, scrollToLayer],
+    [detailMode, scrollToLayer, setDetailMode],
   );
 
   const checking = state.status === "analyzing";
@@ -533,6 +606,7 @@ export function ResultView({
     ) {
       return {
         kind: "ai-related" as const,
+        tone: "ai" as VerdictTone,
         title: fusion.title,
         detail: isPosterScan
           ? `${fusion.subtitle} Scanned the straightened printed artwork — accuracy is lower on photographed prints than on original digital files.`
@@ -552,6 +626,7 @@ export function ResultView({
     ) {
       return {
         kind: "review" as const,
+        tone: "conflict" as VerdictTone,
         title: fusion.title,
         detail: isPosterScan
           ? `${fusion.subtitle} Accuracy is lower on photographed prints than on original digital files.`
@@ -563,6 +638,7 @@ export function ResultView({
           : "A verified camera record disagrees with the Visual AI scan. Switch to Technical view to compare both.",
       };
     }
+    const baseTone = getHeadlineVerdictTone(headline);
     if (
       isPosterScan &&
       visualResult &&
@@ -574,6 +650,7 @@ export function ResultView({
           : " No strong AI visual patterns were found in the straightened printed artwork — accuracy is lower on photographed prints than on original digital files, and this does not prove human authorship.";
       return {
         kind: headline.kind,
+        tone: baseTone,
         title: headline.title,
         detail: `${headline.detail}${posterSuffix}`,
         strength: guide?.strength ?? "none",
@@ -583,6 +660,7 @@ export function ResultView({
     }
     return {
       kind: headline.kind,
+      tone: baseTone,
       title: headline.title,
       detail: headline.detail,
       strength: guide?.strength ?? "none",
@@ -590,6 +668,56 @@ export function ResultView({
       nextStep: guide?.nextStep ?? null,
     };
   }, [headline, fusion, guide, visualController.result]);
+
+  const plainExplanationInput = useMemo(
+    () =>
+      headline
+        ? {
+            headline,
+            evidence: guide,
+            fusion,
+            forensics: local?.forensics ?? null,
+            visualResult: visualController.result,
+            recapture,
+            screenshotCrop,
+            posterQuadDetected: Boolean(posterQuad?.detected),
+            canScrubMetadata: Boolean(state.bytes),
+            visualRunning: visualController.status === "running",
+            inputMethod: state.source?.kind ?? ("file" as const),
+          }
+        : null,
+    [
+      fusion,
+      guide,
+      headline,
+      local?.forensics,
+      posterQuad?.detected,
+      recapture,
+      screenshotCrop,
+      state.bytes,
+      state.source?.kind,
+      visualController.result,
+      visualController.status,
+    ],
+  );
+
+  const plainExplanation = useMemo(
+    () => (plainExplanationInput ? buildPlainExplanation(plainExplanationInput) : null),
+    [plainExplanationInput],
+  );
+
+  const verdictCardInput = useMemo(
+    () =>
+      plainExplanationInput && plainExplanation
+        ? {
+            explanationInput: plainExplanationInput,
+            explanation: plainExplanation,
+            fusion,
+            scannedAt: state.startedAt,
+          }
+        : null,
+    [fusion, plainExplanation, plainExplanationInput, state.startedAt],
+  );
 
   const limitations = useMemo(() => {
     if (!local) return [];
@@ -616,6 +744,7 @@ export function ResultView({
       generatedAt: new Date(),
       scannedAt: state.startedAt,
       evidence: guide,
+      signalSummary: fusion,
       checks: evidence.outcomes,
       inputMethod: state.source?.kind ?? "file",
       image: info
@@ -663,13 +792,14 @@ export function ResultView({
 
   function onReadableReport() {
     const report = currentReport();
-    if (report) download(buildReadableReport(report), "text/html", "slop-check-report.html");
+    if (report)
+      download(buildReadableReport(report, fusion), "text/html", "slop-check-report.html");
   }
 
   async function onCopySummary() {
     const report = currentReport();
     if (!report) return;
-    const text = buildSummaryText(report);
+    const text = buildSummaryText(report, fusion);
     try {
       await navigator.clipboard.writeText(text);
       setCopyState("copied");
@@ -679,10 +809,25 @@ export function ResultView({
     }
   }
 
+  async function onCopyChatSummary() {
+    if (!plainExplanationInput) return;
+    const text = buildChatSummary({ ...plainExplanationInput, scannedAt: state.startedAt });
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopyState("copied-chat");
+    } catch {
+      setManualSummary(text);
+      setCopyState("manual");
+    }
+  }
+
   async function onCopyMarkdown() {
     const report = currentReport();
     if (!report) return;
-    const text = buildMarkdownSummary(report, local?.forensics ?? null);
+    const text = buildMarkdownReport(report, {
+      signalSummary: fusion,
+      forensics: local?.forensics ?? null,
+    });
     try {
       await navigator.clipboard.writeText(text);
       setCopyState("copied-md");
@@ -692,8 +837,9 @@ export function ResultView({
     }
   }
 
+  // Only show "Why is this blank?" when the unified verdict is still no-signals (never after Visual AI flags AI!).
   const deliveryClues =
-    headline?.kind === "no-signals" && local?.forensics?.deliveryClues
+    unifiedVerdict?.kind === "no-signals" && local?.forensics?.deliveryClues
       ? local.forensics.deliveryClues
       : [];
 
@@ -715,6 +861,31 @@ export function ResultView({
     Boolean(state.bytes && state.scanId) &&
     !showRecaptureBanner &&
     screenshotCrop !== null;
+
+  // Deduplicate Smart Action Cards against the primary visual CTA already shown inside Sunny's bubble.
+  const simpleActionCards = useMemo(() => {
+    if (!plainExplanation || checking) return [];
+    const primaryInBubble = new Set<ActionCardId>();
+    if (showTopVisualPrompt) {
+      primaryInBubble.add("run-visual-scan");
+      if (showScreenshotBanner) primaryInBubble.add("crop-screenshot");
+      if (canAutoStraightenPoster || showRecaptureBanner) primaryInBubble.add("straighten-poster");
+    }
+    return plainExplanation.actionCards.filter((card) => !primaryInBubble.has(card.id));
+  }, [
+    canAutoStraightenPoster,
+    checking,
+    plainExplanation,
+    showRecaptureBanner,
+    showScreenshotBanner,
+    showTopVisualPrompt,
+  ]);
+
+  const showSpotterChecklist =
+    !checking &&
+    (unifiedVerdict?.kind === "no-signals" ||
+      fusion?.tier === "possible-ai-signals" ||
+      Boolean(plainExplanation?.suggestSpotterChecklist));
 
   const screenshotTrimmedPct = screenshotCrop
     ? Math.round(screenshotCrop.removedAreaFraction * 100)
@@ -762,6 +933,8 @@ export function ResultView({
     (visualController.result !== null ||
       visualController.status === "error" ||
       (visualController.status === "running" && !showTopVisualPrompt));
+
+  const hasGpsTag = Boolean(local?.forensics?.privacy.hasGps);
 
   const remoteCheckSection =
     local && !checking && remoteChecker && remoteProvider ? (
@@ -907,11 +1080,20 @@ export function ResultView({
         </div>
 
         {unifiedVerdict ? (
-          <div className={`sunny-speech headline headline-${unifiedVerdict.kind}`} role="status">
+          <div className={`sunny-speech headline headline-${unifiedVerdict.kind}`}>
+            {!checking ? (
+              <span className="visually-hidden" role="status" aria-live="polite">
+                {unifiedVerdict.title}. {unifiedVerdict.detail}
+              </span>
+            ) : null}
             <div className="speech-meta">
               <span className="source-label">{sourceKindLabel(state.source?.kind)}</span>
               {unifiedVerdict.pillLabel ? (
-                <span className="verdict-pill" data-kind={unifiedVerdict.kind}>
+                <span
+                  className="verdict-pill"
+                  data-kind={unifiedVerdict.kind}
+                  data-tone={unifiedVerdict.tone}
+                >
                   {unifiedVerdict.pillLabel}
                 </span>
               ) : null}
@@ -935,7 +1117,9 @@ export function ResultView({
             ) : null}
 
             {forensicView ? <ForensicLedger summary={forensicView} /> : null}
-            {deliveryClues.length > 0 ? <EmptyDiagnostic clues={deliveryClues} /> : null}
+            {deliveryClues.length > 0 ? (
+              <EmptyDiagnostic clues={deliveryClues} detailMode={detailMode} />
+            ) : null}
 
             {showTopVisualPrompt ? (
               <div className="sunny-ai-cta">
@@ -947,7 +1131,14 @@ export function ResultView({
                       </span>
                       <span>{visualController.progress.percent}%</span>
                     </div>
-                    <div className="visual-progress-track">
+                    <div
+                      className="visual-progress-track"
+                      role="progressbar"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={visualController.progress.percent}
+                      aria-label="Scanning image pixels on your device"
+                    >
                       <div
                         className="visual-progress-fill"
                         style={{ width: `${visualController.progress.percent}%` }}
@@ -989,7 +1180,7 @@ export function ResultView({
                       {!showRecaptureBanner ? (
                         <button
                           type="button"
-                          className="button-quiet sunny-poster-link"
+                          className="sunny-poster-link"
                           aria-expanded={posterDrawerOpen}
                           onClick={handleTogglePosterDrawer}
                         >
@@ -1001,7 +1192,7 @@ export function ResultView({
                       {!showScreenshotBanner ? (
                         <button
                           type="button"
-                          className="button-quiet sunny-poster-link"
+                          className="sunny-poster-link"
                           aria-expanded={screenshotDrawerOpen}
                           onClick={handleToggleScreenshotDrawer}
                         >
@@ -1016,7 +1207,7 @@ export function ResultView({
               <div className="sunny-poster-entry">
                 <button
                   type="button"
-                  className="button-quiet sunny-poster-link"
+                  className="sunny-poster-link"
                   aria-expanded={posterDrawerOpen}
                   onClick={handleTogglePosterDrawer}
                 >
@@ -1027,7 +1218,7 @@ export function ResultView({
                 {!showScreenshotBanner ? (
                   <button
                     type="button"
-                    className="button-quiet sunny-poster-link"
+                    className="sunny-poster-link"
                     aria-expanded={screenshotDrawerOpen}
                     onClick={handleToggleScreenshotDrawer}
                   >
@@ -1150,6 +1341,16 @@ export function ResultView({
         </button>
         {!checking && evidence && headline && coverage ? (
           <>
+            <button type="button" className="button" onClick={onCopyChatSummary}>
+              Copy for chat
+            </button>
+            {verdictCardInput ? (
+              <VerdictCardButton
+                input={verdictCardInput}
+                label="Download summary card"
+                onSaved={() => setCopyState("card-saved")}
+              />
+            ) : null}
             <button type="button" className="button" onClick={onCopySummary}>
               Copy summary
             </button>
@@ -1166,9 +1367,19 @@ export function ResultView({
           Summary copied (excludes image and fingerprint).
         </p>
       ) : null}
+      {copyState === "copied-chat" ? (
+        <p className="copy-status" role="status">
+          Plain-English chat summary copied (excludes image, filename, GPS &amp; fingerprint).
+        </p>
+      ) : null}
       {copyState === "copied-md" ? (
         <p className="copy-status" role="status">
           Markdown copied (excludes image, filename, and GPS).
+        </p>
+      ) : null}
+      {copyState === "card-saved" ? (
+        <p className="copy-status" role="status">
+          Summary card PNG saved (excludes photo, filename, GPS &amp; prompts).
         </p>
       ) : null}
       {copyState === "manual" ? (
@@ -1240,6 +1451,53 @@ export function ResultView({
 
         {detailMode === "simple" ? (
           <>
+            {simpleActionCards.length > 0 ? (
+              <ActionCards
+                cards={simpleActionCards}
+                handlers={{
+                  "run-visual-scan": defaultVisualRun,
+                  "run-deep-scan": deepVisualRun,
+                  "crop-screenshot": handleOpenScreenshotDrawer,
+                  "straighten-poster": handleOpenPosterDrawer,
+                  "gps-privacy-scrubber": handleOpenPrivacyScrubber,
+                }}
+                busyCardId={
+                  visualController.status === "running"
+                    ? visualController.result
+                      ? "run-deep-scan"
+                      : "run-visual-scan"
+                    : null
+                }
+              />
+            ) : null}
+
+            {showSpotterChecklist ? <AiSpotterChecklist scanId={state.scanId} /> : null}
+
+            {!checking && state.bytes ? (
+              <details
+                ref={privacyDetailsRef}
+                className="privacy-scrubber-disclosure"
+                data-has-gps={hasGpsTag ? "true" : undefined}
+              >
+                <summary>
+                  <span>Privacy &amp; clean copy</span>
+                  {hasGpsTag ? (
+                    <span className="privacy-disclosure-badge">Location tag found</span>
+                  ) : null}
+                </summary>
+                <div className="privacy-scrubber-disclosure-body">
+                  <PrivacyScrubberCard
+                    blob={state.bytes}
+                    sourceMime={info?.mime}
+                    forensics={local?.forensics}
+                    metadata={local?.metadata}
+                    c2pa={local?.c2pa}
+                    compact
+                  />
+                </div>
+              </details>
+            ) : null}
+
             {remoteCheckSection}
             <button
               type="button"
@@ -1257,32 +1515,14 @@ export function ResultView({
                 id="forensic-lab-section"
                 className="detection-layer-anchor"
               >
-                {!offline || pixelController.phase !== "deferred" ? (
-                  <ForensicLab
-                    originalUrl={state.previewUrl}
-                    blob={state.bytes}
-                    info={info}
-                    scanId={state.scanId}
-                    controller={pixelController}
-                    hideCaveat
-                  />
-                ) : (
-                  <section className="forensic-lab" aria-label="Pixel and Frequency Forensics Lab">
-                    <div className="forensic-lab-callout" role="status">
-                      <div className="forensic-lab-callout-copy">
-                        <strong>Pixel Forensics — paused offline</strong>
-                        <p>Click to run local Compression, Grain, and Grid checks.</p>
-                      </div>
-                      <button
-                        type="button"
-                        className="button-primary"
-                        onClick={pixelController.trigger}
-                      >
-                        Run Pixel Forensics
-                      </button>
-                    </div>
-                  </section>
-                )}
+                <ForensicLab
+                  originalUrl={state.previewUrl}
+                  blob={state.bytes}
+                  info={info}
+                  scanId={state.scanId}
+                  controller={pixelController}
+                  hideCaveat
+                />
               </div>
             ) : null}
 
@@ -1387,7 +1627,7 @@ export function ResultView({
 
             {coverage ? (
               <section className="coverage" aria-labelledby="coverage-heading">
-                <h4 id="coverage-heading">What we checked</h4>
+                <h4 id="coverage-heading">Check coverage</h4>
                 <ul>
                   {coverage.running?.map((label) => (
                     <li key={`running-${label}`} className="coverage-running">
@@ -1473,6 +1713,29 @@ export function ResultView({
                   </div>
                 </dl>
               </section>
+            ) : null}
+
+            {!checking && state.bytes ? (
+              <PrivacyScrubberCard
+                blob={state.bytes}
+                sourceMime={info?.mime}
+                forensics={local?.forensics}
+                metadata={local?.metadata}
+                c2pa={local?.c2pa}
+              />
+            ) : null}
+
+            {!checking && (local?.c2pa || local?.forensics || local?.metadata) ? (
+              <ImageJourney
+                c2pa={local?.c2pa}
+                forensics={local?.forensics}
+                metadata={local?.metadata}
+                collapsible
+              />
+            ) : null}
+
+            {!checking && (local?.forensics?.metadataInventory?.length ?? 0) > 0 ? (
+              <MetadataTable entries={local?.forensics?.metadataInventory ?? []} />
             ) : null}
 
             {remoteCheckSection}

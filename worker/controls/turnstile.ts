@@ -55,9 +55,7 @@ export async function hashTurnstileToken(token: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export type TurnstileReplayClaim =
-  | { ok: true }
-  | { ok: false; reason: "replayed" | "unavailable" };
+export type TurnstileReplayClaim = { ok: true } | { ok: false; reason: "replayed" | "unavailable" };
 
 export type TurnstileVerifyErrorCode =
   | "turnstile_not_configured"
@@ -86,7 +84,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-async function readBoundedJson(response: Response, limit: number): Promise<unknown | null> {
+async function readBoundedJson(response: Response, limit: number): Promise<unknown> {
   const body = response.body;
   if (!body) return null;
 
@@ -184,9 +182,7 @@ export async function verifyTurnstileToken(
   if (options.remoteIp) form.set("remoteip", options.remoteIp);
 
   const timeoutSignal = AbortSignal.timeout(TURNSTILE_TIMEOUT_MS);
-  const signal = options.signal
-    ? AbortSignal.any([options.signal, timeoutSignal])
-    : timeoutSignal;
+  const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
   const fetchImpl: FetchLike = options.fetchImpl ?? ((input, init) => fetch(input, init));
 
   let response: Response;

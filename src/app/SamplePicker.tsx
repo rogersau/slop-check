@@ -1,5 +1,3 @@
-import { ArrowUpRightIcon } from "./icons";
-
 export type ExampleImage = {
   id: string;
   label: string;
@@ -13,8 +11,8 @@ const EXAMPLE_IMAGES: ExampleImage[] = [
   {
     id: "signed-photo",
     label: "Signed photo example",
-    shortLabel: "Signed photo",
-    hint: "Content Credentials",
+    shortLabel: "Real photo with camera stamp",
+    hint: "Has signed camera info",
     path: "/examples/signed-photo.jpg",
     description:
       "Real photograph with signed Content Credentials and edit history (C2PA test file).",
@@ -22,8 +20,8 @@ const EXAMPLE_IMAGES: ExampleImage[] = [
   {
     id: "ai-metadata",
     label: "AI art with metadata example",
-    shortLabel: "AI art (tagged)",
-    hint: "AI metadata clue",
+    shortLabel: "AI picture with tool tag",
+    hint: "Says made with AI inside",
     path: "/examples/ai-metadata.webp",
     description:
       "Stable Diffusion artwork with unsigned AI tool and IPTC metadata (editable clue, not proof).",
@@ -31,8 +29,8 @@ const EXAMPLE_IMAGES: ExampleImage[] = [
   {
     id: "unmarked-ai",
     label: "Unmarked AI image example",
-    shortLabel: "Unmarked AI",
-    hint: "No tags · try visual scan",
+    shortLabel: "AI picture (no tags)",
+    hint: "No tags · try visual AI scan",
     path: "/examples/unmarked-ai.webp",
     description:
       "Photorealistic Stable Diffusion 3.5 image with no embedded credentials or AI metadata.",
@@ -40,8 +38,8 @@ const EXAMPLE_IMAGES: ExampleImage[] = [
   {
     id: "unmarked-photo",
     label: "Unmarked photo example",
-    shortLabel: "Unmarked photo",
-    hint: "Real photo · no tags",
+    shortLabel: "Everyday photo (no tags)",
+    hint: "Ordinary photo · no tags",
     path: "/examples/unmarked-photo.png",
     description: "Real photograph with no Content Credentials or AI metadata.",
   },
@@ -66,7 +64,7 @@ export function SamplePicker({ onSelect }: SamplePickerProps) {
             <button
               type="button"
               className="sample-card"
-              aria-labelledby={`${example.id}-title`}
+              aria-label={example.label}
               aria-describedby={`${example.id}-description`}
               onClick={() => onSelect(example)}
             >
@@ -80,12 +78,8 @@ export function SamplePicker({ onSelect }: SamplePickerProps) {
                 />
               </span>
               <span className="sample-card-body">
-                <span className="sample-card-title">
-                  <span id={`${example.id}-title`} className="visually-hidden">
-                    {example.label}
-                  </span>
-                  <span aria-hidden="true">{example.shortLabel}</span>
-                  <ArrowUpRightIcon className="sample-arrow" />
+                <span className="sample-card-title" aria-hidden="true">
+                  <span>{example.shortLabel}</span>
                 </span>
                 <span className="sample-card-hint" aria-hidden="true">
                   {example.hint}

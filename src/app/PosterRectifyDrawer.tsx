@@ -970,8 +970,11 @@ export function PosterRectifyDrawer({
           </div>
 
           <p id={instructionsId} className="poster-keyboard-hint">
-            Drag any corner handle, or select one and press Arrow keys to nudge 1% (hold{" "}
-            <kbd>Shift</kbd> for 5% steps).
+            Drag any corner handle to adjust
+            <span className="poster-keyboard-only">
+              , or select one and press Arrow keys to nudge 1% (hold <kbd>Shift</kbd> for 5% steps)
+            </span>
+            .
           </p>
 
           {quadFeedback ? (
@@ -1017,7 +1020,7 @@ export function PosterRectifyDrawer({
               </p>
             ) : (
               <p className="poster-preview-caption">
-                Only this straightened artwork crop is sent to the local visual scan.
+                Only this straightened artwork is checked by the on-device visual scan.
               </p>
             )}
           </div>
@@ -1031,7 +1034,12 @@ export function PosterRectifyDrawer({
                 aria-describedby={descreenHelpId}
                 onChange={(event) => handleDescreenChange(event.target.checked)}
               />
-              <span>Remove printer halftone dots (FFT notch)</span>
+              <span>
+                <span aria-hidden="true">
+                  Smooth out printed paper dots (recommended for prints)
+                </span>
+                <span className="visually-hidden">Remove printer halftone dots (FFT notch)</span>
+              </span>
             </label>
             <p id={descreenHelpId} className="poster-option-help">
               Reduces printed dot patterns before scanning; leaves original file untouched.

@@ -249,6 +249,146 @@
   flex: none;
 }
 
+/* ---------- Secondary Pro Lenses & Tools Bar ---------- */
+.forensic-pro-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+
+.forensic-pro-label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  flex: none;
+}
+
+.forensic-pro-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.forensic-pro-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 4px 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--bubble);
+  color: var(--ink);
+  cursor: pointer;
+  font: 700 0.77rem / 1 var(--font-sans);
+  transition:
+    background-color 0.14s,
+    color 0.14s,
+    border-color 0.14s;
+}
+
+.forensic-pro-btn:hover {
+  border-color: var(--ink);
+  background: var(--surface);
+}
+
+.forensic-pro-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on);
+  border-color: var(--accent);
+}
+
+.forensic-pro-tool[aria-pressed="true"] {
+  background: var(--coral);
+  color: #fffdfa;
+  border-color: var(--coral);
+}
+
+:root[data-theme="dark"] .forensic-pro-tool[aria-pressed="true"] {
+  color: #281f1b;
+}
+
+/* ---------- Contextual Sub-Controls (Channels / Bit-Plane) ---------- */
+.forensic-sub-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+
+.forensic-sub-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.forensic-sub-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  min-width: 34px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--bubble);
+  color: var(--ink);
+  cursor: pointer;
+  font: 700 0.74rem / 1 var(--font-mono);
+  transition:
+    background-color 0.14s,
+    color 0.14s,
+    border-color 0.14s;
+}
+
+.forensic-sub-btn:hover {
+  border-color: var(--ink);
+}
+
+.forensic-sub-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on);
+  border-color: var(--accent);
+}
+
+.forensic-sub-btn-alt {
+  background: var(--paper);
+}
+
+.forensic-sub-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.forensic-sub-check input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--coral);
+}
+
 /* ---------- Dynamic Plain-English View Callout ---------- */
 .forensic-dynamic-cue {
   padding: 10px 13px;
@@ -288,6 +428,7 @@
 .forensic-stage-wrap {
   display: grid;
   gap: 10px;
+  min-width: 0;
 }
 
 .forensic-stage {
@@ -311,6 +452,10 @@
   cursor: grabbing;
 }
 
+.forensic-stage-loupe:not(.forensic-stage-splittable) {
+  cursor: crosshair;
+}
+
 .forensic-stage-img {
   display: block;
   width: 100%;
@@ -326,6 +471,19 @@
 .forensic-stage-overlay {
   position: absolute;
   inset: 0;
+}
+
+.forensic-stage-reticle {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  translate: -50% -50%;
+  border-radius: 50%;
+  border: 2px solid #fff9eb;
+  box-shadow:
+    0 0 0 1.5px rgb(20 17 15 / 85%),
+    inset 0 0 0 1px rgb(20 17 15 / 70%);
+  pointer-events: none;
 }
 
 .forensic-split-divider {
@@ -441,6 +599,15 @@
   );
 }
 
+.forensic-legend-gray,
+.forensic-legend-edges {
+  background: linear-gradient(90deg, #0b0a09 0%, #7d7873 50%, #fffdf9 100%);
+}
+
+.forensic-legend-binary {
+  background: linear-gradient(90deg, #0b0a09 0%, #0b0a09 49.5%, #fffdf9 50.5%, #fffdf9 100%);
+}
+
 /* ---------- Split Slider Controls ---------- */
 .forensic-split-controls {
   display: grid;
@@ -490,6 +657,7 @@
 
 .forensic-split-presets {
   display: inline-flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 
@@ -697,6 +865,38 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .forensic-mode-btn {
+    min-height: 44px;
+  }
+
+  .forensic-pro-btn {
+    min-height: 44px;
+    padding: 6px 13px;
+  }
+
+  .forensic-sub-btn {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 11px;
+  }
+
+  .forensic-sub-check,
+  .forensic-fft-toggle {
+    min-height: 44px;
+  }
+
+  .forensic-preset-btn {
+    min-height: 44px;
+    padding: 0 12px;
+  }
+
+  .forensic-guide summary,
+  .forensic-limits-details > summary {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+
   .forensic-slider-row {
     grid-template-columns: 1fr;
   }
@@ -714,9 +914,28 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  /* Keep Low / High endpoints aligned left & right directly beneath the color bar */
   .forensic-legend {
-    grid-template-columns: 1fr;
-    gap: 4px;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px 8px;
+  }
+
+  .forensic-legend-bar {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+
+  .forensic-legend-low {
+    grid-column: 1;
+    grid-row: 2;
+    justify-self: start;
+  }
+
+  .forensic-legend-high {
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: end;
+    text-align: right;
   }
 }
 
@@ -727,13 +946,17 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .forensic-mode-btn {
+  .forensic-mode-btn,
+  .forensic-pro-btn,
+  .forensic-sub-btn {
     transition: none;
   }
 }
 
 @media print {
   .forensic-mode-bar,
+  .forensic-pro-bar,
+  .forensic-sub-bar,
   .forensic-split-controls {
     display: none !important;
   }

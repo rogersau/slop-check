@@ -1,6 +1,6 @@
 // Static-shell-only Service Worker for offline local provenance checks.
 // Privacy guarantee: NEVER caches /api/* requests, Turnstile, POST requests, user images, or scan results.
-const CACHE_NAME = "slop-check-shell-v4";
+const CACHE_NAME = "slop-check-shell-v5";
 const PRECACHE_URLS = [
   "/",
   "/theme-boot.js",
@@ -10,6 +10,10 @@ const PRECACHE_URLS = [
   "/icons/icon-512.png",
   "/icons/maskable-512.png",
 ];
+
+function offlineResponse() {
+  return new Response("Offline", { status: 503 });
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -48,42 +52,84 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/")) return;
 
-  const isStaticAsset =
-    url.pathname.startsWith("/assets/") ||
+  if (request.mode === "navigate") {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response.ok && response.type === "basic") {
+            const copy = response.clone();
+            event.waitUntil(
+              caches
+                .open(CACHE_NAME)
+                .then((cache) => cache.put("/", copy))
+                .catch(() => undefined),
+            );
+          }
+          return response;
+        })
+        .catch(() =>
+          caches
+            .match("/")
+            .then((cached) => cached || offlineResponse())
+            .catch(() => offlineResponse()),
+        ),
+    );
+    return;
+  }
+
+  const isHashedAsset = url.pathname.startsWith("/assets/");
+  const isUnhashedStatic =
     url.pathname.startsWith("/icons/") ||
     url.pathname.startsWith("/examples/") ||
     url.pathname === "/favicon.svg" ||
     url.pathname === "/theme-boot.js" ||
     url.pathname === "/manifest.webmanifest";
 
-  if (request.mode === "navigate") {
+  if (isHashedAsset) {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response.ok) {
-            const copy = response.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put("/", copy));
-          }
-          return response;
-        })
-        .catch(() => caches.match("/") || new Response("Offline", { status: 503 })),
+      caches
+        .open(CACHE_NAME)
+        .then((cache) =>
+          cache.match(request).then((cached) => {
+            if (cached) return cached;
+            return fetch(request)
+              .then((response) => {
+                if (response.ok && response.type === "basic") {
+                  event.waitUntil(cache.put(request, response.clone()).catch(() => undefined));
+                }
+                return response;
+              })
+              .catch(() => offlineResponse());
+          }),
+        )
+        .catch(() => offlineResponse()),
     );
     return;
   }
 
-  if (isStaticAsset) {
+  if (isUnhashedStatic) {
     event.respondWith(
-      caches.match(request).then(
-        (cached) =>
-          cached ||
-          fetch(request).then((response) => {
-            if (response.ok && response.type === "basic") {
-              const copy = response.clone();
-              void caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+      caches
+        .open(CACHE_NAME)
+        .then((cache) =>
+          cache.match(request).then((cached) => {
+            const networkUpdate = fetch(request)
+              .then((response) => {
+                if (response.ok && response.type === "basic") {
+                  void cache.put(request, response.clone()).catch(() => undefined);
+                }
+                return response;
+              })
+              .catch(() => null);
+
+            if (cached) {
+              event.waitUntil(networkUpdate);
+              return cached;
             }
-            return response;
+            return networkUpdate.then((response) => response || offlineResponse());
           }),
-      ),
+        )
+        .catch(() => offlineResponse()),
     );
   }
 });

@@ -1,0 +1,295 @@
+/* ==========================================================================
+   Accessible Inline SVG RGB + Luminance Histogram (Sunny Light & Dark)
+   ========================================================================== */
+
+.histogram-card {
+  display: grid;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  min-width: 0;
+  overflow-x: clip;
+}
+
+.histogram-card-compact {
+  padding: 10px 12px;
+  gap: 8px;
+}
+
+.histogram-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.histogram-title-wrap {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.histogram-title {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.2;
+}
+
+.histogram-meta {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.histogram-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.histogram-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--bubble);
+  color: var(--muted);
+  cursor: pointer;
+  font: 700 0.75rem / 1 var(--font-sans);
+  transition:
+    background-color 0.14s,
+    color 0.14s,
+    border-color 0.14s;
+}
+
+.histogram-pill:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.histogram-pill[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on);
+  border-color: var(--accent);
+}
+
+.histogram-pill-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: none;
+  border: 1px solid rgb(0 0 0 / 22%);
+}
+
+.histogram-pill-dot[data-channel="luma"] {
+  background: #8c7b67;
+}
+
+.histogram-pill-dot[data-channel="r"] {
+  background: #e14d43;
+}
+
+.histogram-pill-dot[data-channel="g"] {
+  background: #2f9e5b;
+}
+
+.histogram-pill-dot[data-channel="b"] {
+  background: #3b7be6;
+}
+
+.histogram-pill[aria-pressed="true"] .histogram-pill-dot {
+  border-color: rgb(255 255 255 / 55%);
+}
+
+/* ---------- SVG Plot Frame ---------- */
+.histogram-plot-wrap {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.histogram-svg {
+  display: block;
+  width: 100%;
+  height: 118px;
+  border-radius: 9px;
+  background: var(--paper);
+  border: 1px solid var(--line-strong);
+}
+
+.histogram-card-compact .histogram-svg {
+  height: 92px;
+}
+
+.histogram-grid-line {
+  stroke: var(--line-strong);
+  stroke-width: 0.75;
+  stroke-dasharray: 2 3;
+  opacity: 0.65;
+}
+
+.histogram-area {
+  stroke: none;
+}
+
+.histogram-line {
+  fill: none;
+  stroke-width: 1.4;
+}
+
+.histogram-area-luma {
+  fill: #685644;
+  fill-opacity: 0.24;
+}
+
+.histogram-line-luma {
+  stroke: #4c3b2c;
+}
+
+.histogram-area-r {
+  fill: #e14d43;
+  fill-opacity: 0.2;
+}
+
+.histogram-line-r {
+  stroke: #cf342a;
+}
+
+.histogram-area-g {
+  fill: #2f9e5b;
+  fill-opacity: 0.2;
+}
+
+.histogram-line-g {
+  stroke: #21854a;
+}
+
+.histogram-area-b {
+  fill: #3b7be6;
+  fill-opacity: 0.2;
+}
+
+.histogram-line-b {
+  stroke: #2a66cc;
+}
+
+:root[data-theme="dark"] .histogram-area-luma {
+  fill: #fff3d8;
+  fill-opacity: 0.2;
+}
+
+:root[data-theme="dark"] .histogram-line-luma {
+  stroke: #f0dec0;
+}
+
+:root[data-theme="dark"] .histogram-area-r {
+  fill: #ff7b72;
+  fill-opacity: 0.22;
+}
+
+:root[data-theme="dark"] .histogram-line-r {
+  stroke: #ff8a80;
+}
+
+:root[data-theme="dark"] .histogram-area-g {
+  fill: #5ce08e;
+  fill-opacity: 0.2;
+}
+
+:root[data-theme="dark"] .histogram-line-g {
+  stroke: #6ee89c;
+}
+
+:root[data-theme="dark"] .histogram-area-b {
+  fill: #6da8ff;
+  fill-opacity: 0.22;
+}
+
+:root[data-theme="dark"] .histogram-line-b {
+  stroke: #85b8ff;
+}
+
+.histogram-axis {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+
+/* ---------- Clipping / Mean Stats Strip ---------- */
+.histogram-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin: 0;
+}
+
+.histogram-stat {
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: var(--bubble);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+
+.histogram-stat[data-alert="true"] {
+  background: var(--v-caution-bg);
+  border-color: var(--v-caution-bd);
+}
+
+.histogram-stat dt {
+  font-size: 0.69rem;
+  font-weight: 700;
+  color: var(--muted);
+  line-height: 1.25;
+}
+
+.histogram-stat dd {
+  margin: 2px 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.79rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.histogram-stat[data-alert="true"] dd {
+  color: var(--v-caution-fg);
+}
+
+.histogram-caption {
+  font-size: 0.81rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* ---------- Responsive (320px -> desktop) ---------- */
+@media (max-width: 44rem) {
+  .histogram-pill {
+    min-height: 44px;
+    padding: 6px 12px;
+  }
+
+  .histogram-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .histogram-axis {
+    font-size: 0.66rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .histogram-pill {
+    transition: none;
+  }
+}

@@ -1,15 +1,27 @@
-import { type FormEvent, type RefObject } from "react";
-import { LinkIcon } from "./icons";
+import { useMemo, type FormEvent, type RefObject } from "react";
+import { getSocialUrlGuidance } from "../acquisition/urlGuidance";
+import { InfoIcon, LinkIcon } from "./icons";
 
-type UrlFieldProps = {
+export type UrlFieldProps = {
   inputRef: RefObject<HTMLInputElement | null>;
   checkRef: RefObject<HTMLButtonElement | null>;
   value: string;
   onChange: (value: string) => void;
   onSubmit: (value: string) => void;
+  hideSocialGuidance?: boolean;
 };
 
-export function UrlField({ inputRef, checkRef, value, onChange, onSubmit }: UrlFieldProps) {
+export function UrlField({
+  inputRef,
+  checkRef,
+  value,
+  onChange,
+  onSubmit,
+  hideSocialGuidance = false,
+}: UrlFieldProps) {
+  const socialGuidance = useMemo(() => getSocialUrlGuidance(value), [value]);
+  const showSocialGuidance = Boolean(socialGuidance) && !hideSocialGuidance;
+
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     onSubmit(value);
@@ -29,7 +41,7 @@ export function UrlField({ inputRef, checkRef, value, onChange, onSubmit }: UrlF
             autoComplete="off"
             spellCheck={false}
             placeholder="https://example.com/image.jpg"
-            aria-describedby="url-help"
+            aria-describedby={showSocialGuidance ? "url-help url-social-guidance" : "url-help"}
             value={value}
             onChange={(event) => onChange(event.target.value)}
           />
@@ -41,6 +53,18 @@ export function UrlField({ inputRef, checkRef, value, onChange, onSubmit }: UrlF
       <p id="url-help" className="field-help">
         Direct image links only. If blocked, download and drop the file.
       </p>
+      {showSocialGuidance && socialGuidance ? (
+        <p
+          id="url-social-guidance"
+          className="clipboard-warning url-social-guidance"
+          role="status"
+          aria-live="polite"
+          data-platform={socialGuidance.platform}
+        >
+          <InfoIcon />
+          <span>{socialGuidance.message}</span>
+        </p>
+      ) : null}
     </form>
   );
 }

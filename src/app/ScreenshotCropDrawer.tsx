@@ -555,8 +555,11 @@ export function ScreenshotCropDrawer({
           </div>
 
           <p id={instructionsId} className="screenshot-keyboard-hint">
-            Drag any corner, or select one and press Arrow keys to nudge 1% (hold <kbd>Shift</kbd>{" "}
-            for 5% steps).
+            Drag any corner to adjust
+            <span className="screenshot-keyboard-only">
+              , or select one and press Arrow keys to nudge 1% (hold <kbd>Shift</kbd> for 5% steps)
+            </span>
+            .
           </p>
 
           {feedback ? (
@@ -599,7 +602,7 @@ export function ScreenshotCropDrawer({
             </div>
 
             <p className="screenshot-preview-caption">
-              Sliced at full native resolution inside the on-device AI scan.
+              Only this cropped picture is checked by the on-device AI scan.
             </p>
           </div>
 

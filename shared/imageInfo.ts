@@ -18,9 +18,20 @@ export type ImageRejectionCode =
   | "malformed"
   | "read_failed";
 
+export type UnsupportedFormatKind = "heic" | "gif" | "svg" | "video" | "pdf" | "bmp" | "tiff";
+
+export type UnsupportedFormatGuidance = {
+  format: UnsupportedFormatKind;
+  label: string;
+  tip: string;
+  message: string;
+};
+
 export type ImageRejection = {
   code: ImageRejectionCode;
   message: string;
+  detectedFormat?: UnsupportedFormatKind;
+  tip?: string;
 };
 
 export type ImageValidation = { ok: true; info: ImageInfo } | { ok: false; error: ImageRejection };
@@ -32,6 +43,50 @@ export const PREVIEW_PIXEL_LIMIT = 16_000_000;
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const KNOWN_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/avif"]);
+const UNSUPPORTED_FORMAT_BASE = "isn't supported. Please use a JPEG, PNG, WebP or AVIF image.";
+export const UNSUPPORTED_FORMAT_FALLBACK_MESSAGE = `That file type ${UNSUPPORTED_FORMAT_BASE}`;
+
+const HEIC_BRANDS = new Set([
+  "heic",
+  "heix",
+  "hevc",
+  "hevx",
+  "heim",
+  "heis",
+  "hevm",
+  "hevs",
+  "mif1",
+  "msf1",
+]);
+
+const MP4_VIDEO_BRANDS = new Set([
+  "isom",
+  "iso2",
+  "iso3",
+  "iso4",
+  "iso5",
+  "iso6",
+  "mp41",
+  "mp42",
+  "mp71",
+  "avc1",
+  "M4V ",
+  "M4P ",
+  "M4B ",
+  "3gp4",
+  "3gp5",
+  "3gp6",
+  "3gp7",
+  "3g2a",
+  "f4v ",
+  "dash",
+  "MSNV",
+]);
+
+const VALID_BMP_DIB_SIZES = new Set([12, 40, 52, 56, 64, 108, 124]);
+const SVG_SCAN_LIMIT = 512;
+const FTYP_SCAN_LIMIT = 256;
+const WEBM_SCAN_LIMIT = 64;
 
 function hasBytes(view: DataView, signature: number[], offset = 0): boolean {
   if (view.byteLength < offset + signature.length) return false;
@@ -326,6 +381,186 @@ function parseAvif(view: DataView, animatedFromBrand: boolean): AvifResult {
   return rotated90 ? { width: height, height: width, animated } : { width, height, animated };
 }
 
+function buildUnsupportedGuidance(
+  format: UnsupportedFormatKind,
+  label: string,
+  lead: string,
+  tip: string,
+): UnsupportedFormatGuidance {
+  return {
+    format,
+    label,
+    tip,
+    message: `${lead}, which ${UNSUPPORTED_FORMAT_BASE} ${tip}`,
+  };
+}
+
+function detectFtypUnsupported(view: DataView): UnsupportedFormatGuidance | null {
+  if (view.byteLength < 12 || ascii(view, 4, 4) !== "ftyp") return null;
+
+  const ftyp = readBmffBox(view, 0, view.byteLength);
+  const dataStart = ftyp ? ftyp.dataStart : 8;
+  const scanEnd = ftyp
+    ? Math.min(ftyp.end, ftyp.dataStart + FTYP_SCAN_LIMIT)
+    : Math.min(view.byteLength, 8 + FTYP_SCAN_LIMIT);
+  if (scanEnd - dataStart < 4) return null;
+
+  const brands: string[] = [ascii(view, dataStart, 4)];
+  for (let cursor = dataStart + 8; cursor + 4 <= scanEnd; cursor += 4) {
+    brands.push(ascii(view, cursor, 4));
+  }
+
+  // Never misclassify an AVIF/AVIS container (even if truncated) as HEIC or video.
+  if (brands.some((brand) => brand === "avif" || brand === "avis")) {
+    return null;
+  }
+
+  if (brands.some((brand) => HEIC_BRANDS.has(brand))) {
+    return buildUnsupportedGuidance(
+      "heic",
+      "Apple HEIC/HEIF photo",
+      "This looks like an Apple HEIC/HEIF photo",
+      "On iPhone, open it in Photos, tap Share > Save to Files as JPEG (or choose Most Compatible in Settings > Camera > Formats for future photos). On Mac, open it in Preview and choose File > Export > JPEG. We don't convert it automatically because re-saving can change original photo details.",
+    );
+  }
+
+  if (brands.some((brand) => brand === "qt  ")) {
+    return buildUnsupportedGuidance(
+      "video",
+      "MOV video",
+      "This looks like a MOV video",
+      "Slop Check only inspects still images. Pause on the frame you want, save a still frame as PNG or JPEG, and drop that image here.",
+    );
+  }
+
+  if (brands.some((brand) => MP4_VIDEO_BRANDS.has(brand))) {
+    return buildUnsupportedGuidance(
+      "video",
+      "MP4 video",
+      "This looks like an MP4 video",
+      "Slop Check only inspects still images. Pause on the frame you want, save a still frame as PNG or JPEG, and drop that image here.",
+    );
+  }
+
+  return null;
+}
+
+function isSvgPrefix(view: DataView): boolean {
+  let start = 0;
+  if (
+    view.byteLength >= 3 &&
+    view.getUint8(0) === 0xef &&
+    view.getUint8(1) === 0xbb &&
+    view.getUint8(2) === 0xbf
+  ) {
+    start = 3;
+  }
+  const end = Math.min(view.byteLength, start + SVG_SCAN_LIMIT);
+  if (start >= end) return false;
+
+  let text = "";
+  for (let i = start; i < end; i++) {
+    const byte = view.getUint8(i);
+    if (byte === 0x00) return false;
+    text += String.fromCharCode(byte);
+  }
+
+  const trimmed = text.trimStart().toLowerCase();
+  if (trimmed.length === 0 || !trimmed.startsWith("<")) return false;
+  if (trimmed.startsWith("<html") || trimmed.startsWith("<!doctype html")) return false;
+
+  if (/^<svg(?:[\s>/]|$)/.test(trimmed)) return true;
+  if (trimmed.startsWith("<!doctype svg")) return true;
+  if (
+    trimmed.startsWith("<?xml") ||
+    trimmed.startsWith("<!doctype") ||
+    trimmed.startsWith("<!--")
+  ) {
+    return (
+      /<svg(?:[\s>/]|$)/.test(trimmed) ||
+      trimmed.includes("<!doctype svg") ||
+      trimmed.includes("image/svg+xml")
+    );
+  }
+  return false;
+}
+
+export function detectUnsupportedFormat(bytes: ArrayBuffer): UnsupportedFormatGuidance | null {
+  if (bytes.byteLength === 0) return null;
+  const view = new DataView(bytes);
+
+  const first6 = ascii(view, 0, 6);
+  if (first6 === "GIF87a" || first6 === "GIF89a") {
+    return buildUnsupportedGuidance(
+      "gif",
+      "GIF image",
+      "This looks like a GIF image",
+      "Export or save a single frame as a PNG or JPEG first, then drop that still image here.",
+    );
+  }
+
+  if (ascii(view, 0, 5) === "%PDF-") {
+    return buildUnsupportedGuidance(
+      "pdf",
+      "PDF document",
+      "This looks like a PDF document",
+      "Export the page or save the image out of the PDF as a JPEG or PNG first (on Mac, Preview > File > Export > PNG), then drop that image here.",
+    );
+  }
+
+  if (hasBytes(view, [0x1a, 0x45, 0xdf, 0xa3])) {
+    const header = ascii(view, 0, Math.min(view.byteLength, WEBM_SCAN_LIMIT)).toLowerCase();
+    const isWebm = header.includes("webm");
+    return buildUnsupportedGuidance(
+      "video",
+      isWebm ? "WebM video" : "video file",
+      isWebm ? "This looks like a WebM video" : "This looks like a video file",
+      "Slop Check only inspects still images. Pause on the frame you want, save a still frame as PNG or JPEG, and drop that image here.",
+    );
+  }
+
+  const ftypUnsupported = detectFtypUnsupported(view);
+  if (ftypUnsupported) return ftypUnsupported;
+
+  if (
+    hasBytes(view, [0x49, 0x49, 0x2a, 0x00]) ||
+    hasBytes(view, [0x4d, 0x4d, 0x00, 0x2a]) ||
+    hasBytes(view, [0x49, 0x49, 0x2b, 0x00]) ||
+    hasBytes(view, [0x4d, 0x4d, 0x00, 0x2b])
+  ) {
+    return buildUnsupportedGuidance(
+      "tiff",
+      "TIFF image",
+      "This looks like a TIFF image",
+      "Open it in Preview (Mac) or Photos (Windows), export a copy as PNG or JPEG, and drop that file here.",
+    );
+  }
+
+  if (
+    view.byteLength >= 18 &&
+    ascii(view, 0, 2) === "BM" &&
+    VALID_BMP_DIB_SIZES.has(view.getUint32(14, true))
+  ) {
+    return buildUnsupportedGuidance(
+      "bmp",
+      "BMP image",
+      "This looks like a BMP image",
+      "Open it in Preview (Mac) or Photos/Paint (Windows), save a copy as PNG or JPEG, and drop that file here.",
+    );
+  }
+
+  if (isSvgPrefix(view)) {
+    return buildUnsupportedGuidance(
+      "svg",
+      "SVG vector graphic",
+      "This looks like an SVG vector graphic",
+      "SVG files are vector drawings rather than photos. Export it as a PNG or JPEG from your browser or design app, then check that file here.",
+    );
+  }
+
+  return null;
+}
+
 export function validateImageBytes(bytes: ArrayBuffer, declaredType?: string): ImageValidation {
   if (bytes.byteLength === 0) {
     return { ok: false, error: { code: "empty", message: "That file is empty." } };
@@ -371,11 +606,23 @@ export function validateImageBytes(bytes: ArrayBuffer, declaredType?: string): I
       if ("code" in avif) return { ok: false, error: avif };
       parsed = { ...avif, format: "avif", mime: "image/avif" };
     } else {
+      const detected = detectUnsupportedFormat(bytes);
+      if (detected) {
+        return {
+          ok: false,
+          error: {
+            code: "unsupported",
+            message: detected.message,
+            detectedFormat: detected.format,
+            tip: detected.tip,
+          },
+        };
+      }
       return {
         ok: false,
         error: {
           code: "unsupported",
-          message: "That file type isn't supported. Please use a JPEG, PNG, WebP or AVIF image.",
+          message: UNSUPPORTED_FORMAT_FALLBACK_MESSAGE,
         },
       };
     }

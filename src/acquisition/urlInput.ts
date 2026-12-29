@@ -1,4 +1,13 @@
 import { MAX_BYTES } from "./imageInfo";
+import {
+  getSocialUrlGuidance,
+  URL_DOWNLOAD_FALLBACK_PHRASE,
+  type SocialPlatformId,
+  type SocialUrlGuidance,
+} from "./urlGuidance";
+
+export { getSocialUrlGuidance, URL_DOWNLOAD_FALLBACK_PHRASE };
+export type { SocialPlatformId, SocialUrlGuidance };
 
 export const MAX_URL_LENGTH = 2048;
 export const URL_DEADLINE_MS = 15_000;
@@ -16,7 +25,9 @@ const BLOCKED_HOST_SUFFIXES = [
 
 const IPV4_PATTERN = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
-export type UrlValidation = { ok: true; url: URL } | { ok: false; message: string };
+export type UrlValidation =
+  | { ok: true; url: URL; guidance?: SocialUrlGuidance }
+  | { ok: false; message: string };
 
 function isIpLiteral(hostname: string): boolean {
   if (hostname.startsWith("[") || hostname.includes(":")) return true;
@@ -77,7 +88,8 @@ export function validateImageUrl(raw: string): UrlValidation {
     };
   }
 
-  return { ok: true, url };
+  const guidance = getSocialUrlGuidance(url);
+  return guidance ? { ok: true, url, guidance } : { ok: true, url };
 }
 
 export const CORS_FALLBACK_MESSAGE =
@@ -93,12 +105,26 @@ export type UrlAcquireFailureCode =
 
 export type UrlAcquireResult =
   | { ok: true; blob: Blob }
-  | { ok: false; code: UrlAcquireFailureCode; message: string };
+  | {
+      ok: false;
+      code: UrlAcquireFailureCode;
+      message: string;
+      guidance?: SocialUrlGuidance;
+    };
 
 export async function acquireImageFromUrl(
   url: URL,
   signal: AbortSignal,
 ): Promise<UrlAcquireResult> {
+  if (signal.aborted) {
+    return { ok: false, code: "cancelled", message: "The download was cancelled." };
+  }
+
+  const guidance = getSocialUrlGuidance(url);
+  if (guidance) {
+    return { ok: false, code: "blocked", message: guidance.message, guidance };
+  }
+
   const controller = new AbortController();
   const onAbort = () => controller.abort(new DOMException("cancelled", "AbortError"));
   if (signal.aborted) onAbort();

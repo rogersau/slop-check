@@ -6,6 +6,7 @@ import {
   type ReportInput,
 } from "./report";
 import type { Finding } from "./analysis";
+import { fuseDetectionSignals, type SignalFusionSummary } from "./signalFusion";
 
 const AI_FINDING: Finding = {
   kind: "c2pa",
@@ -121,5 +122,222 @@ describe("buildSanitisedReport", () => {
     expect(JSON.stringify(report)).not.toContain("provider-internals");
     expect(JSON.stringify(report)).not.toContain("private-raw-coverage");
     expect(JSON.stringify(report)).not.toContain("private-source.invalid");
+  });
+
+  it("unifies Layer 4 visual AI verdicts into headline, evidence, and sanitised signalSummary", () => {
+    const fusion = fuseDetectionSignals({
+      outcomes: [
+        {
+          checkerId: "local-c2pa",
+          label: "Content Credentials",
+          status: "completed",
+          reasonCode: null,
+          findings: [],
+        },
+        {
+          checkerId: "local-metadata",
+          label: "File details",
+          status: "completed",
+          reasonCode: null,
+          findings: [],
+        },
+      ],
+      pixelMetrics: {
+        overallAnomalyLevel: "notable",
+        indicators: [
+          {
+            id: "noise-inconsistency",
+            label: "Noise",
+            status: "elevated",
+            score: 0.88,
+            summary: "Uneven grain.",
+          },
+        ],
+      },
+      visualResult: {
+        modelId: "vit-384",
+        modelLabel: "ViT-384",
+        backend: "wasm",
+        aiScore: 0.96,
+        verdict: "strong-ai-visual",
+        verdictLabel: "Strong visual AI clue",
+        summary: "Strong visual AI patterns detected.",
+      },
+    });
+
+    const poisonedFusion = {
+      ...fusion,
+      secretFilename: "family-photo.jpg",
+      layers: fusion.layers.map((layer) => ({
+        ...layer,
+        rawGps: "37.7749,-122.4194",
+      })),
+    } as unknown as SignalFusionSummary;
+
+    const report = buildSanitisedReport({
+      generatedAt: new Date("2026-09-18T10:00:00Z"),
+      inputMethod: "file",
+      image: { format: "webp", mime: "image/webp", width: 1024, height: 1024, bytes: 80_000 },
+      sha256: "a".repeat(64),
+      headline: {
+        kind: "no-signals",
+        title: "No background information found",
+        detail: "No signed record or AI metadata found.",
+      },
+      evidence: {
+        kind: "no-signals",
+        strength: "none",
+        label: "No supported signal found",
+        explanation: "No provenance or metadata signals found.",
+        nextStep: "Try visual scan.",
+      },
+      signalSummary: poisonedFusion,
+      findings: [],
+      coverage: {
+        completed: ["Content Credentials", "File details"],
+        failed: [],
+        unavailable: [],
+        notRun: [],
+      },
+      limitations: [],
+      trustSnapshot: { retrievedAt: "2026-09-15", sha256: "b".repeat(64) },
+    });
+
+    expect(report.headline.kind).toBe("ai-related");
+    expect(report.headline.title).toBe("Strong AI signals found");
+    expect(report.evidence?.kind).toBe("unverified-ai");
+    expect(report.evidence?.strength).toBe("limited");
+    expect(report.signalSummary?.tier).toBe("strong-ai-signals");
+    expect(report.signalSummary?.layers).toHaveLength(4);
+    expect(report.caveats.join(" ")).toMatch(/does not prove/i);
+
+    const serialised = JSON.stringify(report);
+    expect(serialised).not.toContain("family-photo.jpg");
+    expect(serialised).not.toContain("37.7749");
+    expect(serialised).not.toContain("detailRows");
+  });
+
+  it("keeps headline as no-signals when only Layer 3 pixel forensics ran, while recording signalSummary", () => {
+    const fusion = fuseDetectionSignals({
+      outcomes: [
+        {
+          checkerId: "local-c2pa",
+          label: "Content Credentials",
+          status: "completed",
+          reasonCode: null,
+          findings: [],
+        },
+        {
+          checkerId: "local-metadata",
+          label: "File details",
+          status: "completed",
+          reasonCode: null,
+          findings: [],
+        },
+      ],
+      pixelMetrics: {
+        overallAnomalyLevel: "notable",
+        indicators: [
+          {
+            id: "ela-splice",
+            label: "ELA",
+            status: "elevated",
+            score: 0.85,
+            summary: "Compression difference detected.",
+          },
+        ],
+      },
+    });
+
+    const report = buildSanitisedReport({
+      generatedAt: new Date("2026-09-18T10:00:00Z"),
+      inputMethod: "file",
+      image: { format: "jpeg", mime: "image/jpeg", width: 800, height: 600, bytes: 45_000 },
+      sha256: null,
+      headline: {
+        kind: "no-signals",
+        title: "No background information found",
+        detail: "No tags.",
+      },
+      signalSummary: fusion,
+      findings: [],
+      coverage: {
+        completed: ["Content Credentials", "File details"],
+        failed: [],
+        unavailable: [],
+        notRun: [],
+      },
+      limitations: [],
+      trustSnapshot: { retrievedAt: "2026-09-15", sha256: "b".repeat(64) },
+    });
+
+    expect(report.headline.kind).toBe("no-signals");
+    expect(report.signalSummary?.layers.find((l) => l.id === "pixel-forensics")?.status).toBe(
+      "anomaly",
+    );
+  });
+
+  it("elevates trusted camera credential conflicting with strong visual AI into review", () => {
+    const captureFinding: Finding = {
+      kind: "c2pa",
+      technique: "c2pa.actions",
+      detection: "detected",
+      validation: "trusted",
+      scope: "capture",
+      aiRelated: false,
+      issuer: "Camera Maker",
+      model: null,
+      generatedAt: null,
+      fieldPath: "c2pa.actions",
+      summary: "Trusted camera capture.",
+    };
+    const fusion = fuseDetectionSignals({
+      outcomes: [
+        {
+          checkerId: "local-c2pa",
+          label: "Content Credentials",
+          status: "completed",
+          reasonCode: null,
+          findings: [captureFinding],
+        },
+      ],
+      visualResult: {
+        modelId: "vit-384",
+        modelLabel: "ViT-384",
+        backend: "wasm",
+        aiScore: 0.97,
+        verdict: "strong-ai-visual",
+        verdictLabel: "Strong visual AI clue",
+        summary: "Strong visual AI patterns detected.",
+      },
+    });
+
+    const report = buildSanitisedReport({
+      generatedAt: new Date("2026-09-18T10:00:00Z"),
+      inputMethod: "file",
+      image: null,
+      sha256: null,
+      headline: {
+        kind: "credentials",
+        title: "Image history found",
+        detail: "Verified digital record found.",
+      },
+      evidence: {
+        kind: "trusted-credentials",
+        strength: "supporting",
+        label: "Verified content record",
+        explanation: "Trusted camera capture record.",
+        nextStep: "Review below.",
+      },
+      signalSummary: fusion,
+      findings: [captureFinding],
+      coverage: { completed: ["Content Credentials"], failed: [], unavailable: [], notRun: [] },
+      limitations: [],
+      trustSnapshot: { retrievedAt: "2026-09-15", sha256: "b".repeat(64) },
+    });
+
+    expect(report.headline.kind).toBe("review");
+    expect(report.evidence?.kind).toBe("conflicting");
+    expect(report.evidence?.strength).toBe("conflicting");
   });
 });

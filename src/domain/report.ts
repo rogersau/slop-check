@@ -5,6 +5,12 @@ import type { CredentialCheck } from "./credentialChecks";
 import type { RecordedHistory } from "./recordedHistory";
 import type { CheckOutcome } from "./headline";
 import { NEGATIVE_CAVEAT, type CoverageSummary, type Headline } from "./headline";
+import type {
+  FusionLayerId,
+  FusionLayerStatus,
+  SignalFusionSummary,
+  SignalFusionTier,
+} from "./signalFusion";
 
 export const REPORT_SCHEMA_VERSION = 1;
 export const APP_VERSION = version;
@@ -19,6 +25,24 @@ export type ReportImageFacts = {
   bytes: number;
 };
 
+export type SanitisedLayerSummary = {
+  id: FusionLayerId;
+  title: string;
+  status: FusionLayerStatus;
+  badge: string;
+  summary: string;
+  caveat: string;
+};
+
+export type SanitisedSignalSummary = {
+  tier: SignalFusionTier;
+  title: string;
+  subtitle: string;
+  strengthLabel: string;
+  caveat: string;
+  layers: SanitisedLayerSummary[];
+};
+
 export type SanitisedReport = {
   schemaVersion: number;
   appVersion: string;
@@ -28,6 +52,7 @@ export type SanitisedReport = {
   image: (ReportImageFacts & { sha256: string | null }) | null;
   headline: { kind: Headline["kind"]; title: string; detail: string };
   evidence: EvidenceGuide | null;
+  signalSummary?: SanitisedSignalSummary;
   credentialChecks: CredentialCheck[];
   history: RecordedHistory | null;
   checks: {
@@ -51,6 +76,7 @@ export type ReportInput = {
   sha256: string | null;
   headline: Headline;
   evidence?: EvidenceGuide | null;
+  signalSummary?: SignalFusionSummary | SanitisedSignalSummary | null;
   credentialChecks?: CredentialCheck[];
   history?: RecordedHistory | null;
   checks?: CheckOutcome[];
@@ -61,11 +87,121 @@ export type ReportInput = {
 };
 
 /**
+ * Explicitly allowlists multi-layer signal fusion fields so raw payloads,
+ * filenames, source URLs, GPS coordinates, and prompts can never leak.
+ */
+export function sanitiseSignalSummary(
+  summary: SignalFusionSummary | SanitisedSignalSummary,
+): SanitisedSignalSummary {
+  return {
+    tier: summary.tier,
+    title: summary.title,
+    subtitle: summary.subtitle,
+    strengthLabel: summary.strengthLabel,
+    caveat: summary.caveat,
+    layers: summary.layers.map((layer) => ({
+      id: layer.id,
+      title: layer.title,
+      status: layer.status,
+      badge: layer.badge,
+      summary: layer.summary,
+      caveat: layer.caveat,
+    })),
+  };
+}
+
+/**
+ * Unifies Layer 1+2 headline and evidence guide with Layer 3/4 multi-layer
+ * fusion when the Visual AI scan ran and flagged AI patterns or conflicted
+ * with a camera credential, without elevating raw pixel anomalies alone.
+ */
+export function resolveUnifiedReportSummary(
+  headline: Headline,
+  evidence: EvidenceGuide | null,
+  signalSummary: SanitisedSignalSummary | null | undefined,
+): { headline: Headline; evidence: EvidenceGuide | null } {
+  if (!signalSummary) {
+    return { headline, evidence };
+  }
+
+  const visualLayer = signalSummary.layers.find((layer) => layer.id === "visual-model");
+  const visualFlaggedAi = visualLayer?.status === "ai-clue";
+
+  if (
+    visualFlaggedAi &&
+    headline.kind === "no-signals" &&
+    (signalSummary.tier === "strong-ai-signals" || signalSummary.tier === "possible-ai-signals")
+  ) {
+    return {
+      headline: {
+        kind: "ai-related",
+        title: signalSummary.title,
+        detail: signalSummary.subtitle,
+      },
+      evidence: evidence
+        ? {
+            kind: "unverified-ai",
+            strength: "limited",
+            label: signalSummary.strengthLabel,
+            explanation: signalSummary.subtitle,
+            nextStep:
+              "Visual and pixel checks are clues, not cryptographic proof. Look for the original source file if it matters.",
+          }
+        : null,
+    };
+  }
+
+  if (visualFlaggedAi && headline.kind === "credentials" && signalSummary.tier === "conflicting") {
+    return {
+      headline: {
+        kind: "review",
+        title: signalSummary.title,
+        detail: signalSummary.subtitle,
+      },
+      evidence: evidence
+        ? {
+            kind: "conflicting",
+            strength: "conflicting",
+            label: "Conflicting signals",
+            explanation: signalSummary.subtitle,
+            nextStep:
+              "A verified camera record disagrees with the Visual AI scan. Review both findings and check the original source.",
+          }
+        : null,
+    };
+  }
+
+  return { headline, evidence };
+}
+
+/**
  * Builds the downloadable report from an explicit allowlist of fields so that
  * filenames, full URLs, GPS, prompts and raw provider payloads can never leak
  * into it.
  */
 export function buildSanitisedReport(input: ReportInput): SanitisedReport {
+  const signalSummary = input.signalSummary
+    ? sanitiseSignalSummary(input.signalSummary)
+    : undefined;
+  const rawEvidence: EvidenceGuide | null = input.evidence
+    ? {
+        kind: input.evidence.kind,
+        strength: input.evidence.strength,
+        label: input.evidence.label,
+        explanation: input.evidence.explanation,
+        nextStep: input.evidence.nextStep,
+      }
+    : null;
+  const unified = resolveUnifiedReportSummary(
+    {
+      kind: input.headline.kind,
+      title: input.headline.title,
+      detail: input.headline.detail,
+    },
+    rawEvidence,
+    signalSummary,
+  );
+
   return {
     schemaVersion: REPORT_SCHEMA_VERSION,
     appVersion: APP_VERSION,
@@ -102,19 +238,12 @@ export function buildSanitisedReport(input: ReportInput): SanitisedReport {
         }
       : null,
     headline: {
-      kind: input.headline.kind,
-      title: input.headline.title,
-      detail: input.headline.detail,
+      kind: unified.headline.kind,
+      title: unified.headline.title,
+      detail: unified.headline.detail,
     },
-    evidence: input.evidence
-      ? {
-          kind: input.evidence.kind,
-          strength: input.evidence.strength,
-          label: input.evidence.label,
-          explanation: input.evidence.explanation,
-          nextStep: input.evidence.nextStep,
-        }
-      : null,
+    evidence: unified.evidence,
+    ...(signalSummary ? { signalSummary } : {}),
     checks: (input.checks ?? []).map((check) => ({
       checkerId: check.checkerId,
       label: check.label,

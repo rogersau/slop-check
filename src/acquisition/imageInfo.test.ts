@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
-import { MAX_BYTES, MAX_PIXELS, MAX_SIDE, validateImageBytes } from "./imageInfo";
+import {
+  detectUnsupportedFormat,
+  MAX_BYTES,
+  MAX_PIXELS,
+  MAX_SIDE,
+  validateImageBytes,
+} from "./imageInfo";
 
 function crc32(buf: Uint8Array): number {
   let c = ~0;
@@ -220,5 +226,188 @@ describe("validateImageBytes", () => {
       ok: false,
       error: { code: "malformed" },
     });
+  });
+
+  it("provides plain-English conversion guidance for Apple HEIC/HEIF brands while keeping AVIF intact", () => {
+    const brands = ["heic", "heix", "hevc", "hevx", "mif1", "msf1"] as const;
+    for (const brand of brands) {
+      const ftyp = makeBmffBox("ftyp", new TextEncoder().encode(`${brand}\0\0\0\0${brand}`));
+      const result = validateImageBytes(ftyp.buffer.slice(0) as ArrayBuffer, "image/heic");
+      expect(result, brand).toMatchObject({
+        ok: false,
+        error: {
+          code: "unsupported",
+          detectedFormat: "heic",
+        },
+      });
+      if (!result.ok) {
+        expect(result.error.message).toContain(
+          "isn't supported. Please use a JPEG, PNG, WebP or AVIF",
+        );
+        expect(result.error.message).toMatch(/iPhone/i);
+        expect(result.error.message).toMatch(/Mac/i);
+        expect(result.error.message).toMatch(/JPEG/i);
+      }
+    }
+
+    // Compatible brand placement (major = iso2, compatible = heic)
+    const compatHeic = makeBmffBox("ftyp", new TextEncoder().encode("iso2\0\0\0\0heic"));
+    expect(validateImageBytes(compatHeic.buffer.slice(0) as ArrayBuffer)).toMatchObject({
+      ok: false,
+      error: { code: "unsupported", detectedFormat: "heic" },
+    });
+
+    // Valid AVIF listing mif1 must still succeed as AVIF
+    const avif = validateImageBytes(makeAvif(320, 240));
+    expect(avif).toMatchObject({ ok: true, info: { format: "avif" } });
+
+    // Truncated AVIF listing mif1 must NOT be misclassified as HEIC
+    const truncatedAvif = makeAvif(320, 240).slice(0, 20);
+    expect(detectUnsupportedFormat(truncatedAvif)).toBeNull();
+  });
+
+  it("detects GIF, SVG, Video (MP4/MOV/WebM), PDF, BMP and TIFF with E2E-safe messages", () => {
+    const enc = new TextEncoder();
+    const toBuf = (bytes: Uint8Array): ArrayBuffer =>
+      bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+
+    const makeBmp = (dibSize: number): ArrayBuffer => {
+      const buf = new Uint8Array(14 + dibSize);
+      buf[0] = 0x42; // B
+      buf[1] = 0x4d; // M
+      const view = new DataView(buf.buffer);
+      view.setUint32(2, buf.byteLength, true);
+      view.setUint32(10, 14 + dibSize, true);
+      view.setUint32(14, dibSize, true);
+      return buf.buffer;
+    };
+
+    const cases: { name: string; bytes: ArrayBuffer; format: string; hint: RegExp }[] = [
+      {
+        name: "GIF87a",
+        bytes: toBuf(enc.encode("GIF87a\x01\x00\x01\x00")),
+        format: "gif",
+        hint: /GIF/i,
+      },
+      {
+        name: "GIF89a",
+        bytes: toBuf(enc.encode("GIF89a\x01\x00\x01\x00")),
+        format: "gif",
+        hint: /GIF/i,
+      },
+      {
+        name: "SVG bare",
+        bytes: toBuf(enc.encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>')),
+        format: "svg",
+        hint: /SVG/i,
+      },
+      {
+        name: "SVG with XML prolog",
+        bytes: toBuf(
+          enc.encode('<?xml version="1.0" encoding="UTF-8"?>\n<svg viewBox="0 0 1 1"/>'),
+        ),
+        format: "svg",
+        hint: /SVG/i,
+      },
+      {
+        name: "SVG with UTF-8 BOM",
+        bytes: toBuf(new Uint8Array([0xef, 0xbb, 0xbf, ...enc.encode("  <svg></svg>")])),
+        format: "svg",
+        hint: /SVG/i,
+      },
+      {
+        name: "SVG XML media type hint",
+        bytes: toBuf(enc.encode('<?xml version="1.0"?><!DOCTYPE svg PUBLIC "image/svg+xml">')),
+        format: "svg",
+        hint: /SVG/i,
+      },
+      {
+        name: "MP4 video",
+        bytes: toBuf(makeBmffBox("ftyp", enc.encode("isom\0\0\x02\0isomiso2avc1mp41"))),
+        format: "video",
+        hint: /MP4 video/i,
+      },
+      {
+        name: "MOV video",
+        bytes: toBuf(makeBmffBox("ftyp", enc.encode("qt  \0\0\x02\0qt  "))),
+        format: "video",
+        hint: /MOV video/i,
+      },
+      {
+        name: "WebM video",
+        bytes: toBuf(
+          new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x42, 0x82, 0x84, ...enc.encode("webm")]),
+        ),
+        format: "video",
+        hint: /WebM video/i,
+      },
+      {
+        name: "PDF document",
+        bytes: toBuf(enc.encode("%PDF-1.7\n%....")),
+        format: "pdf",
+        hint: /PDF/i,
+      },
+      {
+        name: "BMP Windows DIB",
+        bytes: makeBmp(40),
+        format: "bmp",
+        hint: /BMP/i,
+      },
+      {
+        name: "BMP OS/2 DIB",
+        bytes: makeBmp(12),
+        format: "bmp",
+        hint: /BMP/i,
+      },
+      {
+        name: "TIFF little-endian",
+        bytes: toBuf(new Uint8Array([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00])),
+        format: "tiff",
+        hint: /TIFF/i,
+      },
+      {
+        name: "TIFF big-endian",
+        bytes: toBuf(new Uint8Array([0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08])),
+        format: "tiff",
+        hint: /TIFF/i,
+      },
+    ];
+
+    for (const item of cases) {
+      const result = validateImageBytes(item.bytes);
+      expect(result, item.name).toMatchObject({
+        ok: false,
+        error: { code: "unsupported", detectedFormat: item.format },
+      });
+      if (!result.ok) {
+        expect(result.error.message, item.name).toContain(
+          "isn't supported. Please use a JPEG, PNG, WebP or AVIF",
+        );
+        expect(result.error.message, item.name).toMatch(item.hint);
+        expect(result.error.tip, item.name).toBeTruthy();
+      }
+    }
+  });
+
+  it("does not misclassify HTML pages or plain text starting with BM as SVG or BMP", () => {
+    const enc = new TextEncoder();
+    const htmlWithSvg = enc.encode("<!DOCTYPE html><html><body><svg></svg></body></html>")
+      .buffer as ArrayBuffer;
+    const htmlResult = validateImageBytes(htmlWithSvg);
+    expect(htmlResult).toMatchObject({ ok: false, error: { code: "unsupported" } });
+    if (!htmlResult.ok) {
+      expect(htmlResult.error.detectedFormat).toBeUndefined();
+      expect(htmlResult.error.message).toContain(
+        "isn't supported. Please use a JPEG, PNG, WebP or AVIF",
+      );
+    }
+
+    const bmText = enc.encode("BM is plain text and definitely not a bitmap image")
+      .buffer as ArrayBuffer;
+    const bmResult = validateImageBytes(bmText);
+    expect(bmResult).toMatchObject({ ok: false, error: { code: "unsupported" } });
+    if (!bmResult.ok) {
+      expect(bmResult.error.detectedFormat).toBeUndefined();
+    }
   });
 });

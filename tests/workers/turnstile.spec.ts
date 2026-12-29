@@ -143,7 +143,9 @@ describe("verifyTurnstileToken", () => {
     expect(req?.init.method).toBe("POST");
     expect(req?.init.redirect).toBe("manual");
 
-    const params = new URLSearchParams(String(req?.init.body ?? ""));
+    const body = req?.init.body;
+    expect(typeof body).toBe("string");
+    const params = new URLSearchParams(typeof body === "string" ? body : "");
     expect(params.get("secret")).toBe(SECRET);
     expect(params.get("response")).toBe(VALID_TOKEN);
     expect(params.get("remoteip")).toBe("203.0.113.10");

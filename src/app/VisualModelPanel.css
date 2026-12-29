@@ -371,9 +371,40 @@
 
 .visual-details > summary {
   cursor: pointer;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
   font-size: 0.84rem;
   font-weight: 700;
   color: var(--muted);
+}
+
+/* ---------- Compact Mode Second-Opinion Deep Scan CTA ---------- */
+.visual-compact-deep {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.visual-compact-deep-copy {
+  flex: 1 1 13rem;
+  margin: 0;
+  font-size: 0.83rem;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.visual-compact-deep-btn {
+  flex: 0 1 auto;
+  min-height: 44px;
+  max-width: 100%;
+  text-align: center;
 }
 
 .visual-meta-grid {
@@ -421,6 +452,19 @@
 @media (max-width: 600px) {
   .visual-model-panel {
     padding: 15px 14px;
+    min-width: 0;
+  }
+
+  .visual-result-card {
+    padding: 13px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .visual-progress-meta button,
+  .visual-compact-deep-btn {
+    min-height: 44px;
+    width: 100%;
   }
 
   .visual-meta-grid {

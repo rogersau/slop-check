@@ -9,13 +9,34 @@ import {
 } from "react";
 import { PREVIEW_PIXEL_LIMIT, type ImageInfo } from "../../shared/imageInfo";
 import {
+  BIT_PLANE_INDICES,
+  CHANNEL_FORENSICS_MAX_EDGE,
+  COLOR_CHANNELS,
+  computeBitPlaneStats,
+  computeChannelHistogram,
+  computeSobelEdges,
+  decodeBlobToBoundedRaster,
+  extractBitPlane,
+  extractColorChannel,
+  rasterToObjectUrl,
+  type BitPlaneChannel,
+  type BitPlaneIndex,
+  type ColorChannelId,
+} from "../analysis/channelForensics";
+import {
   runPixelForensics,
   type PixelForensicsMetrics,
   type PixelForensicsResult,
 } from "../analysis/forensicsClient";
-import type { PixelSignalIndicator, PixelSignalStatus } from "../analysis/pixelForensics";
-import type { PixelForensicsController, PixelLabPhase } from "./useDetectionLayers";
+import type {
+  PixelSignalIndicator,
+  PixelSignalStatus,
+  RasterBuffer,
+} from "../analysis/pixelForensics";
+import { ForensicLoupe, type LoupePoint, type LoupeZoom } from "./ForensicLoupe";
+import { HistogramChart } from "./HistogramChart";
 import { AlertIcon, CompareIcon, InfoIcon, RefreshIcon } from "./icons";
+import type { PixelForensicsController, PixelLabPhase } from "./useDetectionLayers";
 import "./ForensicLab.css";
 
 export type ForensicLabProps = {
@@ -28,10 +49,12 @@ export type ForensicLabProps = {
   onResult?: (metrics: PixelForensicsMetrics | null) => void;
 };
 
-type ViewMode = "original" | "ela" | "noise" | "fft";
+type PrimaryViewMode = "original" | "ela" | "noise" | "fft";
+type AdvancedViewMode = "channels" | "bitplane" | "edges";
+type ViewMode = PrimaryViewMode | AdvancedViewMode;
 
 const MODE_OPTIONS: readonly {
-  id: ViewMode;
+  id: PrimaryViewMode;
   label: string;
   tech: string | null;
   indicatorIds: readonly PixelSignalIndicator["id"][];
@@ -52,14 +75,30 @@ const MODE_OPTIONS: readonly {
   },
 ];
 
+const BIT_PLANE_CHANNELS: readonly { id: BitPlaneChannel; label: string }[] = [
+  { id: "rgb", label: "RGB" },
+  { id: "r", label: "R" },
+  { id: "g", label: "G" },
+  { id: "b", label: "B" },
+  { id: "luma", label: "Y" },
+];
+
 const VIEW_GUIDANCE: Record<
   ViewMode,
-  { title: string; normal: string; suspicious: string; legendLow?: string; legendHigh?: string }
+  {
+    title: string;
+    normal: string;
+    suspicious: string;
+    legendLow?: string;
+    legendHigh?: string;
+    legendClass?: string;
+  }
 > = {
   original: {
     title: "How to use this view",
     normal: "Unaltered reference image.",
-    suspicious: "Switch to Compression, Grain, or Grid to inspect hidden pixel patterns.",
+    suspicious:
+      "Switch to Compression, Grain, Grid, or an Advanced lens to inspect hidden pixel patterns.",
   },
   ela: {
     title: "How to read Compression (ELA)",
@@ -67,6 +106,7 @@ const VIEW_GUIDANCE: Record<
     suspicious: "Bright isolated patches can point to edits, splices, or pasted objects.",
     legendLow: "Low change",
     legendHigh: "High change",
+    legendClass: "forensic-legend-ela",
   },
   noise: {
     title: "How to read Grain (Noise)",
@@ -74,6 +114,7 @@ const VIEW_GUIDANCE: Record<
     suspicious: "Overly smooth patches next to grainy areas can point to AI fill or retouching.",
     legendLow: "Smooth",
     legendHigh: "Grainy",
+    legendClass: "forensic-legend-noise",
   },
   fft: {
     title: "How to read Grid (2D FFT)",
@@ -81,6 +122,36 @@ const VIEW_GUIDANCE: Record<
     suspicious: "Symmetric off-center dots suggest repeating upscaling or AI grid patterns.",
     legendLow: "Low energy",
     legendHigh: "High energy",
+    legendClass: "forensic-legend-fft",
+  },
+  channels: {
+    title: "How to read Channels (R / G / B / Y / Cb / Cr)",
+    normal: "Consistent sharpness and grain across each separated colour or brightness layer.",
+    suspicious:
+      "Pasted edits or AI fills often stand out in Blue (B) or chroma (Cb/Cr) as mismatched grain or blocky colour edges.",
+    legendLow: "Low intensity",
+    legendHigh: "High intensity",
+    legendClass: "forensic-legend-gray",
+  },
+  bitplane: {
+    title: "How to read Bit-Plane (LSB 0–7)",
+    normal:
+      "Lower bits (0–2) usually look like random TV static; upper bits (5–7) trace main shapes.",
+    suspicious:
+      "Crisp boxes, stripes, or smooth flat cutouts in bits 0–2 can hint at embedded watermarks, steganography, or synthetic gradients.",
+    legendLow: "Bit = 0",
+    legendHigh: "Bit = 1",
+    legendClass: "forensic-legend-binary",
+  },
+  edges: {
+    title: "How to read High-Contrast Edges (Sobel)",
+    normal:
+      "Natural depth-of-field transitions where in-focus subjects have crisper lines than blurred backgrounds.",
+    suspicious:
+      "Double halos around cutouts, razor-sharp edges next to waxy smooth areas, or mismatched edge density can signal compositing or AI rendering.",
+    legendLow: "Flat area",
+    legendHigh: "Strong edge",
+    legendClass: "forensic-legend-edges",
   },
 };
 
@@ -99,7 +170,7 @@ const OVERALL_META: Record<
   notable: { label: "Notable anomalies", tone: "warn" },
 };
 
-function pickInitialMode(result: PixelForensicsResult): ViewMode {
+function pickInitialMode(result: PixelForensicsResult): PrimaryViewMode {
   const byId = new Map(result.metrics.indicators.map((ind) => [ind.id, ind.status]));
   if (byId.get("ela-splice") === "elevated" && result.maps.elaUrl) return "ela";
   if (byId.get("noise-inconsistency") === "elevated" && result.maps.noiseUrl) return "noise";
@@ -115,6 +186,10 @@ function pickInitialMode(result: PixelForensicsResult): ViewMode {
 function buildDynamicViewCue(
   mode: ViewMode,
   metrics: PixelForensicsMetrics,
+  selectedChannel: ColorChannelId,
+  selectedBit: BitPlaneIndex,
+  bitStats: { onesFraction: number; transitionRate: number } | null,
+  sobelStats: { meanMagnitude: number; strongEdgeFraction: number } | null,
 ): { tone: "flagged" | "ok" | "info"; title: string; text: string } {
   const byId = new Map(metrics.indicators.map((ind) => [ind.id, ind]));
 
@@ -122,7 +197,45 @@ function buildDynamicViewCue(
     return {
       tone: "info",
       title: "Reference photo",
-      text: "Tap Compression, Grain, or Grid above to inspect hidden pixel patterns.",
+      text: "Tap Compression, Grain, Grid, or an Advanced lens above to inspect hidden pixel patterns.",
+    };
+  }
+
+  if (mode === "channels") {
+    const ch = COLOR_CHANNELS.find((item) => item.id === selectedChannel) ?? COLOR_CHANNELS[0]!;
+    return {
+      tone: "info",
+      title: `What to look for (${ch.label})`,
+      text: ch.hint,
+    };
+  }
+
+  if (mode === "bitplane") {
+    const statSuffix = bitStats
+      ? ` (${(bitStats.onesFraction * 100).toFixed(0)}% ones · ${(bitStats.transitionRate * 100).toFixed(0)}% pixel flips)`
+      : "";
+    if (selectedBit <= 2) {
+      return {
+        tone: "info",
+        title: `What to look for (Bit ${selectedBit}${selectedBit === 0 ? " · LSB" : ""})`,
+        text: `Lowest bits usually look like even static; crisp blocks, sharp shapes, or flat cutouts can point to hidden watermarks or synthetic fills${statSuffix}.`,
+      };
+    }
+    return {
+      tone: "info",
+      title: `What to look for (Bit ${selectedBit}${selectedBit === 7 ? " · MSB" : ""})`,
+      text: `Higher bits show broad light-and-dark contours; compare pasted objects for abrupt tonal stepping${statSuffix}.`,
+    };
+  }
+
+  if (mode === "edges") {
+    const edgePct = sobelStats
+      ? ` (${(sobelStats.strongEdgeFraction * 100).toFixed(1)}% strong edge pixels)`
+      : "";
+    return {
+      tone: "info",
+      title: "What to look for (Sobel edges)",
+      text: `Highlights sharp brightness boundaries — check for cutout halos, unnaturally waxy zones next to razor-sharp outlines, or mismatched focus${edgePct}.`,
     };
   }
 
@@ -222,6 +335,13 @@ function indicatorPlainBaseline(
   }
 }
 
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0.5;
+  if (value <= 0) return 0;
+  if (value >= 1) return 1;
+  return value;
+}
+
 export function ForensicLab(props: ForensicLabProps) {
   return <ForensicLabSession key={props.scanId} {...props} />;
 }
@@ -257,6 +377,25 @@ function ForensicLabSession({
   const [split, setSplit] = useState<number>(50);
   const [fftCompareOriginal, setFftCompareOriginal] = useState<boolean>(false);
   const [dragging, setDragging] = useState<boolean>(false);
+
+  // Advanced lens controls (100% lazy — zero work until user enables one)
+  const [selectedChannel, setSelectedChannel] = useState<ColorChannelId>("r");
+  const [boostChroma, setBoostChroma] = useState<boolean>(true);
+  const [selectedBit, setSelectedBit] = useState<BitPlaneIndex>(0);
+  const [bitChannel, setBitChannel] = useState<BitPlaneChannel>("rgb");
+  const [showHistogram, setShowHistogram] = useState<boolean>(false);
+  const [showLoupe, setShowLoupe] = useState<boolean>(false);
+  const [loupePoint, setLoupePoint] = useState<LoupePoint>({ x: 0.5, y: 0.5 });
+  const [loupeZoom, setLoupeZoom] = useState<LoupeZoom>(4);
+  const [loupeLocked, setLoupeLocked] = useState<boolean>(false);
+
+  // Lazily decoded bounded derived raster (max 1024px longest edge, never mutates original bytes)
+  const [derivedRaster, setDerivedRaster] = useState<RasterBuffer | null>(null);
+  const [derivedError, setDerivedError] = useState<string | null>(null);
+  const [derivedMapEntry, setDerivedMapEntry] = useState<{
+    spec: { key: string; raster: RasterBuffer };
+    url: string;
+  } | null>(null);
 
   const onResultRef = useRef(onResult);
   useEffect(() => {
@@ -325,13 +464,134 @@ function ForensicLabSession({
   const activeMode: ViewMode =
     userMode ?? (result ? pickInitialMode(result) : isLargeImage ? "original" : "ela");
 
+  const isAdvancedMode =
+    activeMode === "channels" || activeMode === "bitplane" || activeMode === "edges";
+  const needsDerivedRaster = isAdvancedMode || showHistogram || showLoupe;
+
+  // Lazy bounded decode on first use of any advanced lens, histogram, or pixel loupe
+  useEffect(() => {
+    if (!needsDerivedRaster || derivedRaster !== null) return;
+
+    const controller = new AbortController();
+    let active = true;
+
+    void decodeBlobToBoundedRaster(blob, CHANNEL_FORENSICS_MAX_EDGE, controller.signal)
+      .then((raster) => {
+        if (!active || controller.signal.aborted) return;
+        setDerivedRaster(raster);
+        setDerivedError(null);
+      })
+      .catch((error: unknown) => {
+        if (!active || controller.signal.aborted) return;
+        setDerivedError(
+          error instanceof Error && error.message
+            ? error.message
+            : "Could not prepare local advanced view for this image.",
+        );
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [blob, derivedRaster, needsDerivedRaster]);
+
+  const histogram = useMemo(() => {
+    if (!showHistogram || !derivedRaster) return null;
+    return computeChannelHistogram(derivedRaster);
+  }, [derivedRaster, showHistogram]);
+
+  const bitStats = useMemo(() => {
+    if (activeMode !== "bitplane" || !derivedRaster) return null;
+    return computeBitPlaneStats(derivedRaster, selectedBit, bitChannel);
+  }, [activeMode, bitChannel, derivedRaster, selectedBit]);
+
+  const sobelOutput = useMemo(() => {
+    if (activeMode !== "edges" || !derivedRaster) return null;
+    return computeSobelEdges(derivedRaster);
+  }, [activeMode, derivedRaster]);
+
+  const derivedViewSpec = useMemo<{ key: string; raster: RasterBuffer } | null>(() => {
+    if (!derivedRaster) return null;
+    if (activeMode === "channels") {
+      const chromaGain =
+        (selectedChannel === "cb" || selectedChannel === "cr") && boostChroma ? 2.5 : 1;
+      const key = `ch:${selectedChannel}:${chromaGain}`;
+      const raster = extractColorChannel(derivedRaster, selectedChannel, {
+        presentation: "grayscale",
+        chromaGain,
+      });
+      return { key, raster };
+    }
+    if (activeMode === "bitplane") {
+      const key = `bp:${selectedBit}:${bitChannel}`;
+      const raster = extractBitPlane(derivedRaster, selectedBit, bitChannel);
+      return { key, raster };
+    }
+    if (activeMode === "edges" && sobelOutput) {
+      return { key: "edges:sobel", raster: sobelOutput.raster };
+    }
+    return null;
+  }, [
+    activeMode,
+    bitChannel,
+    boostChroma,
+    derivedRaster,
+    selectedBit,
+    selectedChannel,
+    sobelOutput,
+  ]);
+
+  // Render active derived lens buffer to a CSP-safe PNG object URL with strict cleanup revocation
+  useEffect(() => {
+    if (!derivedViewSpec) return;
+
+    let cancelled = false;
+    let createdUrl: string | null = null;
+    const spec = derivedViewSpec;
+
+    void rasterToObjectUrl(spec.raster)
+      .then((url) => {
+        if (cancelled) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        createdUrl = url;
+        setDerivedMapEntry({ spec, url });
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        setDerivedError(
+          error instanceof Error && error.message
+            ? error.message
+            : "Could not render advanced forensic map.",
+        );
+      });
+
+    return () => {
+      cancelled = true;
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+        createdUrl = null;
+      }
+    };
+  }, [derivedViewSpec]);
+
+  const activeDerivedUrl =
+    derivedViewSpec && derivedMapEntry && derivedMapEntry.spec === derivedViewSpec
+      ? derivedMapEntry.url
+      : null;
+
   const activeMapUrl = useMemo(() => {
+    if (activeMode === "channels" || activeMode === "bitplane" || activeMode === "edges") {
+      return activeDerivedUrl;
+    }
     if (!result) return null;
     if (activeMode === "ela") return result.maps.elaUrl;
     if (activeMode === "noise") return result.maps.noiseUrl;
     if (activeMode === "fft") return result.maps.fftUrl;
     return null;
-  }, [activeMode, result]);
+  }, [activeDerivedUrl, activeMode, result]);
 
   const canSplit =
     phase === "ready" &&
@@ -339,6 +599,9 @@ function ForensicLabSession({
     activeMapUrl !== null &&
     (activeMode === "ela" ||
       activeMode === "noise" ||
+      activeMode === "channels" ||
+      activeMode === "bitplane" ||
+      activeMode === "edges" ||
       (activeMode === "fft" && fftCompareOriginal));
 
   const updateSplitFromClientX = useCallback((clientX: number) => {
@@ -350,22 +613,46 @@ function ForensicLabSession({
     setSplit(Math.max(0, Math.min(100, pct)));
   }, []);
 
+  const updateLoupeFromClient = useCallback((clientX: number, clientY: number) => {
+    const el = stageRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    setLoupePoint({
+      x: clamp01((clientX - rect.left) / rect.width),
+      y: clamp01((clientY - rect.top) / rect.height),
+    });
+  }, []);
+
   const handleStagePointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (!canSplit) return;
-      event.currentTarget.setPointerCapture(event.pointerId);
-      setDragging(true);
-      updateSplitFromClientX(event.clientX);
+      if (canSplit) {
+        event.currentTarget.setPointerCapture(event.pointerId);
+        setDragging(true);
+        updateSplitFromClientX(event.clientX);
+        return;
+      }
+      if (showLoupe) {
+        event.currentTarget.setPointerCapture(event.pointerId);
+        updateLoupeFromClient(event.clientX, event.clientY);
+      }
     },
-    [canSplit, updateSplitFromClientX],
+    [canSplit, showLoupe, updateLoupeFromClient, updateSplitFromClientX],
   );
 
   const handleStagePointerMove = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (!dragging || !canSplit) return;
-      updateSplitFromClientX(event.clientX);
+      if (dragging && canSplit) {
+        updateSplitFromClientX(event.clientX);
+        return;
+      }
+      if (showLoupe && !loupeLocked) {
+        if (event.pointerType === "mouse" || (!canSplit && event.buttons > 0)) {
+          updateLoupeFromClient(event.clientX, event.clientY);
+        }
+      }
     },
-    [dragging, canSplit, updateSplitFromClientX],
+    [dragging, canSplit, showLoupe, loupeLocked, updateSplitFromClientX, updateLoupeFromClient],
   );
 
   const handleStagePointerUp = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
@@ -378,12 +665,39 @@ function ForensicLabSession({
   const guidance = VIEW_GUIDANCE[activeMode];
   const overall = result ? OVERALL_META[result.metrics.overallAnomalyLevel] : null;
   const activeModeOption = MODE_OPTIONS.find((m) => m.id === activeMode);
-  const activeModeLabel = activeModeOption
-    ? activeModeOption.tech
+  const selectedChannelMeta =
+    COLOR_CHANNELS.find((c) => c.id === selectedChannel) ?? COLOR_CHANNELS[0]!;
+
+  const activeModeShortLabel = (() => {
+    if (activeMode === "channels") return `Channel ${selectedChannelMeta.shortLabel}`;
+    if (activeMode === "bitplane") return `Bit ${selectedBit}`;
+    if (activeMode === "edges") return "Edges";
+    return activeModeOption?.label ?? "Original";
+  })();
+
+  const activeModeLabel = (() => {
+    if (activeMode === "channels") return `Channel ${selectedChannelMeta.label}`;
+    if (activeMode === "bitplane") {
+      const bitTag = selectedBit === 0 ? " (LSB)" : selectedBit === 7 ? " (MSB)" : "";
+      return `Bit-Plane ${selectedBit}${bitTag}`;
+    }
+    if (activeMode === "edges") return "Sobel Edges";
+    if (!activeModeOption) return "Original";
+    return activeModeOption.tech
       ? `${activeModeOption.label} (${activeModeOption.tech})`
-      : activeModeOption.label
-    : "Original";
-  const dynamicCue = result ? buildDynamicViewCue(activeMode, result.metrics) : null;
+      : activeModeOption.label;
+  })();
+
+  const dynamicCue = result
+    ? buildDynamicViewCue(
+        activeMode,
+        result.metrics,
+        selectedChannel,
+        selectedBit,
+        bitStats,
+        sobelOutput,
+      )
+    : null;
 
   const elevatedIds = useMemo(() => {
     const set = new Set<PixelSignalIndicator["id"]>();
@@ -403,6 +717,37 @@ function ForensicLabSession({
     aspectRatio: `${stageRatioNum}`,
     maxWidth: `min(100%, calc(min(62vh, 32rem) * ${stageRatioNum}))`,
   };
+
+  const legendLow =
+    activeMode === "channels" && selectedChannel === "cb"
+      ? "Yellow (−)"
+      : activeMode === "channels" && selectedChannel === "cr"
+        ? "Green (−)"
+        : guidance.legendLow;
+  const legendHigh =
+    activeMode === "channels" && selectedChannel === "cb"
+      ? "Blue (+)"
+      : activeMode === "channels" && selectedChannel === "cr"
+        ? "Red (+)"
+        : guidance.legendHigh;
+
+  const isLoadingDerived = isAdvancedMode && !activeMapUrl && !derivedError;
+
+  const loupePrimaryUrl =
+    activeMode === "fft" && !fftCompareOriginal ? activeMapUrl : (originalUrl ?? activeMapUrl);
+  const loupePrimaryLabel =
+    activeMode === "fft" && !fftCompareOriginal
+      ? "Grid (2D FFT)"
+      : originalUrl
+        ? "Original"
+        : activeModeShortLabel;
+  const loupeCompareUrl =
+    activeMode !== "original" &&
+    (activeMode !== "fft" || fftCompareOriginal) &&
+    originalUrl &&
+    activeMapUrl
+      ? activeMapUrl
+      : null;
 
   return (
     <section
@@ -468,7 +813,7 @@ function ForensicLabSession({
 
       {phase === "ready" && result ? (
         <>
-          {/* 4-mode view selector with plain-English primary label + tech tag */}
+          {/* 4-mode primary selector with plain-English label + tech tag */}
           <div className="forensic-mode-bar" role="group" aria-label="Forensic view mode">
             {MODE_OPTIONS.map((option) => {
               const hasElevated = option.indicatorIds.some((id) => elevatedIds.has(id));
@@ -499,7 +844,119 @@ function ForensicLabSession({
             })}
           </div>
 
-          {/* Dynamic plain-English callout tied to THIS image & active heatmap */}
+          {/* Secondary Pro / Advanced lenses & companion tools bar (lazy on demand) */}
+          <div className="forensic-pro-bar" role="toolbar" aria-label="Advanced forensic lenses">
+            <span className="forensic-pro-label">Pro lenses</span>
+            <div className="forensic-pro-pills">
+              <button
+                type="button"
+                className="forensic-pro-btn"
+                aria-pressed={activeMode === "channels"}
+                onClick={() => setUserMode("channels")}
+              >
+                Channels
+              </button>
+              <button
+                type="button"
+                className="forensic-pro-btn"
+                aria-pressed={activeMode === "bitplane"}
+                onClick={() => setUserMode("bitplane")}
+              >
+                Bit-Plane
+              </button>
+              <button
+                type="button"
+                className="forensic-pro-btn"
+                aria-pressed={activeMode === "edges"}
+                onClick={() => setUserMode("edges")}
+              >
+                Edges
+              </button>
+              <button
+                type="button"
+                className="forensic-pro-btn forensic-pro-tool"
+                aria-pressed={showHistogram}
+                onClick={() => setShowHistogram((open) => !open)}
+              >
+                Histogram
+              </button>
+              <button
+                type="button"
+                className="forensic-pro-btn forensic-pro-tool"
+                aria-pressed={showLoupe}
+                onClick={() => setShowLoupe((open) => !open)}
+              >
+                Pixel Loupe
+              </button>
+            </div>
+          </div>
+
+          {/* Contextual sub-controls for Channels or Bit-Plane */}
+          {activeMode === "channels" ? (
+            <div className="forensic-sub-bar" role="group" aria-label="Color and chroma channels">
+              <div className="forensic-sub-group">
+                {COLOR_CHANNELS.map((ch) => (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    className="forensic-sub-btn"
+                    aria-pressed={selectedChannel === ch.id}
+                    title={ch.label}
+                    onClick={() => setSelectedChannel(ch.id)}
+                  >
+                    {ch.shortLabel}
+                  </button>
+                ))}
+              </div>
+              {selectedChannel === "cb" || selectedChannel === "cr" ? (
+                <label className="forensic-sub-check">
+                  <input
+                    type="checkbox"
+                    checked={boostChroma}
+                    onChange={(event) => setBoostChroma(event.target.checked)}
+                  />
+                  <span>Boost chroma contrast (2.5×)</span>
+                </label>
+              ) : null}
+            </div>
+          ) : null}
+
+          {activeMode === "bitplane" ? (
+            <div className="forensic-sub-bar" role="group" aria-label="Bit-plane level and channel">
+              <div className="forensic-sub-group" role="group" aria-label="Bit index 0 to 7">
+                {BIT_PLANE_INDICES.map((bit) => (
+                  <button
+                    key={bit}
+                    type="button"
+                    className="forensic-sub-btn"
+                    aria-pressed={selectedBit === bit}
+                    onClick={() => setSelectedBit(bit)}
+                  >
+                    {bit === 0 ? "0 · LSB" : bit === 7 ? "7 · MSB" : String(bit)}
+                  </button>
+                ))}
+              </div>
+              <div
+                className="forensic-sub-group"
+                role="group"
+                aria-label="Bit-plane source channel"
+              >
+                {BIT_PLANE_CHANNELS.map((ch) => (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    className="forensic-sub-btn forensic-sub-btn-alt"
+                    aria-pressed={bitChannel === ch.id}
+                    onClick={() => setBitChannel(ch.id)}
+                  >
+                    {ch.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          {/* Dynamic plain-English callout tied to THIS image & active heatmap/lens */}
           {dynamicCue ? (
             <div className="forensic-dynamic-cue" data-tone={dynamicCue.tone} role="status">
               <strong>{dynamicCue.title}:</strong> <span>{dynamicCue.text}</span>
@@ -510,24 +967,51 @@ function ForensicLabSession({
           <div className="forensic-stage-wrap">
             {activeMode === "original" ? (
               originalUrl ? (
-                <div className="forensic-stage" style={stageStyle}>
+                <div
+                  ref={stageRef}
+                  className={`forensic-stage${showLoupe ? " forensic-stage-loupe" : ""}`}
+                  style={stageStyle}
+                  onPointerDown={handleStagePointerDown}
+                  onPointerMove={handleStagePointerMove}
+                  onPointerUp={handleStagePointerUp}
+                  onPointerCancel={handleStagePointerUp}
+                >
                   <img
                     src={originalUrl}
                     alt="Original inspected image"
                     className="forensic-stage-img"
                   />
+                  {showLoupe ? (
+                    <span
+                      className="forensic-stage-reticle"
+                      style={{
+                        left: `${loupePoint.x * 100}%`,
+                        top: `${loupePoint.y * 100}%`,
+                      }}
+                      aria-hidden="true"
+                    />
+                  ) : null}
                   <span className="forensic-corner-tag forensic-corner-left">Original</span>
                 </div>
               ) : (
                 <p className="forensic-stage-fallback">
                   Preview skipped for this large image. Heatmaps are available in Compression,
-                  Grain, and Grid tabs.
+                  Grain, Grid, and Pro lenses.
                 </p>
               )
+            ) : isLoadingDerived ? (
+              <div className="forensic-lab-status" role="status" aria-live="polite">
+                <span className="spinner" aria-hidden="true" />
+                <span>Rendering {activeModeLabel} locally…</span>
+              </div>
+            ) : isAdvancedMode && derivedError ? (
+              <p className="forensic-stage-fallback" role="alert">
+                {derivedError}
+              </p>
             ) : activeMapUrl ? (
               <div
                 ref={stageRef}
-                className={`forensic-stage${canSplit ? " forensic-stage-splittable" : ""}${dragging ? " is-dragging" : ""}`}
+                className={`forensic-stage${canSplit ? " forensic-stage-splittable" : ""}${dragging ? " is-dragging" : ""}${showLoupe ? " forensic-stage-loupe" : ""}`}
                 style={stageStyle}
                 onPointerDown={handleStagePointerDown}
                 onPointerMove={handleStagePointerMove}
@@ -537,7 +1021,7 @@ function ForensicLabSession({
                 <img
                   src={activeMapUrl}
                   alt={`${activeModeLabel} visualization`}
-                  className={`forensic-stage-img${activeMode === "fft" ? " forensic-stage-fft" : ""}`}
+                  className={`forensic-stage-img${activeMode === "fft" || activeMode === "bitplane" ? " forensic-stage-fft" : ""}`}
                   draggable={false}
                 />
 
@@ -560,13 +1044,13 @@ function ForensicLabSession({
                     </div>
                     <span className="forensic-corner-tag forensic-corner-left">Original</span>
                     <span className="forensic-corner-tag forensic-corner-right">
-                      {activeModeOption?.label ?? activeModeLabel}
+                      {activeModeShortLabel}
                     </span>
                   </>
                 ) : (
                   <>
                     <span className="forensic-corner-tag forensic-corner-left">
-                      {activeModeOption?.label ?? activeModeLabel}
+                      {activeModeShortLabel}
                     </span>
                     {activeMode === "fft" ? (
                       <span className="forensic-corner-tag forensic-corner-right">
@@ -575,6 +1059,17 @@ function ForensicLabSession({
                     ) : null}
                   </>
                 )}
+
+                {showLoupe ? (
+                  <span
+                    className="forensic-stage-reticle"
+                    style={{
+                      left: `${loupePoint.x * 100}%`,
+                      top: `${loupePoint.y * 100}%`,
+                    }}
+                    aria-hidden="true"
+                  />
+                ) : null}
               </div>
             ) : (
               <p className="forensic-stage-fallback">
@@ -582,12 +1077,14 @@ function ForensicLabSession({
               </p>
             )}
 
-            {/* Color scale legend */}
-            {activeMode !== "original" && guidance.legendLow && guidance.legendHigh ? (
+            {/* Color scale legend (Low/High aligned left/right beneath bar on mobile) */}
+            {activeMode !== "original" && legendLow && legendHigh ? (
               <div className="forensic-legend" aria-label={`${activeModeLabel} color scale`}>
-                <span>{guidance.legendLow}</span>
-                <span className={`forensic-legend-bar forensic-legend-${activeMode}`} />
-                <span>{guidance.legendHigh}</span>
+                <span className="forensic-legend-low">{legendLow}</span>
+                <span
+                  className={`forensic-legend-bar ${guidance.legendClass ?? `forensic-legend-${activeMode}`}`}
+                />
+                <span className="forensic-legend-high">{legendHigh}</span>
               </div>
             ) : null}
 
@@ -650,6 +1147,47 @@ function ForensicLabSession({
                   </div>
                 ) : null}
               </div>
+            ) : null}
+
+            {/* Optional Synchronized Pixel Loupe companion tool */}
+            {showLoupe && loupePrimaryUrl ? (
+              <ForensicLoupe
+                imageUrl={loupePrimaryUrl}
+                imageLabel={loupePrimaryLabel}
+                compareUrl={loupeCompareUrl}
+                compareLabel={activeModeShortLabel}
+                raster={activeMode === "fft" && !fftCompareOriginal ? null : derivedRaster}
+                naturalWidth={info.width}
+                naturalHeight={info.height}
+                point={loupePoint}
+                onPointChange={setLoupePoint}
+                zoom={loupeZoom}
+                onZoomChange={setLoupeZoom}
+                locked={loupeLocked}
+                onLockedChange={setLoupeLocked}
+                onClose={() => setShowLoupe(false)}
+              />
+            ) : showLoupe && !loupePrimaryUrl ? (
+              <p className="forensic-stage-fallback">
+                Switch to a heatmap or Pro lens to inspect pixels with the loupe on this large
+                image.
+              </p>
+            ) : null}
+
+            {/* Optional Inline SVG RGB + Luminance Histogram */}
+            {showHistogram ? (
+              histogram ? (
+                <HistogramChart histogram={histogram} />
+              ) : derivedError ? (
+                <p className="forensic-stage-fallback" role="alert">
+                  {derivedError}
+                </p>
+              ) : (
+                <div className="forensic-lab-status" role="status" aria-live="polite">
+                  <span className="spinner" aria-hidden="true" />
+                  <span>Computing RGB and luminance histogram…</span>
+                </div>
+              )
             ) : null}
           </div>
 

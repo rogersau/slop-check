@@ -310,8 +310,8 @@ export function VisualModelPanel({
         <div
           className="visual-result-card"
           data-tone={VERDICT_TONE[activeResult.verdict]}
-          role="region"
-          aria-label="Visual AI scan result"
+          role={compact ? undefined : "region"}
+          aria-label={compact ? undefined : "Visual AI scan result"}
         >
           <div className="visual-result-top">
             <div className="visual-result-badges">
@@ -337,7 +337,7 @@ export function VisualModelPanel({
                     : "Cropped region scanned"}
                 </span>
               ) : null}
-              {activeResult.multiCrop ? (
+              {!compact && activeResult.multiCrop ? (
                 <span className="visual-mode-badge visual-mode-badge-subtle">
                   {activeResult.multiCrop.viewCount} views · 1:1 patches
                 </span>
@@ -357,9 +357,15 @@ export function VisualModelPanel({
 
           {activeResult.multiCrop?.localizedPeak ? (
             <p className="visual-localized-note" role="note">
-              Localized AI-like region detected in a native 1:1 patch (index{" "}
-              <code>{activeResult.multiCrop.localizedPeak.score.toFixed(2)}</code>) — possible
-              collage, pasted inset, or partial edit. Inspect closely.
+              {compact ? (
+                "Part of this picture looks much more AI-like than the rest — it could be a collage, pasted cutout, or partial edit. Take a closer look."
+              ) : (
+                <>
+                  Localized AI-like region detected in a native 1:1 patch (index{" "}
+                  <code>{activeResult.multiCrop.localizedPeak.score.toFixed(2)}</code>) — possible
+                  collage, pasted inset, or partial edit. Inspect closely.
+                </>
+              )}
             </p>
           ) : null}
 
@@ -377,7 +383,11 @@ export function VisualModelPanel({
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={meterPercent}
-              aria-valuetext={`${activeResult.verdictLabel} (model index ${activeResult.aiScore.toFixed(2)})`}
+              aria-valuetext={
+                compact
+                  ? activeResult.verdictLabel
+                  : `${activeResult.verdictLabel} (model index ${activeResult.aiScore.toFixed(2)})`
+              }
             >
               <span
                 className="visual-meter-zone visual-meter-zone-clean"
@@ -400,11 +410,34 @@ export function VisualModelPanel({
                 style={{ left: `clamp(4px, ${meterPercent}%, calc(100% - 4px))` }}
               />
             </div>
-            <p className="visual-meter-caption">
-              Pattern index: <code>{activeResult.aiScore.toFixed(3)}</code> (higher = more AI-like
-              visual patterns; not a calibrated probability)
-            </p>
+            {compact ? (
+              <p className="visual-meter-caption">
+                Visual pattern clue — runs privately on your device and is never final proof.
+              </p>
+            ) : (
+              <p className="visual-meter-caption">
+                Pattern index: <code>{activeResult.aiScore.toFixed(3)}</code> (higher = more AI-like
+                visual patterns; not a calibrated probability)
+              </p>
+            )}
           </div>
+
+          {compact && deepAvailable && !isDeepResult && status !== "running" ? (
+            <div className="visual-compact-deep">
+              <p className="visual-compact-deep-copy">
+                Want a second AI opinion? Deep Scan checks this picture with a second independent
+                model right on your device.
+              </p>
+              <button
+                type="button"
+                className="button visual-compact-deep-btn"
+                disabled={!blob || disabled}
+                onClick={() => void handleRun("deep")}
+              >
+                Get a second AI opinion (Run Deep Scan)
+              </button>
+            </div>
+          ) : null}
 
           {!compact && activeResult.perModel && activeResult.perModel.length > 1 ? (
             <div className="visual-ensemble-breakdown">

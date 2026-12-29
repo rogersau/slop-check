@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { Finding, RunStatus } from "./analysis";
-import { deriveEvidenceGuide } from "./evidenceGuide";
+import { deriveEvidenceGuide, getEvidenceVerdictTone } from "./evidenceGuide";
 import type { CheckOutcome } from "./headline";
 
 function finding(overrides: Partial<Finding> = {}): Finding {
@@ -117,7 +117,13 @@ describe("deriveEvidenceGuide", () => {
       outcome("local-c2pa", "completed", [finding({ validation: "trusted", scope: "capture" })]),
     ]);
 
-    expect(result).toMatchObject({ kind: "trusted-credentials", strength: "supporting" });
+    expect(result).toMatchObject({
+      kind: "trusted-credentials",
+      strength: "supporting",
+      isUntrustedSigner: false,
+      verdictTone: "verified",
+    });
+    expect(getEvidenceVerdictTone(result)).toBe("verified");
     expect(result.explanation).toMatch(/camera capture/i);
     expect(result.explanation).toMatch(/does not establish AI/i);
   });
@@ -129,7 +135,13 @@ describe("deriveEvidenceGuide", () => {
       ]),
     ]);
 
-    expect(result).toMatchObject({ kind: "untrusted-credentials", strength: "limited" });
+    expect(result).toMatchObject({
+      kind: "untrusted-credentials",
+      strength: "limited",
+      isUntrustedSigner: true,
+      verdictTone: "caution",
+    });
+    expect(getEvidenceVerdictTone(result)).toBe("caution");
     expect(result.label).toMatch(/signer/i);
     expect(result.explanation).toMatch(/outside the current trust policy/i);
   });

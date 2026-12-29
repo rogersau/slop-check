@@ -1,5 +1,21 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  disposePixelForensicsWorker,
+  runPixelForensics,
+  type PixelForensicsResult,
+} from "../analysis/forensicsClient";
 import { LocalChecker } from "../analysis/localClient";
+import {
+  getDeepScanExtraBytes,
+  getVisualProfileForTier,
+  type VisualModelResult,
+  type VisualScanProgress,
+} from "../analysis/visualModel";
+import {
+  disposeVisualModelWorker,
+  runVisualModelScan,
+  VisualModelCancelledError,
+} from "../analysis/visualModelClient";
 import {
   loadRemoteCapabilities,
   RemoteCheckProtocolError,
@@ -13,26 +29,38 @@ import {
   CORS_FALLBACK_MESSAGE,
   validateImageUrl,
 } from "../acquisition/urlInput";
-import type { CompareItem } from "../domain/compare";
+import type { CompareItem, CompareLayerSummariesMap } from "../domain/compare";
 import { deriveHeadline } from "../domain/headline";
 import { localEvidence } from "../domain/localEvidence";
 import {
   hasRemoteConsent,
   initialScanState,
   scanReducer,
+  type ScanAction,
   type ScanSource,
   type ScanState,
 } from "../domain/scan";
+import { subscribeToLaunchedFiles } from "../pwa/launchIntake";
 import type { RemoteCapabilities, RemoteEvent } from "../../shared/remote";
 import { CompareView } from "./CompareView";
 import { DropZone } from "./DropZone";
 import { InfoDialogButton } from "./InfoDialogs";
-import { ResultView } from "./ResultView";
+import { KeyboardShortcutsDialog } from "./KeyboardShortcutsDialog";
+import { ResultView, type DetailMode } from "./ResultView";
 import { SamplePicker, type ExampleImage } from "./SamplePicker";
-import { SessionQueue, type QueueItem } from "./SessionQueue";
+import { SessionQueue, type QueueItem, type QueueVerdictOverride } from "./SessionQueue";
 import { ThemeToggle } from "./ThemeToggle";
 import { UrlField } from "./UrlField";
-import { AlertIcon, BrandMark, InfoIcon, LockIcon } from "./icons";
+import {
+  shouldDeferPixelForensics,
+  type PixelForensicsController,
+  type PixelLabPhase,
+  type VisualScanController,
+  type VisualScanRunOptions,
+  type VisualScanStatus,
+} from "./useDetectionLayers";
+import { useKeyboardShortcuts } from "./useKeyboardShortcuts";
+import { AlertIcon, BrandMark, InfoIcon, LockIcon, PlusIcon } from "./icons";
 import "./App.css";
 
 const MAX_SESSION_ITEMS = 12;
@@ -56,17 +84,53 @@ type SessionState = {
   current: ScanState;
   scans: StoredScan[];
   activeId: string | null;
+  userSelectedTab: boolean;
 };
 
+type RemoteAction = Extract<
+  ScanAction,
+  {
+    type:
+      | "remoteConsent"
+      | "remoteConsentRevoke"
+      | "remoteStart"
+      | "remoteResult"
+      | "remoteFail"
+      | "remoteCancel";
+  }
+>;
+
+function isRemoteAction(action: SessionAction): action is RemoteAction {
+  return (
+    action.type === "remoteConsent" ||
+    action.type === "remoteConsentRevoke" ||
+    action.type === "remoteStart" ||
+    action.type === "remoteResult" ||
+    action.type === "remoteFail" ||
+    action.type === "remoteCancel"
+  );
+}
+
 type SessionAction =
-  | Parameters<typeof scanReducer>[1]
+  | (
+      | Exclude<ScanAction, { type: "start" }>
+      | {
+          type: "start";
+          scanId: string;
+          source: ScanSource;
+          startedAt?: string;
+          preserveActive?: boolean;
+        }
+    )
   | { type: "sessionSelect"; id: string }
+  | { type: "sessionRemove"; id: string }
   | { type: "sessionClear" };
 
 const initialSessionState: SessionState = {
   current: initialScanState,
   scans: [],
   activeId: null,
+  userSelectedTab: false,
 };
 
 function upsertScan(scans: StoredScan[], scanState: ScanState): StoredScan[] {
@@ -107,23 +171,84 @@ function sessionReducer(session: SessionState, action: SessionAction): SessionSt
     return {
       ...session,
       activeId: action.id,
+      userSelectedTab: true,
       current: canRestore ? found.state : session.current,
     };
   }
+  if (action.type === "sessionRemove") {
+    const removeIdx = session.scans.findIndex((item) => item.id === action.id);
+    if (removeIdx < 0) return session;
+    const nextScans = session.scans.filter((item) => item.id !== action.id);
+    if (nextScans.length === 0) {
+      return initialSessionState;
+    }
+    const fallback = nextScans[Math.min(removeIdx, nextScans.length - 1)]!;
+    const removingCurrent = session.current.scanId === action.id;
+    const removingActive = session.activeId === action.id;
+    return {
+      current: removingCurrent ? fallback.state : session.current,
+      scans: nextScans,
+      activeId: removingActive ? fallback.id : session.activeId,
+      userSelectedTab: session.userSelectedTab,
+    };
+  }
+  // Allow remote consent & check events on a stored non-current scan while a batch runs.
+  if (isRemoteAction(action) && session.current.scanId !== action.scanId) {
+    const idx = session.scans.findIndex((item) => item.id === action.scanId);
+    if (idx < 0) return session;
+    const target = session.scans[idx]!;
+    const updatedState = scanReducer(target.state, action);
+    if (updatedState === target.state) return session;
+    const nextScans = [...session.scans];
+    nextScans[idx] = { ...target, state: updatedState };
+    return {
+      ...session,
+      scans: nextScans,
+    };
+  }
+
   const nextCurrent = scanReducer(session.current, action);
-  const nextScans = upsertScan(session.scans, nextCurrent);
+  const nextScans =
+    action.type === "reset" && session.scans.length <= 1
+      ? []
+      : upsertScan(session.scans, nextCurrent);
   let nextActiveId = session.activeId;
+  let nextUserSelectedTab = session.userSelectedTab;
+
   if (action.type === "start") {
-    nextActiveId = action.scanId;
+    const keepUserTab =
+      Boolean(action.preserveActive) &&
+      session.userSelectedTab &&
+      session.activeId !== null &&
+      nextScans.some((item) => item.id === session.activeId);
+    if (!keepUserTab) {
+      nextActiveId = action.scanId;
+      nextUserSelectedTab = false;
+    }
   } else if (action.type === "reset" || action.type === "cancel") {
     nextActiveId = null;
+    nextUserSelectedTab = false;
   }
   return {
     current: nextCurrent,
     scans: nextScans,
     activeId: nextActiveId,
+    userSelectedTab: nextUserSelectedTab,
   };
 }
+
+type CachedPixelEntry = {
+  phase: PixelLabPhase;
+  result: PixelForensicsResult | null;
+  errorMessage: string | null;
+};
+
+type CachedVisualEntry = {
+  status: VisualScanStatus;
+  result: VisualModelResult | null;
+  progress: VisualScanProgress | null;
+  errorMessage: string | null;
+};
 
 function scanToQueueItem(stored: StoredScan, capabilities: RemoteCapabilities | null): QueueItem {
   const s = stored.state;
@@ -186,24 +311,36 @@ export default function App() {
   const [session, dispatch] = useReducer(sessionReducer, initialSessionState);
   const { current: state, scans: sessionScans, activeId } = session;
   const [viewMode, setViewMode] = useState<"dossier" | "compare">("dossier");
+  const [detailMode, setDetailMode] = useState<DetailMode>("simple");
   const [comparePair, setComparePair] = useState<[string, string] | null>(null);
   const [inputError, setInputError] = useState<string | null>(null);
   const [urlValue, setUrlValue] = useState("");
+  const [pendingCount, setPendingCount] = useState(0);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [mobileIntakeOpen, setMobileIntakeOpen] = useState(false);
   const [capabilities, setCapabilities] = useState<RemoteCapabilities | null>(null);
   const [capabilitiesLoading, setCapabilitiesLoading] = useState(true);
   const [offline, setOffline] = useState(
     () => typeof navigator !== "undefined" && navigator.onLine === false,
   );
 
+  // Bounded session-level Layer 3 (Pixel Forensics) & Layer 4 (Visual AI) cache (max 12 items).
+  const [pixelCache, setPixelCache] = useState<Record<string, CachedPixelEntry>>({});
+  const [visualCache, setVisualCache] = useState<Record<string, CachedVisualEntry>>({});
+
   const capabilitiesAbortRef = useRef<AbortController | null>(null);
   const checkerRef = useRef<LocalChecker | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const remoteAbortRef = useRef<AbortController | null>(null);
   const previewUrlsRef = useRef<Set<string>>(new Set());
+  const pixelResultsRef = useRef<Map<string, PixelForensicsResult>>(new Map());
+  const pixelAbortsRef = useRef<Map<string, AbortController>>(new Map());
+  const visualAbortRef = useRef<{ scanId: string; controller: AbortController } | null>(null);
   const pendingQueueRef = useRef<{ file: File; kind: "file" | "paste" }[]>([]);
   const processingBatchRef = useRef(false);
   const urlInputRef = useRef<HTMLInputElement>(null);
   const urlCheckRef = useRef<HTMLButtonElement>(null);
+  const shortcutsBtnRef = useRef<HTMLButtonElement>(null);
   const resultRef = useRef<HTMLElement>(null);
 
   function getChecker(): LocalChecker {
@@ -216,6 +353,44 @@ export default function App() {
       URL.revokeObjectURL(url);
     }
     previewUrlsRef.current.clear();
+  }, []);
+
+  const disposeLayerEntry = useCallback((scanId: string) => {
+    const pxAbort = pixelAbortsRef.current.get(scanId);
+    if (pxAbort) {
+      pxAbort.abort();
+      pixelAbortsRef.current.delete(scanId);
+    }
+    const pxResult = pixelResultsRef.current.get(scanId);
+    if (pxResult) {
+      pxResult.dispose();
+      pixelResultsRef.current.delete(scanId);
+    }
+    if (visualAbortRef.current?.scanId === scanId) {
+      visualAbortRef.current.controller.abort();
+      visualAbortRef.current = null;
+    }
+  }, []);
+
+  const disposeAllLayerCaches = useCallback((disposeWorkers: boolean) => {
+    for (const controller of pixelAbortsRef.current.values()) {
+      controller.abort();
+    }
+    pixelAbortsRef.current.clear();
+    for (const result of pixelResultsRef.current.values()) {
+      result.dispose();
+    }
+    pixelResultsRef.current.clear();
+    if (visualAbortRef.current) {
+      visualAbortRef.current.controller.abort();
+      visualAbortRef.current = null;
+    }
+    setPixelCache({});
+    setVisualCache({});
+    if (disposeWorkers) {
+      disposePixelForensicsWorker();
+      disposeVisualModelWorker();
+    }
   }, []);
 
   const abortRemote = useCallback(() => {
@@ -239,6 +414,8 @@ export default function App() {
     refreshCapabilities();
     const onOnline = () => setOffline(false);
     const onOffline = () => setOffline(true);
+    const pixelAborts = pixelAbortsRef.current;
+    const pixelResults = pixelResultsRef.current;
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
     return () => {
@@ -249,14 +426,29 @@ export default function App() {
       abortRemote();
       checkerRef.current?.dispose();
       revokeAllPreviews();
+      for (const controller of pixelAborts.values()) {
+        controller.abort();
+      }
+      pixelAborts.clear();
+      for (const result of pixelResults.values()) {
+        result.dispose();
+      }
+      pixelResults.clear();
+      visualAbortRef.current?.controller.abort();
+      visualAbortRef.current = null;
+      disposePixelForensicsWorker();
+      disposeVisualModelWorker();
     };
   }, [abortRemote, revokeAllPreviews, refreshCapabilities]);
 
-  // Revoke any preview object URLs evicted or cleared from memory.
+  // Revoke any preview URLs & L3 pixel blob URLs evicted or removed from the session.
   useEffect(() => {
     const activeUrls = new Set<string>();
+    const liveIds = new Set<string>();
     if (state.previewUrl) activeUrls.add(state.previewUrl);
+    if (state.scanId) liveIds.add(state.scanId);
     for (const item of sessionScans) {
+      liveIds.add(item.id);
       if (item.state.previewUrl) activeUrls.add(item.state.previewUrl);
     }
     for (const url of previewUrlsRef.current) {
@@ -265,7 +457,17 @@ export default function App() {
         previewUrlsRef.current.delete(url);
       }
     }
-  }, [sessionScans, state.previewUrl]);
+    const staleIds: string[] = [];
+    for (const id of pixelResultsRef.current.keys()) {
+      if (!liveIds.has(id)) staleIds.push(id);
+    }
+    for (const id of pixelAbortsRef.current.keys()) {
+      if (!liveIds.has(id) && !staleIds.includes(id)) staleIds.push(id);
+    }
+    for (const id of staleIds) {
+      disposeLayerEntry(id);
+    }
+  }, [disposeLayerEntry, sessionScans, state.previewUrl, state.scanId]);
 
   const analyzeBytes = useCallback(
     async (
@@ -349,51 +551,80 @@ export default function App() {
   );
 
   const beginScan = useCallback(
-    (source: ScanSource): { scanId: string; controller: AbortController } => {
+    (
+      source: ScanSource,
+      options?: { keepNotice?: boolean; preserveActive?: boolean },
+    ): { scanId: string; controller: AbortController } => {
       abortRef.current?.abort();
-      abortRemote();
+      if (!options?.preserveActive) {
+        abortRemote();
+        setViewMode("dossier");
+      }
       const controller = new AbortController();
       abortRef.current = controller;
       const scanId = crypto.randomUUID();
-      setViewMode("dossier");
-      setInputError(null);
-      dispatch({ type: "start", scanId, source, startedAt: new Date().toISOString() });
+      setMobileIntakeOpen(false);
+      if (!options?.keepNotice) {
+        setInputError(null);
+      }
+      dispatch({
+        type: "start",
+        scanId,
+        source,
+        startedAt: new Date().toISOString(),
+        preserveActive: options?.preserveActive,
+      });
       return { scanId, controller };
     },
     [abortRemote],
   );
 
   const runFile = useCallback(
-    async (file: File, kind: "file" | "paste") => {
+    async (
+      file: File,
+      kind: "file" | "paste",
+      options?: { keepNotice?: boolean; preserveActive?: boolean },
+    ) => {
       const label =
         kind === "paste"
           ? "Pasted image"
           : file.name && file.name.trim().length > 0
             ? file.name.trim()
             : "Selected file";
-      const { scanId, controller } = beginScan({ kind, label });
+      const { scanId, controller } = beginScan({ kind, label }, options);
       await analyzeBytes(file, scanId, controller);
     },
     [analyzeBytes, beginScan],
   );
 
-  const drainBatchQueue = useCallback(async () => {
-    if (processingBatchRef.current) return;
-    processingBatchRef.current = true;
-    try {
-      while (pendingQueueRef.current.length > 0) {
-        const next = pendingQueueRef.current.shift();
-        if (!next) break;
-        await runFile(next.file, next.kind);
+  const drainBatchQueue = useCallback(
+    async (keepNotice = false) => {
+      if (processingBatchRef.current) return;
+      processingBatchRef.current = true;
+      let isFirstInBatch = true;
+      try {
+        while (pendingQueueRef.current.length > 0) {
+          const next = pendingQueueRef.current.shift();
+          setPendingCount(pendingQueueRef.current.length);
+          if (!next) break;
+          await runFile(next.file, next.kind, {
+            keepNotice,
+            preserveActive: !isFirstInBatch,
+          });
+          isFirstInBatch = false;
+        }
+      } finally {
+        processingBatchRef.current = false;
+        setPendingCount(pendingQueueRef.current.length);
       }
-    } finally {
-      processingBatchRef.current = false;
-    }
-  }, [runFile]);
+    },
+    [runFile],
+  );
 
   const runUrl = useCallback(
     async (raw: string) => {
       pendingQueueRef.current = [];
+      setPendingCount(0);
       const validation = validateImageUrl(raw);
       if (!validation.ok) {
         setInputError(validation.message);
@@ -420,6 +651,7 @@ export default function App() {
 
   async function runExample(example: ExampleImage) {
     pendingQueueRef.current = [];
+    setPendingCount(0);
     const { scanId, controller } = beginScan({ kind: "example", label: example.label });
     try {
       const response = await fetch(example.path, {
@@ -448,21 +680,31 @@ export default function App() {
       if (files.length === 0) return;
       if (files.length === 1) {
         pendingQueueRef.current = [];
+        setPendingCount(0);
         const file = files[0];
         if (file) void runFile(file, kind);
         return;
       }
       const capped = files.slice(0, MAX_SESSION_ITEMS);
-      if (files.length > MAX_SESSION_ITEMS) {
+      const wasCapped = files.length > MAX_SESSION_ITEMS;
+      if (wasCapped) {
         setInputError(`Checking the first ${MAX_SESSION_ITEMS} images in this batch.`);
       } else {
         setInputError(null);
       }
       pendingQueueRef.current = capped.map((file) => ({ file, kind }));
-      void drainBatchQueue();
+      setPendingCount(pendingQueueRef.current.length);
+      void drainBatchQueue(wasCapped);
     },
     [drainBatchQueue, runFile],
   );
+
+  // Local PWA file_handlers intake (100% in-memory, zero network).
+  useEffect(() => {
+    return subscribeToLaunchedFiles((files) => {
+      onFiles(files, "file");
+    });
+  }, [onFiles]);
 
   useEffect(() => {
     function onPaste(event: ClipboardEvent) {
@@ -501,6 +743,255 @@ export default function App() {
     const found = sessionScans.find((item) => item.id === activeId);
     return found ? found.state : state;
   }, [activeId, sessionScans, state]);
+
+  // Start Layer 3 Pixel Forensics in the worker (async callbacks update cache cleanly).
+  const startPixelForensicsJob = useCallback((scanId: string, blob: Blob) => {
+    const existingAbort = pixelAbortsRef.current.get(scanId);
+    existingAbort?.abort();
+    const controller = new AbortController();
+    pixelAbortsRef.current.set(scanId, controller);
+
+    const oldResult = pixelResultsRef.current.get(scanId);
+    if (oldResult) {
+      oldResult.dispose();
+      pixelResultsRef.current.delete(scanId);
+    }
+
+    void runPixelForensics(blob, { signal: controller.signal })
+      .then((forensicResult) => {
+        if (controller.signal.aborted || pixelAbortsRef.current.get(scanId) !== controller) {
+          forensicResult.dispose();
+          return;
+        }
+        pixelAbortsRef.current.delete(scanId);
+        pixelResultsRef.current.set(scanId, forensicResult);
+        setPixelCache((prev) => ({
+          ...prev,
+          [scanId]: { phase: "ready", result: forensicResult, errorMessage: null },
+        }));
+      })
+      .catch((error: unknown) => {
+        const isSupersededAbort = error instanceof Error && error.name === "AbortError";
+        if (
+          controller.signal.aborted ||
+          pixelAbortsRef.current.get(scanId) !== controller ||
+          isSupersededAbort
+        ) {
+          if (pixelAbortsRef.current.get(scanId) === controller) {
+            pixelAbortsRef.current.delete(scanId);
+          }
+          return;
+        }
+        pixelAbortsRef.current.delete(scanId);
+        const message =
+          error instanceof Error && error.message
+            ? error.message
+            : "Local pixel checks could not complete on this image.";
+        setPixelCache((prev) => ({
+          ...prev,
+          [scanId]: { phase: "error", result: null, errorMessage: message },
+        }));
+      });
+  }, []);
+
+  // Manual trigger from UI event handlers (sets running state immediately + starts job).
+  const triggerPixelForScan = useCallback(
+    (scanId: string, blob: Blob) => {
+      setPixelCache((prev) => ({
+        ...prev,
+        [scanId]: { phase: "running", result: null, errorMessage: null },
+      }));
+      startPixelForensicsJob(scanId, blob);
+    },
+    [startPixelForensicsJob],
+  );
+
+  // Auto-run 100% local Layer 3 Pixel Forensics once per scan (offline-capable, cached across tab switches).
+  const activeScanId = activeScanState.scanId;
+  const activeScanBlob = activeScanState.bytes;
+  const activeScanInfo = activeScanState.info;
+  const activePixelEntry = activeScanId ? pixelCache[activeScanId] : undefined;
+
+  useEffect(() => {
+    if (!activeScanId || !activeScanBlob || !activeScanInfo) return;
+    if (shouldDeferPixelForensics(activeScanInfo, true, true)) return;
+    if (activePixelEntry || pixelAbortsRef.current.has(activeScanId)) return;
+    startPixelForensicsJob(activeScanId, activeScanBlob);
+  }, [activePixelEntry, activeScanBlob, activeScanId, activeScanInfo, startPixelForensicsJob]);
+
+  // Run Layer 4 Visual AI Scan for a scan and cache the result across tab switches.
+  const runVisualForScan = useCallback(
+    (scanId: string, blob: Blob, options?: VisualScanRunOptions) => {
+      const existingEntry = visualCache[scanId];
+      if (existingEntry?.status === "running") return;
+
+      visualAbortRef.current?.controller.abort();
+      const controller = new AbortController();
+      visualAbortRef.current = { scanId, controller };
+
+      const scanTier = options?.scanTier ?? "standard";
+      const scanMode = options?.scanMode;
+      const rectifiedBuffer = options?.rectifiedBuffer;
+      const posterQuad = options?.posterQuad;
+      const autoTrimArtwork = options?.autoTrimArtwork;
+      const descreen = options?.descreen;
+      const cropRect = options?.cropRect;
+      const cropSource = options?.cropSource;
+      const isPosterScan = scanMode === "printed-poster" || Boolean(rectifiedBuffer || posterQuad);
+      const isScreenshotCropScan = Boolean(!rectifiedBuffer && !posterQuad && cropRect);
+      const activeProfile = getVisualProfileForTier(scanTier);
+      const prevResult = existingEntry?.result ?? null;
+      const estimatedBytes =
+        scanTier === "deep" && prevResult !== null
+          ? getDeepScanExtraBytes() || activeProfile.totalSizeBytes
+          : activeProfile.totalSizeBytes;
+
+      setVisualCache((prev) => ({
+        ...prev,
+        [scanId]: {
+          status: "running",
+          result: prevResult,
+          progress: {
+            phase: "downloading",
+            percent: 0,
+            bytesLoaded: 0,
+            bytesTotal: estimatedBytes,
+            detail:
+              scanTier === "deep"
+                ? "Preparing 2-model Deep Scan on your device…"
+                : isPosterScan
+                  ? posterQuad
+                    ? "Auto-straightening printed poster on your device…"
+                    : "Preparing straightened poster scan on your device…"
+                  : isScreenshotCropScan
+                    ? "Preparing cropped screenshot scan on your device…"
+                    : "Checking device cache for AI model…",
+          },
+          errorMessage: null,
+        },
+      }));
+
+      void runVisualModelScan(blob, {
+        ...(scanTier !== "standard" ? { scanTier } : {}),
+        ...(scanMode !== undefined ? { scanMode } : {}),
+        ...(rectifiedBuffer !== undefined ? { rectifiedBuffer } : {}),
+        ...(posterQuad !== undefined ? { posterQuad } : {}),
+        ...(autoTrimArtwork !== undefined ? { autoTrimArtwork } : {}),
+        ...(descreen !== undefined ? { descreen } : {}),
+        ...(cropRect !== undefined ? { cropRect } : {}),
+        ...(cropSource !== undefined ? { cropSource } : {}),
+        signal: controller.signal,
+        onProgress: (next) => {
+          if (!controller.signal.aborted) {
+            setVisualCache((prev) => {
+              const cur = prev[scanId];
+              if (!cur || cur.status !== "running") return prev;
+              return { ...prev, [scanId]: { ...cur, progress: next } };
+            });
+          }
+        },
+      })
+        .then((scanResult) => {
+          if (controller.signal.aborted) return;
+          setVisualCache((prev) => ({
+            ...prev,
+            [scanId]: {
+              status: "completed",
+              result: scanResult,
+              progress: null,
+              errorMessage: null,
+            },
+          }));
+        })
+        .catch((error: unknown) => {
+          if (error instanceof VisualModelCancelledError || controller.signal.aborted) {
+            setVisualCache((prev) => ({
+              ...prev,
+              [scanId]: {
+                status: "cancelled",
+                result: prev[scanId]?.result ?? null,
+                progress: null,
+                errorMessage: null,
+              },
+            }));
+            return;
+          }
+          setVisualCache((prev) => ({
+            ...prev,
+            [scanId]: {
+              status: "error",
+              result: prev[scanId]?.result ?? null,
+              progress: null,
+              errorMessage:
+                error instanceof Error
+                  ? error.message
+                  : "The on-device visual AI scan could not complete. Try again.",
+            },
+          }));
+        })
+        .finally(() => {
+          if (visualAbortRef.current?.controller === controller) {
+            visualAbortRef.current = null;
+          }
+        });
+    },
+    [visualCache],
+  );
+
+  const cancelVisualForScan = useCallback((scanId: string) => {
+    if (visualAbortRef.current?.scanId === scanId) {
+      visualAbortRef.current.controller.abort();
+      visualAbortRef.current = null;
+    }
+    setVisualCache((prev) => ({
+      ...prev,
+      [scanId]: {
+        status: "cancelled",
+        result: prev[scanId]?.result ?? null,
+        progress: null,
+        errorMessage: null,
+      },
+    }));
+  }, []);
+
+  const activePixelController = useMemo<PixelForensicsController>(() => {
+    const defer = shouldDeferPixelForensics(
+      activeScanInfo,
+      Boolean(activeScanBlob),
+      Boolean(activeScanId),
+    );
+    const entry = activeScanId ? pixelCache[activeScanId] : undefined;
+    return {
+      phase: entry ? entry.phase : defer ? "deferred" : "running",
+      result: entry?.result ?? null,
+      errorMessage: entry?.errorMessage ?? null,
+      trigger: () => {
+        if (activeScanId && activeScanBlob) {
+          triggerPixelForScan(activeScanId, activeScanBlob);
+        }
+      },
+    };
+  }, [activeScanBlob, activeScanId, activeScanInfo, pixelCache, triggerPixelForScan]);
+
+  const activeVisualController = useMemo<VisualScanController>(() => {
+    const entry = activeScanId ? visualCache[activeScanId] : undefined;
+    return {
+      status: entry?.status ?? "idle",
+      result: entry?.result ?? null,
+      progress: entry?.progress ?? null,
+      errorMessage: entry?.errorMessage ?? null,
+      run: (options?: VisualScanRunOptions) => {
+        if (activeScanId && activeScanBlob) {
+          runVisualForScan(activeScanId, activeScanBlob, options);
+        }
+      },
+      cancel: () => {
+        if (activeScanId) {
+          cancelVisualForScan(activeScanId);
+        }
+      },
+    };
+  }, [activeScanBlob, activeScanId, cancelVisualForScan, runVisualForScan, visualCache]);
 
   const runRemote = useCallback(
     async (providerId: string, turnstileToken?: string) => {
@@ -581,6 +1072,7 @@ export default function App() {
 
   function onCancel() {
     pendingQueueRef.current = [];
+    setPendingCount(0);
     abortRef.current?.abort();
     abortRemote();
     if (state.scanId) dispatch({ type: "cancel", scanId: state.scanId });
@@ -588,11 +1080,17 @@ export default function App() {
 
   function onReset() {
     pendingQueueRef.current = [];
+    setPendingCount(0);
     abortRef.current?.abort();
     abortRemote();
+    if (sessionScans.length <= 1) {
+      revokeAllPreviews();
+      disposeAllLayerCaches(true);
+    }
     setInputError(null);
     setUrlValue("");
     setViewMode("dossier");
+    setMobileIntakeOpen(false);
     dispatch({ type: "reset" });
     requestAnimationFrame(() =>
       document.querySelector<HTMLButtonElement>(".drop-zone button")?.focus(),
@@ -601,14 +1099,41 @@ export default function App() {
 
   function onClearSession() {
     pendingQueueRef.current = [];
+    setPendingCount(0);
     abortRef.current?.abort();
     abortRemote();
     revokeAllPreviews();
+    disposeAllLayerCaches(true);
     setComparePair(null);
     setViewMode("dossier");
     setInputError(null);
     setUrlValue("");
+    setMobileIntakeOpen(false);
     dispatch({ type: "sessionClear" });
+  }
+
+  function onRemoveSessionItem(id: string) {
+    disposeLayerEntry(id);
+    setPixelCache((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setVisualCache((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    if (sessionScans.length <= 1) {
+      onClearSession();
+      return;
+    }
+    if (activeScanState.scanId === id) {
+      abortRemote();
+    }
+    dispatch({ type: "sessionRemove", id });
   }
 
   function onRetryLocal() {
@@ -629,6 +1154,58 @@ export default function App() {
         .filter((item): item is CompareItem => item !== null),
     [sessionScans, capabilities],
   );
+
+  const layerSummaries = useMemo<CompareLayerSummariesMap>(() => {
+    const map: CompareLayerSummariesMap = {};
+    for (const stored of sessionScans) {
+      const local =
+        stored.state.localCheck && "local" in stored.state.localCheck
+          ? stored.state.localCheck.local
+          : stored.state.localProgress;
+      const px = pixelCache[stored.id];
+      const vis = visualCache[stored.id];
+      map[stored.id] = {
+        watermarks: local?.watermarks ?? null,
+        jpegFingerprint: local?.forensics?.jpegFingerprint ?? null,
+        pixelMetrics: px?.result?.metrics ?? null,
+        pixelPhase: px?.phase,
+        visualResult: vis?.result ?? null,
+        visualStatus: vis?.status,
+      };
+    }
+    return map;
+  }, [pixelCache, sessionScans, visualCache]);
+
+  const verdictOverrides = useMemo<Record<string, QueueVerdictOverride>>(() => {
+    const overrides: Record<string, QueueVerdictOverride> = {};
+    for (const item of compareItems) {
+      const vis = visualCache[item.id]?.result;
+      if (!vis) continue;
+      if (
+        item.headline.kind === "no-signals" &&
+        (vis.verdict === "strong-ai-visual" || vis.verdict === "moderate-ai-visual")
+      ) {
+        overrides[item.id] = {
+          kind: "ai-related",
+          title:
+            vis.verdict === "strong-ai-visual"
+              ? "Strong AI signals found"
+              : "Possible AI signals found",
+        };
+      } else if (item.headline.kind === "credentials" && vis.verdict === "strong-ai-visual") {
+        const hasTrustedCapture = item.findings.some(
+          (f) => f.kind === "c2pa" && f.scope === "capture" && f.validation === "trusted",
+        );
+        if (hasTrustedCapture) {
+          overrides[item.id] = {
+            kind: "review",
+            title: "Camera credential conflicts with other signals",
+          };
+        }
+      }
+    }
+    return overrides;
+  }, [compareItems, visualCache]);
 
   const resolvedComparePair = useMemo((): [CompareItem, CompareItem] | null => {
     if (compareItems.length < 2) return null;
@@ -651,9 +1228,57 @@ export default function App() {
 
   const hasActiveSurface = showResult || (viewMode === "compare" && resolvedComparePair !== null);
 
+  const stepQueueSelection = useCallback(
+    (delta: -1 | 1) => {
+      if (sessionScans.length < 2) return;
+      const currentIdx = sessionScans.findIndex((item) => item.id === activeId);
+      const baseIdx = currentIdx >= 0 ? currentIdx : 0;
+      const nextIdx = (baseIdx + delta + sessionScans.length) % sessionScans.length;
+      const nextItem = sessionScans[nextIdx];
+      if (!nextItem) return;
+      setViewMode("dossier");
+      dispatch({ type: "sessionSelect", id: nextItem.id });
+    },
+    [activeId, sessionScans],
+  );
+
+  useKeyboardShortcuts(
+    {
+      onHelp: () => setShortcutsOpen((open) => !open),
+      onOpen: () => document.getElementById("image-input")?.click(),
+      onSimple: () => {
+        if (showResult) {
+          setViewMode("dossier");
+          setDetailMode("simple");
+        }
+      },
+      onTechnical: () => {
+        if (showResult) {
+          setViewMode("dossier");
+          setDetailMode("technical");
+        }
+      },
+      onCompare: () => {
+        if (!resolvedComparePair) return;
+        setViewMode((current) => {
+          if (current === "compare") return "dossier";
+          setComparePair([resolvedComparePair[0].id, resolvedComparePair[1].id]);
+          return "compare";
+        });
+      },
+      onPrevious: () => stepQueueSelection(-1),
+      onNext: () => stepQueueSelection(1),
+      onEscape: shortcutsOpen ? () => setShortcutsOpen(false) : undefined,
+    },
+    { modalOpen: shortcutsOpen },
+  );
+
   useEffect(() => {
     if (showResult) resultRef.current?.focus({ preventScroll: false });
   }, [showResult, activeScanState.scanId]);
+
+  const showScanErrorBanner =
+    activeScanState.status === "error" && Boolean(activeScanState.failure);
 
   return (
     <div className={`app${hasActiveSurface ? " has-result" : ""}`}>
@@ -665,6 +1290,16 @@ export default function App() {
         <nav className="header-actions" aria-label="About this tool">
           <InfoDialogButton id="coverage" label="What we check" />
           <InfoDialogButton id="privacy" label="Privacy" />
+          <button
+            ref={shortcutsBtnRef}
+            type="button"
+            className="ghost-button shortcuts-trigger"
+            aria-label="Keyboard shortcuts"
+            title="Keyboard shortcuts (?)"
+            onClick={() => setShortcutsOpen(true)}
+          >
+            Shortcuts
+          </button>
         </nav>
         {offline ? (
           <span className="offline-chip" role="status">
@@ -680,36 +1315,73 @@ export default function App() {
           aria-labelledby={hasActiveSurface ? "input-heading" : "hero-title"}
         >
           {hasActiveSurface ? (
-            <h1 id="input-heading" className="visually-hidden">
-              Slop Check — Check another image
-            </h1>
+            <>
+              <h1 id="input-heading" className="visually-hidden">
+                Slop Check — Check another image
+              </h1>
+              <button
+                type="button"
+                className="mobile-intake-toggle"
+                aria-expanded={mobileIntakeOpen}
+                aria-controls="compact-intake-fields"
+                onClick={() => setMobileIntakeOpen((open) => !open)}
+              >
+                <PlusIcon />
+                <span>
+                  {mobileIntakeOpen ? "Hide photo & link bar" : "Check another photo or link"}
+                </span>
+              </button>
+            </>
           ) : null}
-          <DropZone
-            onFiles={(files) => onFiles(files, "file")}
-            onNotice={setInputError}
-            compact={hasActiveSurface}
-          />
+
+          <div
+            id="compact-intake-fields"
+            className={`intake-fields${
+              hasActiveSurface && !mobileIntakeOpen ? " intake-fields-mobile-collapsed" : ""
+            }`}
+          >
+            <DropZone
+              onFiles={(files) => onFiles(files, "file")}
+              onNotice={setInputError}
+              compact={hasActiveSurface}
+            />
+            <UrlField
+              inputRef={urlInputRef}
+              checkRef={urlCheckRef}
+              value={urlValue}
+              onChange={setUrlValue}
+              onSubmit={runUrl}
+              hideSocialGuidance={Boolean(showScanErrorBanner || inputError)}
+            />
+          </div>
+
           {activeScanState.source?.kind === "paste" ? (
             <p className="clipboard-warning">
               <InfoIcon />
               <span>{CLIPBOARD_WARNING}</span>
             </p>
           ) : null}
-          <UrlField
-            inputRef={urlInputRef}
-            checkRef={urlCheckRef}
-            value={urlValue}
-            onChange={setUrlValue}
-            onSubmit={runUrl}
-          />
-          {!hasActiveSurface ? (
-            <SamplePicker onSelect={(example) => void runExample(example)} />
-          ) : null}
+
           {inputError ? (
             <p className="inline-error" role="alert" data-testid="input-error">
               <AlertIcon />
               <span>{inputError}</span>
             </p>
+          ) : null}
+          {showScanErrorBanner && activeScanState.failure ? (
+            <p className="inline-error" role="alert" data-testid="scan-error">
+              <AlertIcon />
+              <span>{activeScanState.failure.message}</span>
+              <button type="button" className="button-quiet" onClick={onReset}>
+                Start over
+              </button>
+            </p>
+          ) : null}
+
+          {!hasActiveSurface &&
+          activeScanState.status !== "acquiring" &&
+          activeScanState.status !== "analyzing" ? (
+            <SamplePicker onSelect={(example) => void runExample(example)} />
           ) : null}
         </section>
 
@@ -718,6 +1390,10 @@ export default function App() {
             items={queueItems}
             activeId={activeId}
             view={viewMode}
+            pendingCount={pendingCount}
+            verdictOverrides={verdictOverrides}
+            compareItems={compareItems}
+            layerSummaries={layerSummaries}
             onSelect={(id) => {
               setViewMode("dossier");
               if (
@@ -736,6 +1412,7 @@ export default function App() {
               }
             }}
             onAdd={() => document.getElementById("image-input")?.click()}
+            onRemove={onRemoveSessionItem}
             onClear={onClearSession}
           />
         ) : null}
@@ -772,20 +1449,12 @@ export default function App() {
               <span>Cancelled.</span>
             </div>
           ) : null}
-          {activeScanState.status === "error" && activeScanState.failure ? (
-            <p className="inline-error" role="alert" data-testid="scan-error">
-              <AlertIcon />
-              <span>{activeScanState.failure.message}</span>
-              <button type="button" className="button-quiet" onClick={onReset}>
-                Start over
-              </button>
-            </p>
-          ) : null}
           {viewMode === "compare" && resolvedComparePair ? (
             <CompareView
               a={resolvedComparePair[0]}
               b={resolvedComparePair[1]}
               allItems={compareItems}
+              layerSummaries={layerSummaries}
               onPick={(slot, id) => {
                 const current = resolvedComparePair;
                 setComparePair(slot === "a" ? [id, current[1].id] : [current[0].id, id]);
@@ -802,6 +1471,10 @@ export default function App() {
               capabilities={capabilities}
               capabilitiesLoading={capabilitiesLoading}
               offline={offline}
+              detailMode={detailMode}
+              onDetailModeChange={setDetailMode}
+              pixelController={activePixelController}
+              visualController={activeVisualController}
               onRefreshCapabilities={() => {
                 setCapabilitiesLoading(true);
                 refreshCapabilities();
@@ -836,6 +1509,12 @@ export default function App() {
           ) : null}
         </section>
       </main>
+
+      <KeyboardShortcutsDialog
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+        returnFocusTo={shortcutsBtnRef}
+      />
 
       <footer className="page-footer">
         <span className="privacy-line">

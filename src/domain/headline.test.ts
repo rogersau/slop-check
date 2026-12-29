@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import type { Finding, RunStatus } from "./analysis";
 import {
   deriveHeadline,
+  getHeadlineVerdictTone,
   summarizeCoverage,
   type CheckOutcome,
   type HeadlineKind,
@@ -341,6 +342,14 @@ describe("deriveHeadline", () => {
     ]);
     expect(untrustedOnly.detail).toMatch(/signer is not confirmed/i);
     expect(untrustedOnly.detail).not.toMatch(/record checks out/i);
+    expect(untrustedOnly.isUntrustedSigner).toBe(true);
+    expect(untrustedOnly.verdictTone).toBe("caution");
+    expect(getHeadlineVerdictTone(untrustedOnly)).toBe("caution");
+
+    const trustedOnly = deriveHeadline([outcome("local-c2pa", "completed", [trustedCapture])]);
+    expect(trustedOnly.isUntrustedSigner).toBe(false);
+    expect(trustedOnly.verdictTone).toBe("verified");
+    expect(getHeadlineVerdictTone(trustedOnly)).toBe("verified");
   });
 
   it("reports unverified credentials for invalid or incomplete manifests", () => {
