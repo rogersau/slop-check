@@ -44,6 +44,1169 @@ pub fn is_prompt_field(field: str) -> bool {
     local == "comfyui"
 }
 
+// =============================================================================
+// Zero-compile, zero-allocation pure-Blood rule matchers (1:1 parity with the
+// 11 curated regex rules in `build_metadata_rules()`, using `regex.is_word_scalar`
+// and `std.text.is_whitespace` for identical Unicode \b, \w, and \s semantics).
+// =============================================================================
+
+priv fn is_ascii_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_ascii_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8
+}
+
+priv fn is_word_before(s: str, pos: u64) -> bool {
+    if pos == 0u64 {
+        return false
+    }
+    let prev_b = s.byte(pos - 1u64)
+    if prev_b < 0x80u8 {
+        return is_ascii_word_byte(prev_b)
+    }
+    let start = std.text.char_start_before(s, pos)
+    let dec = std.text.decode_char(s, start)
+    regex.is_word_scalar(dec.c)
+}
+
+priv fn is_word_at(s: str, pos: u64) -> bool {
+    if pos >= s.len() {
+        return false
+    }
+    let b = s.byte(pos)
+    if b < 0x80u8 {
+        return is_ascii_word_byte(b)
+    }
+    let dec = std.text.decode_char(s, pos)
+    regex.is_word_scalar(dec.c)
+}
+
+priv fn is_word_end(s: str, end: u64) -> bool {
+    !is_word_at(s, end)
+}
+
+priv fn match_ascii_ci(s: str, pos: u64, lit: str) -> Option<u64> {
+    let n = lit.len()
+    if n > s.len() || pos > s.len() - n {
+        return .None
+    }
+    for i in 0u64..n {
+        if std.text.ascii_lower(s.byte(pos + i)) != lit.byte(i) {
+            return .None
+        }
+    }
+    .Some(pos + n)
+}
+
+priv fn match_word_ci(s: str, pos: u64, lit: str) -> bool {
+    let .Some(end) = match_ascii_ci(s, pos, lit) else { return false }
+    is_word_end(s, end)
+}
+
+// Consumes one Unicode whitespace char (\s), returning its end offset.
+priv fn consume_one_ws(s: str, pos: u64) -> Option<u64> {
+    if pos >= s.len() {
+        return .None
+    }
+    let b = s.byte(pos)
+    if b < 0x80u8 {
+        if is_ascii_ws_byte(b) {
+            return .Some(pos + 1u64)
+        }
+        return .None
+    }
+    let dec = std.text.decode_char(s, pos)
+    if std.text.is_whitespace(dec.c) {
+        .Some(pos + dec.len)
+    } else {
+        .None
+    }
+}
+
+// Consumes `\s+`.
+priv fn skip_ws_plus(s: str, pos: u64) -> Option<u64> {
+    let .Some(cur) = consume_one_ws(s, pos) else { return .None }
+    while cur < s.len() {
+        let .Some(nxt) = consume_one_ws(s, cur) else { break }
+        cur = nxt
+    }
+    .Some(cur)
+}
+
+// Consumes one char in `[\s_-]` (or `[\s._-]` when `allow_dot` is true).
+priv fn consume_one_sep(s: str, pos: u64, allow_dot: bool, allow_us: bool) -> Option<u64> {
+    if pos >= s.len() {
+        return .None
+    }
+    let b = s.byte(pos)
+    if b < 0x80u8 {
+        if b == '-' || is_ascii_ws_byte(b) || (allow_us && b == '_') || (allow_dot && b == '.') {
+            return .Some(pos + 1u64)
+        }
+        return .None
+    }
+    let dec = std.text.decode_char(s, pos)
+    if std.text.is_whitespace(dec.c) {
+        .Some(pos + dec.len)
+    } else {
+        .None
+    }
+}
+
+priv fn skip_sep_plus(s: str, pos: u64, allow_dot: bool, allow_us: bool) -> Option<u64> {
+    let .Some(cur) = consume_one_sep(s, pos, allow_dot, allow_us) else { return .None }
+    while cur < s.len() {
+        let .Some(nxt) = consume_one_sep(s, cur, allow_dot, allow_us) else { break }
+        cur = nxt
+    }
+    .Some(cur)
+}
+
+priv fn skip_sep_star(s: str, pos: u64, allow_dot: bool, allow_us: bool) -> u64 {
+    let cur = pos
+    while cur < s.len() {
+        let .Some(nxt) = consume_one_sep(s, cur, allow_dot, allow_us) else { break }
+        cur = nxt
+    }
+    cur
+}
+
+// Consumes `[\w-]+` (Unicode word chars or '-').
+priv fn skip_word_or_hyphen_plus(s: str, pos: u64) -> Option<u64> {
+    let cur = pos
+    while cur < s.len() {
+        let b = s.byte(cur)
+        if b < 0x80u8 {
+            if is_ascii_word_byte(b) || b == '-' {
+                cur += 1u64
+                continue
+            }
+            break
+        }
+        let dec = std.text.decode_char(s, cur)
+        if regex.is_word_scalar(dec.c) {
+            cur += dec.len
+            continue
+        }
+        break
+    }
+    if cur > pos { .Some(cur) } else { .None }
+}
+
+// Consumes `[1-9]\d?` (1 or 2 ASCII digits, first nonzero).
+priv fn match_ver_1_2(s: str, pos: u64) -> Option<u64> {
+    if pos >= s.len() {
+        return .None
+    }
+    let b0 = s.byte(pos)
+    if b0 < '1' || b0 > '9' {
+        return .None
+    }
+    let end = pos + 1u64
+    if end < s.len() && std.text.is_ascii_digit(s.byte(end)) {
+        end += 1u64
+    }
+    .Some(end)
+}
+
+// Consumes `\.\d+`.
+priv fn match_dot_digits(s: str, pos: u64) -> Option<u64> {
+    if pos + 1u64 >= s.len() || s.byte(pos) != '.' || !std.text.is_ascii_digit(s.byte(pos + 1u64)) {
+        return .None
+    }
+    let end = pos + 2u64
+    while end < s.len() && std.text.is_ascii_digit(s.byte(end)) {
+        end += 1u64
+    }
+    .Some(end)
+}
+
+// Matches `v?[1-9]\d?(?:\.\d+)?\b` (or without optional `v` when `allow_v` is false).
+// Handles regex backtracking when `(?:\.\d+)` is followed by a word char (e.g. `1.2a` matches `1`).
+priv fn match_version_opt_minor_end(s: str, pos: u64, allow_v: bool) -> bool {
+    let cur = pos
+    if allow_v && cur < s.len() && std.text.ascii_lower(s.byte(cur)) == 'v' {
+        cur += 1u64
+    }
+    let .Some(after_major) = match_ver_1_2(s, cur) else { return false }
+    if match_dot_digits(s, after_major) is .Some(end_dot) {
+        if is_word_end(s, end_dot) {
+            return true
+        }
+    }
+    is_word_end(s, after_major)
+}
+
+// Matches `[1-9]\d?(?:\.\d+)*\b` with backtracking at every dot-separated component.
+priv fn match_version_star_minor_end(s: str, pos: u64) -> bool {
+    let .Some(cur) = match_ver_1_2(s, pos) else { return false }
+    if is_word_end(s, cur) {
+        return true
+    }
+    while match_dot_digits(s, cur) is .Some(nxt) {
+        cur = nxt
+        if is_word_end(s, cur) {
+            return true
+        }
+    }
+    false
+}
+
+// Matches `dall[-·\s]?e\b` where `·` is UTF-8 0xC2 0xB7 (U+00B7).
+priv fn match_dalle(s: str, pos: u64) -> bool {
+    let .Some(cur) = match_ascii_ci(s, pos, "dall") else { return false }
+    if cur < s.len() {
+        let b = s.byte(cur)
+        if b == '-' {
+            cur += 1u64
+        } else if b == 0xc2u8 && cur + 1u64 < s.len() && s.byte(cur + 1u64) == 0xb7u8 {
+            cur += 2u64
+        } else if consume_one_ws(s, cur) is .Some(ws_end) {
+            cur = ws_end
+        }
+    }
+    match_word_ci(s, cur, "e")
+}
+
+// Matches `(?:[\w-]+\s+){0,2}(?:generative\s+)?ai\b` starting at `pos`.
+priv fn match_up_to_two_words_then_ai(s: str, pos: u64) -> bool {
+    let cur = pos
+    for step in 0u64..3u64 {
+        if match_word_ci(s, cur, "ai") {
+            return true
+        }
+        if match_ascii_ci(s, cur, "generative") is .Some(after_gen) {
+            if skip_ws_plus(s, after_gen) is .Some(after_ws) {
+                if match_word_ci(s, after_ws, "ai") {
+                    return true
+                }
+            }
+        }
+        if step == 2u64 {
+            return false
+        }
+        let .Some(after_w) = skip_word_or_hyphen_plus(s, cur) else { return false }
+        let .Some(after_ws2) = skip_ws_plus(s, after_w) else { return false }
+        cur = after_ws2
+    }
+    false
+}
+
+// Matches `(?:with|by|using)\s+` returning end offset.
+priv fn match_preposition_ws(s: str, pos: u64) -> Option<u64> {
+    if match_ascii_ci(s, pos, "with") is .Some(p) {
+        if skip_ws_plus(s, p) is .Some(q) { return .Some(q) }
+    }
+    if match_ascii_ci(s, pos, "by") is .Some(p) {
+        if skip_ws_plus(s, p) is .Some(q) { return .Some(q) }
+    }
+    if match_ascii_ci(s, pos, "using") is .Some(p) {
+        if skip_ws_plus(s, p) is .Some(q) { return .Some(q) }
+    }
+    .None
+}
+
+// Iterates every byte offset where a word starts (i.e. `!is_word_before(s, pos)`) and the
+// first byte is an ASCII letter `a-z`/`A-Z`, matching Rule 1..10 patterns.
+priv fn next_ascii_word_start(s: str, from: u64) -> Option<u64> {
+    let n = s.len()
+    let pos = from
+    while pos < n {
+        let b = s.byte(pos)
+        if b < 0x80u8 {
+            if std.text.is_ascii_alpha(b) && !is_word_before(s, pos) {
+                return .Some(pos)
+            }
+            pos += 1u64
+        } else {
+            let dec = std.text.decode_char(s, pos)
+            pos += dec.len
+        }
+    }
+    .None
+}
+
+// Rule 1: \btrainedAlgorithmicMedia\b
+priv fn match_val_iptc_ai_gen(s: str) -> bool {
+    let pos: u64 = 0u64
+    while next_ascii_word_start(s, pos) is .Some(at) {
+        if std.text.ascii_lower(s.byte(at)) == 't' && match_word_ci(s, at, "trainedalgorithmicmedia") {
+            return true
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
+// Rule 2: \b(?:compositeWithTrainedAlgorithmicMedia|algorithmicallyEnhanced)\b
+priv fn match_val_iptc_ai_edit(s: str) -> bool {
+    let pos: u64 = 0u64
+    while next_ascii_word_start(s, pos) is .Some(at) {
+        let ch = std.text.ascii_lower(s.byte(at))
+        if ch == 'c' && match_word_ci(s, at, "compositewithtrainedalgorithmicmedia") {
+            return true
+        }
+        if ch == 'a' && match_word_ci(s, at, "algorithmicallyenhanced") {
+            return true
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
+// Rule 3: \b(?:digitalCapture|computationalCapture|compositeCapture)\b
+priv fn match_val_iptc_capture(s: str) -> bool {
+    let pos: u64 = 0u64
+    while next_ascii_word_start(s, pos) is .Some(at) {
+        let ch = std.text.ascii_lower(s.byte(at))
+        if ch == 'd' && match_word_ci(s, at, "digitalcapture") {
+            return true
+        }
+        if ch == 'c' {
+            if match_word_ci(s, at, "computationalcapture") || match_word_ci(s, at, "compositecapture") {
+                return true
+            }
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
+// Rule 4: iptc-ai-credit-edit
+priv fn match_val_iptc_ai_credit_edit(s: str) -> bool {
+    let pos: u64 = 0u64
+    while next_ascii_word_start(s, pos) is .Some(at) {
+        let ch = std.text.ascii_lower(s.byte(at))
+        if ch == 'a' {
+            if match_word_ci(s, at, "algorithmicallyenhanced") {
+                return true
+            }
+            if match_ascii_ci(s, at, "ai") is .Some(p) {
+                if skip_sep_plus(s, p, false, false) is .Some(q) {
+                    if match_word_ci(s, q, "edited") ||
+                        match_word_ci(s, q, "modified") ||
+                        match_word_ci(s, q, "enhanced") {
+                        return true
+                    }
+                }
+            }
+        } else if ch == 'c' {
+            if match_word_ci(s, at, "compositewithtrainedalgorithmicmedia") {
+                return true
+            }
+        } else if ch == 'e' || ch == 'm' || ch == 'r' {
+            let after_verb: Option<u64> = if ch == 'e' {
+                match match_ascii_ci(s, at, "edited") {
+                    .Some(p) => .Some(p)
+                    .None => match_ascii_ci(s, at, "enhanced")
+                }
+            } else if ch == 'm' {
+                match_ascii_ci(s, at, "modified")
+            } else {
+                match_ascii_ci(s, at, "retouched")
+            }
+            if after_verb is .Some(vp) {
+                if skip_ws_plus(s, vp) is .Some(wp) {
+                    if match_preposition_ws(s, wp) is .Some(tp) {
+                        if match_up_to_two_words_then_ai(s, tp) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
+// Helper for `firefly[\s._-]+(?:...)` shared by Rule 5 (allow_model=false) and Rule 6 (allow_model=true).
+priv fn match_firefly_suffix(s: str, at: u64, allow_model: bool) -> bool {
+    let .Some(p) = match_ascii_ci(s, at, "firefly") else { return false }
+    let .Some(q) = skip_sep_plus(s, p, true, true) else { return false }
+    if match_word_ci(s, q, "ai") ||
+        match_word_ci(s, q, "image") ||
+        match_word_ci(s, q, "generative") ||
+        match_word_ci(s, q, "gen") ||
+        (allow_model && match_word_ci(s, q, "model")) {
+        return true
+    }
+    match_version_opt_minor_end(s, q, true)
+}
+
+// Helper for `bing[\s_-]+image[\s_-]+creator\b`.
+priv fn match_bing_image_creator(s: str, at: u64) -> bool {
+    let .Some(p1) = match_ascii_ci(s, at, "bing") else { return false }
+    let .Some(p2) = skip_sep_plus(s, p1, false, true) else { return false }
+    let .Some(p3) = match_ascii_ci(s, p2, "image") else { return false }
+    let .Some(p4) = skip_sep_plus(s, p3, false, true) else { return false }
+    match_word_ci(s, p4, "creator")
+}
+
+// Helper for `black[\s_-]+forest[\s_-]+labs\b`.
+priv fn match_black_forest_labs(s: str, at: u64) -> bool {
+    let .Some(p1) = match_ascii_ci(s, at, "black") else { return false }
+    let .Some(p2) = skip_sep_plus(s, p1, false, true) else { return false }
+    let .Some(p3) = match_ascii_ci(s, p2, "forest") else { return false }
+    let .Some(p4) = skip_sep_plus(s, p3, false, true) else { return false }
+    match_word_ci(s, p4, "labs")
+}
+
+// Rule 5: iptc-ai-credit
+priv fn match_val_iptc_ai_credit(s: str) -> bool {
+    let pos: u64 = 0u64
+    while next_ascii_word_start(s, pos) is .Some(at) {
+        let ch = std.text.ascii_lower(s.byte(at))
+        if ch == 'a' {
+            if match_word_ci(s, at, "automatic1111") {
+                return true
+            }
+            if match_ascii_ci(s, at, "ai") is .Some(p) {
+                if skip_sep_plus(s, p, false, false) is .Some(q) {
+                    if match_word_ci(s, q, "generated") {
+                        return true
+                    }
+                }
+            }
+            if match_ascii_ci(s, at, "adobe") is .Some(p) {
+                if skip_sep_plus(s, p, false, true) is .Some(q) {
+                    if match_word_ci(s, q, "firefly") {
+                        return true
+                    }
+                }
+            }
+        } else if ch == 'b' {
+            if match_bing_image_creator(s, at) || match_black_forest_labs(s, at) {
+                return true
+            }
+        } else if ch == 'c' {
+            if match_word_ci(s, at, "comfyui") {
+                return true
+            }
+            if match_ascii_ci(s, at, "created") is .Some(p) {
+                if skip_ws_plus(s, p) is .Some(wp) {
+                    if match_preposition_ws(s, wp) is .Some(tp) {
+                        if match_up_to_two_words_then_ai(s, tp) {
+                            return true
+                        }
+                    }
+                }
+            }
+        } else if ch == 'd' {
+            if match_dalle(s, at) {
+                return true
+            }
+        } else if ch == 'f' {
+            if match_firefly_suffix(s, at, false) {
+                return true
+            }
+        } else if ch == 'g' {
+            if match_ascii_ci(s, at, "generative") is .Some(p) {
+                if skip_ws_plus(s, p) is .Some(q) {
+                    if match_word_ci(s, q, "ai") {
+                        return true
+                    }
+                }
+            }
+            if match_ascii_ci(s, at, "generated") is .Some(p) {
+                if skip_ws_plus(s, p) is .Some(wp) {
+                    if match_preposition_ws(s, wp) is .Some(tp) {
+                        if match_up_to_two_words_then_ai(s, tp) {
+                            return true
+                        }
+                    }
+                }
+            }
+            if match_ascii_ci(s, at, "google") is .Some(p) {
+                if skip_sep_plus(s, p, false, true) is .Some(q) {
+                    if match_word_ci(s, q, "ai") ||
+                        match_word_ci(s, q, "imagen") ||
+                        match_word_ci(s, q, "gemini") {
+                        return true
+                    }
+                }
+            }
+            if match_ascii_ci(s, at, "gpt") is .Some(p) {
+                let q = skip_sep_star(s, p, false, true)
+                if match_word_ci(s, q, "image") {
+                    return true
+                }
+            }
+            if match_ascii_ci(s, at, "grok") is .Some(p) {
+                if skip_sep_plus(s, p, true, true) is .Some(q) {
+                    if match_word_ci(s, q, "imagine") {
+                        return true
+                    }
+                }
+            }
+        } else if ch == 'i' {
+            if match_word_ci(s, at, "invokeai") || match_word_ci(s, at, "ideogram") {
+                return true
+            }
+            if match_ascii_ci(s, at, "imagined") is .Some(p) {
+                if skip_ws_plus(s, p) is .Some(wp) {
+                    if match_preposition_ws(s, wp) is .Some(tp) {
+                        if match_up_to_two_words_then_ai(s, tp) {
+                            return true
+                        }
+                    }
+                }
+            }
+        } else if ch == 'm' {
+            if match_word_ci(s, at, "midjourney") {
+                return true
+            }
+            if match_ascii_ci(s, at, "meta") is .Some(p) {
+                if skip_sep_plus(s, p, false, true) is .Some(q) {
+                    if match_word_ci(s, q, "ai") {
+                        return true
+                    }
+                }
+            }
+            if match_ascii_ci(s, at, "made") is .Some(p) {
+                if skip_ws_plus(s, p) is .Some(wp) {
+                    if match_preposition_ws(s, wp) is .Some(tp) {
+                        if match_up_to_two_words_then_ai(s, tp) {
+                            return true
+                        }
+                    }
+                }
+            }
+        } else if ch == 'n' {
+            if match_word_ci(s, at, "novelai") {
+                return true
+            }
+        } else if ch == 'p' {
+            if match_ascii_ci(s, at, "produced") is .Some(p) {
+                if skip_ws_plus(s, p) is .Some(wp) {
+                    if match_preposition_ws(s, wp) is .Some(tp) {
+                        if match_up_to_two_words_then_ai(s, tp) {
+                            return true
+                        }
+                    }
+                }
+            }
+        } else if ch == 's' {
+            if match_ascii_ci(s, at, "stable") is .Some(p) {
+                if skip_sep_plus(s, p, false, true) is .Some(q) {
+                    if match_word_ci(s, q, "diffusion") {
+                        return true
+                    }
+                }
+            }
+            let synth: Option<u64> = match match_ascii_ci(s, at, "synthesised") {
+                .Some(p) => .Some(p)
+                .None => match_ascii_ci(s, at, "synthesized")
+            }
+            if synth is .Some(p) {
+                if skip_ws_plus(s, p) is .Some(wp) {
+                    if match_preposition_ws(s, wp) is .Some(tp) {
+                        if match_up_to_two_words_then_ai(s, tp) {
+                            return true
+                        }
+                    }
+                }
+            }
+        } else if ch == 't' {
+            if match_word_ci(s, at, "trainedalgorithmicmedia") {
+                return true
+            }
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
+// Helper for `gemini[\s._-]+(?:...)` in Rule 6.
+priv fn match_gemini_suffix(s: str, at: u64) -> bool {
+    let .Some(p) = match_ascii_ci(s, at, "gemini") else { return false }
+    let .Some(q) = skip_sep_plus(s, p, true, true) else { return false }
+    if match_word_ci(s, q, "ai") ||
+        match_word_ci(s, q, "pro") ||
+        match_word_ci(s, q, "flash") ||
+        match_word_ci(s, q, "ultra") ||
+        match_word_ci(s, q, "nano") ||
+        match_word_ci(s, q, "image") ||
+        match_word_ci(s, q, "imagen") ||
+        match_word_ci(s, q, "exp") ||
+        match_word_ci(s, q, "live") ||
+        match_word_ci(s, q, "advanced") {
+        return true
+    }
+    let .Some(after_major) = match_ver_1_2(s, q) else { return false }
+    if match_dot_digits(s, after_major) is .Some(end_dot) {
+        if is_word_end(s, end_dot) {
+            return true
+        }
+    }
+    if skip_sep_plus(s, after_major, true, true) is .Some(r) {
+        if match_word_ci(s, r, "pro") ||
+            match_word_ci(s, r, "flash") ||
+            match_word_ci(s, r, "ultra") ||
+            match_word_ci(s, r, "nano") ||
+            match_word_ci(s, r, "image") ||
+            match_word_ci(s, r, "exp") ||
+            match_word_ci(s, r, "live") ||
+            match_word_ci(s, r, "thinking") {
+            return true
+        }
+    }
+    false
+}
+
+// Helper for `flux(?:[._-][1-9]\d?(?:\.\d+)*|[\s_-]+(?:[1-9]\d?(?:\.\d+)*|dev|schnell|pro|kontext|ultra|fill|canny|depth|redux|ai))\b`.
+priv fn match_flux_suffix(s: str, at: u64) -> bool {
+    let .Some(p) = match_ascii_ci(s, at, "flux") else { return false }
+    if p >= s.len() {
+        return false
+    }
+    let b = s.byte(p)
+    if (b == '.' || b == '_' || b == '-') && match_version_star_minor_end(s, p + 1u64) {
+        return true
+    }
+    let .Some(q) = skip_sep_plus(s, p, false, true) else { return false }
+    if match_version_star_minor_end(s, q) {
+        return true
+    }
+    match_word_ci(s, q, "dev") ||
+        match_word_ci(s, q, "schnell") ||
+        match_word_ci(s, q, "pro") ||
+        match_word_ci(s, q, "kontext") ||
+        match_word_ci(s, q, "ultra") ||
+        match_word_ci(s, q, "fill") ||
+        match_word_ci(s, q, "canny") ||
+        match_word_ci(s, q, "depth") ||
+        match_word_ci(s, q, "redux") ||
+        match_word_ci(s, q, "ai")
+}
+
+// Rule 6: generator-tool
+priv fn match_val_generator_tool(s: str) -> bool {
+    let pos: u64 = 0u64
+    while next_ascii_word_start(s, pos) is .Some(at) {
+        let ch = std.text.ascii_lower(s.byte(at))
+        if ch == 'a' {
+            if match_word_ci(s, at, "automatic1111") {
+                return true
+            }
+            if match_ascii_ci(s, at, "adobe") is .Some(p) {
+                if skip_sep_plus(s, p, false, true) is .Some(q) {
+                    if match_word_ci(s, q, "firefly") {
+                        return true
+                    }
+                }
+            }
+        } else if ch == 'b' {
+            if match_black_forest_labs(s, at) || match_bing_image_creator(s, at) {
+                return true
+            }
+            if match_ascii_ci(s, at, "bria") is .Some(p) {
+                if skip_sep_plus(s, p, true, true) is .Some(q) {
+                    if match_word_ci(s, q, "ai") ||
+                        match_word_ci(s, q, "fibo") ||
+                        match_word_ci(s, q, "image") ||
+                        match_word_ci(s, q, "diffusion") {
+                        return true
+                    }
+                }
+            }
+        } else if ch == 'c' {
+            if match_word_ci(s, at, "comfyui") || match_word_ci(s, at, "civitai") {
+                return true
+            }
+        } else if ch == 'd' {
+            if match_dalle(s, at) || match_word_ci(s, at, "dreamstudio") {
+                return true
+            }
+            if match_ascii_ci(s, at, "draw") is .Some(p) {
+                if skip_sep_plus(s, p, false, true) is .Some(q) {
+                    if match_word_ci(s, q, "things") {
+                        return true
+                    }
+                }
+            }
+        } else if ch == 'f' {
+            if match_word_ci(s, at, "fooocus") || match_firefly_suffix(s, at, true) || match_flux_suffix(s, at) {
+                return true
+            }
+        } else if ch == 'g' {
+            if match_gemini_suffix(s, at) {
+                return true
+            }
+            if match_ascii_ci(s, at, "google") is .Some(p) {
+                if skip_sep_plus(s, p, false, true) is .Some(q) {
+                    if match_word_ci(s, q, "imagen") || match_word_ci(s, q, "gemini") {
+                        return true
+                    }
+                }
+            }
+            if match_ascii_ci(s, at, "grok") is .Some(p) {
+                if skip_sep_plus(s, p, true, true) is .Some(q) {
+                    if match_word_ci(s, q, "ai") ||
+                        match_word_ci(s, q, "imagine") ||
+                        match_word_ci(s, q, "image") ||
+                        match_word_ci(s, q, "aurora") ||
+                        match_version_opt_minor_end(s, q, false) {
+                        return true
+                    }
+                }
+            }
+            if match_ascii_ci(s, at, "gpt") is .Some(p) {
+                let q = skip_sep_star(s, p, false, true)
+                if match_word_ci(s, q, "image") {
+                    return true
+                }
+            }
+        } else if ch == 'i' {
+            if match_word_ci(s, at, "invokeai") || match_word_ci(s, at, "ideogram") {
+                return true
+            }
+            if match_ascii_ci(s, at, "imagen") is .Some(p) {
+                let q = skip_sep_star(s, p, true, true)
+                if match_word_ci(s, q, "fast") ||
+                    match_word_ci(s, q, "ultra") ||
+                    match_version_opt_minor_end(s, q, false) {
+                    return true
+                }
+            }
+        } else if ch == 'k' {
+            if match_ascii_ci(s, at, "krea") is .Some(p) {
+                if skip_sep_plus(s, p, true, true) is .Some(q) {
+                    if match_word_ci(s, q, "ai") ||
+                        match_word_ci(s, q, "realtime") ||
+                        match_word_ci(s, q, "image") ||
+                        match_word_ci(s, q, "video") ||
+                        match_word_ci(s, q, "flux") {
+                        return true
+                    }
+                }
+            }
+        } else if ch == 'l' {
+            if match_ascii_ci(s, at, "leonardo") is .Some(p) {
+                if skip_sep_plus(s, p, true, true) is .Some(q) {
+                    if match_word_ci(s, q, "ai") ||
+                        match_word_ci(s, q, "phoenix") ||
+                        match_word_ci(s, q, "diffusion") ||
+                        match_word_ci(s, q, "kino") ||
+                        match_word_ci(s, q, "vision") {
+                        return true
+                    }
+                }
+            }
+            if match_ascii_ci(s, at, "luma") is .Some(p) {
+                if skip_sep_plus(s, p, true, true) is .Some(q) {
+                    if match_word_ci(s, q, "ai") ||
+                        match_word_ci(s, q, "labs") ||
+                        match_word_ci(s, q, "photon") ||
+                        match_word_ci(s, q, "ray") {
+                        return true
+                    }
+                    if match_ascii_ci(s, q, "dream") is .Some(d1) {
+                        if skip_sep_plus(s, d1, false, true) is .Some(d2) {
+                            if match_word_ci(s, d2, "machine") {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        } else if ch == 'm' {
+            if match_word_ci(s, at, "midjourney") {
+                return true
+            }
+        } else if ch == 'n' {
+            if match_word_ci(s, at, "novelai") {
+                return true
+            }
+            if match_ascii_ci(s, at, "nano") is .Some(p) {
+                if skip_sep_plus(s, p, false, true) is .Some(q) {
+                    if match_word_ci(s, q, "banana") {
+                        return true
+                    }
+                }
+            }
+        } else if ch == 'o' {
+            if match_word_ci(s, at, "openai") {
+                return true
+            }
+        } else if ch == 'p' {
+            if match_ascii_ci(s, at, "playground") is .Some(p) {
+                let q = skip_sep_star(s, p, false, true)
+                if match_word_ci(s, q, "ai") {
+                    return true
+                }
+            }
+        } else if ch == 'q' {
+            if match_ascii_ci(s, at, "qwen") is .Some(p) {
+                let q = skip_sep_star(s, p, false, true)
+                if match_word_ci(s, q, "image") {
+                    return true
+                }
+            }
+        } else if ch == 'r' {
+            if match_word_ci(s, at, "recraft") {
+                return true
+            }
+            if match_ascii_ci(s, at, "runway") is .Some(p) {
+                let q = skip_sep_star(s, p, true, true)
+                if match_word_ci(s, q, "ml") || match_word_ci(s, q, "ai") {
+                    return true
+                }
+                if match_ascii_ci(s, q, "gen") is .Some(g1) {
+                    let g2 = skip_sep_star(s, g1, false, true)
+                    if g2 < s.len() && std.text.is_ascii_digit(s.byte(g2)) {
+                        let end = g2 + 1u64
+                        while end < s.len() && std.text.is_ascii_digit(s.byte(end)) {
+                            end += 1u64
+                        }
+                        if is_word_end(s, end) {
+                            return true
+                        }
+                    }
+                }
+            }
+        } else if ch == 's' {
+            if match_word_ci(s, at, "sdxl") || match_word_ci(s, at, "swarmui") || match_word_ci(s, at, "seedream") {
+                return true
+            }
+            if match_ascii_ci(s, at, "stable") is .Some(p) {
+                if skip_sep_plus(s, p, false, true) is .Some(q) {
+                    if match_word_ci(s, q, "diffusion") {
+                        return true
+                    }
+                }
+            }
+            if match_ascii_ci(s, at, "sora") is .Some(p) {
+                if skip_sep_plus(s, p, true, true) is .Some(q) {
+                    if match_word_ci(s, q, "ai") ||
+                        match_word_ci(s, q, "video") ||
+                        match_word_ci(s, q, "image") ||
+                        match_version_opt_minor_end(s, q, false) {
+                        return true
+                    }
+                }
+            }
+        } else if ch == 'x' {
+            if match_ascii_ci(s, at, "xai") is .Some(p) {
+                if skip_sep_plus(s, p, false, true) is .Some(q) {
+                    if match_word_ci(s, q, "grok") {
+                        return true
+                    }
+                }
+            }
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
+// Rule 10: edit-tool (non-AI control)
+priv fn match_val_edit_tool(s: str) -> bool {
+    let pos: u64 = 0u64
+    while next_ascii_word_start(s, pos) is .Some(at) {
+        let ch = std.text.ascii_lower(s.byte(at))
+        if ch == 'a' {
+            if match_word_ci(s, at, "adobe") || match_word_ci(s, at, "affinity") {
+                return true
+            }
+        } else if ch == 'c' {
+            if match_word_ci(s, at, "canva") {
+                return true
+            }
+            if match_ascii_ci(s, at, "capture") is .Some(p) {
+                if skip_sep_plus(s, p, false, true) is .Some(q) {
+                    if match_word_ci(s, q, "one") {
+                        return true
+                    }
+                }
+            }
+        } else if ch == 'd' {
+            if match_word_ci(s, at, "darktable") {
+                return true
+            }
+        } else if ch == 'f' {
+            if match_word_ci(s, at, "figma") {
+                return true
+            }
+        } else if ch == 'g' {
+            if match_word_ci(s, at, "gimp") {
+                return true
+            }
+        } else if ch == 'l' {
+            if match_word_ci(s, at, "lightroom") {
+                return true
+            }
+        } else if ch == 'p' {
+            if match_word_ci(s, at, "photoshop") ||
+                match_word_ci(s, at, "pixelmator") ||
+                match_word_ci(s, at, "photomator") ||
+                match_word_ci(s, at, "procreate") {
+                return true
+            }
+        } else if ch == 'r' {
+            if match_word_ci(s, at, "rawtherapee") {
+                return true
+            }
+        } else if ch == 's' {
+            if match_word_ci(s, at, "snapseed") {
+                return true
+            }
+        } else if ch == 'v' {
+            if match_word_ci(s, at, "vsco") {
+                return true
+            }
+        }
+        pos = at + 1u64
+    }
+    false
+}
+
+priv fn eq_ascii_ci(a: str, b_lower: str) -> bool {
+    if a.len() != b_lower.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if std.text.ascii_lower(a.byte(i)) != b_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ai_generator_chunk_key(key: str) -> bool {
+    eq_ascii_ci(key, "invokeai_metadata") ||
+    eq_ascii_ci(key, "invokeai_graph") ||
+    eq_ascii_ci(key, "sd-metadata") ||
+    eq_ascii_ci(key, "dream") ||
+    eq_ascii_ci(key, "sui_image_params") ||
+    eq_ascii_ci(key, "generation_data") ||
+    eq_ascii_ci(key, "novelai_metadata") ||
+    eq_ascii_ci(key, "comfyui") ||
+    eq_ascii_ci(key, "usercomment:ai-parameters") ||
+    eq_ascii_ci(key, "prompt:comfyui-graph") ||
+    eq_ascii_ci(key, "comment:novelai-params") ||
+    eq_ascii_ci(key, "description:midjourney-job")
+}
+
+priv struct MatchedRuleMeta {
+    id: str
+    title: str
+    category: str
+    ai_related: bool
+    scope: prov_types.FindingScope
+    capture_tool: bool
+    summary: str
+}
+
+priv fn match_entry_fast(entry: prov_types.MetadataEntry) -> Option<MatchedRuleMeta> {
+    let k = entry.key
+    let len = k.len()
+    if len == 0u64 {
+        return .None
+    }
+    // Group A: ^(?:iptcExt:)?DigitalSourceType$ -> Rules 1, 2, 3
+    if eq_ascii_ci(k, "digitalsourcetype") || eq_ascii_ci(k, "iptcext:digitalsourcetype") {
+        if entry.redacted {
+            return .None
+        }
+        if match_val_iptc_ai_gen(entry.value) {
+            return .Some(MatchedRuleMeta {
+                id: "iptc-ai-generation"
+                title: "IPTC AI generation tag"
+                category: "iptc"
+                ai_related: true
+                scope: .Generation
+                capture_tool: false
+                summary: "Unsigned IPTC metadata declares this image as AI-generated (trainedAlgorithmicMedia). Metadata can be edited, so treat this as a clue, not proof."
+            })
+        }
+        if match_val_iptc_ai_edit(entry.value) {
+            return .Some(MatchedRuleMeta {
+                id: "iptc-ai-edit"
+                title: "IPTC AI edit tag"
+                category: "iptc"
+                ai_related: true
+                scope: .Edit
+                capture_tool: false
+                summary: "Unsigned IPTC metadata declares AI-assisted editing. Metadata can be edited, so treat this as a clue, not proof."
+            })
+        }
+        if match_val_iptc_capture(entry.value) {
+            return .Some(MatchedRuleMeta {
+                id: "iptc-capture"
+                title: "IPTC camera capture tag"
+                category: "iptc"
+                ai_related: false
+                scope: .Capture
+                capture_tool: false
+                summary: "Unsigned IPTC metadata declares camera or device capture. This is editable metadata, not cryptographic proof."
+            })
+        }
+        return .None
+    }
+
+    // Group B: ^iptc:(?:Credit|Source)$ -> Rules 4, 5
+    if eq_ascii_ci(k, "iptc:credit") || eq_ascii_ci(k, "iptc:source") {
+        if entry.redacted {
+            return .None
+        }
+        if match_val_iptc_ai_credit_edit(entry.value) {
+            return .Some(MatchedRuleMeta {
+                id: "iptc-ai-credit-edit"
+                title: "IPTC AI-assisted edit credit"
+                category: "iptc"
+                ai_related: true
+                scope: .Edit
+                capture_tool: true
+                summary: "Unsigned IPTC credit/source metadata declares AI-assisted editing. Metadata can be edited, so treat this as a clue, not proof."
+            })
+        }
+        if match_val_iptc_ai_credit(entry.value) {
+            return .Some(MatchedRuleMeta {
+                id: "iptc-ai-credit"
+                title: "IPTC AI generation credit"
+                category: "iptc"
+                ai_related: true
+                scope: .Generation
+                capture_tool: true
+                summary: "Unsigned IPTC credit/source metadata declares AI generation. Metadata can be edited, so treat this as a clue, not proof."
+            })
+        }
+        return .None
+    }
+
+    // Group C: ^(?:Software|xmp:CreatorTool|Generator)$ -> Rules 6, 10, 11 (priority order!)
+    if eq_ascii_ci(k, "software") || eq_ascii_ci(k, "xmp:creatortool") || eq_ascii_ci(k, "generator") {
+        if !entry.redacted && match_val_generator_tool(entry.value) {
+            return .Some(MatchedRuleMeta {
+                id: "generator-tool"
+                title: "AI generator software tag"
+                category: "software"
+                ai_related: true
+                scope: .Generation
+                capture_tool: true
+                summary: "Hidden details in the file mention an AI image tool. These details are easy to edit, so this is only a hint."
+            })
+        }
+        if !entry.redacted && match_val_edit_tool(entry.value) {
+            return .Some(MatchedRuleMeta {
+                id: "edit-tool"
+                title: "Image editing software tag"
+                category: "software"
+                ai_related: false
+                scope: .Edit
+                capture_tool: true
+                summary: "Hidden details in the file mention an editing app. Editing alone doesn't mean AI was used."
+            })
+        }
+        return .Some(MatchedRuleMeta {
+            id: "unsigned-software"
+            title: "Unsigned software tag"
+            category: "software"
+            ai_related: false
+            scope: .Unknown
+            capture_tool: true
+            summary: "Hidden details in the file mention a software name. These details are easy to edit, so this is only a hint."
+        })
+    }
+
+    // Group D: ^parameters$ -> Rule 7
+    if eq_ascii_ci(k, "parameters") {
+        return .Some(MatchedRuleMeta {
+            id: "png-parameters"
+            title: "PNG AI generation parameters"
+            category: "prompt"
+            ai_related: true
+            scope: .Generation
+            capture_tool: false
+            summary: "The file contains settings that AI image tools usually save. We don't show the contents."
+        })
+    }
+
+    // Group E: ^workflow$ -> Rule 8
+    if eq_ascii_ci(k, "workflow") {
+        return .Some(MatchedRuleMeta {
+            id: "png-workflow"
+            title: "PNG AI workflow graph"
+            category: "prompt"
+            ai_related: true
+            scope: .Generation
+            capture_tool: false
+            summary: "The file contains data from an AI image workflow. We don't show the contents."
+        })
+    }
+
+    // Group F: ai-generator-chunk -> Rule 9
+    if is_ai_generator_chunk_key(k) {
+        return .Some(MatchedRuleMeta {
+            id: "ai-generator-chunk"
+            title: "AI generator metadata field"
+            category: "prompt"
+            ai_related: true
+            scope: .Generation
+            capture_tool: false
+            summary: "The file contains metadata fields commonly written by AI image generators. We don't show the contents."
+        })
+    }
+
+    .None
+}
+
+pub fn evaluate_metadata_rules(entries: [prov_types.MetadataEntry]) -> (Vec<prov_types.MetadataRuleMatch>, Vec<prov_types.Finding>) {
+    if entries.len == 0u64 {
+        return ([], [])
+    }
+    let matches: Vec<prov_types.MetadataRuleMatch> = []
+    let findings: Vec<prov_types.Finding> = []
+
+    for entry in entries {
+        if match_entry_fast(entry) is .Some(rule) {
+            let tool_name: Option<str> = if rule.capture_tool && !entry.redacted && !entry.value.is_empty() {
+                .Some(entry.value.clone())
+            } else {
+                .None
+            }
+            matches.push(prov_types.MetadataRuleMatch {
+                rule_id: rule.id
+                title: rule.title
+                category: rule.category
+                ai_signal: rule.ai_related
+                scope: rule.scope
+                field_path: entry.field_path.clone()
+                tool_name: tool_name
+                summary: rule.summary.clone()
+            })
+            findings.push(prov_types.Finding {
+                kind: .Metadata
+                technique: metadata_technique(entry.source)
+                detection: .Detected
+                validation: .NotApplicable
+                scope: rule.scope
+                ai_related: rule.ai_related
+                issuer: .None
+                model: .None
+                generated_at: .None
+                field_path: .Some(entry.field_path.clone())
+                summary: rule.summary
+            })
+        }
+    }
+
+    (matches, findings)
+}
+
+pub fn metadata_findings(entries: [prov_types.MetadataEntry]) -> Vec<prov_types.Finding> {
+    let (_, findings) = evaluate_metadata_rules(entries)
+    findings
+}
+
+// =============================================================================
+// Reference regex definitions kept for `compiled_rule_count()` and differential
+// 1:1 parity tests in `lib_tests.blood` (NEVER compiled on the hot scan path).
+// =============================================================================
+
 priv struct CompiledRule {
     id: str
     title: str
@@ -247,7 +1410,7 @@ priv fn build_metadata_rules() -> Vec<CompiledRule> {
     rules
 }
 
-priv fn rule_matches(rule: CompiledRule, entry: prov_types.MetadataEntry) -> bool {
+priv fn rule_matches_regex(rule: CompiledRule, entry: prov_types.MetadataEntry) -> bool {
     if !regex.is_match(rule.field_matcher, entry.key) {
         return false
     }
@@ -257,14 +1420,14 @@ priv fn rule_matches(rule: CompiledRule, entry: prov_types.MetadataEntry) -> boo
     }
 }
 
-pub fn evaluate_metadata_rules(entries: [prov_types.MetadataEntry]) -> (Vec<prov_types.MetadataRuleMatch>, Vec<prov_types.Finding>) {
+priv fn evaluate_metadata_rules_regex_oracle(entries: [prov_types.MetadataEntry]) -> (Vec<prov_types.MetadataRuleMatch>, Vec<prov_types.Finding>) {
     let rules = build_metadata_rules()
     let matches: Vec<prov_types.MetadataRuleMatch> = []
     let findings: Vec<prov_types.Finding> = []
 
     for entry in entries {
         for rule in rules {
-            if rule_matches(rule, entry) {
+            if rule_matches_regex(rule, entry) {
                 let tool_name: Option<str> = if rule.capture_tool && !entry.redacted && !entry.value.is_empty() {
                     .Some(entry.value.clone())
                 } else {
@@ -299,11 +1462,6 @@ pub fn evaluate_metadata_rules(entries: [prov_types.MetadataEntry]) -> (Vec<prov
     }
 
     (matches, findings)
-}
-
-pub fn metadata_findings(entries: [prov_types.MetadataEntry]) -> Vec<prov_types.Finding> {
-    let (_, findings) = evaluate_metadata_rules(entries)
-    findings
 }
 
 pub fn compiled_rule_count() -> u64 {
