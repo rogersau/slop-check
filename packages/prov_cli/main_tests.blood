@@ -1000,6 +1000,13 @@ test "cli arg parser: all subcommands, flags, inline values, and error rejection
     assert usage_text().contains("rectify")
     assert usage_text().contains("crop-screenshot")
     assert usage_text().contains("bench")
+    assert usage_text().contains("--visual-ai")
+    assert usage_text().contains("--deep-visual")
+    assert usage_text().contains("--poster-visual")
+    assert usage_text().contains("--models-dir")
+    assert usage_text().contains("--onnx-lib")
+    assert usage_text().contains("NOT calibrated probabilities")
+    assert usage_text().contains("NEVER override")
 
     // inspect
     assert parse_cli_args(["inspect", "a.png"]) == .Ok(.Inspect(InspectArgs {
@@ -1028,6 +1035,54 @@ test "cli arg parser: all subcommands, flags, inline values, and error rejection
     assert parse_cli_args(["inspect", "a.png", "--bogus"]).is_err()
     assert parse_cli_args(["inspect", "a.png", "--verdict-card"]).is_err()
     assert parse_cli_args(["inspect", "a.png", "--maps-dir="]).is_err()
+
+    // inspect opt-in Layer 4 visual-clue flags
+    assert parse_cli_args(["inspect", "a.png"]) == .Ok(.Inspect(InspectArgs {
+        file: "a.png"
+        models_dir: "public/models"
+    }))
+    assert parse_cli_args(["inspect", "a.png", "--visual-ai"]) == .Ok(.Inspect(InspectArgs {
+        file: "a.png"
+        visual_ai: true
+    }))
+    assert parse_cli_args(["inspect", "a.png", "--deep-visual"]) == .Ok(.Inspect(InspectArgs {
+        file: "a.png"
+        deep_visual: true
+    }))
+    assert parse_cli_args(["inspect", "a.png", "--poster-visual"]) == .Ok(.Inspect(InspectArgs {
+        file: "a.png"
+        poster_visual: true
+    }))
+    assert parse_cli_args([
+        "inspect"
+        "a.png"
+        "--visual-ai"
+        "--deep-visual"
+        "--poster-visual"
+        "--models-dir"
+        "custom/models"
+        "--onnx-lib"
+        "/opt/onnx/libonnxruntime.so"
+    ]) == .Ok(.Inspect(InspectArgs {
+        file: "a.png"
+        visual_ai: true
+        deep_visual: true
+        poster_visual: true
+        models_dir: "custom/models"
+        onnx_lib: .Some("/opt/onnx/libonnxruntime.so")
+    }))
+    assert parse_cli_args(["inspect", "a.png", "--models-dir=inline/models", "--onnx-lib=inline/libonnxruntime.so"]) == .Ok(.Inspect(InspectArgs {
+        file: "a.png"
+        models_dir: "inline/models"
+        onnx_lib: .Some("inline/libonnxruntime.so")
+    }))
+    assert parse_cli_args(["inspect", "a.png", "--visual-ai=1"]).is_err()
+    assert parse_cli_args(["inspect", "a.png", "--deep-visual=yes"]).is_err()
+    assert parse_cli_args(["inspect", "a.png", "--poster-visual=1"]).is_err()
+    assert parse_cli_args(["inspect", "a.png", "--models-dir="]).is_err()
+    assert parse_cli_args(["inspect", "a.png", "--onnx-lib="]).is_err()
+    assert parse_cli_args(["inspect", "a.png", "--models-dir"]).is_err()
+    assert parse_cli_args(["inspect", "a.png", "--onnx-lib"]).is_err()
 
     // batch
     assert parse_cli_args(["batch", "a.png", "b.jpg", "--json", "--deep"]) == .Ok(.Batch(BatchArgs {
@@ -1251,6 +1306,7 @@ test "scrub subcommand: round-trip disk write, byte deltas, clean verify, reenco
         terminal.TermWakeCtlSys,
         prov_avif.AvifSys,
         prov_openssl.OpenSslSys,
+        prov_onnx.OnnxSys,
     } {
         provide { std.sys.Stdio.Null } {
         let tmp = std.r#test.TempDir.with_prefix("prov-cli-scrub")?
@@ -1336,6 +1392,7 @@ test "url subcommand: strictly offline validation and social platform download g
         terminal.TermWakeCtlSys,
         prov_avif.AvifSys,
         prov_openssl.OpenSslSys,
+        prov_onnx.OnnxSys,
     } {
         provide { std.sys.Stdio.Null } {
             assert run_cli(["url", "https://x.com/user/status/12345", "--json"]) == 0u8
@@ -1353,6 +1410,7 @@ test "bench subcommand: monotonic Clock benchmark across parity, c2pa, and deep 
         terminal.TermWakeCtlSys,
         prov_avif.AvifSys,
         prov_openssl.OpenSslSys,
+        prov_onnx.OnnxSys,
     } {
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
         let sample_files: Vec<str> = [
@@ -1755,6 +1813,7 @@ test "e2e inspect --html, --verdict-card, and --maps-dir (PNG maps + EXIF thumbn
         terminal.TermWakeCtlSys,
         prov_avif.AvifSys,
         prov_openssl.OpenSslSys,
+        prov_onnx.OnnxSys,
     } {
         provide { std.sys.Stdio.Null } {
             let tmp = std.r#test.TempDir.with_prefix("prov-cli-exports")?
@@ -1896,6 +1955,7 @@ test "e2e compare --diff-png --gain, rectify [--weights], and crop-screenshot su
         terminal.TermWakeCtlSys,
         prov_avif.AvifSys,
         prov_openssl.OpenSslSys,
+        prov_onnx.OnnxSys,
     } {
         provide { std.sys.Stdio.Null } {
             let tmp = std.r#test.TempDir.with_prefix("prov-cli-visual")?
@@ -2026,6 +2086,7 @@ test "e2e B2 cli args (tui & doctor), doctor diagnostics, coded AVIF deep forens
         terminal.TermWakeCtlSys,
         prov_avif.AvifSys,
         prov_openssl.OpenSslSys,
+        prov_onnx.OnnxSys,
     } {
         provide { std.sys.Stdio.Null } {
             // 2. Doctor verifies OpenSSL 3 ES512/P-521, native AVIF libheif decode, trust PEM & PosterQuadNet weights
@@ -2038,6 +2099,14 @@ test "e2e B2 cli args (tui & doctor), doctor diagnostics, coded AVIF deep forens
             assert doc.openssl_es512_selftest
             assert doc.trust_pem_ok && doc.trust_pem_certs >= 30u32
             assert doc.poster_quad_weights_ok
+            assert doc.visual_models_dir == DEFAULT_ONNX_MODELS_DIR
+            let doc_text = format_doctor_text(doc)
+            assert doc_text.contains("onnx_runtime:")
+            assert doc_text.contains("visual_models:")
+            let doc_json = std.json.encode_pretty(doc)
+            assert doc_json.contains("\"onnx_runtime_available\"")
+            assert doc_json.contains("\"onnx_runtime_version\"")
+            assert doc_json.contains("\"visual_models_available\"")
             assert run_cli(["doctor", "--json"]) == 0u8
             assert run_cli(["--version"]) == 0u8
 
@@ -2081,5 +2150,176 @@ test "e2e B2 cli args (tui & doctor), doctor diagnostics, coded AVIF deep forens
             assert rc_meta != 0u8
             assert !std.sys.Fs.exists(out_meta)?
         }
+    }
+}
+
+// ============================================================================
+// 6. Opt-in Layer 4 Visual Clue CLI Tests (ONNX Runtime + prov_visual)
+// ============================================================================
+
+test "visual clue: opt-in --visual-ai with missing runtime/models reports honest unavailable and preserves provenance" {
+    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys } {
+        let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
+        let sp = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+
+        let opts = full_with_c2pa_options()
+        opts.scan_id = "visual-unavailable-test"
+        opts.trust_snapshot = .Some(trust_snapshot_from_pem(prod_pem.view_of(), DEFAULT_TRUST_PEM_PATH))
+        let res = match analyze_image_bytes(sp.view_of(), prod_pem.view_of(), opts) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        // Baseline provenance before any visual-clue call.
+        assert res.visual_clue is .None
+        assert res.report.headline.kind == .Credentials
+        if res.report.c2pa_report is .Some(c) {
+            assert c.trust_status == .ValidUntrusted
+        } else { assert false }
+
+        let bogus_lib = "/tmp/opencode/prov-cli-definitely-missing-libonnxruntime.so"
+        let missing_models = "/tmp/opencode/prov-cli-definitely-missing-models"
+        let request = VisualClueRequest {
+            deep: false
+            poster: false
+            models_dir: missing_models.clone()
+            onnx_lib: .Some(bogus_lib.clone())
+        }
+        let clue = evaluate_visual_clue(sp.view_of(), request)
+        assert clue.status == .Unavailable
+        assert !clue.onnx_runtime_available
+        assert clue.error.is_some()
+        assert clue.score is .None
+        assert clue.models.is_empty()
+        assert !clue.calibrated_probability
+        assert !clue.overrides_c2pa
+        assert !clue.proves_authorship
+        assert clue.c2pa_primacy_note.contains("C2PA")
+
+        // --poster-visual and --deep-visual share the same honest unavailable path.
+        let poster_clue = evaluate_visual_clue(sp.view_of(), VisualClueRequest {
+            deep: false
+            poster: true
+            models_dir: missing_models.clone()
+            onnx_lib: .Some(bogus_lib.clone())
+        })
+        assert poster_clue.status == .Unavailable
+        assert poster_clue.scan_mode == "printed-poster"
+        assert poster_clue.requested_tier == "standard"
+
+        let deep_clue = evaluate_visual_clue(sp.view_of(), VisualClueRequest {
+            deep: true
+            poster: false
+            models_dir: missing_models.clone()
+            onnx_lib: .Some(bogus_lib.clone())
+        })
+        assert deep_clue.status == .Unavailable
+        assert deep_clue.requested_tier == "deep"
+
+        // If ONNX Runtime is live, missing model shards must still degrade honestly.
+        if prov_onnx.onnx_available() {
+            let no_models = evaluate_visual_clue(sp.view_of(), VisualClueRequest {
+                deep: false
+                poster: false
+                models_dir: missing_models
+                onnx_lib: .None
+            })
+            assert no_models.status == .Unavailable
+            assert no_models.onnx_runtime_available
+            assert no_models.error.is_some()
+        }
+
+        res.visual_clue = .Some(move clue)
+        // Visual clue evaluation NEVER changes provenance or C2PA conclusions.
+        assert res.report.headline.kind == .Credentials
+        if res.report.c2pa_report is .Some(c) {
+            assert c.trust_status == .ValidUntrusted
+        } else { assert false }
+
+        let text = render_inspect_output(res, .Text, false)
+        let md = render_inspect_output(res, .Markdown, false)
+        let js = render_inspect_output(res, .Json, false)
+        assert text.contains("Layer 4 Visual Clue")
+        assert text.contains("Status: unavailable")
+        assert text.contains("NOT calibrated probabilities")
+        assert text.contains("never override C2PA provenance")
+        assert md.contains("### Layer 4 Visual Clue")
+        assert md.contains("**Status:** unavailable")
+        assert md.contains("NOT calibrated probabilities")
+        assert js.starts_with("{")
+        assert js.ends_with("}\n")
+        assert js.contains("\"headline\"")
+        assert js.contains("\"signal_fusion\"")
+        assert js.contains("\"layer4_visual_clue\"")
+        assert js.contains("\"overrides_c2pa\":false") || js.contains("\"overrides_c2pa\": false")
+    }
+}
+
+test "visual clue: live ViT-384 inference on signed-photo.jpg when runtime and public/models exist" {
+    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys } {
+        let vit_part0 = "public/models/slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part0"
+        let vit_part1 = "public/models/slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part1"
+        if !std.sys.Fs.exists(vit_part0)? || !std.sys.Fs.exists(vit_part1)? {
+            return
+        }
+        if !prov_onnx.onnx_available() {
+            return
+        }
+
+        let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
+        let sp = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+        let opts = full_with_c2pa_options()
+        opts.scan_id = "visual-live-test"
+        opts.trust_snapshot = .Some(trust_snapshot_from_pem(prod_pem.view_of(), DEFAULT_TRUST_PEM_PATH))
+        let res = match analyze_image_bytes(sp.view_of(), prod_pem.view_of(), opts) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+
+        let clue = evaluate_visual_clue(sp.view_of(), VisualClueRequest {
+            deep: false
+            poster: false
+            models_dir: DEFAULT_ONNX_MODELS_DIR
+            onnx_lib: .None
+        })
+        assert clue.status == .Computed
+        assert clue.onnx_runtime_available
+        assert !clue.onnx_version.is_empty()
+        assert clue.requested_tier == "standard"
+        assert clue.scan_mode == "standard"
+        assert clue.error is .None
+        assert clue.models.len() == 1u64
+        assert clue.models[0u64].model_id == "slop-check-vit384-v10-fp16"
+        assert clue.models[0u64].weight == 1.0
+        let .Some(score) = clue.score else { assert false; return }
+        assert std.f64.is_finite(score) && score >= 0.0 && score <= 1.0
+        assert clue.multi_crop.is_some()
+        assert clue.limitations.len() >= 4u64
+        assert clue.limitations[0u64].contains("not calibrated probabilities")
+        assert clue.caveats.len() == 3u64
+        assert clue.caveats[1u64].contains("C2PA")
+        assert clue.honesty_note.contains("learned pattern indicators")
+        assert !clue.calibrated_probability
+        assert !clue.overrides_c2pa
+        assert !clue.proves_authorship
+
+        res.visual_clue = .Some(move clue)
+        // C2PA trust and headline MUST remain identical to the provenance-only report.
+        assert res.report.headline.kind == .Credentials
+        if res.report.c2pa_report is .Some(c) {
+            assert c.trust_status == .ValidUntrusted
+        } else { assert false }
+
+        let text = render_inspect_output(res, .Text, false)
+        let md = render_inspect_output(res, .Markdown, false)
+        let js = render_inspect_output(res, .Json, false)
+        assert text.contains("Status: computed")
+        assert text.contains("NOT a calibrated probability")
+        assert text.contains("never override C2PA provenance")
+        assert text.contains("Valid (untrusted signer)")
+        assert md.contains("**Status:** computed")
+        assert md.contains("NOT calibrated probability")
+        assert js.contains("\"layer4_visual_clue\"")
+        assert js.contains("\"calibrated_probability\":false") || js.contains("\"calibrated_probability\": false")
+        assert js.contains("\"overrides_c2pa\":false") || js.contains("\"overrides_c2pa\": false")
     }
 }

@@ -73,6 +73,9 @@ pub struct PipelineResult {
     pub recapture: Option<prov_forensics.RecaptureDetailedReport> = .None
     pub screenshot_crop: Option<prov_forensics.ScreenshotCropResult> = .None
     pub poster_quad: Option<prov_forensics.HybridPosterQuadResult> = .None
+    /// Opt-in Layer 4 local ONNX visual-clue result (`.None` unless explicitly requested).
+    /// Never mutates `report`, C2PA verdicts, or `trust_status`.
+    pub visual_clue: Option<VisualClueReport> = .None
 }
 
 /// Returns current wall-clock UTC Unix epoch seconds via `std.sys.Clock`.
