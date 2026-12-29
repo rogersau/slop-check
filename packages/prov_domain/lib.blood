@@ -1,13 +1,673 @@
 namespace prov_domain
 
-/// Placeholder entry point for headline derivation, 4-layer signal fusion,
-/// credential checks, camera story, generator attribution, image journey,
-/// privacy summary, compare, and sanitised JSON reporting.
+/// Returns the default clean-negative headline carrying the mandatory epistemic caveat.
 pub fn default_no_signals_headline() -> prov_types.Headline {
     prov_types.Headline {
         kind: .NoSignals
         tone: .Neutral
-        title: "No supported provenance signals found"
-        detail: "Completed local checks did not find supported provenance or metadata signals."
+        title: "No background information found"
+        detail: "No signed record or AI metadata found. Doesn't prove it's human-made."
+        caveat: prov_types.NEGATIVE_CAVEAT
+    }
+}
+
+/// Shared non-chronology disclaimer for recorded history and image journey displays.
+pub const NON_CHRONOLOGY_DISCLAIMER: str = "These entries come from embedded declarations and file clues, not a complete or independently verified timeline. Their order does not prove when each step happened."
+
+/// Shared privacy notice for sanitised batch exports.
+pub const BATCH_PRIVACY_NOTICE: str = "Filenames, source URLs, raw GPS coordinates, and prompt text are omitted by default."
+
+/// Explicit non-proof framing notice whenever editable camera EXIF metadata is shown.
+pub const CAMERA_FRAMING_NOTICE: str = "What the file claims (editable metadata, not proof)"
+
+/// Default caveat attached to CameraStory outputs.
+pub const CAMERA_STORY_CAVEAT: str = "Camera EXIF metadata is editable and does not by itself prove an image is an unaltered photograph."
+
+// --- Shared internal text, matching & formatting helpers (pure, caps: []) ---
+
+priv fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 95u8
+}
+
+priv fn is_separator_byte(b: u8) -> bool {
+    b == 32u8 || b == 45u8 || b == 95u8 || b == 46u8 || b == 47u8 || b == 9u8
+}
+
+/// Word-boundary substring match on already-lowercased ASCII strings (`\bneedle\b`).
+priv fn contains_word(haystack_lower: str, needle_lower: str) -> bool {
+    let nlen = needle_lower.len()
+    let hlen = haystack_lower.len()
+    if nlen == 0u64 || nlen > hlen {
+        return false
+    }
+    loop (pos: u64 = 0u64) {
+        if pos + nlen > hlen {
+            break false
+        }
+        let found_opt: Option<u64> = try {
+            let idx = haystack_lower.find_from(needle_lower, pos)?
+            Option.Some(idx)
+        } catch {
+            NotFound => Option.None
+        }
+        let .Some(idx) = found_opt else {
+            break false
+        }
+        let left_ok = if idx == 0u64 {
+            true
+        } else {
+            !is_word_byte(haystack_lower.byte(idx - 1u64))
+        }
+        let end_idx = idx + nlen
+        let right_ok = if end_idx >= hlen {
+            true
+        } else {
+            !is_word_byte(haystack_lower.byte(end_idx))
+        }
+        if left_ok && right_ok {
+            break true
+        }
+        continue(idx + 1u64)
+    }
+}
+
+/// Matches a word-bounded sequence of lowercase tokens separated by spaces, hyphens,
+/// underscores, dots, slashes, or UTF-8 middle-dot (`·` = 0xC2 0xB7).
+priv fn contains_phrase_tokens(haystack_lower: str, tokens: Vec<str>) -> bool {
+    if tokens.is_empty() {
+        return false
+    }
+    if tokens.len() == 1u64 {
+        return contains_word(haystack_lower, tokens[0])
+    }
+    let first = tokens[0]
+    let flen = first.len()
+    let hlen = haystack_lower.len()
+    if flen == 0u64 || flen > hlen {
+        return false
+    }
+    loop (search_from: u64 = 0u64) {
+        if search_from + flen > hlen {
+            break false
+        }
+        let found_opt: Option<u64> = try {
+            let idx = haystack_lower.find_from(first, search_from)?
+            Option.Some(idx)
+        } catch {
+            NotFound => Option.None
+        }
+        let .Some(idx) = found_opt else {
+            break false
+        }
+        let left_ok = if idx == 0u64 {
+            true
+        } else {
+            !is_word_byte(haystack_lower.byte(idx - 1u64))
+        }
+        if left_ok {
+            let cur = idx + flen
+            let matched_all = true
+            let ti = 1u64
+            while ti < tokens.len() {
+                // Consume 1+ separator bytes (space, '-', '_', '.', '/', or middle dot C2 B7)
+                let sep_start = cur
+                while cur < hlen {
+                    let b = haystack_lower.byte(cur)
+                    if is_separator_byte(b) {
+                        cur = cur + 1u64
+                    } else if b == 0xC2u8 && cur + 1u64 < hlen && haystack_lower.byte(cur + 1u64) == 0xB7u8 {
+                        cur = cur + 2u64
+                    } else {
+                        break
+                    }
+                }
+                if cur == sep_start {
+                    matched_all = false
+                    break
+                }
+                let tok = tokens[ti]
+                if !std.text.matches_at(haystack_lower, cur, tok) {
+                    matched_all = false
+                    break
+                }
+                cur = cur + tok.len()
+                ti = ti + 1u64
+            }
+            if matched_all {
+                let right_ok = if cur >= hlen {
+                    true
+                } else {
+                    !is_word_byte(haystack_lower.byte(cur))
+                }
+                if right_ok {
+                    break true
+                }
+            }
+        }
+        continue(idx + 1u64)
+    }
+}
+
+/// Checks if `haystack_lower` contains `prefix_lower` at a word boundary followed by
+/// an optional separator and a version digit or one of the allowed suffix words.
+priv fn contains_prefixed_variant(haystack_lower: str, prefix_lower: str, suffixes: Vec<str>, allow_version: bool) -> bool {
+    let plen = prefix_lower.len()
+    let hlen = haystack_lower.len()
+    if plen == 0u64 || plen > hlen {
+        return false
+    }
+    loop (search_from: u64 = 0u64) {
+        if search_from + plen > hlen {
+            break false
+        }
+        let found_opt: Option<u64> = try {
+            let idx = haystack_lower.find_from(prefix_lower, search_from)?
+            Option.Some(idx)
+        } catch {
+            NotFound => Option.None
+        }
+        let .Some(idx) = found_opt else {
+            break false
+        }
+        let left_ok = if idx == 0u64 {
+            true
+        } else {
+            !is_word_byte(haystack_lower.byte(idx - 1u64))
+        }
+        if left_ok {
+            let cur = idx + plen
+            let sep_start = cur
+            while cur < hlen && is_separator_byte(haystack_lower.byte(cur)) {
+                cur = cur + 1u64
+            }
+            if cur > sep_start && cur < hlen {
+                // Check numeric version (e.g., "1", "1.5", "v2", "v3.1")
+                if allow_version {
+                    let vpos = cur
+                    if haystack_lower.byte(vpos) == 118u8 && vpos + 1u64 < hlen && std.text.is_ascii_digit(haystack_lower.byte(vpos + 1u64)) {
+                        vpos = vpos + 1u64
+                    }
+                    if std.text.is_ascii_digit(haystack_lower.byte(vpos)) && haystack_lower.byte(vpos) != 48u8 {
+                        break true
+                    }
+                }
+                for suf in suffixes {
+                    if std.text.matches_at(haystack_lower, cur, suf) {
+                        let end_pos = cur + suf.len()
+                        if end_pos >= hlen || !is_word_byte(haystack_lower.byte(end_pos)) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        continue(idx + 1u64)
+    }
+}
+
+/// Strips ASCII control chars (< 0x20, 0x7F), collapses runs of whitespace to single spaces,
+/// trims, and caps at `max_chars` Unicode scalar values.
+priv fn sanitize_text(raw: str, max_chars: u64) -> str {
+    let b = std.text.Builder.new()
+    let count = 0u64
+    let prev_space = true
+    for cp in raw.chars() {
+        if cp < 0x20u32 || cp == 0x7Fu32 {
+            if (cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32) && !prev_space && count < max_chars {
+                b.push_byte(32u8)
+                count = count + 1u64
+                prev_space = true
+            }
+        } else if cp == 32u32 {
+            if !prev_space && count < max_chars {
+                b.push_byte(32u8)
+                count = count + 1u64
+                prev_space = true
+            }
+        } else {
+            if count >= max_chars {
+                break
+            }
+            let _ = b.push_scalar(cp)
+            count = count + 1u64
+            prev_space = false
+        }
+    }
+    b.finish().trim()
+}
+
+/// Replaces CR/LF with single spaces and trims.
+priv fn strip_line_breaks(raw: str) -> str {
+    let b = std.text.Builder.new()
+    let prev_br = false
+    for cp in raw.chars() {
+        if cp == 0x0Au32 || cp == 0x0Du32 {
+            if !prev_br {
+                b.push_byte(32u8)
+                prev_br = true
+            }
+        } else {
+            let _ = b.push_scalar(cp)
+            prev_br = false
+        }
+    }
+    b.finish().trim()
+}
+
+/// Formats a list as `"a"`, `"a and b"`, or `"a, b, and c"`.
+priv fn format_list(items: Vec<str>) -> str {
+    let n = items.len()
+    if n == 0u64 {
+        return ""
+    }
+    if n == 1u64 {
+        return items[0].clone()
+    }
+    if n == 2u64 {
+        return "${items[0]} and ${items[1]}"
+    }
+    let b = std.text.Builder.new()
+    for i in 0u64..n {
+        if i > 0u64 {
+            if i + 1u64 == n {
+                b.push_str(", and ")
+            } else {
+                b.push_str(", ")
+            }
+        }
+        b.push_str(items[i])
+    }
+    b.finish()
+}
+
+/// Human-friendly byte count (`512 B`, `12 KB`, `1.50 MB`).
+priv fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024u64 {
+        return "$bytes B"
+    }
+    if bytes < 1_048_576u64 {
+        let kb = (bytes + 512u64) / 1024u64
+        return "$kb KB"
+    }
+    let mb = bytes.to_f64() / 1_048_576.0
+    let formatted = std.text.fmt_f64_fixed(mb, 2u64)
+    "$formatted MB"
+}
+
+/// Formats a 0..1 or 0..100 rate as a clamped percentage (`95.8%`).
+priv fn format_rate_as_percent(value: f64) -> str {
+    if value != value || value > 1.0e12 || value < -1.0e12 {
+        return "unknown"
+    }
+    let pct = if value >= 0.0 && value <= 1.0 {
+        value * 100.0
+    } else {
+        value
+    }
+    let clamped = if pct < 0.0 {
+        0.0
+    } else if pct > 100.0 {
+        100.0
+    } else {
+        pct
+    }
+    let formatted = std.text.fmt_f64_fixed(clamped, 1u64)
+    "$formatted%"
+}
+
+priv fn fmt_f64_safe(value: f64, decimals: u64) -> str {
+    if value != value || value > 1.0e12 || value < -1.0e12 {
+        return "0"
+    }
+    std.text.fmt_f64_fixed(value, decimals)
+}
+
+priv fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_unique_str(mut items: Vec<str>, item: str) {
+    if !vec_contains_str(items, item) {
+        items.push(item.clone())
+    }
+}
+
+priv fn push_unique_ci(mut items: Vec<str>, item: str) {
+    let trimmed = item.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    for existing in items {
+        if std.text.eq_ignore_ascii_case(existing, trimmed) {
+            return
+        }
+    }
+    items.push(move trimmed)
+}
+
+/// Returns the substring after the last `:` in `field`, or `field` if no colon exists.
+priv fn last_colon_tail(field: str) -> str {
+    let pos_opt: Option<u64> = try {
+        let idx = std.text.rfind(field, ":")?
+        Option.Some(idx)
+    } catch {
+        NotFound => Option.None
+    }
+    match pos_opt {
+        .Some(idx) => {
+            let start = idx + 1u64
+            if start >= field.len() {
+                ""
+            } else {
+                let b = std.text.Builder.new()
+                b.push_str_range(field, start, field.len() - start)
+                b.finish()
+            }
+        }
+        .None => field.clone()
+    }
+}
+
+/// Returns true for known redacted AI prompt/workflow/parameter metadata fields.
+priv fn is_ai_redacted_field(field: str) -> bool {
+    let lower = ascii_lower(field.trim())
+    lower == "parameters"
+        || lower == "workflow"
+        || lower == "invokeai_metadata"
+        || lower == "invokeai_graph"
+        || lower == "sd-metadata"
+        || lower == "dream"
+        || lower == "sui_image_params"
+        || lower == "generation_data"
+        || lower == "novelai_metadata"
+        || lower == "comfyui"
+        || lower == "usercomment:ai-parameters"
+        || lower == "prompt:comfyui-graph"
+        || lower == "comment:novelai-params"
+        || lower == "description:midjourney-job"
+}
+
+/// Returns true for sensitive metadata fields that must always be redacted in default exports.
+priv fn is_sensitive_redacted_key(field: str) -> bool {
+    let lower = ascii_lower(field.trim())
+    if is_ai_redacted_field(lower) {
+        return true
+    }
+    if lower.contains("gps") || lower.contains("prompt") || lower.contains("workflow") {
+        return true
+    }
+    let tail = last_colon_tail(lower)
+    tail == "comment"
+        || tail == "description"
+        || tail == "usercomment"
+        || tail == "parameters"
+        || tail == "artist"
+        || tail == "copyright"
+        || tail == "ownername"
+        || tail == "cameraownername"
+        || tail == "bodyserialnumber"
+        || tail == "lensserialnumber"
+}
+
+/// Returns true when a software/tool string names a known generative AI tool (Rule #6).
+priv fn matches_ai_generator_software(raw: str) -> bool {
+    let lower = ascii_lower(sanitize_text(raw, 240u64))
+    if lower.is_empty() {
+        return false
+    }
+    // Single-word unambiguous AI tool names
+    if contains_word(lower, "midjourney")
+        || contains_word(lower, "sdxl")
+        || contains_word(lower, "comfyui")
+        || contains_word(lower, "invokeai")
+        || contains_word(lower, "automatic1111")
+        || contains_word(lower, "a1111")
+        || contains_word(lower, "novelai")
+        || contains_word(lower, "ideogram")
+        || contains_word(lower, "openai")
+        || contains_word(lower, "chatgpt")
+        || contains_word(lower, "recraft")
+        || contains_word(lower, "dreamstudio")
+        || contains_word(lower, "fooocus")
+        || contains_word(lower, "swarmui")
+        || contains_word(lower, "civitai")
+        || contains_word(lower, "seedream")
+        || contains_word(lower, "dalle")
+        || contains_word(lower, "dalle2")
+        || contains_word(lower, "dalle3")
+    {
+        return true
+    }
+    // Multi-word / separator-flexible phrases
+    if contains_phrase_tokens(lower, ["dall", "e"])
+        || contains_phrase_tokens(lower, ["dall", "e2"])
+        || contains_phrase_tokens(lower, ["dall", "e3"])
+        || contains_phrase_tokens(lower, ["stable", "diffusion"])
+        || contains_phrase_tokens(lower, ["stability", "ai"])
+        || contains_phrase_tokens(lower, ["adobe", "firefly"])
+        || contains_phrase_tokens(lower, ["google", "imagen"])
+        || contains_phrase_tokens(lower, ["google", "gemini"])
+        || contains_phrase_tokens(lower, ["google", "ai"])
+        || contains_phrase_tokens(lower, ["nano", "banana"])
+        || contains_phrase_tokens(lower, ["xai", "grok"])
+        || contains_phrase_tokens(lower, ["black", "forest", "labs"])
+        || contains_phrase_tokens(lower, ["gpt", "image"])
+        || contains_phrase_tokens(lower, ["playground", "ai"])
+        || contains_phrase_tokens(lower, ["draw", "things"])
+        || contains_phrase_tokens(lower, ["qwen", "image"])
+        || contains_phrase_tokens(lower, ["bing", "image", "creator"])
+        || contains_phrase_tokens(lower, ["microsoft", "designer"])
+        || contains_phrase_tokens(lower, ["meta", "ai"])
+        || contains_phrase_tokens(lower, ["nova", "canvas"])
+        || contains_phrase_tokens(lower, ["amazon", "titan"])
+        || contains_phrase_tokens(lower, ["dream", "machine"])
+    {
+        return true
+    }
+    // Prefixed tool+variant/version patterns (never false-matching plain words like "flux" or "gemini")
+    if contains_prefixed_variant(lower, "firefly", ["image", "ai", "gen", "generative", "model"], true)
+        || contains_prefixed_variant(lower, "imagen", ["fast", "ultra"], true)
+        || contains_prefixed_variant(lower, "gemini", ["ai", "pro", "flash", "ultra", "nano", "image", "imagen", "exp", "live", "advanced", "thinking"], true)
+        || contains_prefixed_variant(lower, "grok", ["ai", "imagine", "image", "aurora"], true)
+        || contains_prefixed_variant(lower, "leonardo", ["ai", "phoenix", "diffusion", "kino", "vision"], false)
+        || contains_prefixed_variant(lower, "flux", ["dev", "schnell", "pro", "kontext", "ultra", "fill", "canny", "depth", "redux", "ai"], true)
+        || contains_prefixed_variant(lower, "krea", ["ai", "realtime", "image", "video", "flux"], false)
+        || contains_prefixed_variant(lower, "bria", ["ai", "fibo", "image", "diffusion"], false)
+        || contains_prefixed_variant(lower, "luma", ["ai", "labs", "photon", "ray"], false)
+        || contains_prefixed_variant(lower, "runway", ["ml", "ai", "gen"], false)
+        || contains_prefixed_variant(lower, "sora", ["ai", "video", "image"], true)
+    {
+        return true
+    }
+    false
+}
+
+/// Returns true when a software/tool string names a conventional (non-AI) photo/graphics editor.
+priv fn matches_editing_software(raw: str) -> bool {
+    let lower = ascii_lower(sanitize_text(raw, 240u64))
+    if lower.is_empty() {
+        return false
+    }
+    contains_word(lower, "adobe")
+        || contains_word(lower, "photoshop")
+        || contains_word(lower, "lightroom")
+        || contains_phrase_tokens(lower, ["capture", "one"])
+        || contains_word(lower, "gimp")
+        || contains_word(lower, "affinity")
+        || contains_word(lower, "pixelmator")
+        || contains_word(lower, "photomator")
+        || contains_word(lower, "darktable")
+        || contains_word(lower, "rawtherapee")
+        || contains_word(lower, "canva")
+        || contains_word(lower, "figma")
+        || contains_word(lower, "snapseed")
+        || contains_word(lower, "vsco")
+        || contains_word(lower, "procreate")
+        || contains_word(lower, "luminar")
+        || contains_word(lower, "polarr")
+        || contains_word(lower, "krita")
+        || contains_word(lower, "corel")
+        || contains_word(lower, "acdsee")
+        || contains_word(lower, "facetune")
+        || contains_word(lower, "picsart")
+        || contains_word(lower, "meitu")
+        || contains_phrase_tokens(lower, ["dxo", "photolab"])
+        || contains_phrase_tokens(lower, ["paint", "net"])
+}
+
+/// Validates a 64-character hexadecimal SHA-256 string.
+priv fn is_hex_sha256(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        if !std.text.is_ascii_hexdigit(trimmed.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else {
+        .None
+    }
+}
+
+priv fn popcount_nibble(v: u8) -> u32 {
+    let mut_v = v
+    let c = 0u32
+    let bit = 0u32
+    while bit < 4u32 {
+        if (mut_v & 1u8) != 0u8 {
+            c = c + 1u32
+        }
+        mut_v = mut_v >> 1u8
+        bit = bit + 1u32
+    }
+    c
+}
+
+/// Computes exact bitwise Hamming distance between two equal-length hex perceptual hash strings.
+pub fn hex_hamming_distance(a: str, b: str) -> Option<u32> {
+    let ta = a.trim()
+    let tb = b.trim()
+    if ta.is_empty() || ta.len() != tb.len() {
+        return .None
+    }
+    let dist = 0u32
+    for i in 0u64..ta.len() {
+        let .Some(na) = hex_nibble(ta.byte(i)) else {
+            return .None
+        }
+        let .Some(nb) = hex_nibble(tb.byte(i)) else {
+            return .None
+        }
+        dist = dist + popcount_nibble(na ^ nb)
+    }
+    .Some(dist)
+}
+
+/// Enum-to-string display helpers for clean kebab-case exports (no enum prefixes).
+pub fn headline_kind_str(k: prov_types.HeadlineKind) -> str {
+    match k {
+        .AiProvenance => "ai-provenance"
+        .AiRelated => "ai-related"
+        .Credentials => "credentials"
+        .UnverifiedCredentials => "unverified-credentials"
+        .NoSignals => "no-signals"
+        .Incomplete => "incomplete"
+        .Review => "review"
+    }
+}
+
+pub fn fusion_tier_str(t: prov_types.SignalFusionTier) -> str {
+    match t {
+        .VerifiedAi => "verified-ai"
+        .StrongAiSignals => "strong-ai-signals"
+        .PossibleAiSignals => "possible-ai-signals"
+        .VerifiedCamera => "verified-camera"
+        .Conflicting => "conflicting"
+        .Incomplete => "incomplete"
+        .NoSignals => "no-signals"
+    }
+}
+
+pub fn privacy_risk_str(r: prov_types.PrivacyRiskLevel) -> str {
+    match r {
+        .High => "high"
+        .Medium => "medium"
+        .Low => "low"
+        .Clear => "clear"
+    }
+}
+
+pub fn c2pa_trust_str(t: prov_types.C2paTrustStatus) -> str {
+    match t {
+        .Trusted => "Trusted"
+        .ValidUntrusted => "Valid (untrusted signer)"
+        .Invalid => "Invalid"
+        .NotPresent => "Not present"
+        .Incomplete => "Incomplete"
+    }
+}
+
+pub fn metadata_source_str(src: prov_types.MetadataSource) -> str {
+    match src {
+        .JpegExif => "jpeg-exif"
+        .JpegIptc => "jpeg-iptc"
+        .JpegXmp => "jpeg-xmp"
+        .PngText => "png-text"
+        .PngExif => "png-exif"
+        .PngXmp => "png-xmp"
+        .WebpExif => "webp-exif"
+        .WebpXmp => "webp-xmp"
+        .AvifExif => "avif-exif"
+        .AvifXmp => "avif-xmp"
+    }
+}
+
+pub fn finding_scope_str(scope: prov_types.FindingScope) -> str {
+    match scope {
+        .Generation => "generation"
+        .Edit => "edit"
+        .Ingredient => "ingredient"
+        .Capture => "capture"
+        .Unknown => "unknown"
+    }
+}
+
+pub fn subsampling_str(s: prov_types.JpegSubsampling) -> str {
+    match s {
+        .S444 => "4:4:4"
+        .S422 => "4:2:2"
+        .S420 => "4:2:0"
+        .Grayscale => "grayscale"
+        .Unknown => "unknown"
+    }
+}
+
+pub fn jpeg_encoder_hint_str(h: prov_types.JpegEncoderHint) -> str {
+    match h {
+        .SoftwareLibjpegPillow => "software-libjpeg-pillow"
+        .HardwareCameraCustom => "hardware-camera-custom"
+        .RecompressedLowQuality => "recompressed-low-quality"
+        .Unknown => "unknown"
     }
 }

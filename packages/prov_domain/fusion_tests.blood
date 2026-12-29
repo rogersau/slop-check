@@ -1,0 +1,516 @@
+namespace prov_domain
+
+priv fn notable_pixel_report() -> prov_types.PixelForensicsReport {
+    prov_types.PixelForensicsReport {
+        analyzed: true
+        width: 1024u32
+        height: 1024u32
+        indicators: [
+            prov_types.PixelSignalIndicator {
+                id: "ela-splice"
+                label: "Error Level Analysis"
+                status: .Elevated
+                score: 0.85
+                summary: "High regional compression contrast."
+            }
+            prov_types.PixelSignalIndicator {
+                id: "noise-inconsistency"
+                label: "Noise Residual"
+                status: .Elevated
+                score: 0.78
+                summary: "Regional noise floor varies sharply."
+            }
+        ]
+    }
+}
+
+priv fn trusted_capture_check() -> prov_types.CheckResult {
+    prov_types.CheckResult {
+        scan_id: "s1"
+        checker_id: "local-c2pa"
+        location: .Local
+        status: .Completed
+        findings: [
+            prov_types.Finding {
+                kind: .C2pa
+                technique: "c2pa"
+                detection: .Detected
+                validation: .Trusted
+                scope: .Capture
+                ai_related: false
+                issuer: .Some("Leica Camera AG")
+                summary: "Trusted camera capture"
+            }
+        ]
+    }
+}
+
+priv fn unsigned_ai_metadata_check() -> prov_types.CheckResult {
+    prov_types.CheckResult {
+        scan_id: "s1"
+        checker_id: "local-metadata"
+        location: .Local
+        status: .Completed
+        findings: [
+            prov_types.Finding {
+                kind: .Metadata
+                technique: "png-text"
+                detection: .Detected
+                validation: .NotApplicable
+                scope: .Generation
+                ai_related: true
+                field_path: .Some("png-text:parameters")
+                summary: "Unsigned AI parameters"
+            }
+        ]
+    }
+}
+
+test "fusion tier 1 & 2: cryptographic conflict and verified-ai never overridden by L3/L4" {
+    let conflict = fuse_detection_signals(FusionInput {
+        checks: [
+            trusted_capture_check()
+            prov_types.CheckResult {
+                scan_id: "s1"
+                checker_id: "openai-provenance"
+                location: .Provider
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .Watermark
+                        technique: "synthid"
+                        detection: .Detected
+                        validation: .NotApplicable
+                        scope: .Generation
+                        ai_related: true
+                        issuer: .Some("OpenAI")
+                        summary: "OpenAI watermark"
+                    }
+                ]
+            }
+        ]
+    })
+    assert conflict.tier == .Conflicting
+    assert conflict.layers.len() == 4u64
+    assert conflict.layers[0].status == .Anomaly
+    assert !conflict.reasons.is_empty()
+
+    // Verified AI stays VerifiedAi even when visual model says NoStrongAiVisual and pixels are clean
+    let verified = fuse_detection_signals(FusionInput {
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "s1"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Generation
+                        ai_related: true
+                        issuer: .Some("OpenAI")
+                        summary: "AI generated"
+                    }
+                ]
+            }
+        ]
+        pixel_forensics: .Some(prov_types.PixelForensicsReport {
+            analyzed: true
+            width: 512u32
+            height: 512u32
+            indicators: [
+                prov_types.PixelSignalIndicator {
+                    id: "ela-splice"
+                    label: "ELA"
+                    status: .Typical
+                    score: 0.1
+                    summary: "Uniform"
+                }
+            ]
+        })
+        visual_model: .Some(VisualModelSignal {
+            model_id: "vis-v1"
+            model_label: "Local Visual"
+            verdict: .NoStrongAiVisual
+            ai_score: 0.08
+            summary: "No strong visual signal"
+        })
+    })
+    assert verified.tier == .VerifiedAi
+    assert verified.title == "Verified AI generation"
+    assert verified.layers[0].status == .AiVerified
+}
+
+test "fusion tier 3 & 4: verified-camera vs camera conflict and print-recapture suppression" {
+    // Clean trusted camera -> VerifiedCamera
+    let cam = fuse_detection_signals(FusionInput {
+        checks: [trusted_capture_check()]
+        visual_model: .Some(VisualModelSignal {
+            model_id: "vis-v1"
+            model_label: "Local Visual"
+            verdict: .ModerateAiVisual
+            ai_score: 0.65
+            summary: "Moderate clue"
+        })
+    })
+    assert cam.tier == .VerifiedCamera
+    assert cam.subtitle.contains("Minor heuristic note")
+
+    // Trusted camera + actionable notable pixel anomaly -> Conflicting
+    let cam_conflict = fuse_detection_signals(FusionInput {
+        checks: [trusted_capture_check()]
+        pixel_forensics: .Some(notable_pixel_report())
+    })
+    assert cam_conflict.tier == .Conflicting
+    assert cam_conflict.subtitle.contains("notable pixel anomalies")
+
+    // CRITICAL INVARIANT: Print recapture suppresses Layer 3 pixel anomaly -> VerifiedCamera preserved!
+    let print_cam = fuse_detection_signals(FusionInput {
+        checks: [trusted_capture_check()]
+        pixel_forensics: .Some(notable_pixel_report())
+        recapture: .Some(RecaptureContext {
+            likelihood: .LikelyPrintRecapture
+            surface: .LikelyPrint
+            summary: "Halftone dot grid detected"
+            screen_vs_print_note: "Likely printed poster"
+        })
+    })
+    assert print_cam.tier == .VerifiedCamera
+    assert print_cam.layers[2].status == .Inconclusive
+    assert print_cam.layers[2].badge == "Print context"
+
+    // CRITICAL INVARIANT: Phone screenshot chrome suppresses Layer 3 pixel anomaly -> NoSignals (NOT PossibleAiSignals!)
+    let shot_clean = fuse_detection_signals(FusionInput {
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "s1"
+                checker_id: "local-metadata"
+                location: .Local
+                status: .Completed
+                findings: []
+            }
+        ]
+        pixel_forensics: .Some(notable_pixel_report())
+        screenshot_context: .Some(ScreenshotContext {
+            detected: true
+            layout_kind: .SocialFeed
+            removed_area_fraction: 0.24
+            summary: "Top status bar and bottom nav bar detected"
+        })
+    })
+    assert shot_clean.tier == .NoSignals
+    assert shot_clean.layers[2].status == .Inconclusive
+    assert shot_clean.layers[2].badge == "Screenshot context"
+    assert shot_clean.caveat == prov_types.NEGATIVE_CAVEAT
+
+    // PrintedPoster visual scan mode also suppresses L3 so L3+L4 doesn't double-count into StrongAiSignals
+    let poster_only_visual = fuse_detection_signals(FusionInput {
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "s1"
+                checker_id: "local-metadata"
+                location: .Local
+                status: .Completed
+                findings: []
+            }
+        ]
+        pixel_forensics: .Some(notable_pixel_report())
+        visual_model: .Some(VisualModelSignal {
+            model_id: "vis-v1"
+            model_label: "Local Visual"
+            verdict: .ModerateAiVisual
+            ai_score: 0.72
+            summary: "Poster visual clue"
+            scan_mode: .PrintedPoster
+            descreened: true
+        })
+    })
+    assert poster_only_visual.tier == .PossibleAiSignals
+    assert poster_only_visual.layers[2].badge == "Print context"
+}
+
+test "fusion tier 5 & 6: strong-ai-signals vs possible-ai-signals and single-layer cap" {
+    // Strong open DwtDct watermark alone -> StrongAiSignals
+    let strong_wm = fuse_detection_signals(FusionInput {
+        checks: []
+        watermarks: .Some(prov_types.WatermarkReport {
+            checked: [.SdDwtDct]
+            hits: [
+                prov_types.WatermarkHit {
+                    technique: .SdDwtDct
+                    variant: "SDV2"
+                    ai_related: true
+                    bit_accuracy: .Some(0.9792)
+                    summary: "47/48 SDV2 bits matched"
+                }
+            ]
+        })
+    })
+    assert strong_wm.tier == .StrongAiSignals
+    assert strong_wm.layers[0].badge == "Open watermark found"
+
+    // Two independent layers (L2 unsigned metadata + L3 notable pixels) -> StrongAiSignals
+    let two_layers = fuse_detection_signals(FusionInput {
+        checks: [unsigned_ai_metadata_check()]
+        pixel_forensics: .Some(notable_pixel_report())
+    })
+    assert two_layers.tier == .StrongAiSignals
+    assert two_layers.reasons.len() == 2u64
+
+    // Multiple findings inside ONE layer (L2 only) stay PossibleAiSignals (at most 1 trigger per layer)
+    let one_layer_multi = fuse_detection_signals(FusionInput {
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "s1"
+                checker_id: "local-metadata"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .Metadata
+                        technique: "xmp"
+                        detection: .Detected
+                        validation: .NotApplicable
+                        scope: .Generation
+                        ai_related: true
+                        field_path: .Some("webp-xmp:xmp:CreatorTool")
+                        summary: "Stable Diffusion"
+                    }
+                    prov_types.Finding {
+                        kind: .Metadata
+                        technique: "xmp"
+                        detection: .Detected
+                        validation: .NotApplicable
+                        scope: .Generation
+                        ai_related: true
+                        field_path: .Some("webp-xmp:iptcExt:DigitalSourceType")
+                        summary: "trainedAlgorithmicMedia"
+                    }
+                ]
+            }
+        ]
+    })
+    assert one_layer_multi.tier == .PossibleAiSignals
+    assert one_layer_multi.strength_label == "Single clue"
+
+    // Absent CFA alone NEVER elevates pixel anomaly to Notable
+    let cfa_only = classify_pixel_anomaly_level(prov_types.PixelForensicsReport {
+        analyzed: true
+        width: 512u32
+        height: 512u32
+        indicators: [
+            prov_types.PixelSignalIndicator {
+                id: "cfa-demosaic"
+                label: "Bayer CFA"
+                status: .Elevated
+                score: 0.99
+                summary: "No Bayer grid detected"
+            }
+        ]
+    })
+    assert cfa_only == .None
+}
+
+test "fusion tier 7 & 8: incomplete errors, trusted non-AI edit, and no-signals caveat" {
+    let invalid_c2pa = fuse_detection_signals(FusionInput {
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "s1"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Invalid
+                        scope: .Unknown
+                        ai_related: false
+                        summary: "Hash mismatch"
+                    }
+                ]
+            }
+        ]
+    })
+    assert invalid_c2pa.tier == .Incomplete
+    assert invalid_c2pa.caveat == prov_types.NEGATIVE_CAVEAT
+
+    let pixel_err = fuse_detection_signals(FusionInput {
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "s1"
+                checker_id: "local-metadata"
+                location: .Local
+                status: .Completed
+                findings: []
+            }
+        ]
+        pixel_error: .Some("decode failed")
+    })
+    assert pixel_err.tier == .Incomplete
+    assert pixel_err.layers[2].status == .Error
+    assert pixel_err.caveat == prov_types.NEGATIVE_CAVEAT
+
+    let trusted_edit = fuse_detection_signals(FusionInput {
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "s1"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Edit
+                        ai_related: false
+                        summary: "Trusted non-AI edit"
+                    }
+                ]
+            }
+        ]
+    })
+    assert trusted_edit.tier == .NoSignals
+    assert trusted_edit.title == "Verified edit record — no AI signals"
+    assert trusted_edit.caveat == prov_types.NEGATIVE_CAVEAT
+
+    let clean = fuse_detection_signals(FusionInput {
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "s1"
+                checker_id: "local-metadata"
+                location: .Local
+                status: .Completed
+                findings: []
+            }
+        ]
+    })
+    assert clean.tier == .NoSignals
+    assert clean.title == "No AI signals found"
+    assert clean.strength_label == "No signals"
+    assert clean.caveat == prov_types.NEGATIVE_CAVEAT
+}
+
+test "fusion edge cases: camera+trusted AI edit, stealth PNG, Google Verify AI, and LikelyScreen suppression" {
+    // 1. Trusted camera capture + trusted AI edit -> VerifiedAi ("Verified AI editing"), NOT Conflicting
+    let cam_ai_edit = fuse_detection_signals(FusionInput {
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "s1"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Capture
+                        ai_related: false
+                        summary: "Camera capture"
+                    }
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Edit
+                        ai_related: true
+                        summary: "Generative fill edit"
+                    }
+                ]
+            }
+        ]
+    })
+    assert cam_ai_edit.tier == .VerifiedAi
+    assert cam_ai_edit.title == "Verified AI editing"
+    assert cam_ai_edit.subtitle.contains("camera-captured")
+
+    // 2. Stealth PNG watermark: alone -> PossibleAiSignals; + L2 metadata -> StrongAiSignals; + trusted camera -> Conflicting
+    let stealth_wm = prov_types.WatermarkReport {
+        checked: [.StealthPngInfo]
+        hits: [
+            prov_types.WatermarkHit {
+                technique: .StealthPngInfo
+                variant: "stealth_pngcomp"
+                ai_related: true
+                summary: "Stealth PNG metadata found"
+            }
+        ]
+    }
+    let stealth_alone = fuse_detection_signals(FusionInput {
+        watermarks: .Some(stealth_wm.clone())
+    })
+    assert stealth_alone.tier == .PossibleAiSignals
+    assert stealth_alone.layers[0].badge == "Stealth watermark"
+
+    let stealth_plus_meta = fuse_detection_signals(FusionInput {
+        checks: [unsigned_ai_metadata_check()]
+        watermarks: .Some(stealth_wm.clone())
+    })
+    assert stealth_plus_meta.tier == .StrongAiSignals
+
+    let stealth_vs_cam = fuse_detection_signals(FusionInput {
+        checks: [trusted_capture_check()]
+        watermarks: .Some(move stealth_wm)
+    })
+    assert stealth_vs_cam.tier == .Conflicting
+
+    // 3. Google Verify AI statistical likelihood: VERY_HIGH alone -> PossibleAiSignals; conflicts with trusted camera
+    let gv_high = prov_types.CheckResult {
+        scan_id: "s1"
+        checker_id: "google-watermark-check"
+        location: .Provider
+        status: .Completed
+        findings: [
+            prov_types.Finding {
+                kind: .Unknown
+                technique: "google-verify-ai"
+                detection: .Detected
+                validation: .NotApplicable
+                scope: .Unknown
+                ai_related: true
+                field_path: .Some("google-verify-ai:VERY_HIGH")
+                summary: "Google Verify AI statistical likelihood: VERY_HIGH"
+            }
+        ]
+    }
+    let gv_alone = fuse_detection_signals(FusionInput { checks: [gv_high.clone()] })
+    assert gv_alone.tier == .PossibleAiSignals
+    assert gv_alone.layers[3].status == .AiClue
+
+    let gv_vs_cam = fuse_detection_signals(FusionInput {
+        checks: [trusted_capture_check(), move gv_high]
+    })
+    assert gv_vs_cam.tier == .Conflicting
+
+    // 4. LikelyScreen recapture suppresses Layer 3 pixel anomalies
+    let screen_recap = fuse_detection_signals(FusionInput {
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "s1"
+                checker_id: "local-metadata"
+                location: .Local
+                status: .Completed
+                findings: []
+            }
+        ]
+        pixel_forensics: .Some(notable_pixel_report())
+        recapture: .Some(RecaptureContext {
+            likelihood: .PossiblePrintOrScreen
+            surface: .LikelyScreen
+            summary: "LCD moire subpixel pattern detected"
+            screen_vs_print_note: "Photo of a monitor/phone display"
+        })
+    })
+    assert screen_recap.tier == .NoSignals
+    assert screen_recap.layers[2].status == .Inconclusive
+    assert screen_recap.layers[2].badge == "Print context"
+}

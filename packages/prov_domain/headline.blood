@@ -1,0 +1,643 @@
+namespace prov_domain
+
+/// Qualitative evidence strength label (never a probability or percentage).
+@derive(std.Json, Copy, Eq, Show)
+pub enum EvidenceStrength {
+    Strong
+    Supporting
+    Limited
+    None
+    Incomplete
+    Conflicting
+}
+
+/// Specific evidence guide category derived from canonical headline + findings.
+@derive(std.Json, Copy, Eq, Show)
+pub enum EvidenceGuideKind {
+    TrustedAi
+    ProviderAi
+    UnverifiedAi
+    TrustedCredentials
+    UntrustedCredentials
+    InvalidOrIncomplete
+    Incomplete
+    NoSignals
+    Conflicting
+}
+
+/// Concise user-facing explanation of what the completed evidence can support.
+@derive(std.Json, Eq, Show)
+pub struct EvidenceGuide {
+    pub kind: EvidenceGuideKind
+    pub strength: EvidenceStrength
+    pub tone: prov_types.VerdictTone
+    pub is_untrusted_signer: bool = false
+    pub label: str
+    pub explanation: str
+    pub next_step: str
+}
+
+/// Maps internal checker IDs to concise human-facing coverage labels.
+pub fn checker_label(checker_id: str) -> str {
+    if checker_id == "local-c2pa" {
+        "Local C2PA"
+    } else if checker_id == "local-metadata" {
+        "Local Metadata"
+    } else if checker_id == "local-watermarks" {
+        "Local Watermarks"
+    } else if checker_id == "local-pixel-forensics" {
+        "Local Pixel Forensics"
+    } else if checker_id == "openai-provenance" {
+        "OpenAI Provenance"
+    } else if checker_id == "microsoft-provenance" {
+        "Microsoft Provenance"
+    } else if checker_id == "aws-watermark-detector" {
+        "AWS Watermark Detector"
+    } else if checker_id == "google-watermark-check" {
+        "Google Verify AI"
+    } else if checker_id == "meta-watermark-check" {
+        "Meta Watermark Check"
+    } else {
+        checker_id.clone()
+    }
+}
+
+/// Summarizes checker coverage independently of the headline verdict.
+pub fn summarize_coverage(checks: Vec<prov_types.CheckResult>) -> prov_types.CoverageSummary {
+    let completed: Vec<str> = []
+    let unavailable: Vec<str> = []
+    let failed: Vec<str> = []
+    let skipped: Vec<str> = []
+
+    for check in checks {
+        let label = checker_label(check.checker_id)
+        match check.status {
+            .Completed => completed.push(move label)
+            .Unavailable => {
+                let reason = match check.reason_code {
+                    .Some(r) => r.clone()
+                    .None => "not available"
+                }
+                unavailable.push("$label ($reason)")
+            }
+            .Error => {
+                let reason = match check.reason_code {
+                    .Some(r) => r.clone()
+                    .None => "failed"
+                }
+                failed.push("$label ($reason)")
+            }
+            .Cancelled => failed.push("$label (cancelled)")
+            .Running => skipped.push("$label (running)")
+            .Queued => skipped.push("$label (queued)")
+            .Skipped => skipped.push(move label)
+        }
+    }
+
+    prov_types.CoverageSummary {
+        completed: move completed
+        unavailable: move unavailable
+        failed: move failed
+        skipped: move skipped
+    }
+}
+
+/// Returns true when a headline represents signed credentials whose signer is not trusted.
+pub fn is_untrusted_signer_headline(headline: prov_types.Headline) -> bool {
+    headline.kind == prov_types.HeadlineKind.Credentials
+        && headline.tone == prov_types.VerdictTone.Caution
+}
+
+priv fn make_headline(
+    kind: prov_types.HeadlineKind,
+    tone: prov_types.VerdictTone,
+    title: str,
+    detail: str,
+    move coverage: prov_types.CoverageSummary,
+) -> prov_types.Headline {
+    prov_types.Headline {
+        kind
+        tone
+        title: title.clone()
+        detail: detail.clone()
+        caveat: prov_types.NEGATIVE_CAVEAT
+        coverage: move coverage
+    }
+}
+
+priv fn pending_headline(move coverage: prov_types.CoverageSummary) -> prov_types.Headline {
+    make_headline(
+        .Incomplete,
+        .Caution,
+        "Checks still running",
+        "Completed findings appear below.",
+        move coverage,
+    )
+}
+
+priv fn ai_provenance_headline(
+    findings: Vec<prov_types.Finding>,
+    provider_watermark: bool,
+    move coverage: prov_types.CoverageSummary,
+) -> prov_types.Headline {
+    let has_gen = false
+    let has_edit = false
+    let has_ingredient = false
+
+    for f in findings {
+        if f.ai_related && f.detection == .Detected && f.validation == .Trusted {
+            match f.scope {
+                .Generation => has_gen = true
+                .Edit => has_edit = true
+                .Ingredient => has_ingredient = true
+                .Capture | .Unknown => ()
+            }
+        }
+    }
+
+    if has_gen {
+        return make_headline(
+            .AiProvenance,
+            .Ai,
+            "Made with AI",
+            "A trusted signed record says AI generated this image.",
+            move coverage,
+        )
+    }
+    if has_edit {
+        return make_headline(
+            .AiProvenance,
+            .Ai,
+            "AI editing found",
+            "A trusted record says AI changed part of this image (not necessarily all of it).",
+            move coverage,
+        )
+    }
+    if has_ingredient {
+        return make_headline(
+            .AiProvenance,
+            .Ai,
+            "AI in source material",
+            "A trusted record lists AI source material (doesn't mean the whole image is AI-generated).",
+            move coverage,
+        )
+    }
+    if provider_watermark {
+        return make_headline(
+            .AiProvenance,
+            .Ai,
+            "AI provenance found",
+            "A provider detected its AI watermark (doesn't prove the entire image is AI-generated).",
+            move coverage,
+        )
+    }
+    make_headline(
+        .AiProvenance,
+        .Ai,
+        "AI provenance found",
+        "A trusted signed record notes AI involvement.",
+        move coverage,
+    )
+}
+
+/// Evaluates all headline rules + `review` conflict state in exact strict order
+/// over completed `CheckResult`s, preserving independent coverage and mandatory caveat.
+pub fn derive_headline(checks: Vec<prov_types.CheckResult>) -> prov_types.Headline {
+    let coverage = summarize_coverage(checks)
+    let completed_count = 0u64
+    let pending = false
+    let has_error_or_cancelled = false
+    let findings: Vec<prov_types.Finding> = []
+
+    for check in checks {
+        match check.status {
+            .Completed => {
+                completed_count = completed_count + 1u64
+                for f in check.findings {
+                    findings.push(f.clone())
+                }
+            }
+            .Running | .Queued => pending = true
+            .Error | .Cancelled => has_error_or_cancelled = true
+            .Skipped | .Unavailable => ()
+        }
+    }
+
+    // Rule 1: No completed checks
+    if completed_count == 0u64 {
+        return if pending {
+            pending_headline(move coverage)
+        } else {
+            make_headline(
+                .Incomplete,
+                .Caution,
+                "We couldn't finish checking",
+                "Checks stopped before finishing.",
+                move coverage,
+            )
+        }
+    }
+
+    let has_ai_evidence = false
+    let has_trusted_ai = false
+    let has_trusted_ai_gen = false
+    let has_provider_watermark = false
+    let has_provider_wm_gen = false
+    let has_trusted_capture = false
+    let has_unverified_c2pa = false
+    let has_established_c2pa = false
+    let has_trusted_c2pa = false
+    let has_positive_c2pa_or_wm = false
+    let has_inconclusive_finding = false
+
+    for f in findings {
+        if f.detection == .Inconclusive {
+            has_inconclusive_finding = true
+        }
+        if f.detection == .Detected && (f.kind == .C2pa || f.kind == .Watermark) {
+            has_positive_c2pa_or_wm = true
+        }
+        // Unverified/trusted AI evidence strictly excludes Invalid/Incomplete manifests
+        if f.ai_related
+            && f.detection == .Detected
+            && f.validation != .Invalid
+            && f.validation != .Incomplete
+        {
+            has_ai_evidence = true
+            if f.validation == .Trusted {
+                has_trusted_ai = true
+                if f.scope == .Generation {
+                    has_trusted_ai_gen = true
+                }
+            }
+        }
+        if f.kind == .Watermark
+            && f.detection == .Detected
+            && f.ai_related
+            && f.validation == .NotApplicable
+        {
+            has_provider_watermark = true
+            if f.scope == .Generation {
+                has_provider_wm_gen = true
+            }
+        }
+        if f.detection == .Detected && f.scope == .Capture && f.validation == .Trusted {
+            has_trusted_capture = true
+        }
+        if f.kind == .C2pa && f.detection != .NotDetected {
+            if f.validation == .Invalid || f.validation == .Incomplete {
+                has_unverified_c2pa = true
+            } else if f.validation == .Trusted || f.validation == .ValidUntrusted {
+                has_established_c2pa = true
+                if f.validation == .Trusted {
+                    has_trusted_c2pa = true
+                }
+            }
+        }
+    }
+
+    // Rule 2: Contradictory trusted provenance -> Review (conflict)
+    let trusted_generation = has_trusted_ai_gen || has_provider_wm_gen
+    if trusted_generation && has_trusted_capture {
+        return make_headline(
+            .Review,
+            .Conflict,
+            "Conflicting information found",
+            "Parts of this image's history contradict each other.",
+            move coverage,
+        )
+    }
+
+    // Rule 3: Authoritative AI provenance -> AiProvenance
+    if has_trusted_ai || has_provider_watermark {
+        return ai_provenance_headline(findings, has_provider_watermark, move coverage)
+    }
+
+    // Rule 4: Unverified AI evidence (unsigned metadata or valid_untrusted C2PA AI) -> AiRelated
+    if has_ai_evidence {
+        return make_headline(
+            .AiRelated,
+            .Ai,
+            "Possible AI involvement",
+            "Unverified AI clues found in file details. Easy to edit — treat as a lead, not proof.",
+            move coverage,
+        )
+    }
+
+    // Rule 5: Unverified / invalid credentials -> UnverifiedCredentials
+    if has_unverified_c2pa {
+        return make_headline(
+            .UnverifiedCredentials,
+            .Caution,
+            "Image history couldn't be verified",
+            "A digital record is attached, but verification failed. Doesn't prove tampering.",
+            move coverage,
+        )
+    }
+
+    // Rule 6: Established non-AI credentials -> Credentials (amber caution when untrusted signer!)
+    if has_established_c2pa {
+        return if has_trusted_c2pa {
+            make_headline(
+                .Credentials,
+                .Verified,
+                "Image history found",
+                "Verified digital record found. Doesn't prove the scene is real.",
+                move coverage,
+            )
+        } else {
+            make_headline(
+                .Credentials,
+                .Caution,
+                "Image history found",
+                "Signed record found, but the signer is not confirmed by the trust list.",
+                move coverage,
+            )
+        }
+    }
+
+    // Rule 7: Pending / error / cancelled / inconclusive without positives -> Incomplete
+    if pending {
+        return pending_headline(move coverage)
+    }
+    if has_error_or_cancelled || has_inconclusive_finding {
+        return make_headline(
+            .Incomplete,
+            .Caution,
+            "We couldn't finish checking",
+            "Checks stopped before finishing.",
+            move coverage,
+        )
+    }
+
+    // Rule 8: Clean negative -> NoSignals (always carries mandatory caveat)
+    if !has_positive_c2pa_or_wm {
+        return make_headline(
+            .NoSignals,
+            .Neutral,
+            "No background information found",
+            "No signed record or AI metadata found. Doesn't prove it's human-made.",
+            move coverage,
+        )
+    }
+
+    make_headline(
+        .Incomplete,
+        .Caution,
+        "We couldn't finish checking",
+        "Checks stopped before finishing.",
+        move coverage,
+    )
+}
+
+priv fn build_scope_explanation(
+    has_gen: bool,
+    has_edit: bool,
+    has_ingredient: bool,
+    has_capture: bool,
+    trusted: bool,
+) -> str {
+    let prefix = if trusted {
+        "A trusted record or provider check"
+    } else {
+        "The file details or signed claim"
+    }
+    let parts: Vec<str> = []
+    if has_gen {
+        parts.push("$prefix says AI was used to generate this image")
+    }
+    if has_edit {
+        parts.push("$prefix says AI changed part of this image")
+    }
+    if has_ingredient {
+        if trusted {
+            parts.push("$prefix identifies an AI-generated source ingredient; this does not mean the whole final image was AI-generated")
+        } else {
+            parts.push("$prefix points to an AI-related source ingredient; this does not establish the whole final image's origin")
+        }
+    }
+    if has_capture {
+        parts.push("$prefix records a camera capture alongside the other findings")
+    }
+    if parts.is_empty() {
+        return if trusted {
+            "A trusted record or watermark notes AI involvement."
+        } else {
+            "Unsigned AI metadata or an untrusted signer (can be changed or copied)."
+        }
+    }
+    let joined = std.text.join(parts, "; ")
+    if trusted {
+        "$joined."
+    } else {
+        "$joined. Can be changed or copied."
+    }
+}
+
+/// Derives concise evidence-strength copy matching canonical headline precedence.
+pub fn derive_evidence_guide(checks: Vec<prov_types.CheckResult>) -> EvidenceGuide {
+    let headline = derive_headline(checks)
+    let pending = false
+    let findings: Vec<prov_types.Finding> = []
+    for check in checks {
+        if check.status == .Running || check.status == .Queued {
+            pending = true
+        }
+        if check.status == .Completed {
+            for f in check.findings {
+                findings.push(f.clone())
+            }
+        }
+    }
+
+    if headline.kind == .Incomplete && pending {
+        return EvidenceGuide {
+            kind: .Incomplete
+            strength: .Incomplete
+            tone: .Caution
+            is_untrusted_signer: false
+            label: "Checks in progress"
+            explanation: "Some checks are still running."
+            next_step: "Wait for remaining checks, or cancel."
+        }
+    }
+
+    match headline.kind {
+        .Review => EvidenceGuide {
+            kind: .Conflicting
+            strength: .Conflicting
+            tone: .Conflict
+            is_untrusted_signer: false
+            label: "Conflicting signals"
+            explanation: "Trusted records make incompatible claims."
+            next_step: "Review each finding and check the original source."
+        }
+        .AiProvenance => {
+            let has_trusted_ai = false
+            let has_provider_ai = false
+            let t_gen = false
+            let t_edit = false
+            let t_ing = false
+            let t_cap = false
+            let p_gen = false
+            let p_edit = false
+            let p_ing = false
+            let p_cap = false
+
+            for f in findings {
+                if f.ai_related && f.detection == .Detected && f.validation == .Trusted {
+                    has_trusted_ai = true
+                }
+                if f.kind == .Watermark && f.ai_related && f.detection == .Detected && f.validation == .NotApplicable {
+                    has_provider_ai = true
+                    match f.scope {
+                        .Generation => p_gen = true
+                        .Edit => p_edit = true
+                        .Ingredient => p_ing = true
+                        .Capture => p_cap = true
+                        .Unknown => ()
+                    }
+                }
+                if f.ai_related && f.detection == .Detected && (f.validation == .Trusted || (f.kind == .Watermark && f.validation == .NotApplicable)) {
+                    match f.scope {
+                        .Generation => t_gen = true
+                        .Edit => t_edit = true
+                        .Ingredient => t_ing = true
+                        .Capture => t_cap = true
+                        .Unknown => ()
+                    }
+                }
+            }
+
+            if has_trusted_ai || !has_provider_ai {
+                EvidenceGuide {
+                    kind: .TrustedAi
+                    strength: .Strong
+                    tone: .Ai
+                    is_untrusted_signer: false
+                    label: "Trusted AI provenance"
+                    explanation: build_scope_explanation(t_gen, t_edit, t_ing, t_cap, true)
+                    next_step: "Review the recorded scope and history below."
+                }
+            } else {
+                let expl = if p_gen || p_edit || p_ing || p_cap {
+                    build_scope_explanation(p_gen, p_edit, p_ing, p_cap, true)
+                } else {
+                    "A provider check reported an AI signal, but does not identify which part it covers."
+                }
+                EvidenceGuide {
+                    kind: .ProviderAi
+                    strength: .Strong
+                    tone: .Ai
+                    is_untrusted_signer: false
+                    label: "Provider AI signal"
+                    explanation: move expl
+                    next_step: "Review the provider finding and scope below."
+                }
+            }
+        }
+        .AiRelated => {
+            let u_gen = false
+            let u_edit = false
+            let u_ing = false
+            let u_cap = false
+            for f in findings {
+                if f.ai_related
+                    && f.detection == .Detected
+                    && f.validation != .Invalid
+                    && f.validation != .Incomplete
+                    && f.validation != .Trusted
+                {
+                    match f.scope {
+                        .Generation => u_gen = true
+                        .Edit => u_edit = true
+                        .Ingredient => u_ing = true
+                        .Capture => u_cap = true
+                        .Unknown => ()
+                    }
+                }
+            }
+            EvidenceGuide {
+                kind: .UnverifiedAi
+                strength: .Limited
+                tone: .Ai
+                is_untrusted_signer: false
+                label: "Unverified AI clue"
+                explanation: build_scope_explanation(u_gen, u_edit, u_ing, u_cap, false)
+                next_step: "Treat as a lead and check the original file."
+            }
+        }
+        .Credentials => {
+            if is_untrusted_signer_headline(headline) {
+                EvidenceGuide {
+                    kind: .UntrustedCredentials
+                    strength: .Limited
+                    tone: .Caution
+                    is_untrusted_signer: true
+                    label: "Signed record, signer unverified"
+                    explanation: "Signed record found, but the signer is outside the current trust policy."
+                    next_step: "Use as context only; check the original source."
+                }
+            } else {
+                let has_cap = false
+                let has_edit = false
+                let has_ing = false
+                for f in findings {
+                    if f.kind == .C2pa && f.detection != .NotDetected && f.validation == .Trusted && !f.ai_related {
+                        match f.scope {
+                            .Capture => has_cap = true
+                            .Edit => has_edit = true
+                            .Ingredient => has_ing = true
+                            .Generation | .Unknown => ()
+                        }
+                    }
+                }
+                let expl = if has_cap {
+                    "Trusted camera capture record (does not establish AI use)."
+                } else if has_edit {
+                    "Trusted edit record (does not establish AI use)."
+                } else if has_ing {
+                    "Trusted source ingredient record (does not establish final origin)."
+                } else {
+                    "Signed record passed verification (does not establish AI use)."
+                }
+                EvidenceGuide {
+                    kind: .TrustedCredentials
+                    strength: .Supporting
+                    tone: .Verified
+                    is_untrusted_signer: false
+                    label: "Verified content record"
+                    explanation: move expl
+                    next_step: "Review the capture or edit history below."
+                }
+            }
+        }
+        .UnverifiedCredentials => EvidenceGuide {
+            kind: .InvalidOrIncomplete
+            strength: .Incomplete
+            tone: .Caution
+            is_untrusted_signer: false
+            label: "Could not verify the record"
+            explanation: "Record couldn't be verified (does not establish tampering)."
+            next_step: "Retry with the original file."
+        }
+        .Incomplete => EvidenceGuide {
+            kind: .Incomplete
+            strength: .Incomplete
+            tone: .Caution
+            is_untrusted_signer: false
+            label: "Checks incomplete"
+            explanation: "Checks did not finish."
+            next_step: "Retry with the original image."
+        }
+        .NoSignals => EvidenceGuide {
+            kind: .NoSignals
+            strength: .None
+            tone: .Neutral
+            is_untrusted_signer: false
+            label: "No supported signal found"
+            explanation: "No provenance or metadata signals found."
+            next_step: "Treat as unknown, not proof of human authorship. Try the pixel or visual scans below."
+        }
+    }
+}

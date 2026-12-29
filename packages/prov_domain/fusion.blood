@@ -1,0 +1,1953 @@
+namespace prov_domain
+
+/// Capture-context recapture likelihood tier (describes capture medium, NEVER AI origin).
+@derive(std.Json, Copy, Eq, Show)
+pub enum RecaptureLikelihood {
+    None
+    PossiblePrintOrScreen
+    LikelyPrintRecapture
+}
+
+/// Capture-context surface classification (print vs screen).
+@derive(std.Json, Copy, Eq, Show)
+pub enum RecaptureSurface {
+    None
+    LikelyPrint
+    LikelyScreen
+    AmbiguousPrintOrScreen
+}
+
+/// Print/screen recapture context attached to Layer 3 (never an AI trigger).
+@derive(std.Json, Eq, Show)
+pub struct RecaptureContext {
+    pub likelihood: RecaptureLikelihood = .None
+    pub surface: RecaptureSurface = .None
+    pub summary: str = ""
+    pub screen_vs_print_note: str = ""
+}
+
+/// Phone screenshot chrome / letterbox layout classification.
+@derive(std.Json, Copy, Eq, Show)
+pub enum ScreenshotLayoutKind {
+    None
+    Letterbox
+    SocialFeed
+    MixedChrome
+}
+
+/// Phone screenshot capture context attached to Layer 3 (never an AI trigger).
+@derive(std.Json, Show)
+pub struct ScreenshotContext {
+    pub detected: bool = false
+    pub layout_kind: ScreenshotLayoutKind = .None
+    pub removed_area_fraction: f64 = 0.0
+    pub summary: str = ""
+}
+
+/// Optional Layer 4 visual model verdict (heuristic clue only, never overrides C2PA).
+@derive(std.Json, Copy, Eq, Show)
+pub enum VisualVerdict {
+    StrongAiVisual
+    ModerateAiVisual
+    Inconclusive
+    NoStrongAiVisual
+}
+
+/// Visual scan mode distinguishing digital originals from photographed printed posters.
+@derive(std.Json, Copy, Eq, Show)
+pub enum VisualScanMode {
+    Standard
+    PrintedPoster
+}
+
+/// Opt-in on-device visual model result passed into Layer 4 fusion.
+@derive(std.Json, Show)
+pub struct VisualModelSignal {
+    pub model_id: str
+    pub model_label: str
+    pub verdict: VisualVerdict
+    pub verdict_label: str = ""
+    pub ai_score: f64 = 0.0
+    pub summary: str = ""
+    pub scan_mode: VisualScanMode = .Standard
+    pub is_deep_scan: bool = false
+    pub descreened: bool = false
+}
+
+/// Aggregate pixel-forensics anomaly level derived from Layer 3 indicators.
+@derive(std.Json, Copy, Eq, Show)
+pub enum PixelAnomalyLevel {
+    None
+    Mild
+    Notable
+}
+
+/// Complete inputs for the 4-layer deterministic signal fusion engine.
+pub struct FusionInput {
+    pub checks: Vec<prov_types.CheckResult> = []
+    pub watermarks: Option<prov_types.WatermarkReport> = .None
+    pub jpeg_fingerprint: Option<prov_types.JpegFingerprint> = .None
+    pub pixel_forensics: Option<prov_types.PixelForensicsReport> = .None
+    pub recapture: Option<RecaptureContext> = .None
+    pub screenshot_context: Option<ScreenshotContext> = .None
+    pub visual_model: Option<VisualModelSignal> = .None
+    pub visual_scan_mode: Option<VisualScanMode> = .None
+    pub watermark_error: Option<str> = .None
+    pub pixel_error: Option<str> = .None
+    pub visual_error: Option<str> = .None
+}
+
+priv const PROVENANCE_CAVEAT: str = "C2PA verifies the signer, not whether the scene is real. Open watermarks can be stripped."
+priv const METADATA_CAVEAT: str = "Metadata and JPEG tables are editable clues, not proof, and social apps often strip them."
+priv const PIXEL_CAVEAT: str = "Pixel forensics highlight editing, splicing, or upsampling. Resizing and filters can also trigger them."
+priv const PIXEL_RECAPTURE_CAVEAT: str = "Recapture cues describe the capture medium (a photo of a print or screen), never whether the artwork is AI-generated. Halftone dots and poster-on-wall edges can elevate pixel checks."
+priv const PIXEL_SCREENSHOT_CAVEAT: str = "Phone screenshots strip digital history and add flat app bars or crisp UI text that can elevate compression, grain, and sharpness checks without indicating AI generation."
+priv const VISUAL_CAVEAT: str = "Visual AI models produce heuristic scores with nonzero false positives and never override C2PA."
+priv const VISUAL_POSTER_CAVEAT: str = "Visual AI accuracy is substantially lower on photographed prints than on original digital files — heuristic screening clue only, and never overrides C2PA."
+
+/// Aggregates Layer 3 pixel indicators into None / Mild / Notable without ever
+/// elevating solely from absent CFA (`cfa-demosaic`).
+pub fn classify_pixel_anomaly_level(pixel: prov_types.PixelForensicsReport) -> PixelAnomalyLevel {
+    if !pixel.analyzed {
+        return .None
+    }
+    let elevated_count = 0u64
+    let strong_primary = false
+    let borderline = false
+
+    for ind in pixel.indicators {
+        if ind.id == "cfa-demosaic" {
+            continue
+        }
+        if ind.status == .Elevated {
+            elevated_count = elevated_count + 1u64
+            let is_primary = ind.id == "ela-splice"
+                || ind.id == "noise-inconsistency"
+                || ind.id == "fft-periodic"
+            if is_primary && ind.score >= 0.72 {
+                strong_primary = true
+            }
+        }
+        if ind.status != .Inconclusive && ind.score >= 0.4 {
+            borderline = true
+        }
+    }
+
+    if elevated_count >= 2u64 || strong_primary {
+        .Notable
+    } else if elevated_count == 1u64 || borderline {
+        .Mild
+    } else {
+        .None
+    }
+}
+
+/// Returns true when a local `SdDwtDct` watermark hit meets strict strong-confidence bit thresholds.
+/// Stealth PNG info hits are classified separately as stealth watermarks (not strong open watermarks).
+pub fn is_strong_open_watermark(hit: prov_types.WatermarkHit) -> bool {
+    if !hit.ai_related || hit.technique != .SdDwtDct {
+        return false
+    }
+    match hit.bit_accuracy {
+        .Some(acc) => {
+            if hit.variant == "StableDiffusionV1" {
+                acc >= 0.897
+            } else if hit.variant == "SDV2-32" {
+                acc >= 0.999
+            } else {
+                acc >= 0.958
+            }
+        }
+        .None => false
+    }
+}
+
+/// Returns true when a JPEG quantization fingerprint suggests re-encoding / double compression.
+pub fn is_double_compression_suspected(fp: prov_types.JpegFingerprint) -> bool {
+    if fp.encoder_hint == .RecompressedLowQuality {
+        return true
+    }
+    for note in fp.notes {
+        let lower = ascii_lower(note)
+        if lower.contains("double") || lower.contains("re-encod") || lower.contains("re-sav") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn describe_finding(f: prov_types.Finding) -> str {
+    let parts: Vec<str> = []
+    match f.field_path {
+        .Some(p) => parts.push(p.clone())
+        .None => parts.push(f.technique.clone())
+    }
+    if f.issuer is .Some(iss) {
+        parts.push("issuer: $iss")
+    }
+    if f.model is .Some(mdl) {
+        parts.push("model: $mdl")
+    }
+    let prefix = std.text.join(parts, " · ")
+    if f.summary.is_empty() {
+        prefix
+    } else {
+        "$prefix — ${f.summary}"
+    }
+}
+
+priv fn watermark_technique_str(t: prov_types.LocalWatermarkTechnique) -> str {
+    match t {
+        .StealthPngInfo => "stealth-pnginfo"
+        .SdDwtDct => "sd-dwtdct"
+    }
+}
+
+priv fn watermark_label(hit: prov_types.WatermarkHit) -> str {
+    match hit.technique {
+        .StealthPngInfo => "Stealth PNG metadata"
+        .SdDwtDct => "Stable Diffusion DwtDct watermark"
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RemoteStatLevel {
+    Strong
+    Moderate
+    Low
+    Inconclusive
+}
+
+priv fn remote_statistical_level(f: prov_types.Finding) -> RemoteStatLevel {
+    let path = match f.field_path {
+        .Some(p) => p.clone()
+        .None => ""
+    }
+    if path.ends_with(":VERY_HIGH") || path.ends_with(":HIGH") {
+        .Strong
+    } else if path.ends_with(":MEDIUM") {
+        .Moderate
+    } else if path.ends_with(":VERY_LOW") || path.ends_with(":LOW") {
+        .Low
+    } else if f.ai_related && f.detection == .Detected {
+        .Moderate
+    } else if f.detection == .NotDetected {
+        .Low
+    } else {
+        .Inconclusive
+    }
+}
+
+priv fn remote_statistical_label(f: prov_types.Finding) -> str {
+    let path = match f.field_path {
+        .Some(p) => p.clone()
+        .None => ""
+    }
+    if path.ends_with(":VERY_HIGH") {
+        "Very high"
+    } else if path.ends_with(":HIGH") {
+        "High"
+    } else if path.ends_with(":MEDIUM") {
+        "Moderate"
+    } else if path.ends_with(":VERY_LOW") {
+        "Very low"
+    } else if path.ends_with(":LOW") {
+        "Low"
+    } else if f.ai_related && f.detection == .Detected {
+        "Flagged"
+    } else if f.detection == .NotDetected {
+        "Low"
+    } else {
+        "Unclear"
+    }
+}
+
+priv fn remote_statistical_tone(level: RemoteStatLevel) -> prov_types.FusionDetailTone {
+    match level {
+        .Strong | .Moderate => .Flagged
+        .Low => .Ok
+        .Inconclusive => .Muted
+    }
+}
+
+priv fn pixel_friendly_label(ind: prov_types.PixelSignalIndicator) -> str {
+    if ind.id == "ela-splice" {
+        "Compression check"
+    } else if ind.id == "noise-inconsistency" {
+        "Grain consistency"
+    } else if ind.id == "fft-periodic" {
+        "Grid artifacts"
+    } else if ind.id == "fft-rolloff" {
+        "Detail sharpness"
+    } else if ind.id == "cfa-demosaic" {
+        "Camera sensor"
+    } else {
+        ind.label.clone()
+    }
+}
+
+priv fn pixel_friendly_tech(ind: prov_types.PixelSignalIndicator) -> Option<str> {
+    if ind.id == "ela-splice" {
+        .Some("ELA")
+    } else if ind.id == "noise-inconsistency" {
+        .Some("Noise")
+    } else if ind.id == "fft-periodic" {
+        .Some("2D FFT")
+    } else if ind.id == "fft-rolloff" {
+        .Some("Roll-off")
+    } else if ind.id == "cfa-demosaic" {
+        .Some("Bayer")
+    } else {
+        .None
+    }
+}
+
+priv fn unrun_layer_note(layers: Vec<prov_types.FusionLayerSummary>) -> str {
+    let unrun: Vec<str> = []
+    for layer in layers {
+        if layer.status == .NotRun {
+            unrun.push(layer.title.clone())
+        }
+    }
+    if unrun.is_empty() {
+        return ""
+    }
+    let formatted = format_list(unrun)
+    " Unchecked: $formatted."
+}
+
+priv struct ExtractedSignals {
+    completed_count: u64 = 0u64
+    pending_count: u64 = 0u64
+    error_count: u64 = 0u64
+    trusted_ai_c2pa: Vec<prov_types.Finding> = []
+    trusted_ai_gen: Vec<prov_types.Finding> = []
+    trusted_ai_edit: Vec<prov_types.Finding> = []
+    trusted_ai_ingredient: Vec<prov_types.Finding> = []
+    vendor_watermarks: Vec<prov_types.Finding> = []
+    trusted_capture_c2pa: Vec<prov_types.Finding> = []
+    trusted_non_ai_c2pa: Vec<prov_types.Finding> = []
+    untrusted_ai_c2pa: Vec<prov_types.Finding> = []
+    untrusted_non_ai_c2pa: Vec<prov_types.Finding> = []
+    invalid_or_incomplete_c2pa: Vec<prov_types.Finding> = []
+    strong_open_watermarks: Vec<prov_types.WatermarkHit> = []
+    moderate_open_watermarks: Vec<prov_types.WatermarkHit> = []
+    stealth_watermarks: Vec<prov_types.WatermarkHit> = []
+    other_watermarks: Vec<prov_types.WatermarkHit> = []
+    ai_metadata_findings: Vec<prov_types.Finding> = []
+    non_ai_metadata_findings: Vec<prov_types.Finding> = []
+    incomplete_metadata_findings: Vec<prov_types.Finding> = []
+    remote_statistical_findings: Vec<prov_types.Finding> = []
+    has_inconclusive_core_finding: bool = false
+    c2pa_status: Option<prov_types.RunStatus> = .None
+    c2pa_reason: Option<str> = .None
+    c2pa_findings_empty: bool = true
+    metadata_status: Option<prov_types.RunStatus> = .None
+    metadata_reason: Option<str> = .None
+    remote_checks: Vec<prov_types.CheckResult> = []
+}
+
+priv fn extract_signals(input: FusionInput) -> ExtractedSignals {
+    let s = ExtractedSignals {}
+
+    for check in input.checks {
+        let is_c2pa_check = check.checker_id == "local-c2pa"
+        let is_meta_check = check.checker_id == "local-metadata"
+        let has_c2pa_finding = false
+        let has_meta_finding = false
+        for f in check.findings {
+            if f.kind == .C2pa {
+                has_c2pa_finding = true
+            } else if f.kind == .Metadata {
+                has_meta_finding = true
+            }
+        }
+        if (is_c2pa_check || has_c2pa_finding) && s.c2pa_status.is_none() {
+            s.c2pa_status = .Some(check.status)
+            s.c2pa_reason = check.reason_code.clone()
+            s.c2pa_findings_empty = check.findings.is_empty()
+        }
+        if (is_meta_check || has_meta_finding) && s.metadata_status.is_none() {
+            s.metadata_status = .Some(check.status)
+            s.metadata_reason = check.reason_code.clone()
+        }
+        if !is_c2pa_check && !is_meta_check {
+            s.remote_checks.push(check.clone())
+        }
+
+        match check.status {
+            .Completed => {
+                s.completed_count = s.completed_count + 1u64
+                for f in check.findings {
+                    if f.detection == .Inconclusive && f.kind != .Unknown {
+                        s.has_inconclusive_core_finding = true
+                    }
+                    match f.kind {
+                        .C2pa => {
+                            if f.ai_related && f.detection == .Detected && f.validation == .Trusted {
+                                s.trusted_ai_c2pa.push(f.clone())
+                                match f.scope {
+                                    .Generation => s.trusted_ai_gen.push(f.clone())
+                                    .Edit => s.trusted_ai_edit.push(f.clone())
+                                    .Ingredient => s.trusted_ai_ingredient.push(f.clone())
+                                    .Capture | .Unknown => ()
+                                }
+                            }
+                            if f.detection == .Detected && f.scope == .Capture && f.validation == .Trusted {
+                                s.trusted_capture_c2pa.push(f.clone())
+                            }
+                            if f.detection != .NotDetected && f.validation == .Trusted && !f.ai_related {
+                                s.trusted_non_ai_c2pa.push(f.clone())
+                            }
+                            if f.ai_related && f.detection == .Detected && f.validation == .ValidUntrusted {
+                                s.untrusted_ai_c2pa.push(f.clone())
+                            }
+                            if f.detection != .NotDetected && f.validation == .ValidUntrusted && !f.ai_related {
+                                s.untrusted_non_ai_c2pa.push(f.clone())
+                            }
+                            if f.detection != .NotDetected && (f.validation == .Invalid || f.validation == .Incomplete) {
+                                s.invalid_or_incomplete_c2pa.push(f.clone())
+                            }
+                        }
+                        .Watermark => {
+                            if f.ai_related && f.detection == .Detected && f.validation == .NotApplicable {
+                                s.vendor_watermarks.push(f.clone())
+                            }
+                        }
+                        .Metadata => {
+                            if f.ai_related && f.detection == .Detected && f.validation != .Invalid && f.validation != .Incomplete {
+                                s.ai_metadata_findings.push(f.clone())
+                            } else if !f.ai_related && f.detection == .Detected {
+                                s.non_ai_metadata_findings.push(f.clone())
+                            }
+                            if f.detection == .Inconclusive || f.validation == .Incomplete {
+                                s.incomplete_metadata_findings.push(f.clone())
+                            }
+                        }
+                        .Unknown => {
+                            if f.technique == "google-verify-ai" {
+                                s.remote_statistical_findings.push(f.clone())
+                            }
+                        }
+                    }
+                }
+            }
+            .Running | .Queued => s.pending_count = s.pending_count + 1u64
+            .Error | .Cancelled => s.error_count = s.error_count + 1u64
+            .Skipped | .Unavailable => ()
+        }
+    }
+
+    if input.watermarks is .Some(wm) {
+        for hit in wm.hits {
+            if !hit.ai_related {
+                s.other_watermarks.push(hit.clone())
+            } else if hit.technique == .StealthPngInfo {
+                s.stealth_watermarks.push(hit.clone())
+            } else if is_strong_open_watermark(hit) {
+                s.strong_open_watermarks.push(hit.clone())
+            } else {
+                s.moderate_open_watermarks.push(hit.clone())
+            }
+        }
+    }
+
+    s
+}
+
+priv fn build_provenance_layer(input: FusionInput, s: ExtractedSignals) -> prov_types.FusionLayerSummary {
+    let details: Vec<str> = []
+    let detail_rows: Vec<prov_types.FusionDetailRow> = []
+
+    for f in s.trusted_ai_c2pa {
+        let sc = finding_scope_str(f.scope)
+        details.push("Trusted C2PA AI ($sc): ${describe_finding(f)}")
+        let note = match f.issuer {
+            .Some(iss) => "Signed by $iss — ${f.summary}"
+            .None => f.summary.clone()
+        }
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "Content Credentials ($sc)"
+            tech: .Some("C2PA")
+            status: "Verified AI"
+            tone: .Flagged
+            note: move note
+        })
+    }
+    for f in s.vendor_watermarks {
+        details.push("Vendor watermark: ${describe_finding(f)}")
+        let note = match f.issuer {
+            .Some(iss) => "$iss — ${f.summary}"
+            .None => f.summary.clone()
+        }
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "Provider watermark"
+            tech: .Some(f.technique.clone())
+            status: "Found"
+            tone: .Flagged
+            note: move note
+        })
+    }
+    for f in s.trusted_capture_c2pa {
+        details.push("Trusted camera capture: ${describe_finding(f)}")
+        let note = match f.issuer {
+            .Some(iss) => "Signed by $iss"
+            .None => f.summary.clone()
+        }
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "Camera capture record"
+            tech: .Some("C2PA")
+            status: "Verified"
+            tone: .Ok
+            note: move note
+        })
+    }
+    for f in s.trusted_non_ai_c2pa {
+        if f.scope != .Capture {
+            let sc = finding_scope_str(f.scope)
+            details.push("Trusted record ($sc): ${describe_finding(f)}")
+            let note = match f.issuer {
+                .Some(iss) => "Signed by $iss"
+                .None => f.summary.clone()
+            }
+            detail_rows.push(prov_types.FusionDetailRow {
+                label: "Content Credentials ($sc)"
+                tech: .Some("C2PA")
+                status: "Verified"
+                tone: .Ok
+                note: move note
+            })
+        }
+    }
+    for f in s.untrusted_ai_c2pa {
+        details.push("Untrusted C2PA AI claim: ${describe_finding(f)}")
+        let note = match f.issuer {
+            .Some(iss) => "Signer \"$iss\" is not in the trust list."
+            .None => f.summary.clone()
+        }
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "Signed AI claim"
+            tech: .Some("C2PA")
+            status: "Untrusted"
+            tone: .Flagged
+            note: move note
+        })
+    }
+    for f in s.untrusted_non_ai_c2pa {
+        details.push("Untrusted C2PA claim: ${describe_finding(f)}")
+        let note = match f.issuer {
+            .Some(iss) => "Signer \"$iss\" is not in the trust list."
+            .None => f.summary.clone()
+        }
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "Signed record"
+            tech: .Some("C2PA")
+            status: "Untrusted"
+            tone: .Muted
+            note: move note
+        })
+    }
+    for f in s.invalid_or_incomplete_c2pa {
+        let st = if f.validation == .Invalid { "Failed" } else { "Incomplete" }
+        details.push("Unverified C2PA record ($st): ${describe_finding(f)}")
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "Content Credentials"
+            tech: .Some("C2PA")
+            status: move st
+            tone: .Flagged
+            note: f.summary.clone()
+        })
+    }
+
+    if input.watermarks is .Some(wm) {
+        for hit in wm.hits {
+            let lbl = watermark_label(hit)
+            let tech = watermark_technique_str(hit.technique)
+            let is_strong = is_strong_open_watermark(hit) || hit.technique == .StealthPngInfo
+            let conf = if is_strong { "strong" } else { "moderate" }
+            let bit_info = match hit.bit_accuracy {
+                .Some(acc) => " · bit match ${format_rate_as_percent(acc)}"
+                .None => ""
+            }
+            details.push("$lbl ($tech, $conf$bit_info): ${hit.summary}")
+            detail_rows.push(prov_types.FusionDetailRow {
+                label: move lbl
+                tech: .Some(move tech)
+                status: if is_strong { "Found" } else { "Possible" }
+                tone: if hit.ai_related { .Flagged } else { .Info }
+                note: "${hit.summary}$bit_info"
+            })
+        }
+        if !wm.checked.is_empty() {
+            let tech_names: Vec<str> = []
+            for t in wm.checked {
+                tech_names.push(watermark_technique_str(t))
+            }
+            let joined_comma = std.text.join(tech_names, ", ")
+            if wm.hits.is_empty() {
+                details.push("Local watermark decoders checked ($joined_comma): no hits.")
+                let joined_dot = std.text.join(tech_names, " · ")
+                detail_rows.push(prov_types.FusionDetailRow {
+                    label: "Open & stealth watermarks"
+                    tech: .Some(move joined_dot)
+                    status: "None"
+                    tone: .Muted
+                    note: "Checked locally — no embedded watermark matched."
+                })
+            } else {
+                details.push("Local watermark decoders checked: $joined_comma.")
+            }
+        }
+    }
+
+    if input.watermark_error is .Some(err) {
+        details.push("Local watermark decoder error: $err")
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "Open watermarks"
+            status: "Error"
+            tone: .Flagged
+            note: err.clone()
+        })
+    }
+
+    if s.c2pa_status is .Some(cst) {
+        if cst == .Error {
+            let reason = match s.c2pa_reason {
+                .Some(r) => r.clone()
+                .None => "failed to complete"
+            }
+            details.push("C2PA check error: $reason.")
+            detail_rows.push(prov_types.FusionDetailRow {
+                label: "Content Credentials"
+                tech: .Some("C2PA")
+                status: "Error"
+                tone: .Flagged
+                note: move reason
+            })
+        } else if cst == .Completed
+            && s.trusted_ai_c2pa.is_empty()
+            && s.trusted_capture_c2pa.is_empty()
+            && s.trusted_non_ai_c2pa.is_empty()
+            && s.untrusted_ai_c2pa.is_empty()
+            && s.untrusted_non_ai_c2pa.is_empty()
+            && s.invalid_or_incomplete_c2pa.is_empty()
+        {
+            if s.c2pa_findings_empty {
+                details.push("Local C2PA verification completed: no embedded Content Credentials found.")
+            }
+            detail_rows.push(prov_types.FusionDetailRow {
+                label: "Content Credentials"
+                tech: .Some("C2PA")
+                status: "None"
+                tone: .Muted
+                note: "No embedded signed record in this file."
+            })
+        }
+    }
+
+    for remote in s.remote_checks {
+        let lbl = checker_label(remote.checker_id)
+        match remote.status {
+            .Unavailable => {
+                let reason = match remote.reason_code {
+                    .Some(r) => r.clone()
+                    .None => "not configured"
+                }
+                details.push("$lbl: unavailable ($reason).")
+                detail_rows.push(prov_types.FusionDetailRow {
+                    label: move lbl
+                    tech: .Some("Remote")
+                    status: "Off"
+                    tone: .Muted
+                    note: move reason
+                })
+            }
+            .Skipped => {
+                details.push("$lbl: not run (requires per-scan opt-in).")
+                detail_rows.push(prov_types.FusionDetailRow {
+                    label: move lbl
+                    tech: .Some("Remote")
+                    status: "Not run"
+                    tone: .Muted
+                    note: "Requires per-scan opt-in."
+                })
+            }
+            .Error | .Cancelled => {
+                let reason = match remote.reason_code {
+                    .Some(r) => r.clone()
+                    .None => "Check did not complete."
+                }
+                let st_word = if remote.status == .Cancelled { "Cancelled" } else { "Error" }
+                details.push("$lbl: $st_word ($reason).")
+                detail_rows.push(prov_types.FusionDetailRow {
+                    label: move lbl
+                    tech: .Some("Remote")
+                    status: move st_word
+                    tone: .Flagged
+                    note: move reason
+                })
+            }
+            .Completed => {
+                if remote.findings.is_empty() {
+                    details.push("$lbl: completed with no provenance detections.")
+                    detail_rows.push(prov_types.FusionDetailRow {
+                        label: move lbl
+                        tech: .Some("Remote")
+                        status: "None"
+                        tone: .Ok
+                        note: "No provider provenance signals found."
+                    })
+                }
+            }
+            .Queued | .Running => ()
+        }
+    }
+
+    let has_direct_conflict = !s.trusted_capture_c2pa.is_empty()
+        && (!s.trusted_ai_gen.is_empty() || !s.vendor_watermarks.is_empty())
+
+    let status = prov_types.FusionLayerStatus.Clean
+    let badge = "None found"
+    let summary = "No Content Credentials or watermarks found."
+
+    if has_direct_conflict {
+        status = .Anomaly
+        badge = "Conflicting"
+        summary = "Trusted camera capture conflicts with an AI generation or watermark record."
+    } else if !s.trusted_ai_c2pa.is_empty() || !s.vendor_watermarks.is_empty() {
+        status = .AiVerified
+        badge = "Verified AI"
+        if !s.trusted_ai_gen.is_empty() {
+            summary = "Trusted Content Credential declares AI generation."
+        } else if !s.trusted_ai_edit.is_empty() {
+            summary = if !s.trusted_capture_c2pa.is_empty() {
+                "Trusted record shows AI edits on a camera photo."
+            } else {
+                "Trusted Content Credential declares AI editing."
+            }
+        } else if !s.trusted_ai_ingredient.is_empty() {
+            summary = "Trusted record lists an AI source ingredient."
+        } else if !s.vendor_watermarks.is_empty() {
+            summary = "Provider detected its AI watermark."
+        } else {
+            summary = "Trusted Content Credential notes AI involvement."
+        }
+    } else if !s.strong_open_watermarks.is_empty() {
+        status = .AiClue
+        badge = "Open watermark found"
+        let labels: Vec<str> = []
+        for h in s.strong_open_watermarks {
+            labels.push(watermark_label(h))
+        }
+        summary = "Open AI watermark detected (${format_list(labels)}). Not a verified signature."
+    } else if !s.stealth_watermarks.is_empty()
+        || !s.moderate_open_watermarks.is_empty()
+        || !s.untrusted_ai_c2pa.is_empty()
+    {
+        status = .AiClue
+        if !s.untrusted_ai_c2pa.is_empty() {
+            badge = "Untrusted AI claim"
+            summary = "Signed AI credential found, but signer isn't trusted."
+        } else if !s.stealth_watermarks.is_empty() {
+            badge = "Stealth watermark"
+            summary = "Hidden stealth PNG parameters found (editable clue)."
+        } else {
+            badge = "Open watermark clue"
+            summary = "Moderate open-source watermark match (not verified provenance)."
+        }
+    } else if !s.trusted_capture_c2pa.is_empty() {
+        status = .AuthenticSignal
+        badge = "Verified camera"
+        summary = "Trusted Content Credential for camera capture."
+    } else if !s.trusted_non_ai_c2pa.is_empty() {
+        status = .AuthenticSignal
+        badge = "Verified record"
+        summary = "Trusted Content Credential with non-AI history."
+    } else if !s.invalid_or_incomplete_c2pa.is_empty() {
+        status = .Inconclusive
+        badge = "Unverified"
+        summary = "Content Credentials present, but validation failed."
+    } else if !s.untrusted_non_ai_c2pa.is_empty() {
+        status = .Inconclusive
+        badge = "Signer unverified"
+        summary = "Signed record found, but signer isn't in the trust list."
+    } else if s.c2pa_status == .Some(.Error)
+        || s.c2pa_status == .Some(.Cancelled)
+        || input.watermark_error.is_some()
+    {
+        status = .Error
+        badge = "Failed"
+        summary = match s.c2pa_reason {
+            .Some(r) => r.clone()
+            .None => match input.watermark_error {
+                .Some(werr) => werr.clone()
+                .None => "Provenance check didn't finish."
+            }
+        }
+    } else if input.watermarks.is_none()
+        && (s.c2pa_status.is_none()
+            || s.c2pa_status == .Some(.Running)
+            || s.c2pa_status == .Some(.Queued)
+            || s.c2pa_status == .Some(.Skipped))
+    {
+        status = .NotRun
+        badge = if s.c2pa_status == .Some(.Running) || s.c2pa_status == .Some(.Queued) {
+            "Running…"
+        } else {
+            "Not run"
+        }
+        summary = "Not checked yet."
+    }
+
+    if details.is_empty() {
+        details.push("No provenance assertions or watermark matches recorded.")
+    }
+    if detail_rows.is_empty() {
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "Digital signature & watermarks"
+            status: if status == .NotRun { "Pending" } else { "None" }
+            tone: .Muted
+            note: summary.clone()
+        })
+    }
+
+    prov_types.FusionLayerSummary {
+        id: .ProvenanceWatermarks
+        title: "Digital Signature & Watermarks"
+        status
+        badge: move badge
+        summary: move summary
+        details: move details
+        detail_rows: move detail_rows
+        caveat: PROVENANCE_CAVEAT
+    }
+}
+
+priv fn build_metadata_layer(input: FusionInput, s: ExtractedSignals) -> prov_types.FusionLayerSummary {
+    let details: Vec<str> = []
+    let detail_rows: Vec<prov_types.FusionDetailRow> = []
+
+    for f in s.ai_metadata_findings {
+        details.push("Unsigned AI metadata: ${describe_finding(f)}")
+        let tech = match f.field_path {
+            .Some(p) => p.clone()
+            .None => f.technique.clone()
+        }
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "AI tag found"
+            tech: .Some(move tech)
+            status: "Flagged"
+            tone: .Flagged
+            note: f.summary.clone()
+        })
+    }
+    for f in s.non_ai_metadata_findings {
+        details.push("Non-AI file detail: ${describe_finding(f)}")
+        let tech = match f.field_path {
+            .Some(p) => p.clone()
+            .None => f.technique.clone()
+        }
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "File tag"
+            tech: .Some(move tech)
+            status: "Info"
+            tone: .Info
+            note: f.summary.clone()
+        })
+    }
+    for f in s.incomplete_metadata_findings {
+        details.push("Partial metadata coverage: ${f.summary}")
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "Metadata coverage"
+            status: "Partial"
+            tone: .Muted
+            note: f.summary.clone()
+        })
+    }
+
+    let double_comp = false
+    if input.jpeg_fingerprint is .Some(fp) {
+        double_comp = is_double_compression_suspected(fp)
+        let q_text = match fp.estimated_quality {
+            .Some(q) => "Q≈$q"
+            .None => "unknown quality"
+        }
+        let sub_text = subsampling_str(fp.subsampling)
+        let is_standard = fp.encoder_hint == .SoftwareLibjpegPillow
+        let annex_text = if is_standard {
+            "standard Annex-K tables"
+        } else {
+            "custom quantization tables"
+        }
+        let hint_text = jpeg_encoder_hint_str(fp.encoder_hint)
+        details.push("JPEG fingerprint: $q_text, subsampling $sub_text, $annex_text, encoder hint \"$hint_text\".")
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "JPEG encoder"
+            tech: .Some("$q_text · $sub_text")
+            status: if double_comp { "Re-saved" } else { "Info" }
+            tone: if double_comp { .Flagged } else { .Info }
+            note: if double_comp {
+                "Double compression suspected ($annex_text)."
+            } else if is_standard {
+                "Standard software quantization tables."
+            } else {
+                "Custom camera/app quantization tables."
+            }
+        })
+        if double_comp {
+            details.push("Double JPEG compression suspected (indicates re-saving or re-encoding; does not by itself prove AI).")
+        }
+        for note in fp.notes {
+            details.push("Container note: $note")
+        }
+    }
+
+    if s.metadata_status == .Some(.Error) || s.metadata_status == .Some(.Cancelled) {
+        let reason = match s.metadata_reason {
+            .Some(r) => r.clone()
+            .None => "failed to complete"
+        }
+        details.push("Metadata check error: $reason.")
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "Metadata parser"
+            status: "Error"
+            tone: .Flagged
+            note: move reason
+        })
+    }
+
+    let status = prov_types.FusionLayerStatus.NotRun
+    let badge = "Not run"
+    let summary = "Not checked yet."
+
+    if !s.ai_metadata_findings.is_empty() {
+        status = .AiClue
+        badge = "AI metadata"
+        if s.ai_metadata_findings.len() == 1u64 {
+            let first = s.ai_metadata_findings[0]
+            let fp_name = match first.field_path {
+                .Some(p) => p.clone()
+                .None => first.technique.clone()
+            }
+            summary = "Unsigned AI tag ($fp_name). Editable clue."
+        } else {
+            summary = "${s.ai_metadata_findings.len()} unsigned AI tags found. Editable clues."
+        }
+    } else if s.metadata_status == .Some(.Error) || s.metadata_status == .Some(.Cancelled) {
+        status = .Error
+        badge = "Failed"
+        summary = match s.metadata_reason {
+            .Some(r) => r.clone()
+            .None => "Metadata check failed."
+        }
+    } else if !s.incomplete_metadata_findings.is_empty() {
+        status = .Inconclusive
+        badge = "Partial"
+        summary = "Some metadata exceeded size limits."
+    } else if double_comp {
+        status = .Anomaly
+        badge = "Re-encoded JPEG"
+        summary = "No AI tags; JPEG tables suggest re-saving."
+    } else if s.metadata_status == .Some(.Completed) || input.jpeg_fingerprint.is_some() {
+        status = .Clean
+        if !s.non_ai_metadata_findings.is_empty() {
+            badge = "Non-AI tags"
+            summary = "Editing or camera tags found; no AI fields."
+        } else {
+            badge = "No AI tags"
+            summary = "No AI tags in EXIF, XMP, IPTC, or PNG."
+        }
+    } else if s.metadata_status == .Some(.Running) || s.metadata_status == .Some(.Queued) {
+        status = .NotRun
+        badge = "Running…"
+        summary = "Not checked yet."
+    }
+
+    if details.is_empty() {
+        details.push("No EXIF, XMP, IPTC, PNG text, or JPEG container anomalies recorded.")
+    }
+    if detail_rows.is_empty() {
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "Embedded headers"
+            tech: .Some("EXIF · XMP · IPTC · PNG")
+            status: if status == .NotRun { "Pending" } else { "None" }
+            tone: .Muted
+            note: "No AI generator fields found."
+        })
+    }
+
+    prov_types.FusionLayerSummary {
+        id: .MetadataContainer
+        title: "File Info & Metadata"
+        status
+        badge: move badge
+        summary: move summary
+        details: move details
+        detail_rows: move detail_rows
+        caveat: METADATA_CAVEAT
+    }
+}
+
+priv fn build_recapture_detail_row(recapture: RecaptureContext) -> Option<prov_types.FusionDetailRow> {
+    if recapture.likelihood == .None {
+        return .None
+    }
+    if recapture.likelihood == .LikelyPrintRecapture {
+        return .Some(prov_types.FusionDetailRow {
+            label: "Capture medium"
+            tech: .Some("Print recapture")
+            status: "Likely print"
+            tone: .Info
+            note: "Photo of a printed surface (analog hole). Printing strips digital credentials and watermarks; halftone dots and poster-on-wall contrast can elevate pixel checks."
+        })
+    }
+    let tech = match recapture.surface {
+        .LikelyScreen => "Screen recapture"
+        .LikelyPrint => "Print recapture"
+        .None | .AmbiguousPrintOrScreen => "Recapture"
+    }
+    let status = match recapture.surface {
+        .LikelyScreen => "Possible screen"
+        .LikelyPrint => "Possible print"
+        .None | .AmbiguousPrintOrScreen => "Print / screen"
+    }
+    let note = if !recapture.screen_vs_print_note.is_empty() {
+        recapture.screen_vs_print_note.clone()
+    } else {
+        recapture.summary.clone()
+    }
+    .Some(prov_types.FusionDetailRow {
+        label: "Capture medium"
+        tech: .Some(move tech)
+        status: move status
+        tone: .Info
+        note: move note
+    })
+}
+
+priv fn build_screenshot_detail_row(sc: ScreenshotContext) -> Option<prov_types.FusionDetailRow> {
+    if !sc.detected {
+        return .None
+    }
+    let clamped = if sc.removed_area_fraction < 0.0 {
+        0.0
+    } else if sc.removed_area_fraction > 1.0 {
+        1.0
+    } else {
+        sc.removed_area_fraction
+    }
+    let pct = (clamped * 100.0 + 0.5).to_u64()
+    .Some(prov_types.FusionDetailRow {
+        label: "Capture medium"
+        tech: .Some(if sc.layout_kind == .Letterbox { "Letterbox" } else { "Phone screenshot" })
+        status: if pct > 0u64 { "$pct% UI bars" } else { "Screenshot" }
+        tone: .Info
+        note: "Phone screenshot UI/letterbox bars detected. Screenshots strip history tags and can elevate compression, grain, and sharpness checks."
+    })
+}
+
+priv fn build_pixel_layer(
+    input: FusionInput,
+    suppress_for_print: bool,
+    suppress_for_screenshot: bool,
+) -> prov_types.FusionLayerSummary {
+    let has_recapture = match input.recapture {
+        .Some(rc) => rc.likelihood != .None
+        .None => false
+    }
+    let has_screenshot = match input.screenshot_context {
+        .Some(sc) => sc.detected
+        .None => false
+    }
+    let suppress_anomaly = suppress_for_print || suppress_for_screenshot
+    let pixel_caveat = if has_recapture {
+        PIXEL_RECAPTURE_CAVEAT
+    } else if has_screenshot {
+        PIXEL_SCREENSHOT_CAVEAT
+    } else {
+        PIXEL_CAVEAT
+    }
+
+    if input.pixel_error is .Some(err) {
+        return prov_types.FusionLayerSummary {
+            id: .PixelForensics
+            title: "Pixel Forensics"
+            status: .Error
+            badge: "Analysis failed"
+            summary: "Pixel and frequency analysis failed: $err"
+            details: ["Worker error: $err"]
+            detail_rows: [
+                prov_types.FusionDetailRow {
+                    label: "Pixel worker"
+                    status: "Error"
+                    tone: .Flagged
+                    note: err.clone()
+                }
+            ]
+            caveat: move pixel_caveat
+        }
+    }
+
+    let recapture_row: Option<prov_types.FusionDetailRow> = match input.recapture {
+        .Some(rc) => build_recapture_detail_row(rc)
+        .None => .None
+    }
+    let screenshot_row: Option<prov_types.FusionDetailRow> = if recapture_row.is_none() {
+        match input.screenshot_context {
+            .Some(sc) => build_screenshot_detail_row(sc)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+
+    let is_analyzed = match input.pixel_forensics {
+        .Some(pf) => pf.analyzed
+        .None => false
+    }
+
+    if !is_analyzed {
+        let details: Vec<str> = []
+        let detail_rows: Vec<prov_types.FusionDetailRow> = []
+        if recapture_row is .Some(rr) {
+            detail_rows.push(rr.clone())
+            if input.recapture is .Some(rc) {
+                details.push("Capture context: ${rc.summary}")
+                if !rc.screen_vs_print_note.is_empty() {
+                    details.push("Screen vs. print: ${rc.screen_vs_print_note}")
+                }
+            }
+        } else if screenshot_row is .Some(sr) {
+            detail_rows.push(sr.clone())
+            if input.screenshot_context is .Some(sc) {
+                details.push("Capture context (phone screenshot): ${sc.summary}")
+            }
+        }
+        details.push("Runs locally on a decoded copy without altering original bytes.")
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "Local pixel checks"
+            tech: .Some("ELA · Noise · 2D FFT · Bayer")
+            status: "Not run"
+            tone: .Muted
+            note: "Runs locally on a decoded copy without altering original bytes."
+        })
+        return prov_types.FusionLayerSummary {
+            id: .PixelForensics
+            title: "Pixel Forensics"
+            status: .NotRun
+            badge: "Not run"
+            summary: "ELA, noise, FFT, and Bayer checks haven't run yet."
+            details: move details
+            detail_rows: move detail_rows
+            caveat: move pixel_caveat
+        }
+    }
+
+    let .Some(pixel) = input.pixel_forensics else {
+        return prov_types.FusionLayerSummary {
+            id: .PixelForensics
+            title: "Pixel Forensics"
+            status: .NotRun
+            badge: "Not run"
+            summary: "ELA, noise, FFT, and Bayer checks haven't run yet."
+            caveat: move pixel_caveat
+        }
+    }
+
+    let anomaly_level = classify_pixel_anomaly_level(pixel)
+    let details: Vec<str> = []
+    let detail_rows: Vec<prov_types.FusionDetailRow> = []
+    let elevated_names: Vec<str> = []
+    let all_inconclusive = !pixel.indicators.is_empty()
+
+    if has_recapture {
+        if input.recapture is .Some(rc) {
+            details.push("Capture context: ${rc.summary}")
+            if !rc.screen_vs_print_note.is_empty() {
+                details.push("Screen vs. print: ${rc.screen_vs_print_note}")
+            }
+        }
+    } else if has_screenshot {
+        if input.screenshot_context is .Some(sc) {
+            details.push("Capture context (phone screenshot): ${sc.summary}")
+        }
+    }
+    if recapture_row is .Some(rr) {
+        detail_rows.push(rr.clone())
+    } else if screenshot_row is .Some(sr) {
+        detail_rows.push(sr.clone())
+    }
+
+    // Order flagged rows first, then typical, then inconclusive
+    let flagged_rows: Vec<prov_types.FusionDetailRow> = []
+    let ok_rows: Vec<prov_types.FusionDetailRow> = []
+    let muted_rows: Vec<prov_types.FusionDetailRow> = []
+
+    for ind in pixel.indicators {
+        let score_str = fmt_f64_safe(ind.score, 2u64)
+        let st_str = match ind.status {
+            .Elevated => "elevated"
+            .Typical => "typical"
+            .Inconclusive => "inconclusive"
+        }
+        details.push("${ind.label} ($st_str, index $score_str): ${ind.summary}")
+
+        let row_label = pixel_friendly_label(ind)
+        let row_tech = pixel_friendly_tech(ind)
+        match ind.status {
+            .Elevated => {
+                all_inconclusive = false
+                if ind.id != "cfa-demosaic" {
+                    elevated_names.push(ascii_lower(row_label))
+                }
+                flagged_rows.push(prov_types.FusionDetailRow {
+                    label: move row_label
+                    tech: move row_tech
+                    status: "Flagged"
+                    tone: .Flagged
+                    note: ind.summary.clone()
+                })
+            }
+            .Typical => {
+                all_inconclusive = false
+                ok_rows.push(prov_types.FusionDetailRow {
+                    label: move row_label
+                    tech: move row_tech
+                    status: "Normal"
+                    tone: .Ok
+                    note: ind.summary.clone()
+                })
+            }
+            .Inconclusive => {
+                muted_rows.push(prov_types.FusionDetailRow {
+                    label: move row_label
+                    tech: move row_tech
+                    status: "Unclear"
+                    tone: .Muted
+                    note: ind.summary.clone()
+                })
+            }
+        }
+    }
+
+    for r in move flagged_rows {
+        detail_rows.push(move r)
+    }
+    for r in move ok_rows {
+        detail_rows.push(move r)
+    }
+    for r in move muted_rows {
+        detail_rows.push(move r)
+    }
+
+    if details.is_empty() {
+        let lvl_str = match anomaly_level {
+            .Notable => "notable"
+            .Mild => "mild"
+            .None => "none"
+        }
+        details.push("Overall pixel anomaly level: $lvl_str.")
+    }
+    if detail_rows.is_empty() {
+        let lvl_str = match anomaly_level {
+            .Notable => "notable"
+            .Mild => "mild"
+            .None => "none"
+        }
+        detail_rows.push(prov_types.FusionDetailRow {
+            label: "Overall pixel check"
+            status: lvl_str.clone()
+            tone: if anomaly_level == .Notable && !suppress_anomaly { .Flagged } else { .Ok }
+            note: "Anomaly level: $lvl_str."
+        })
+    }
+
+    let status = prov_types.FusionLayerStatus.Clean
+    let badge = "Typical"
+    let summary = "No notable pixel or frequency anomalies."
+
+    if anomaly_level == .Notable && suppress_for_print {
+        status = .Inconclusive
+        badge = "Print context"
+        summary = "Pixel variations (such as halftone dots or poster-on-wall contrast) are expected on photographed prints and are not counted as AI-generation clues."
+    } else if anomaly_level == .Notable && suppress_for_screenshot {
+        status = .Inconclusive
+        badge = "Screenshot context"
+        summary = "Pixel variations (from flat app bars and crisp UI text) are expected on phone screenshots and are not counted as AI-generation clues."
+    } else if anomaly_level == .Notable {
+        status = .Anomaly
+        badge = "Notable anomalies"
+        summary = if !elevated_names.is_empty() {
+            "Unusual ${format_list(elevated_names)} — inspect the heatmap below."
+        } else {
+            "Notable pixel anomalies found. Inspect the heatmaps below."
+        }
+    } else if anomaly_level == .Mild {
+        status = .Inconclusive
+        badge = "Mild variations"
+        summary = if !elevated_names.is_empty() {
+            "Mild variation in ${format_list(elevated_names)} — consistent with routine edits."
+        } else {
+            "Mild pixel variations consistent with routine compression."
+        }
+    } else if all_inconclusive {
+        status = .Inconclusive
+        badge = "Inconclusive"
+        summary = "Inconclusive (small dimensions or heavy re-encoding)."
+    } else if has_recapture {
+        summary = "No notable pixel anomalies; recapture cues reflect the photographed surface."
+    }
+
+    prov_types.FusionLayerSummary {
+        id: .PixelForensics
+        title: "Pixel Forensics"
+        status
+        badge: move badge
+        summary: move summary
+        details: move details
+        detail_rows: move detail_rows
+        caveat: move pixel_caveat
+    }
+}
+
+priv fn build_visual_layer(
+    input: FusionInput,
+    effective_mode: VisualScanMode,
+    remote_stat: Vec<prov_types.Finding>,
+) -> prov_types.FusionLayerSummary {
+    let is_poster = effective_mode == .PrintedPoster
+    let visual_caveat = if is_poster { VISUAL_POSTER_CAVEAT } else { VISUAL_CAVEAT }
+
+    let remote_rows: Vec<prov_types.FusionDetailRow> = []
+    let remote_details: Vec<str> = []
+    for f in remote_stat {
+        let lvl = remote_statistical_level(f)
+        let lbl = remote_statistical_label(f)
+        let tech = match f.model {
+            .Some(m) => "External · $m"
+            .None => "External"
+        }
+        remote_rows.push(prov_types.FusionDetailRow {
+            label: "Google Verify AI"
+            tech: .Some(move tech)
+            status: move lbl
+            tone: remote_statistical_tone(lvl)
+            note: f.summary.clone()
+        })
+        remote_details.push(describe_finding(f))
+    }
+
+    if input.visual_error is .Some(err) {
+        let details: Vec<str> = ["Runtime error: $err"]
+        for d in move remote_details {
+            details.push(move d)
+        }
+        let rows: Vec<prov_types.FusionDetailRow> = [
+            prov_types.FusionDetailRow {
+                label: "Visual AI model"
+                status: "Error"
+                tone: .Flagged
+                note: err.clone()
+            }
+        ]
+        for r in move remote_rows {
+            rows.push(move r)
+        }
+        return prov_types.FusionLayerSummary {
+            id: .VisualModel
+            title: "Visual AI Model"
+            status: .Error
+            badge: "Model failed"
+            summary: "Local visual AI model scan failed: $err"
+            details: move details
+            detail_rows: move rows
+            caveat: move visual_caveat
+        }
+    }
+
+    if input.visual_model is .None {
+        if !remote_stat.is_empty() {
+            let primary = remote_stat[0]
+            let lvl = remote_statistical_level(primary)
+            let lbl = remote_statistical_label(primary)
+            let status = match lvl {
+                .Strong | .Moderate => prov_types.FusionLayerStatus.AiClue
+                .Low => prov_types.FusionLayerStatus.Clean
+                .Inconclusive => prov_types.FusionLayerStatus.Inconclusive
+            }
+            let badge = match lvl {
+                .Strong => "Verify AI: $lbl"
+                .Moderate => "Verify AI: Moderate"
+                .Low => "Verify AI: $lbl"
+                .Inconclusive => "Verify AI: Unclear"
+            }
+            remote_rows.push(prov_types.FusionDetailRow {
+                label: "On-device neural scan"
+                tech: .Some("Local")
+                status: "Not run"
+                tone: .Muted
+                note: "Local model has not run yet."
+            })
+            return prov_types.FusionLayerSummary {
+                id: .VisualModel
+                title: "Visual AI Model"
+                status
+                badge: move badge
+                summary: primary.summary.clone()
+                details: move remote_details
+                detail_rows: move remote_rows
+                caveat: move visual_caveat
+            }
+        }
+        return prov_types.FusionLayerSummary {
+            id: .VisualModel
+            title: "Visual AI Model"
+            status: .NotRun
+            badge: "Not run"
+            summary: "Opt-in on-device scan. Click below to run."
+            details: ["Weights download only when you opt in to Visual AI Scan."]
+            detail_rows: [
+                prov_types.FusionDetailRow {
+                    label: "On-device neural scan"
+                    tech: .Some("Local")
+                    status: "Not run"
+                    tone: .Muted
+                    note: "Opt-in only — never runs automatically."
+                }
+            ]
+            caveat: move visual_caveat
+        }
+    }
+
+    let .Some(vis) = input.visual_model else {
+        return prov_types.FusionLayerSummary {
+            id: .VisualModel
+            title: "Visual AI Model"
+            status: .NotRun
+            badge: "Not run"
+            summary: "Opt-in on-device scan. Click below to run."
+            caveat: move visual_caveat
+        }
+    }
+
+    let score_str = fmt_f64_safe(vis.ai_score, 3u64)
+    let is_ai_vis = vis.verdict == .StrongAiVisual || vis.verdict == .ModerateAiVisual
+    let details: Vec<str> = [
+        "Model: ${vis.model_label} (${vis.model_id}) · Local runtime."
+        "Raw model score: $score_str (uncalibrated statistical score, NOT an authorship probability)."
+    ]
+    if is_poster {
+        let mode_desc = if vis.descreened {
+            "rectified + selective 2D FFT halftone notch"
+        } else {
+            "rectified artwork"
+        }
+        details.push("Printed-poster mode ($mode_desc): stricter printed-poster thresholds apply; accuracy is substantially lower on photographed prints than on original digital files.")
+    }
+    let rows: Vec<prov_types.FusionDetailRow> = [
+        prov_types.FusionDetailRow {
+            label: "Pattern score"
+            tech: .Some("0–1 index")
+            status: move score_str
+            tone: if is_ai_vis { .Flagged } else if vis.verdict == .Inconclusive { .Muted } else { .Ok }
+            note: "Heuristic index — not a probability of AI authorship."
+        }
+        prov_types.FusionDetailRow {
+            label: "Model"
+            tech: .Some(if vis.is_deep_scan { "Deep Scan" } else { "Local" })
+            status: "On-device"
+            tone: .Info
+            note: vis.model_label.clone()
+        }
+    ]
+    if is_poster {
+        rows.push(prov_types.FusionDetailRow {
+            label: "Scan mode"
+            tech: .Some(if vis.descreened { "Poster · FFT notch" } else { "Poster" })
+            status: "Print mode"
+            tone: .Info
+            note: "Stricter printed-poster band validated on photographed prints; lower accuracy than digital originals."
+        })
+    }
+    for d in move remote_details {
+        details.push(move d)
+    }
+    for r in move remote_rows {
+        rows.push(move r)
+    }
+
+    let status = match vis.verdict {
+        .StrongAiVisual | .ModerateAiVisual => prov_types.FusionLayerStatus.AiClue
+        .Inconclusive => prov_types.FusionLayerStatus.Inconclusive
+        .NoStrongAiVisual => prov_types.FusionLayerStatus.Clean
+    }
+    let badge = if !vis.verdict_label.is_empty() {
+        vis.verdict_label.clone()
+    } else {
+        match vis.verdict {
+            .StrongAiVisual => "Strong visual AI clue"
+            .ModerateAiVisual => "Moderate visual AI clue"
+            .Inconclusive => "Inconclusive"
+            .NoStrongAiVisual => "No strong visual AI signal"
+        }
+    }
+
+    let remote_flagged = false
+    for f in remote_stat {
+        let lvl = remote_statistical_level(f)
+        if lvl == .Strong || lvl == .Moderate {
+            remote_flagged = true
+        }
+    }
+    if status != .AiClue && remote_flagged {
+        status = .AiClue
+        badge = "External AI clue"
+    }
+
+    prov_types.FusionLayerSummary {
+        id: .VisualModel
+        title: "Visual AI Model"
+        status
+        badge: move badge
+        summary: vis.summary.clone()
+        details: move details
+        detail_rows: move rows
+        caveat: move visual_caveat
+    }
+}
+
+/// Deterministic 4-layer signal fusion engine implementing exact cryptographic precedence,
+/// capture-context suppression for print recapture & phone screenshots, honest conflict
+/// surfacing, zero authorship probabilities, and the mandatory negative caveat.
+pub fn fuse_detection_signals(input: FusionInput) -> prov_types.SignalFusion {
+    let s = extract_signals(input)
+
+    let effective_mode: VisualScanMode = match input.visual_scan_mode {
+        .Some(m) => m
+        .None => match input.visual_model {
+            .Some(v) => v.scan_mode
+            .None => .Standard
+        }
+    }
+
+    let is_likely_print = match input.recapture {
+        .Some(rc) => rc.likelihood == .LikelyPrintRecapture
+        .None => false
+    }
+    let is_likely_screen = match input.recapture {
+        .Some(rc) => rc.surface == .LikelyScreen
+        .None => false
+    }
+    let is_poster_mode = effective_mode == .PrintedPoster
+    let is_screenshot = match input.screenshot_context {
+        .Some(sc) => sc.detected
+        .None => false
+    }
+
+    // Invariant: print/screen recapture, Poster Mode, or phone screenshot chrome suppresses
+    // Layer 3 pixel anomalies so capture artifacts never trigger AI tiers or conflict with C2PA.
+    let suppress_for_print = is_likely_print || is_likely_screen || is_poster_mode
+    let suppress_for_screenshot = is_screenshot && !suppress_for_print
+
+    let layer1 = build_provenance_layer(input, s)
+    let layer2 = build_metadata_layer(input, s)
+    let layer3 = build_pixel_layer(input, suppress_for_print, suppress_for_screenshot)
+    let layer4 = build_visual_layer(input, effective_mode, s.remote_statistical_findings)
+    let layers: Vec<prov_types.FusionLayerSummary> = [
+        move layer1
+        move layer2
+        move layer3
+        move layer4
+    ]
+
+    let has_trusted_ai_c2pa = !s.trusted_ai_c2pa.is_empty()
+    let has_trusted_ai_gen = !s.trusted_ai_gen.is_empty()
+    let has_trusted_ai_edit = !s.trusted_ai_edit.is_empty()
+    let has_trusted_ai_ingredient = !s.trusted_ai_ingredient.is_empty()
+    let has_vendor_wm = !s.vendor_watermarks.is_empty()
+    let has_trusted_capture = !s.trusted_capture_c2pa.is_empty()
+    let has_trusted_non_ai = !s.trusted_non_ai_c2pa.is_empty()
+
+    let has_strong_open_wm = !s.strong_open_watermarks.is_empty()
+    let has_moderate_open_wm = !s.moderate_open_watermarks.is_empty()
+    let has_stealth_wm = !s.stealth_watermarks.is_empty()
+    let has_untrusted_ai_c2pa = !s.untrusted_ai_c2pa.is_empty()
+    let has_unsigned_ai_meta = !s.ai_metadata_findings.is_empty()
+
+    let pixel_level: PixelAnomalyLevel = match input.pixel_forensics {
+        .Some(pf) => classify_pixel_anomaly_level(pf)
+        .None => .None
+    }
+    let has_actionable_pixel = pixel_level == .Notable && !suppress_for_print && !suppress_for_screenshot
+
+    let has_strong_visual = match input.visual_model {
+        .Some(v) => v.verdict == .StrongAiVisual
+        .None => false
+    }
+    let has_moderate_visual = match input.visual_model {
+        .Some(v) => v.verdict == .ModerateAiVisual
+        .None => false
+    }
+    let has_strong_remote_stat = false
+    let has_moderate_remote_stat = false
+    for f in s.remote_statistical_findings {
+        match remote_statistical_level(f) {
+            .Strong => has_strong_remote_stat = true
+            .Moderate => has_moderate_remote_stat = true
+            .Low | .Inconclusive => ()
+        }
+    }
+
+    // Precedence 1: Cryptographic conflict (trusted capture AND trusted AI gen / vendor watermark)
+    if has_trusted_capture && (has_trusted_ai_gen || has_vendor_wm) {
+        let conflicts: Vec<str> = []
+        let reasons: Vec<str> = ["Trusted camera capture C2PA credential present"]
+        if has_trusted_ai_gen {
+            conflicts.push("a trusted AI generation claim")
+            reasons.push("Conflicting trusted C2PA AI generation claim present")
+        }
+        if has_vendor_wm {
+            conflicts.push("an authoritative provider AI watermark")
+            reasons.push("Conflicting authoritative provider AI watermark detected")
+        }
+        return prov_types.SignalFusion {
+            tier: .Conflicting
+            title: "Conflicting provenance signals"
+            subtitle: "Trusted camera capture conflicts with ${format_list(conflicts)}. Review both below."
+            strength_label: "Conflicting records"
+            reasons: move reasons
+            caveat: "Conflicting provenance needs manual source review."
+            layers: move layers
+        }
+    }
+
+    // Precedence 2: Verified AI provenance (never overridden by Layer 3 or Layer 4)
+    if has_trusted_ai_c2pa || has_vendor_wm {
+        let title = "Verified AI provenance"
+        let subtitle = "A trusted Content Credential notes AI involvement."
+        let reasons: Vec<str> = []
+        if has_trusted_ai_gen {
+            title = "Verified AI generation"
+            subtitle = "A trusted Content Credential states AI generated this image."
+            reasons.push("Trusted C2PA credential declares AI generation (trainedAlgorithmicMedia)")
+        } else if has_trusted_ai_edit {
+            title = "Verified AI editing"
+            subtitle = if has_trusted_capture {
+                "Trusted record shows AI editing on a camera-captured image (does not mean the entire image was AI-generated)."
+            } else {
+                "Trusted record shows AI editing (does not mean the entire image was AI-generated)."
+            }
+            reasons.push("Trusted C2PA credential declares AI-assisted editing")
+        } else if has_trusted_ai_ingredient {
+            title = "Verified AI source material"
+            subtitle = "Trusted record lists an AI source ingredient (does not mean the entire final image was AI-generated)."
+            reasons.push("Trusted C2PA credential lists an AI-related source ingredient")
+        } else if has_vendor_wm {
+            title = "Verified provider AI watermark"
+            subtitle = "A provider detected its AI watermark in this image."
+            reasons.push("Authoritative remote provider detected its AI watermark")
+        } else {
+            reasons.push("Trusted C2PA credential notes AI involvement")
+        }
+        return prov_types.SignalFusion {
+            tier: .VerifiedAi
+            title: move title
+            subtitle: move subtitle
+            strength_label: "Verified provenance"
+            reasons: move reasons
+            caveat: "Provenance verifies the record or watermark, not whether the scene is real."
+            layers: move layers
+        }
+    }
+
+    // Precedence 3 & 4: Trusted camera capture (either conflicting with non-crypto AI clues, or verified-camera)
+    if has_trusted_capture {
+        let conflicts: Vec<str> = []
+        if has_strong_open_wm {
+            conflicts.push("a strong open AI watermark")
+        }
+        if has_stealth_wm {
+            conflicts.push("stealth AI parameters")
+        }
+        if has_unsigned_ai_meta {
+            conflicts.push("unsigned AI metadata")
+        }
+        if has_actionable_pixel {
+            conflicts.push("notable pixel anomalies")
+        }
+        if has_strong_visual {
+            conflicts.push(if is_poster_mode || is_likely_print {
+                "a strong poster visual AI clue"
+            } else {
+                "a strong visual AI scan clue"
+            })
+        }
+        if has_strong_remote_stat {
+            conflicts.push("a high Google Verify AI statistical signal")
+        }
+
+        if !conflicts.is_empty() {
+            let is_poster_conflict = has_strong_visual && (is_poster_mode || is_likely_print)
+            let reasons: Vec<str> = ["Trusted camera capture C2PA credential present"]
+            for c in conflicts {
+                reasons.push("Contradicted by $c")
+            }
+            let conflict_list = format_list(conflicts)
+            return prov_types.SignalFusion {
+                tier: .Conflicting
+                title: "Camera credential conflicts with other signals"
+                subtitle: if is_poster_conflict {
+                    "A trusted camera signed the photo you took — not how the printed poster inside it was made. Trusted camera capture credential conflicts with $conflict_list. Both are shown below."
+                } else {
+                    "Trusted camera capture credential conflicts with $conflict_list. Both are shown below."
+                }
+                strength_label: "Conflicting signals"
+                reasons: move reasons
+                caveat: if is_poster_conflict {
+                    "A trusted camera signature is never overridden; visual AI scores on photographed prints are heuristic screening clues, not proof."
+                } else {
+                    "Heuristic layers can false-positive and cannot invalidate a signature; signed photos can still capture screens or edits."
+                }
+                layers: move layers
+            }
+        }
+
+        let minor_notes: Vec<str> = []
+        let reasons: Vec<str> = ["Trusted camera capture C2PA credential validated"]
+        if has_moderate_visual {
+            minor_notes.push("a moderate visual model clue")
+            reasons.push("Minor note: moderate visual model clue (does not override C2PA)")
+        }
+        if pixel_level == .Mild {
+            minor_notes.push("mild pixel variations")
+            reasons.push("Minor note: mild pixel variations")
+        }
+        if suppress_for_print {
+            reasons.push("Print/screen recapture context suppressed Layer 3 pixel anomalies")
+        } else if suppress_for_screenshot {
+            reasons.push("Phone screenshot context suppressed Layer 3 pixel anomalies")
+        }
+        let minor_suffix = if !minor_notes.is_empty() {
+            " Minor heuristic note: ${format_list(minor_notes)}."
+        } else {
+            ""
+        }
+        let unrun = unrun_layer_note(layers)
+        return prov_types.SignalFusion {
+            tier: .VerifiedCamera
+            title: "Verified camera capture record"
+            subtitle: "Trusted camera capture record with no conflicting AI signals.$minor_suffix$unrun"
+            strength_label: "Verified camera"
+            reasons: move reasons
+            caveat: "Confirms a trusted camera signature; doesn't prove the depicted scene is unedited."
+            layers: move layers
+        }
+    }
+
+    // Collect at most 1 independent trigger per non-cryptographic layer (L1..L4)
+    let triggers: Vec<str> = []
+
+    if has_strong_open_wm {
+        let lbls: Vec<str> = []
+        for h in s.strong_open_watermarks {
+            lbls.push(watermark_label(h))
+        }
+        triggers.push("strong open watermark (${format_list(lbls)})")
+    } else if has_stealth_wm {
+        let lbls: Vec<str> = []
+        for h in s.stealth_watermarks {
+            lbls.push(watermark_label(h))
+        }
+        triggers.push("stealth PNG info (${format_list(lbls)})")
+    } else if has_moderate_open_wm {
+        let lbls: Vec<str> = []
+        for h in s.moderate_open_watermarks {
+            lbls.push(watermark_label(h))
+        }
+        triggers.push("moderate open watermark (${format_list(lbls)})")
+    } else if has_untrusted_ai_c2pa {
+        triggers.push("an AI Content Credential from an untrusted signer")
+    }
+
+    if has_unsigned_ai_meta {
+        triggers.push("unsigned AI metadata")
+    }
+
+    if has_actionable_pixel {
+        let elev_names: Vec<str> = []
+        if input.pixel_forensics is .Some(pf) {
+            for ind in pf.indicators {
+                if ind.id != "cfa-demosaic" && ind.status == .Elevated {
+                    elev_names.push(ascii_lower(pixel_friendly_label(ind)))
+                }
+            }
+        }
+        if !elev_names.is_empty() {
+            triggers.push("pixel clues in ${format_list(elev_names)}")
+        } else {
+            triggers.push("notable pixel anomalies")
+        }
+    }
+
+    if has_strong_visual {
+        triggers.push(if is_poster_mode {
+            "a strong poster visual AI clue"
+        } else {
+            "a strong visual AI scan clue"
+        })
+    } else if has_moderate_visual {
+        triggers.push(if is_poster_mode {
+            "a moderate poster visual AI clue"
+        } else {
+            "a moderate visual AI scan clue"
+        })
+    } else if has_strong_remote_stat {
+        triggers.push("a high Google Verify AI statistical signal")
+    } else if has_moderate_remote_stat {
+        triggers.push("a moderate Google Verify AI statistical signal")
+    }
+
+    // Precedence 5: Strong open watermark OR >= 2 corroborating independent AI layers -> StrongAiSignals
+    if has_strong_open_wm || triggers.len() >= 2u64 {
+        let trigger_text = format_list(triggers)
+        let unrun = unrun_layer_note(layers)
+        let reasons: Vec<str> = []
+        for t in triggers {
+            reasons.push("Triggered: $t")
+        }
+        let strength = if has_strong_visual || has_moderate_visual {
+            "Visual clues · not signed proof"
+        } else {
+            "Strong clues · not signed proof"
+        }
+        return prov_types.SignalFusion {
+            tier: .StrongAiSignals
+            title: "Strong AI signals found"
+            subtitle: "Flagged $trigger_text. Strong clues, but not a verified digital signature.$unrun"
+            strength_label: move strength
+            reasons: move reasons
+            caveat: "Strong leads when checks agree, but not verified digital proof."
+            layers: move layers
+        }
+    }
+
+    // Precedence 6: Exactly 1 non-cryptographic AI layer triggered -> PossibleAiSignals
+    if triggers.len() == 1u64 {
+        let only = triggers[0].clone()
+        let unrun = unrun_layer_note(layers)
+        return prov_types.SignalFusion {
+            tier: .PossibleAiSignals
+            title: "Possible AI signals found"
+            subtitle: "Flagged $only. Single clue — not proof.$unrun"
+            strength_label: "Single clue"
+            reasons: ["Single non-cryptographic layer triggered: $only"]
+            caveat: "A single visual or file clue can be edited or triggered by normal photo edits."
+            layers: move layers
+        }
+    }
+
+    // Precedence 7: Invalid/incomplete C2PA, zero completed layers, pending, errors, or inconclusive core
+    if !s.invalid_or_incomplete_c2pa.is_empty() {
+        let unrun = unrun_layer_note(layers)
+        return prov_types.SignalFusion {
+            tier: .Incomplete
+            title: "Content Credentials could not be verified"
+            subtitle: "Validation failed or required info was missing (does not prove tampering).$unrun"
+            strength_label: "Unverified"
+            reasons: ["Embedded or referenced C2PA Content Credentials could not be verified"]
+            caveat: prov_types.NEGATIVE_CAVEAT
+            layers: move layers
+        }
+    }
+
+    let pixel_completed = match input.pixel_forensics {
+        .Some(pf) => pf.analyzed
+        .None => false
+    }
+    let has_any_completed = s.completed_count > 0u64
+        || input.watermarks.is_some()
+        || input.jpeg_fingerprint.is_some()
+        || pixel_completed
+        || input.visual_model.is_some()
+
+    if !has_any_completed {
+        let pending = s.pending_count > 0u64
+        return prov_types.SignalFusion {
+            tier: .Incomplete
+            title: if pending { "Checks still running" } else { "Checks could not finish" }
+            subtitle: if pending { "Updating as each layer finishes." } else { "No detection layers completed." }
+            strength_label: if pending { "Running" } else { "Incomplete" }
+            reasons: [if pending { "Checks are still running" } else { "No detection layers completed" }]
+            caveat: prov_types.NEGATIVE_CAVEAT
+            layers: move layers
+        }
+    }
+
+    let has_layer_error = s.error_count > 0u64
+        || input.watermark_error.is_some()
+        || input.pixel_error.is_some()
+        || input.visual_error.is_some()
+    let has_inconclusive_core = !s.incomplete_metadata_findings.is_empty() || s.has_inconclusive_core_finding
+
+    if s.pending_count > 0u64 {
+        return prov_types.SignalFusion {
+            tier: .Incomplete
+            title: "Checks still running"
+            subtitle: "No AI signals in completed layers yet."
+            strength_label: "Running"
+            reasons: ["One or more detection checks are still running"]
+            caveat: prov_types.NEGATIVE_CAVEAT
+            layers: move layers
+        }
+    }
+
+    if has_layer_error || has_inconclusive_core {
+        let unrun = unrun_layer_note(layers)
+        let reasons: Vec<str> = []
+        if has_layer_error {
+            reasons.push("One or more layers returned an error or were cancelled")
+        }
+        if has_inconclusive_core {
+            reasons.push("Core metadata or provenance check hit limits or was inconclusive")
+        }
+        return prov_types.SignalFusion {
+            tier: .Incomplete
+            title: "Some checks did not complete"
+            subtitle: "A layer failed or hit limits — missing signals aren't a clean result.$unrun"
+            strength_label: "Incomplete"
+            reasons: move reasons
+            caveat: prov_types.NEGATIVE_CAVEAT
+            layers: move layers
+        }
+    }
+
+    // Precedence 8: Trusted non-AI edit record OR clean negative (both carry NEGATIVE_CAVEAT)
+    let unrun = unrun_layer_note(layers)
+    if has_trusted_non_ai {
+        return prov_types.SignalFusion {
+            tier: .NoSignals
+            title: "Verified edit record — no AI signals"
+            subtitle: "Trusted non-AI record; no AI clues found.$unrun"
+            strength_label: "Verified edit record"
+            reasons: ["Trusted non-AI Content Credentials present with no AI signals"]
+            caveat: prov_types.NEGATIVE_CAVEAT
+            layers: move layers
+        }
+    }
+
+    let neg_reasons: Vec<str> = ["No provenance, watermark, metadata, or actionable AI signals detected"]
+    if suppress_for_print {
+        neg_reasons.push("Print/screen recapture context suppressed Layer 3 pixel anomalies")
+    } else if suppress_for_screenshot {
+        neg_reasons.push("Phone screenshot context suppressed Layer 3 pixel anomalies")
+    }
+    prov_types.SignalFusion {
+        tier: .NoSignals
+        title: "No AI signals found"
+        subtitle: "No provenance, metadata, or AI signals detected.$unrun"
+        strength_label: "No signals"
+        reasons: move neg_reasons
+        caveat: prov_types.NEGATIVE_CAVEAT
+        layers: move layers
+    }
+}

@@ -1,0 +1,329 @@
+namespace prov_domain
+
+priv fn make_check(
+    checker_id: str,
+    status: prov_types.RunStatus,
+    move findings: Vec<prov_types.Finding>,
+    reason_code: Option<str>,
+) -> prov_types.CheckResult {
+    let loc = if checker_id.starts_with("local-") {
+        prov_types.CheckLocation.Local
+    } else {
+        prov_types.CheckLocation.Provider
+    }
+    prov_types.CheckResult {
+        scan_id: "test-scan"
+        checker_id: checker_id.clone()
+        location: loc
+        status
+        findings: move findings
+        reason_code: reason_code.clone()
+    }
+}
+
+test "headline rule 1: no completed checks distinguishes running vs failed" {
+    let running = derive_headline([
+        make_check("local-c2pa", .Running, [], .None)
+        make_check("local-metadata", .Queued, [], .None)
+    ])
+    assert running.kind == .Incomplete
+    assert running.tone == .Caution
+    assert running.title == "Checks still running"
+    assert running.caveat == prov_types.NEGATIVE_CAVEAT
+
+    let failed = derive_headline([
+        make_check("local-c2pa", .Error, [], .Some("timeout"))
+        make_check("local-metadata", .Unavailable, [], .Some("disabled"))
+    ])
+    assert failed.kind == .Incomplete
+    assert failed.tone == .Caution
+    assert failed.title == "We couldn't finish checking"
+    assert failed.coverage.failed.len() == 1u64
+    assert failed.coverage.unavailable.len() == 1u64
+}
+
+test "headline rule 2: contradictory trusted provenance triggers Review conflict" {
+    let c2pa_conflict = make_check("local-c2pa", .Completed, [
+        prov_types.Finding {
+            kind: .C2pa
+            technique: "c2pa"
+            detection: .Detected
+            validation: .Trusted
+            scope: .Capture
+            ai_related: false
+            summary: "Digital camera capture"
+        }
+        prov_types.Finding {
+            kind: .C2pa
+            technique: "c2pa"
+            detection: .Detected
+            validation: .Trusted
+            scope: .Generation
+            ai_related: true
+            summary: "AI generated"
+        }
+    ], .None)
+    let h = derive_headline([move c2pa_conflict])
+    assert h.kind == .Review
+    assert h.tone == .Conflict
+    assert h.title == "Conflicting information found"
+
+    // Also conflict when trusted camera capture disagrees with provider watermark generation
+    let wm_conflict = derive_headline([
+        make_check("local-c2pa", .Completed, [
+            prov_types.Finding {
+                kind: .C2pa
+                technique: "c2pa"
+                detection: .Detected
+                validation: .Trusted
+                scope: .Capture
+                ai_related: false
+                summary: "Camera capture"
+            }
+        ], .None)
+        make_check("openai-provenance", .Completed, [
+            prov_types.Finding {
+                kind: .Watermark
+                technique: "synthid"
+                detection: .Detected
+                validation: .NotApplicable
+                scope: .Generation
+                ai_related: true
+                issuer: .Some("OpenAI")
+                summary: "Provider watermark"
+            }
+        ], .None)
+    ])
+    assert wm_conflict.kind == .Review
+    assert wm_conflict.tone == .Conflict
+}
+
+test "headline rule 3: authoritative AI provenance preserves exact scope titles" {
+    let h_gen = derive_headline([
+        make_check("local-c2pa", .Completed, [
+            prov_types.Finding {
+                kind: .C2pa
+                technique: "c2pa"
+                detection: .Detected
+                validation: .Trusted
+                scope: .Generation
+                ai_related: true
+                summary: "AI gen"
+            }
+        ], .None)
+    ])
+    assert h_gen.kind == .AiProvenance
+    assert h_gen.tone == .Ai
+    assert h_gen.title == "Made with AI"
+
+    let h_edit = derive_headline([
+        make_check("local-c2pa", .Completed, [
+            prov_types.Finding {
+                kind: .C2pa
+                technique: "c2pa"
+                detection: .Detected
+                validation: .Trusted
+                scope: .Edit
+                ai_related: true
+                summary: "AI edit"
+            }
+        ], .None)
+    ])
+    assert h_edit.kind == .AiProvenance
+    assert h_edit.title == "AI editing found"
+
+    let h_ing = derive_headline([
+        make_check("local-c2pa", .Completed, [
+            prov_types.Finding {
+                kind: .C2pa
+                technique: "c2pa"
+                detection: .Detected
+                validation: .Trusted
+                scope: .Ingredient
+                ai_related: true
+                summary: "AI ingredient"
+            }
+        ], .None)
+    ])
+    assert h_ing.kind == .AiProvenance
+    assert h_ing.title == "AI in source material"
+
+    let h_wm = derive_headline([
+        make_check("openai-provenance", .Completed, [
+            prov_types.Finding {
+                kind: .Watermark
+                technique: "synthid"
+                detection: .Detected
+                validation: .NotApplicable
+                scope: .Unknown
+                ai_related: true
+                summary: "Provider watermark"
+            }
+        ], .None)
+    ])
+    assert h_wm.kind == .AiProvenance
+    assert h_wm.title == "AI provenance found"
+}
+
+test "headline rule 4 & 5: untrusted AI metadata/C2PA vs invalid C2PA exclusion invariant" {
+    let h_meta = derive_headline([
+        make_check("local-metadata", .Completed, [
+            prov_types.Finding {
+                kind: .Metadata
+                technique: "png-text"
+                detection: .Detected
+                validation: .NotApplicable
+                scope: .Generation
+                ai_related: true
+                field_path: .Some("png-text:parameters")
+                summary: "Unsigned AI parameters"
+            }
+        ], .None)
+    ])
+    assert h_meta.kind == .AiRelated
+    assert h_meta.tone == .Ai
+    assert h_meta.title == "Possible AI involvement"
+
+    // Valid signature but untrusted signer with AI claim -> AiRelated (not AiProvenance!)
+    let h_untrusted_ai = derive_headline([
+        make_check("local-c2pa", .Completed, [
+            prov_types.Finding {
+                kind: .C2pa
+                technique: "c2pa"
+                detection: .Detected
+                validation: .ValidUntrusted
+                scope: .Generation
+                ai_related: true
+                summary: "Untrusted signer AI claim"
+            }
+        ], .None)
+    ])
+    assert h_untrusted_ai.kind == .AiRelated
+
+    // CRITICAL INVARIANT: AI assertion inside an INVALID manifest must fall through to UnverifiedCredentials
+    let h_invalid_ai = derive_headline([
+        make_check("local-c2pa", .Completed, [
+            prov_types.Finding {
+                kind: .C2pa
+                technique: "c2pa"
+                detection: .Detected
+                validation: .Invalid
+                scope: .Generation
+                ai_related: true
+                summary: "Corrupted asset hash mismatch"
+            }
+        ], .None)
+    ])
+    assert h_invalid_ai.kind == .UnverifiedCredentials
+    assert h_invalid_ai.tone == .Caution
+    assert h_invalid_ai.title == "Image history couldn't be verified"
+
+    // Un-fetched remote manifest (Incomplete + Inconclusive) -> UnverifiedCredentials
+    let h_remote = derive_headline([
+        make_check("local-c2pa", .Completed, [
+            prov_types.Finding {
+                kind: .C2pa
+                technique: "c2pa"
+                detection: .Inconclusive
+                validation: .Incomplete
+                scope: .Unknown
+                ai_related: false
+                summary: "Remote manifest not fetched locally"
+            }
+        ], .None)
+    ])
+    assert h_remote.kind == .UnverifiedCredentials
+    assert h_remote.tone == .Caution
+}
+
+test "headline rule 6: trusted vs untrusted non-AI credentials tone distinction" {
+    let h_trusted = derive_headline([
+        make_check("local-c2pa", .Completed, [
+            prov_types.Finding {
+                kind: .C2pa
+                technique: "c2pa"
+                detection: .Detected
+                validation: .Trusted
+                scope: .Capture
+                ai_related: false
+                summary: "Trusted camera"
+            }
+        ], .None)
+    ])
+    assert h_trusted.kind == .Credentials
+    assert h_trusted.tone == .Verified
+    assert !is_untrusted_signer_headline(h_trusted)
+
+    // Untrusted signer MUST be Caution (amber), NEVER Verified (green)!
+    let h_untrusted = derive_headline([
+        make_check("local-c2pa", .Completed, [
+            prov_types.Finding {
+                kind: .C2pa
+                technique: "c2pa"
+                detection: .Detected
+                validation: .ValidUntrusted
+                scope: .Capture
+                ai_related: false
+                summary: "Valid sig, untrusted signer"
+            }
+        ], .None)
+    ])
+    assert h_untrusted.kind == .Credentials
+    assert h_untrusted.tone == .Caution
+    assert is_untrusted_signer_headline(h_untrusted)
+    assert h_untrusted.detail.contains("not confirmed by the trust list")
+}
+
+test "headline rule 7 & 8: errors never collapse to no-signals; non-AI editors stay no-signals" {
+    // Error in one check with empty other check -> Incomplete (NEVER NoSignals!)
+    let h_err = derive_headline([
+        make_check("local-metadata", .Completed, [], .None)
+        make_check("local-c2pa", .Error, [], .Some("worker_timeout"))
+    ])
+    assert h_err.kind == .Incomplete
+    assert h_err.tone == .Caution
+    assert h_err.coverage.completed.len() == 1u64
+    assert h_err.coverage.failed.len() == 1u64
+
+    // Non-AI edit tool (Adobe Photoshop) + clean C2PA -> NoSignals with NEGATIVE_CAVEAT
+    let h_edit_tool = derive_headline([
+        make_check("local-c2pa", .Completed, [], .None)
+        make_check("local-metadata", .Completed, [
+            prov_types.Finding {
+                kind: .Metadata
+                technique: "png-text"
+                detection: .Detected
+                validation: .NotApplicable
+                scope: .Edit
+                ai_related: false
+                field_path: .Some("png-text:Software")
+                summary: "Adobe Photoshop 25.0"
+            }
+        ], .None)
+        make_check("openai-provenance", .Unavailable, [], .Some("public_activation_not_approved"))
+    ])
+    assert h_edit_tool.kind == .NoSignals
+    assert h_edit_tool.tone == .Neutral
+    assert h_edit_tool.title == "No background information found"
+    assert h_edit_tool.caveat == prov_types.NEGATIVE_CAVEAT
+    assert h_edit_tool.coverage.completed.len() == 2u64
+    assert h_edit_tool.coverage.unavailable.len() == 1u64
+
+    // Evidence guide matches canonical headline
+    let guide = derive_evidence_guide([
+        make_check("local-c2pa", .Completed, [
+            prov_types.Finding {
+                kind: .C2pa
+                technique: "c2pa"
+                detection: .Detected
+                validation: .ValidUntrusted
+                scope: .Edit
+                ai_related: false
+                summary: "Signed photo"
+            }
+        ], .None)
+    ])
+    assert guide.kind == .UntrustedCredentials
+    assert guide.tone == .Caution
+    assert guide.is_untrusted_signer
+}

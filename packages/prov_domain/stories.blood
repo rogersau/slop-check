@@ -1,0 +1,1619 @@
+namespace prov_domain
+
+// ============================================================================
+// 1. Camera Story (`derive_camera_story`)
+// ============================================================================
+
+/// Inputs for deriving a plain-English, non-proof camera story from EXIF/metadata/C2PA.
+pub struct CameraStoryInput {
+    pub forensics: Option<prov_types.ForensicContext> = .None
+    pub metadata: Option<prov_types.MetadataSummary> = .None
+    pub c2pa: Option<prov_types.C2paReport> = .None
+}
+
+priv fn format_camera_name(make: Option<str>, model: Option<str>) -> Option<str> {
+    let clean_make: Option<str> = match make {
+        .Some(m) => {
+            let t = m.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        }
+        .None => .None
+    }
+    let clean_model: Option<str> = match model {
+        .Some(m) => {
+            let t = m.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        }
+        .None => .None
+    }
+
+    match (clean_make, clean_model) {
+        (.Some(mk), .Some(md)) => {
+            let mk_low = ascii_lower(mk)
+            let md_low = ascii_lower(md)
+            let words = std.text.split_whitespace(mk_low)
+            let first_word = if !words.is_empty() { words[0].clone() } else { "" }
+            if md_low.starts_with(mk_low) || (first_word.len() >= 3u64 && md_low.starts_with(first_word)) {
+                .Some(md.clone())
+            } else {
+                .Some("$mk $md")
+            }
+        }
+        (.None, .Some(md)) => .Some(md.clone())
+        (.Some(mk), .None) => .Some(mk.clone())
+        (.None, .None) => .None
+    }
+}
+
+priv fn parse_ymd_hm(raw: str) -> Option<(i64, i64, i64, Option<(i64, i64)>)> {
+    let trimmed = raw.trim()
+    if trimmed.len() < 10u64 {
+        return .None
+    }
+    // Accept YYYY-MM-DD or YYYY:MM:DD with optional " HH:MM" or "THH:MM"
+    let sep1 = trimmed.byte(4u64)
+    let sep2 = trimmed.byte(7u64)
+    if (sep1 != 45u8 && sep1 != 58u8) || (sep2 != 45u8 && sep2 != 58u8) {
+        return .None
+    }
+    let b_y = std.text.Builder.new()
+    b_y.push_str_range(trimmed, 0u64, 4u64)
+    let b_m = std.text.Builder.new()
+    b_m.push_str_range(trimmed, 5u64, 2u64)
+    let b_d = std.text.Builder.new()
+    b_d.push_str_range(trimmed, 8u64, 2u64)
+
+    let parsed: Option<(i64, i64, i64)> = try {
+        let y = std.num.parse_i64(b_y.finish())?
+        let mo = std.num.parse_i64(b_m.finish())?
+        let d = std.num.parse_i64(b_d.finish())?
+        Option.Some((y, mo, d))
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None
+    }
+    let .Some((y, mo, d)) = parsed else {
+        return .None
+    }
+
+    if trimmed.len() >= 16u64 && (trimmed.byte(10u64) == 32u8 || trimmed.byte(10u64) == 84u8) && trimmed.byte(13u64) == 58u8 {
+        let b_h = std.text.Builder.new()
+        b_h.push_str_range(trimmed, 11u64, 2u64)
+        let b_min = std.text.Builder.new()
+        b_min.push_str_range(trimmed, 14u64, 2u64)
+        let hm: Option<(i64, i64)> = try {
+            let h = std.num.parse_i64(b_h.finish())?
+            let mi = std.num.parse_i64(b_min.finish())?
+            Option.Some((h, mi))
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => Option.None
+        }
+        return .Some((y, mo, d, hm))
+    }
+    .Some((y, mo, d, .None))
+}
+
+priv fn is_modified_before_captured(captured_at: Option<str>, modified_at: Option<str>) -> bool {
+    let .Some(cap_s) = captured_at else {
+        return false
+    }
+    let .Some(mod_s) = modified_at else {
+        return false
+    }
+    let .Some((cy, cmo, cd, chm)) = parse_ymd_hm(cap_s) else {
+        return false
+    }
+    let .Some((my, mmo, md, mhm)) = parse_ymd_hm(mod_s) else {
+        return false
+    }
+    let cap_day = cy * 10000i64 + cmo * 100i64 + cd
+    let mod_day = my * 10000i64 + mmo * 100i64 + md
+    if mod_day != cap_day {
+        return mod_day < cap_day
+    }
+    match (chm, mhm) {
+        (.Some((ch, cm)), .Some((mh, mm))) => (mh * 60i64 + mm) < (ch * 60i64 + cm)
+        (.Some(_), .None) | (.None, .Some(_)) | (.None, .None) => false
+    }
+}
+
+priv fn collect_story_software_names(input: CameraStoryInput) -> Vec<str> {
+    let out: Vec<str> = []
+    if input.forensics is .Some(fc) {
+        for sw in fc.software_tools {
+            push_unique_ci(mut out, sw)
+        }
+        if fc.camera is .Some(cam) {
+            if cam.software is .Some(csw) {
+                push_unique_ci(mut out, csw)
+            }
+        }
+    }
+    if input.metadata is .Some(md) {
+        for entry in md.entries {
+            if !entry.redacted && !entry.value.is_empty() {
+                let tail = ascii_lower(last_colon_tail(entry.key))
+                if tail == "software" || tail == "creatortool" || tail == "generator" {
+                    push_unique_ci(mut out, entry.value)
+                }
+            }
+        }
+    }
+    if input.c2pa is .Some(c2pa) {
+        for gen in c2pa.claim_generators {
+            push_unique_ci(mut out, gen)
+        }
+    }
+    out
+}
+
+priv fn detect_camera_story_ai_signals(input: CameraStoryInput, software_names: Vec<str>) -> Vec<str> {
+    let signals: Vec<str> = []
+    if input.forensics is .Some(fc) {
+        if fc.digital_source is .Some(dst) {
+            if dst.is_ai {
+                push_unique_str(mut signals, "IPTC ${dst.code}")
+            }
+        }
+    }
+    if input.metadata is .Some(md) {
+        for f in md.findings {
+            if f.ai_related && f.scope == .Generation {
+                let fp_low = match f.field_path {
+                    .Some(p) => ascii_lower(p)
+                    .None => ""
+                }
+                if fp_low.contains("digitalsourcetype") {
+                    push_unique_str(mut signals, "IPTC AI generation tag")
+                } else if f.technique == "png-text" {
+                    push_unique_str(mut signals, "AI generator PNG parameters/workflow")
+                } else if f.technique == "iptc" {
+                    push_unique_str(mut signals, "IPTC AI generation credit")
+                } else {
+                    push_unique_str(mut signals, "AI generator software/parameter metadata")
+                }
+            }
+        }
+    }
+    for sw in software_names {
+        if matches_ai_generator_software(sw) {
+            push_unique_str(mut signals, "AI tool tag ($sw)")
+        }
+    }
+    if input.c2pa is .Some(c2pa) {
+        for act in c2pa.actions {
+            if act.ai_related && act.scope == .Generation {
+                push_unique_str(mut signals, "C2PA AI generation action")
+                break
+            }
+        }
+    }
+    signals
+}
+
+priv fn has_forensic_delivery_clue(fc: prov_types.ForensicContext, clue_id: str) -> bool {
+    for clue in fc.delivery_clues {
+        if clue.id == clue_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Derives a plain-English, strictly non-proof camera story (e.g. `"Shot on LEICA M11-P"`),
+/// exposure/lens/ICC pills, and factual consistency cues, or honest explanation when absent.
+pub fn derive_camera_story(input: CameraStoryInput) -> prov_types.CameraStory {
+    let software_names = collect_story_software_names(input)
+
+    let cam_opt: Option<prov_types.ForensicCamera> = match input.forensics {
+        .Some(fc) => fc.camera.clone()
+        .None => .None
+    }
+
+    let .Some(cam) = cam_opt else {
+        let kind = "none"
+        let subtitle = "This file does not include camera hardware or exposure EXIF tags. Absence of camera tags is common after messaging, screenshots, or web downloads and does not prove AI generation."
+        let pills: Vec<prov_types.CameraSpecPill> = []
+
+        if input.forensics is .Some(fc) {
+            if has_forensic_delivery_clue(fc, "retina-screenshot") {
+                kind = "screenshot"
+                subtitle = "No camera EXIF tags found; color profile and DPI match a screen capture profile. Screenshots strip original camera metadata."
+            } else if has_forensic_delivery_clue(fc, "stripped-reencode") {
+                kind = "stripped"
+                subtitle = "No camera EXIF tags found; container structure matches a stripped or re-saved copy (common on social media and messaging apps) and does not prove AI generation."
+            }
+            if fc.color_space is .Some(cs) {
+                if !cs.trim().is_empty() {
+                    pills.push(prov_types.CameraSpecPill {
+                        id: "color-profile"
+                        label: "Color profile"
+                        value: cs.trim()
+                    })
+                }
+            }
+            if fc.dpi is .Some(dpi) {
+                if !dpi.trim().is_empty() {
+                    pills.push(prov_types.CameraSpecPill {
+                        id: "dpi"
+                        label: "Resolution"
+                        value: dpi.trim()
+                    })
+                }
+            }
+        }
+
+        return prov_types.CameraStory {
+            has_camera_story: false
+            kind: move kind
+            title: "No camera or lens metadata found"
+            subtitle: move subtitle
+            pills: move pills
+            consistency_cues: []
+            caveat: CAMERA_STORY_CAVEAT
+        }
+    }
+
+    let camera_name = format_camera_name(cam.make, cam.model)
+    let lens_name: Option<str> = match cam.lens {
+        .Some(l) => {
+            let t = l.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        }
+        .None => .None
+    }
+
+    let kind = if camera_name.is_some() {
+        "camera"
+    } else if lens_name.is_some() {
+        "lens"
+    } else {
+        "settings"
+    }
+
+    let title = match camera_name {
+        .Some(cn) => "Shot on $cn"
+        .None => match lens_name {
+            .Some(ln) => "Lens recorded: $ln"
+            .None => "Camera settings recorded in file"
+        }
+    }
+
+    let pills: Vec<prov_types.CameraSpecPill> = []
+    if lens_name is .Some(ln) {
+        pills.push(prov_types.CameraSpecPill { id: "lens", label: "Lens", value: ln.clone() })
+    }
+    if cam.focal_length is .Some(fl) {
+        if !fl.trim().is_empty() {
+            pills.push(prov_types.CameraSpecPill { id: "focal-length", label: "Focal length", value: fl.trim() })
+        }
+    }
+    if cam.aperture is .Some(ap) {
+        if !ap.trim().is_empty() {
+            pills.push(prov_types.CameraSpecPill { id: "aperture", label: "Aperture", value: ap.trim() })
+        }
+    }
+    if cam.shutter_speed is .Some(sh) {
+        if !sh.trim().is_empty() {
+            pills.push(prov_types.CameraSpecPill { id: "shutter", label: "Shutter speed", value: sh.trim() })
+        }
+    }
+    if cam.iso is .Some(iso) {
+        if !iso.trim().is_empty() {
+            pills.push(prov_types.CameraSpecPill { id: "iso", label: "ISO", value: iso.trim() })
+        }
+    }
+    if cam.flash is .Some(fls) {
+        if !fls.trim().is_empty() {
+            pills.push(prov_types.CameraSpecPill { id: "flash", label: "Flash", value: fls.trim() })
+        }
+    }
+    if cam.white_balance is .Some(wb) {
+        if !wb.trim().is_empty() {
+            pills.push(prov_types.CameraSpecPill { id: "white-balance", label: "White balance", value: wb.trim() })
+        }
+    }
+    if cam.exposure_bias is .Some(eb) {
+        if !eb.trim().is_empty() {
+            pills.push(prov_types.CameraSpecPill { id: "exposure-bias", label: "Exposure bias", value: eb.trim() })
+        }
+    }
+    if cam.metering_mode is .Some(mm) {
+        if !mm.trim().is_empty() {
+            pills.push(prov_types.CameraSpecPill { id: "metering", label: "Metering", value: mm.trim() })
+        }
+    }
+    if input.forensics is .Some(fc) {
+        if fc.color_space is .Some(cs) {
+            if !cs.trim().is_empty() {
+                pills.push(prov_types.CameraSpecPill { id: "color-profile", label: "Color profile", value: cs.trim() })
+            }
+        }
+        if fc.dpi is .Some(dpi) {
+            if !dpi.trim().is_empty() {
+                pills.push(prov_types.CameraSpecPill { id: "dpi", label: "Resolution", value: dpi.trim() })
+            }
+        }
+    }
+
+    let summary_parts: Vec<str> = []
+    match (camera_name, lens_name) {
+        (.Some(cn), .Some(ln)) => summary_parts.push("This file claims it was captured on $cn using $ln.")
+        (.Some(cn), .None) => summary_parts.push("This file claims it was captured on $cn.")
+        (.None, .Some(ln)) => summary_parts.push("This file records lens metadata ($ln).")
+        (.None, .None) => summary_parts.push("This file includes camera exposure settings.")
+    }
+
+    let lead_specs: Vec<str> = []
+    for p in pills {
+        if p.id == "focal-length" || p.id == "aperture" || p.id == "shutter" || p.id == "iso" {
+            lead_specs.push(p.value.clone())
+        }
+    }
+    if !lead_specs.is_empty() {
+        summary_parts.push("Recorded settings: ${std.text.join(lead_specs, " · ")}.")
+    }
+    if cam.captured_at is .Some(cap_at) {
+        if !cap_at.trim().is_empty() {
+            summary_parts.push("Claimed capture time: ${cap_at.trim()}.")
+        }
+    }
+
+    // Factual consistency cues
+    let cues: Vec<prov_types.CameraConsistencyCue> = []
+    if is_modified_before_captured(cam.captured_at, cam.modified_at) {
+        let mod_s = cam.modified_at ?? ""
+        let cap_s = cam.captured_at ?? ""
+        cues.push(prov_types.CameraConsistencyCue {
+            id: "modified-before-captured"
+            tone: .Caution
+            message: "Saved date ($mod_s) is earlier than recorded capture date ($cap_s). This can happen due to timezone offsets, wrong device clocks, or edited metadata."
+        })
+    }
+
+    let editing_apps: Vec<str> = []
+    for sw in software_names {
+        if matches_editing_software(sw) && !matches_ai_generator_software(sw) {
+            editing_apps.push(sw.clone())
+        }
+    }
+    if !editing_apps.is_empty() {
+        let shown: Vec<str> = []
+        let limit = if editing_apps.len() < 3u64 { editing_apps.len() } else { 3u64 }
+        for i in 0u64..limit {
+            shown.push(editing_apps[i].clone())
+        }
+        cues.push(prov_types.CameraConsistencyCue {
+            id: "edited-after-capture"
+            tone: .Info
+            message: "Camera tags present alongside editing software (${std.text.join(shown, ", ")}). Exporting in photo software is normal and does not mean AI was used."
+        })
+    }
+
+    let has_camera_hw = cam.make.is_some() || cam.model.is_some() || cam.lens.is_some()
+    if has_camera_hw {
+        let ai_sigs = detect_camera_story_ai_signals(input, software_names)
+        if !ai_sigs.is_empty() {
+            let hw_label = match camera_name {
+                .Some(cn) => cn.clone()
+                .None => match lens_name {
+                    .Some(ln) => ln.clone()
+                    .None => "camera hardware"
+                }
+            }
+            let shown_sigs: Vec<str> = []
+            let limit = if ai_sigs.len() < 2u64 { ai_sigs.len() } else { 2u64 }
+            for i in 0u64..limit {
+                shown_sigs.push(ai_sigs[i].clone())
+            }
+            cues.push(prov_types.CameraConsistencyCue {
+                id: "camera-and-ai-mix"
+                tone: .Caution
+                message: "Unusual mix: camera hardware EXIF ($hw_label) appears alongside ${format_list(shown_sigs)}. Rely on the full evidence list rather than camera tags alone."
+            })
+        }
+    }
+
+    prov_types.CameraStory {
+        has_camera_story: true
+        kind: move kind
+        title: move title
+        subtitle: std.text.join(summary_parts, " ")
+        pills: move pills
+        consistency_cues: move cues
+        caveat: CAMERA_STORY_CAVEAT
+    }
+}
+
+// ============================================================================
+// 2. Generator Attribution (`derive_generator_attribution`)
+// ============================================================================
+
+/// Inputs for honest Layer 1/2 generator/tool attribution.
+/// Never guesses a specific brand from a binary visual AI score.
+pub struct GeneratorAttributionInput {
+    pub c2pa: Option<prov_types.C2paReport> = .None
+    pub watermarks: Option<prov_types.WatermarkReport> = .None
+    pub metadata: Option<prov_types.MetadataSummary> = .None
+    pub forensics: Option<prov_types.ForensicContext> = .None
+    pub remote_findings: Vec<prov_types.Finding> = []
+    pub visual_model: Option<VisualModelSignal> = .None
+}
+
+priv struct ToolMatch {
+    tool_name: str
+    family: str
+}
+
+priv fn match_curated_tool(raw: str, in_c2pa_with_ai: bool) -> Option<ToolMatch> {
+    let cleaned = sanitize_text(raw, 240u64)
+    if cleaned.is_empty() {
+        return .None
+    }
+    let low = ascii_lower(cleaned)
+
+    // OpenAI (DALL-E / ChatGPT / GPT Image / Sora / OpenAI)
+    if contains_phrase_tokens(low, ["dall", "e"])
+        || contains_phrase_tokens(low, ["dall", "e2"])
+        || contains_phrase_tokens(low, ["dall", "e3"])
+        || contains_word(low, "dalle")
+        || contains_word(low, "dalle2")
+        || contains_word(low, "dalle3")
+    {
+        return .Some(ToolMatch { tool_name: "OpenAI DALL-E", family: "OpenAI" })
+    }
+    if contains_word(low, "chatgpt") || contains_phrase_tokens(low, ["gpt", "image"]) {
+        return .Some(ToolMatch { tool_name: "OpenAI ChatGPT / GPT Image", family: "OpenAI" })
+    }
+    if contains_prefixed_variant(low, "sora", ["ai", "video", "image"], true) {
+        return .Some(ToolMatch { tool_name: "OpenAI Sora", family: "OpenAI" })
+    }
+    if contains_word(low, "openai") {
+        return .Some(ToolMatch { tool_name: "OpenAI (ChatGPT / DALL-E)", family: "OpenAI" })
+    }
+
+    // Adobe Firefly (never plain Photoshop without AI context)
+    if contains_phrase_tokens(low, ["adobe", "firefly"])
+        || contains_prefixed_variant(low, "firefly", ["image", "ai", "gen", "generative", "model"], true)
+        || (in_c2pa_with_ai && contains_word(low, "firefly"))
+    {
+        return .Some(ToolMatch { tool_name: "Adobe Firefly", family: "Adobe" })
+    }
+
+    // Google Imagen / Gemini (never plain Google Pixel without AI context)
+    if contains_phrase_tokens(low, ["google", "imagen"])
+        || contains_prefixed_variant(low, "imagen", ["fast", "ultra"], true)
+    {
+        return .Some(ToolMatch { tool_name: "Google Imagen", family: "Google" })
+    }
+    if contains_phrase_tokens(low, ["google", "gemini"])
+        || contains_phrase_tokens(low, ["nano", "banana"])
+        || contains_prefixed_variant(low, "gemini", ["ai", "pro", "flash", "ultra", "nano", "image", "imagen", "exp", "live", "advanced", "thinking"], true)
+    {
+        return .Some(ToolMatch { tool_name: "Google Gemini / Imagen", family: "Google" })
+    }
+    if contains_phrase_tokens(low, ["google", "ai"]) {
+        return .Some(ToolMatch { tool_name: "Google AI (Imagen / Gemini)", family: "Google" })
+    }
+
+    // Microsoft Designer / Bing Image Creator
+    if contains_phrase_tokens(low, ["microsoft", "designer"]) {
+        return .Some(ToolMatch { tool_name: "Microsoft Designer", family: "Microsoft" })
+    }
+    if contains_phrase_tokens(low, ["bing", "image", "creator"]) {
+        return .Some(ToolMatch { tool_name: "Microsoft Bing Image Creator", family: "Microsoft" })
+    }
+
+    // Midjourney
+    if contains_word(low, "midjourney") {
+        return .Some(ToolMatch { tool_name: "Midjourney", family: "Midjourney" })
+    }
+
+    // ComfyUI
+    if contains_word(low, "comfyui") {
+        return .Some(ToolMatch { tool_name: "ComfyUI", family: "ComfyUI" })
+    }
+
+    // AUTOMATIC1111 / Forge
+    if contains_word(low, "automatic1111")
+        || contains_word(low, "a1111")
+        || contains_phrase_tokens(low, ["sd", "webui", "forge"])
+        || contains_phrase_tokens(low, ["stable", "diffusion", "webui", "forge"])
+        || contains_phrase_tokens(low, ["webui", "reforge"])
+    {
+        return .Some(ToolMatch { tool_name: "AUTOMATIC1111 / Forge", family: "Stable Diffusion" })
+    }
+
+    // InvokeAI
+    if contains_word(low, "invokeai") {
+        return .Some(ToolMatch { tool_name: "InvokeAI", family: "InvokeAI" })
+    }
+
+    // SwarmUI
+    if contains_word(low, "swarmui") {
+        return .Some(ToolMatch { tool_name: "SwarmUI", family: "SwarmUI" })
+    }
+
+    // Black Forest Labs / Flux
+    if contains_phrase_tokens(low, ["black", "forest", "labs"])
+        || contains_prefixed_variant(low, "flux", ["dev", "schnell", "pro", "kontext", "ultra", "fill", "canny", "depth", "redux", "ai"], true)
+    {
+        return .Some(ToolMatch { tool_name: "Black Forest Labs Flux", family: "Black Forest Labs" })
+    }
+
+    // Stable Diffusion / SDXL & ecosystem UIs
+    if contains_word(low, "sdxl") || contains_phrase_tokens(low, ["stable", "diffusion", "xl"]) {
+        return .Some(ToolMatch { tool_name: "Stable Diffusion XL (SDXL)", family: "Stable Diffusion" })
+    }
+    if contains_phrase_tokens(low, ["stable", "diffusion"])
+        || contains_phrase_tokens(low, ["stability", "ai"])
+        || contains_word(low, "dreamstudio")
+    {
+        return .Some(ToolMatch { tool_name: "Stable Diffusion", family: "Stable Diffusion" })
+    }
+    if contains_word(low, "fooocus") {
+        return .Some(ToolMatch { tool_name: "Fooocus (Stable Diffusion)", family: "Stable Diffusion" })
+    }
+    if contains_phrase_tokens(low, ["draw", "things"]) {
+        return .Some(ToolMatch { tool_name: "Draw Things", family: "Open-Source / Local Diffusion" })
+    }
+    if contains_word(low, "civitai") {
+        return .Some(ToolMatch { tool_name: "Civitai Generator", family: "Open-Source / Local Diffusion" })
+    }
+
+    // NovelAI
+    if contains_word(low, "novelai") {
+        return .Some(ToolMatch { tool_name: "NovelAI", family: "NovelAI" })
+    }
+
+    // xAI / Grok
+    if contains_phrase_tokens(low, ["xai", "grok"])
+        || contains_prefixed_variant(low, "grok", ["ai", "imagine", "image", "aurora"], true)
+    {
+        return .Some(ToolMatch { tool_name: "xAI Grok", family: "xAI" })
+    }
+
+    // Ideogram, Recraft, Meta AI, Amazon Titan / Nova Canvas
+    if contains_word(low, "ideogram") {
+        return .Some(ToolMatch { tool_name: "Ideogram", family: "Ideogram" })
+    }
+    if contains_word(low, "recraft") {
+        return .Some(ToolMatch { tool_name: "Recraft", family: "Recraft" })
+    }
+    if contains_phrase_tokens(low, ["meta", "ai"]) {
+        return .Some(ToolMatch { tool_name: "Meta AI", family: "Meta" })
+    }
+    if contains_phrase_tokens(low, ["nova", "canvas"]) || contains_phrase_tokens(low, ["amazon", "titan"]) {
+        return .Some(ToolMatch { tool_name: "Amazon Nova Canvas / Titan", family: "Amazon" })
+    }
+
+    // Other curated AI tools
+    if contains_prefixed_variant(low, "leonardo", ["ai", "phoenix", "diffusion", "kino", "vision"], false) {
+        return .Some(ToolMatch { tool_name: "Leonardo AI", family: "Other AI Tool" })
+    }
+    if contains_phrase_tokens(low, ["playground", "ai"]) {
+        return .Some(ToolMatch { tool_name: "Playground AI", family: "Other AI Tool" })
+    }
+    if contains_prefixed_variant(low, "krea", ["ai", "realtime", "image", "video", "flux"], false) {
+        return .Some(ToolMatch { tool_name: "Krea AI", family: "Other AI Tool" })
+    }
+    if contains_prefixed_variant(low, "bria", ["ai", "fibo", "image", "diffusion"], false) {
+        return .Some(ToolMatch { tool_name: "Bria AI", family: "Other AI Tool" })
+    }
+    if contains_prefixed_variant(low, "luma", ["ai", "labs", "photon", "ray"], false)
+        || contains_phrase_tokens(low, ["dream", "machine"])
+    {
+        return .Some(ToolMatch { tool_name: "Luma AI", family: "Other AI Tool" })
+    }
+    if contains_prefixed_variant(low, "runway", ["ml", "ai", "gen"], false) {
+        return .Some(ToolMatch { tool_name: "Runway", family: "Other AI Tool" })
+    }
+    if contains_word(low, "seedream") {
+        return .Some(ToolMatch { tool_name: "Seedream", family: "Other AI Tool" })
+    }
+    if contains_phrase_tokens(low, ["qwen", "image"]) {
+        return .Some(ToolMatch { tool_name: "Qwen Image", family: "Other AI Tool" })
+    }
+
+    // Vendor-level C2PA matches ONLY when the signed manifest explicitly declares AI actions/ingredients
+    if in_c2pa_with_ai {
+        if contains_word(low, "adobe") {
+            return if contains_word(low, "photoshop") {
+                .Some(ToolMatch { tool_name: "Adobe Photoshop (Generative AI)", family: "Adobe" })
+            } else {
+                .Some(ToolMatch { tool_name: "Adobe Firefly / Adobe AI", family: "Adobe" })
+            }
+        }
+        if contains_word(low, "google") {
+            return .Some(ToolMatch { tool_name: "Google AI (Imagen / Gemini)", family: "Google" })
+        }
+        if contains_word(low, "microsoft") {
+            return .Some(ToolMatch { tool_name: "Microsoft Designer / Copilot", family: "Microsoft" })
+        }
+    }
+
+    .None
+}
+
+priv fn c2pa_ai_scope_phrase(c2pa: prov_types.C2paReport) -> str {
+    for act in c2pa.actions {
+        if act.ai_related && act.scope == .Generation {
+            return "AI image generation"
+        }
+    }
+    for act in c2pa.actions {
+        if act.ai_related && act.scope == .Edit {
+            return "AI-assisted editing"
+        }
+    }
+    for ing in c2pa.ingredients {
+        if ing.ai_related {
+            return "an AI-marked ingredient in edit history"
+        }
+    }
+    for f in c2pa.findings {
+        if f.ai_related {
+            match f.scope {
+                .Generation => return "AI image generation"
+                .Edit => return "AI-assisted editing"
+                .Ingredient => return "an AI-marked ingredient in edit history"
+                .Capture | .Unknown => ()
+            }
+        }
+    }
+    "AI involvement"
+}
+
+priv fn strip_version_slash(raw: str) -> str {
+    let idx_opt: Option<u64> = try {
+        let i = raw.find("/")?
+        Option.Some(i)
+    } catch {
+        NotFound => Option.None
+    }
+    match idx_opt {
+        .Some(i) => {
+            let b = std.text.Builder.new()
+            b.push_str_range(raw, 0u64, i)
+            sanitize_text(b.finish(), 72u64)
+        }
+        .None => sanitize_text(raw, 72u64)
+    }
+}
+
+priv fn extract_c2pa_attributions(c2pa: prov_types.C2paReport) -> Vec<prov_types.GeneratorAttributionEntry> {
+    if !c2pa.manifest_present {
+        return []
+    }
+    let has_ai_action = false
+    for act in c2pa.actions {
+        if act.ai_related {
+            has_ai_action = true
+        }
+    }
+    for ing in c2pa.ingredients {
+        if ing.ai_related {
+            has_ai_action = true
+        }
+    }
+    for f in c2pa.findings {
+        if f.ai_related && f.detection == .Detected {
+            has_ai_action = true
+        }
+    }
+
+    let candidates: Vec<str> = []
+    for gen in c2pa.claim_generators {
+        candidates.push(gen.clone())
+    }
+    if c2pa.signature is .Some(sig) {
+        if sig.issuer is .Some(iss) {
+            candidates.push(iss.clone())
+        }
+        if sig.common_name is .Some(cn) {
+            candidates.push(cn.clone())
+        }
+    }
+
+    let matched: Option<ToolMatch> = .None
+    let matched_source: Option<str> = .None
+
+    for cand in candidates {
+        if match_curated_tool(cand, has_ai_action) is .Some(hit) {
+            let is_dedicated = has_ai_action
+                || hit.family == "OpenAI"
+                || hit.family == "Midjourney"
+                || hit.family == "Black Forest Labs"
+                || hit.family == "Ideogram"
+                || hit.family == "Recraft"
+                || hit.tool_name == "Adobe Firefly"
+                || hit.tool_name == "Google Imagen"
+                || hit.tool_name == "Microsoft Designer"
+                || hit.tool_name == "Microsoft Bing Image Creator"
+            if is_dedicated {
+                matched = .Some(move hit)
+                matched_source = .Some(sanitize_text(cand, 72u64))
+                break
+            }
+        }
+    }
+
+    if matched.is_none() && has_ai_action {
+        let fallback_raw: Option<str> = if !c2pa.claim_generators.is_empty() {
+            .Some(c2pa.claim_generators[0].clone())
+        } else if c2pa.signature is .Some(sig) {
+            match sig.issuer {
+                .Some(iss) => .Some(iss.clone())
+                .None => sig.common_name.clone()
+            }
+        } else {
+            .None
+        }
+        if fallback_raw is .Some(raw) {
+            let cleaned = strip_version_slash(raw)
+            if !cleaned.is_empty() {
+                matched = .Some(ToolMatch { tool_name: move cleaned, family: "Other AI Tool" })
+                matched_source = .Some(sanitize_text(raw, 72u64))
+            }
+        }
+    }
+
+    let .Some(m) = matched else {
+        return []
+    }
+
+    let scope_text = c2pa_ai_scope_phrase(c2pa)
+    let issuer_note = match c2pa.signature {
+        .Some(sig) => match sig.issuer {
+            .Some(iss) => " Signed by ${sanitize_text(iss, 72u64)}."
+            .None => ""
+        }
+        .None => ""
+    }
+    let agent_note = match matched_source {
+        .Some(src) => " Claim generator: $src."
+        .None => ""
+    }
+
+    if c2pa.trust_status == .Trusted && has_ai_action {
+        return [
+            prov_types.GeneratorAttributionEntry {
+                tool_name: m.tool_name.clone()
+                family: m.family.clone()
+                trust_level: .Verified
+                source_field: .Some("Verified C2PA credential")
+                summary: "Trusted cryptographic Content Credentials declare $scope_text.$issuer_note$agent_note"
+            }
+        ]
+    }
+
+    if c2pa.trust_status == .ValidUntrusted {
+        return [
+            prov_types.GeneratorAttributionEntry {
+                tool_name: m.tool_name.clone()
+                family: m.family.clone()
+                trust_level: .Clue
+                source_field: .Some("C2PA credential (untrusted signer)")
+                summary: "Cryptographically intact Content Credentials mention $scope_text, but the signing certificate is not on the trusted list.$issuer_note$agent_note"
+            }
+        ]
+    }
+
+    let ev_label = if c2pa.trust_status == .Invalid {
+        "Invalid C2PA credential"
+    } else {
+        "Unverified C2PA credential"
+    }
+    let detail = if c2pa.trust_status == .Invalid {
+        "Found in a C2PA manifest whose signature failed verification — treat as an unverified clue only.$agent_note"
+    } else {
+        "Found in a C2PA manifest whose verification state was incomplete — treat as an unverified clue only.$agent_note"
+    }
+    [
+        prov_types.GeneratorAttributionEntry {
+            tool_name: m.tool_name.clone()
+            family: m.family.clone()
+            trust_level: .Clue
+            source_field: .Some(move ev_label)
+            summary: move detail
+        }
+    ]
+}
+
+priv fn extract_watermark_attributions(wm: prov_types.WatermarkReport) -> Vec<prov_types.GeneratorAttributionEntry> {
+    let entries: Vec<prov_types.GeneratorAttributionEntry> = []
+    for hit in wm.hits {
+        if !hit.ai_related {
+            continue
+        }
+        match hit.technique {
+            .SdDwtDct => {
+                let low_var = ascii_lower(hit.variant)
+                let tool_name = if low_var.starts_with("stablediffusionv1") {
+                    "Stable Diffusion v1"
+                } else {
+                    "Stable Diffusion / Diffusers (SDXL / SD v2)"
+                }
+                let acc_text = match hit.bit_accuracy {
+                    .Some(acc) => " (${format_rate_as_percent(acc)} watermark bit match)"
+                    .None => ""
+                }
+                entries.push(prov_types.GeneratorAttributionEntry {
+                    tool_name: move tool_name
+                    family: "Stable Diffusion"
+                    trust_level: .Clue
+                    source_field: .Some("DwtDct watermark")
+                    summary: "Matched the open-source Stable Diffusion / Diffusers DwtDct frequency watermark (${sanitize_text(hit.variant, 48u64)})$acc_text. Local clue, not a cryptographic signature."
+                })
+            }
+            .StealthPngInfo => {
+                entries.push(prov_types.GeneratorAttributionEntry {
+                    tool_name: "NovelAI / Stealth PNGInfo tool"
+                    family: "NovelAI"
+                    trust_level: .Clue
+                    source_field: .Some("Stealth PNG watermark")
+                    summary: "Detected hidden pixel-bit stealth PNG metadata (${sanitize_text(hit.variant, 48u64)}; contents redacted). Commonly written by NovelAI and AUTOMATIC1111 stealth-pnginfo extensions — local clue, not cryptographic proof."
+                })
+            }
+        }
+    }
+    entries
+}
+
+priv fn structural_metadata_attribution(key: str) -> Option<prov_types.GeneratorAttributionEntry> {
+    let low = ascii_lower(key.trim())
+    if low == "description:midjourney-job" {
+        return .Some(prov_types.GeneratorAttributionEntry {
+            tool_name: "Midjourney"
+            family: "Midjourney"
+            trust_level: .Clue
+            source_field: .Some("Midjourney Job ID metadata")
+            summary: "Found a Midjourney UUID Job ID pattern in PNG Description metadata (contents redacted; editable clue, not cryptographic proof)."
+        })
+    }
+    if low == "prompt:comfyui-graph" || low == "workflow" || low == "comfyui" {
+        return .Some(prov_types.GeneratorAttributionEntry {
+            tool_name: "ComfyUI"
+            family: "ComfyUI"
+            trust_level: .Clue
+            source_field: .Some("ComfyUI workflow metadata")
+            summary: "Found ComfyUI node-graph or workflow JSON metadata embedded in the file (contents redacted; editable clue, not cryptographic proof)."
+        })
+    }
+    if low == "parameters" || low == "usercomment:ai-parameters" {
+        return .Some(prov_types.GeneratorAttributionEntry {
+            tool_name: "AUTOMATIC1111 / Forge"
+            family: "Stable Diffusion"
+            trust_level: .Clue
+            source_field: .Some("SD WebUI parameters metadata")
+            summary: "Found Stable Diffusion WebUI generation parameters metadata (commonly written by AUTOMATIC1111, Forge, or compatible tools; contents redacted)."
+        })
+    }
+    if low == "invokeai_metadata" || low == "invokeai_graph" || low == "sd-metadata" || low == "dream" {
+        return .Some(prov_types.GeneratorAttributionEntry {
+            tool_name: "InvokeAI"
+            family: "InvokeAI"
+            trust_level: .Clue
+            source_field: .Some("InvokeAI metadata chunk")
+            summary: "Found InvokeAI generation metadata chunks embedded in the file (contents redacted; editable clue, not cryptographic proof)."
+        })
+    }
+    if low == "sui_image_params" {
+        return .Some(prov_types.GeneratorAttributionEntry {
+            tool_name: "SwarmUI"
+            family: "SwarmUI"
+            trust_level: .Clue
+            source_field: .Some("SwarmUI metadata chunk")
+            summary: "Found SwarmUI generation parameter fields (sui_image_params) embedded in the file (contents redacted; editable clue)."
+        })
+    }
+    if low == "comment:novelai-params" || low == "novelai_metadata" {
+        return .Some(prov_types.GeneratorAttributionEntry {
+            tool_name: "NovelAI"
+            family: "NovelAI"
+            trust_level: .Clue
+            source_field: .Some("NovelAI metadata chunk")
+            summary: "Found NovelAI generation parameter fields embedded in the file (contents redacted; editable clue, not cryptographic proof)."
+        })
+    }
+    if low == "generation_data" {
+        return .Some(prov_types.GeneratorAttributionEntry {
+            tool_name: "Local Diffusion Tool (generation_data)"
+            family: "Open-Source / Local Diffusion"
+            trust_level: .Clue
+            source_field: .Some("Generation metadata chunk")
+            summary: "Found an embedded generation_data metadata field commonly written by local diffusion tools (contents redacted; editable clue)."
+        })
+    }
+    .None
+}
+
+priv fn is_metadata_value_field(key: str) -> bool {
+    let low = ascii_lower(key.trim())
+    low == "software"
+        || low == "xmp:creatortool"
+        || low == "generator"
+        || low == "iptc:credit"
+        || low == "iptc:source"
+}
+
+priv fn extract_metadata_attributions(
+    metadata: Option<prov_types.MetadataSummary>,
+    forensics: Option<prov_types.ForensicContext>,
+) -> Vec<prov_types.GeneratorAttributionEntry> {
+    let entries: Vec<prov_types.GeneratorAttributionEntry> = []
+
+    if metadata is .Some(md) {
+        for entry in md.entries {
+            if structural_metadata_attribution(entry.key) is .Some(hit) {
+                entries.push(move hit)
+                continue
+            }
+            if !entry.redacted && !entry.value.is_empty() && is_metadata_value_field(entry.key) {
+                if match_curated_tool(entry.value, false) is .Some(matched) {
+                    let src_label = "${metadata_source_str(entry.source)} (${entry.key})"
+                    entries.push(prov_types.GeneratorAttributionEntry {
+                        tool_name: matched.tool_name.clone()
+                        family: matched.family.clone()
+                        trust_level: .Clue
+                        source_field: .Some(move src_label)
+                        summary: "Unsigned metadata field \"${entry.key}\" reads \"${sanitize_text(entry.value, 72u64)}\". Metadata is easily edited or stripped — treat as a clue, not proof."
+                    })
+                }
+            }
+        }
+    }
+
+    if forensics is .Some(fc) {
+        for sw in fc.software_tools {
+            if match_curated_tool(sw, false) is .Some(matched) {
+                let already = for existing in entries {
+                    if existing.family == matched.family && existing.tool_name == matched.tool_name {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !already {
+                    entries.push(prov_types.GeneratorAttributionEntry {
+                        tool_name: matched.tool_name.clone()
+                        family: matched.family.clone()
+                        trust_level: .Clue
+                        source_field: .Some("Software metadata tag")
+                        summary: "Unsigned software metadata tag reads \"${sanitize_text(sw, 72u64)}\". Metadata is easily edited or stripped — treat as a clue, not proof."
+                    })
+                }
+            }
+        }
+    }
+
+    entries
+}
+
+priv fn extract_remote_attributions(remote_findings: Vec<prov_types.Finding>) -> Vec<prov_types.GeneratorAttributionEntry> {
+    let entries: Vec<prov_types.GeneratorAttributionEntry> = []
+    for f in remote_findings {
+        if f.detection != .Detected || !f.ai_related || f.kind == .Unknown {
+            continue
+        }
+        let parts: Vec<str> = []
+        if f.issuer is .Some(iss) {
+            if !iss.is_empty() { parts.push(iss.clone()) }
+        }
+        if f.model is .Some(mdl) {
+            if !mdl.is_empty() { parts.push(mdl.clone()) }
+        }
+        if !f.summary.is_empty() {
+            parts.push(f.summary.clone())
+        }
+        let search_text = std.text.join(parts, " ")
+        let matched = match_curated_tool(search_text, f.kind == .C2pa)
+
+        let model_suffix = match f.model {
+            .Some(m) => " (${sanitize_text(m, 48u64)})"
+            .None => ""
+        }
+
+        if f.kind == .Watermark {
+            let family = match matched {
+                .Some(m) => m.family.clone()
+                .None => "Other AI Tool"
+            }
+            let tool_name = match matched {
+                .Some(m) => match f.model {
+                    .Some(mdl) => if ascii_lower(m.tool_name).contains(ascii_lower(mdl)) {
+                        m.tool_name.clone()
+                    } else {
+                        "${m.tool_name}$model_suffix"
+                    }
+                    .None => m.tool_name.clone()
+                }
+                .None => match f.issuer {
+                    .Some(iss) => "${sanitize_text(iss, 72u64)}$model_suffix"
+                    .None => "Remote provider watermark (${sanitize_text(f.technique, 48u64)})"
+                }
+            }
+            let ts_note = match f.generated_at {
+                .Some(ts) => " Reported timestamp: ${sanitize_text(ts, 48u64)}."
+                .None => ""
+            }
+            entries.push(prov_types.GeneratorAttributionEntry {
+                tool_name: move tool_name
+                family: move family
+                trust_level: .Verified
+                source_field: .Some("Remote provider watermark")
+                summary: "${sanitize_text(f.summary, 180u64)}$ts_note"
+            })
+        } else if f.kind == .C2pa {
+            let is_trusted = f.validation == .Trusted
+            let family = match matched {
+                .Some(m) => m.family.clone()
+                .None => "Other AI Tool"
+            }
+            let tool_name = match matched {
+                .Some(m) => match f.model {
+                    .Some(mdl) => if ascii_lower(m.tool_name).contains(ascii_lower(mdl)) {
+                        m.tool_name.clone()
+                    } else {
+                        "${m.tool_name}$model_suffix"
+                    }
+                    .None => m.tool_name.clone()
+                }
+                .None => match f.issuer {
+                    .Some(iss) => "${sanitize_text(iss, 72u64)}$model_suffix"
+                    .None => "C2PA AI credential (remote)"
+                }
+            }
+            entries.push(prov_types.GeneratorAttributionEntry {
+                tool_name: move tool_name
+                family: move family
+                trust_level: if is_trusted { .Verified } else { .Clue }
+                source_field: .Some(if is_trusted { "Remote verified C2PA" } else { "Remote C2PA (untrusted signer)" })
+                summary: sanitize_text(f.summary, 200u64)
+            })
+        }
+    }
+    entries
+}
+
+priv fn dedupe_and_order_attributions(raw: Vec<prov_types.GeneratorAttributionEntry>) -> Vec<prov_types.GeneratorAttributionEntry> {
+    let deduped: Vec<prov_types.GeneratorAttributionEntry> = []
+    for entry in raw {
+        let found_idx: Option<u64> = .None
+        for i in 0u64..deduped.len() {
+            let ex = deduped[i]
+            if ex.family == entry.family && ex.tool_name == entry.tool_name && ex.source_field == entry.source_field {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        match found_idx {
+            .Some(idx) => {
+                if deduped[idx].trust_level != .Verified && entry.trust_level == .Verified {
+                    deduped[idx] = entry.clone()
+                }
+            }
+            .None => deduped.push(entry.clone())
+        }
+    }
+
+    let ordered: Vec<prov_types.GeneratorAttributionEntry> = []
+    for e in deduped {
+        if e.trust_level == .Verified {
+            ordered.push(e.clone())
+        }
+    }
+    for e in deduped {
+        if e.trust_level != .Verified {
+            ordered.push(e.clone())
+        }
+    }
+    ordered
+}
+
+/// Derives honest generator/tool attribution distinguishing `verified-claim` vs
+/// `attributed-clue` vs `unknown-unmarked` vs `none`.
+pub fn derive_generator_attribution(input: GeneratorAttributionInput) -> prov_types.GeneratorAttribution {
+    let raw: Vec<prov_types.GeneratorAttributionEntry> = []
+
+    if input.c2pa is .Some(c2pa) {
+        for e in extract_c2pa_attributions(c2pa) {
+            raw.push(e.clone())
+        }
+    }
+    for e in extract_remote_attributions(input.remote_findings) {
+        raw.push(e.clone())
+    }
+    if input.watermarks is .Some(wm) {
+        for e in extract_watermark_attributions(wm) {
+            raw.push(e.clone())
+        }
+    }
+    for e in extract_metadata_attributions(input.metadata, input.forensics) {
+        raw.push(e.clone())
+    }
+
+    let entries = dedupe_and_order_attributions(raw)
+    if !entries.is_empty() {
+        let verified_count = 0u64
+        for e in entries {
+            if e.trust_level == .Verified {
+                verified_count = verified_count + 1u64
+            }
+        }
+        let primary = entries[0]
+        if verified_count > 0u64 {
+            let extra = entries.len() - verified_count
+            let summary = if extra > 0u64 {
+                let clue_word = if extra == 1u64 { "clue" } else { "clues" }
+                "${primary.tool_name} was identified through a verified provenance signal, alongside $extra unverified metadata or watermark $clue_word."
+            } else {
+                "${primary.tool_name} was identified through a verified provenance signal recorded in this file."
+            }
+            return prov_types.GeneratorAttribution {
+                status: .AttributedVerified
+                primary_generator: .Some(primary.tool_name.clone())
+                primary_family: .Some(primary.family.clone())
+                confidence: "verified-claim"
+                entries: move entries
+                summary: move summary
+            }
+        }
+
+        let summary = if entries.len() == 1u64 {
+            "Unverified file evidence points toward ${primary.tool_name}, but metadata tags, open watermarks, and untrusted certificates can be edited or copied."
+        } else {
+            let names: Vec<str> = []
+            for e in entries {
+                names.push(e.tool_name.clone())
+            }
+            "Multiple unverified clues reference AI tools (${std.text.join(names, ", ")}), but unsigned metadata and open watermarks are not cryptographic proof."
+        }
+        return prov_types.GeneratorAttribution {
+            status: .AttributedClue
+            primary_generator: .Some(primary.tool_name.clone())
+            primary_family: .Some(primary.family.clone())
+            confidence: "attributed-clue"
+            entries: move entries
+            summary: move summary
+        }
+    }
+
+    let visual_flagged = match input.visual_model {
+        .Some(v) => v.verdict == .StrongAiVisual || v.verdict == .ModerateAiVisual
+        .None => false
+    }
+    if visual_flagged {
+        return prov_types.GeneratorAttribution {
+            status: .UnknownUnmarked
+            primary_generator: .None
+            primary_family: .None
+            confidence: "unknown-unmarked"
+            entries: []
+            summary: "The on-device visual AI scan flagged AI-like visual patterns, but this image carries no Content Credentials, open watermarks, or generator metadata tags. A binary visual model cannot reliably identify which specific generator brand made an unmarked image."
+        }
+    }
+
+    prov_types.GeneratorAttribution {
+        status: .None
+        primary_generator: .None
+        primary_family: .None
+        confidence: "none"
+        entries: []
+        summary: "No Content Credentials, open watermarks, or metadata tags naming an AI generator were found in this file."
+    }
+}
+
+// ============================================================================
+// 3. Image Journey (`derive_image_journey`)
+// ============================================================================
+
+/// Inputs for deriving an ordered origin -> edits/ingredients -> delivery journey.
+pub struct ImageJourneyInput {
+    pub c2pa: Option<prov_types.C2paReport> = .None
+    pub forensics: Option<prov_types.ForensicContext> = .None
+    pub metadata: Option<prov_types.MetadataSummary> = .None
+    pub jpeg_fingerprint: Option<prov_types.JpegFingerprint> = .None
+}
+
+priv fn format_sig_time(raw: Option<str>) -> Option<str> {
+    let .Some(r) = raw else {
+        return .None
+    }
+    let clean = sanitize_text(r, 64u64)
+    if clean.is_empty() {
+        return .None
+    }
+    if clean.len() >= 16u64 && clean.byte(4u64) == 45u8 && clean.byte(7u64) == 45u8 && clean.byte(10u64) == 84u8 && clean.byte(13u64) == 58u8 {
+        let d = std.text.Builder.new()
+        d.push_str_range(clean, 0u64, 10u64)
+        let t = std.text.Builder.new()
+        t.push_str_range(clean, 11u64, 5u64)
+        return .Some("${d.finish()} ${t.finish()} UTC")
+    }
+    .Some(move clean)
+}
+
+/// Derives the image's structured journey (signed C2PA origin/actions/ingredients strictly
+/// separated from unsigned metadata, JPEG encoding, and delivery clues).
+pub fn derive_image_journey(input: ImageJourneyInput) -> prov_types.ImageJourney {
+    let steps: Vec<prov_types.JourneyStep> = []
+    let c2pa_generators_lower: Vec<str> = []
+
+    // 1. Signed C2PA Origin, Actions, and Ingredients
+    if input.c2pa is .Some(c2pa) {
+        for g in c2pa.claim_generators {
+            let clean = sanitize_text(g, 120u64)
+            if !clean.is_empty() {
+                push_unique_str(mut c2pa_generators_lower, ascii_lower(clean))
+            }
+        }
+
+        if c2pa.remote_manifest_referenced && !c2pa.manifest_present {
+            steps.push(prov_types.JourneyStep {
+                id: "signed-remote-refused"
+                kind: .C2paSigner
+                tone: .Caution
+                badge: .VerificationIncomplete
+                title: "Remote Content Credential referenced (not fetched locally)"
+                detail: "This image points to an online Content Credential. Local offline checks never fetch external URLs, so its signed history could not be inspected."
+                timestamp: .None
+            })
+        } else if c2pa.manifest_present && c2pa.active_label.is_some() {
+            let badge = match c2pa.trust_status {
+                .Trusted => prov_types.JourneyVerificationBadge.VerifiedTrusted
+                .ValidUntrusted => prov_types.JourneyVerificationBadge.VerifiedUntrusted
+                .Invalid => prov_types.JourneyVerificationBadge.VerificationFailed
+                .Incomplete | .NotPresent => prov_types.JourneyVerificationBadge.VerificationIncomplete
+            }
+            let base_tone = match c2pa.trust_status {
+                .Trusted => prov_types.JourneyStepTone.Verified
+                .ValidUntrusted => prov_types.JourneyStepTone.Caution
+                .Invalid => prov_types.JourneyStepTone.Warn
+                .Incomplete | .NotPresent => prov_types.JourneyStepTone.Caution
+            }
+
+            let signed_at: Option<str> = match c2pa.signature {
+                .Some(sig) => format_sig_time(sig.time)
+                .None => .None
+            }
+            let meta_parts: Vec<str> = []
+            if c2pa.signature is .Some(sig) {
+                if sig.issuer is .Some(iss) {
+                    let clean = sanitize_text(iss, 120u64)
+                    if !clean.is_empty() { meta_parts.push("Issuer: $clean") }
+                }
+                if sig.common_name is .Some(cn) {
+                    let clean = sanitize_text(cn, 120u64)
+                    if !clean.is_empty() {
+                        let same_as_issuer = match sig.issuer {
+                            .Some(iss) => sanitize_text(iss, 120u64) == clean
+                            .None => false
+                        }
+                        if !same_as_issuer { meta_parts.push("Certificate: $clean") }
+                    }
+                }
+            }
+            let gens: Vec<str> = []
+            let g_limit = if c2pa.claim_generators.len() < 3u64 { c2pa.claim_generators.len() } else { 3u64 }
+            for i in 0u64..g_limit {
+                let clean = sanitize_text(c2pa.claim_generators[i], 120u64)
+                if !clean.is_empty() { gens.push(move clean) }
+            }
+            if !gens.is_empty() {
+                meta_parts.push("Tool: ${std.text.join(gens, ", ")}")
+            }
+
+            let signer_title = match c2pa.trust_status {
+                .Trusted => "Signed Content Credential verified"
+                .ValidUntrusted => "Signed Content Credential (unverified signer)"
+                .Invalid => "Content Credential failed verification"
+                .Incomplete | .NotPresent => "Content Credential could not be fully verified"
+            }
+            let signer_base_desc = match c2pa.trust_status {
+                .Trusted => "A valid signature confirms this record has not been altered since signing. It still does not prove who operated the tool or whether the scene is real."
+                .ValidUntrusted => "The signature matches the file bytes, but the signing certificate is not in the bundled trust snapshot."
+                .Invalid | .Incomplete | .NotPresent => "The file embeds a C2PA manifest, but its verification did not pass."
+            }
+            let signer_detail = if meta_parts.is_empty() {
+                signer_base_desc
+            } else {
+                "$signer_base_desc (${std.text.join(meta_parts, " · ")})"
+            }
+
+            steps.push(prov_types.JourneyStep {
+                id: "signed-signer"
+                kind: .C2paSigner
+                tone: base_tone
+                badge
+                title: move signer_title
+                detail: move signer_detail
+                timestamp: move signed_at
+            })
+
+            let action_limit = if c2pa.actions.len() < MAX_RECORDED_HISTORY_ACTIONS {
+                c2pa.actions.len()
+            } else {
+                MAX_RECORDED_HISTORY_ACTIONS
+            }
+            for i in 0u64..action_limit {
+                let act = c2pa.actions[i]
+                let step_tone = if act.ai_related {
+                    if c2pa.trust_status == .Invalid { prov_types.JourneyStepTone.Warn } else { prov_types.JourneyStepTone.Ai }
+                } else {
+                    base_tone
+                }
+                let desc = if act.ai_related {
+                    if act.scope == .Generation {
+                        "The signed declaration marks this step as AI-generated media (trainedAlgorithmicMedia)."
+                    } else {
+                        "The signed declaration marks this step as AI-assisted editing — not necessarily full-image generation."
+                    }
+                } else if act.scope == .Capture {
+                    "The signed declaration states capture by a camera or recording device. This does not prove the depicted scene is real."
+                } else if act.scope == .Edit {
+                    "Records an editing step without declaring generative AI involvement."
+                } else {
+                    "This recorded action alone does not establish whether AI was used."
+                }
+                let num = i + 1u64
+                steps.push(prov_types.JourneyStep {
+                    id: "signed-action-$num"
+                    kind: .C2paAction
+                    tone: step_tone
+                    badge
+                    title: c2pa_action_label(act.action)
+                    detail: move desc
+                    timestamp: .None
+                })
+            }
+
+            // Source ingredients summary (NEVER exposes raw ingredient titles/filenames)
+            if !c2pa.ingredients.is_empty() {
+                let total = c2pa.ingredients.len()
+                let ai_count = 0u64
+                for ing in c2pa.ingredients {
+                    if ing.ai_related {
+                        ai_count = ai_count + 1u64
+                    }
+                }
+                let ing_title = if total == 1u64 {
+                    "1 source ingredient referenced"
+                } else {
+                    "$total source ingredients referenced"
+                }
+                let ing_detail = if ai_count > 0u64 {
+                    let item_phrase = if ai_count == 1u64 { "item explicitly declares" } else { "items explicitly declare" }
+                    "$ai_count of $total listed source $item_phrase AI-related material. An AI-related ingredient does not prove the whole final image was AI-generated. Source files are not downloaded."
+                } else {
+                    "Source ingredients are listed in this record without AI declarations. Source filenames are withheld and external files are not downloaded."
+                }
+                steps.push(prov_types.JourneyStep {
+                    id: "signed-ingredients"
+                    kind: .C2paIngredients
+                    tone: if ai_count > 0u64 { .Ai } else { base_tone }
+                    badge
+                    title: move ing_title
+                    detail: move ing_detail
+                    timestamp: .None
+                })
+            }
+        } else if c2pa.manifest_present && c2pa.active_label.is_none() {
+            steps.push(prov_types.JourneyStep {
+                id: "signed-unreadable"
+                kind: .C2paSigner
+                tone: .Caution
+                badge: .VerificationIncomplete
+                title: "Signed record present (active manifest unreadable)"
+                detail: "A C2PA manifest store was detected, but no active manifest could be read locally. Treat it as unchecked."
+                timestamp: .None
+            })
+        }
+    }
+
+    // 2. Unverified EXIF Camera clue
+    if input.forensics is .Some(fc) {
+        if fc.camera is .Some(cam) {
+            let cam_name = format_camera_name(cam.make, cam.model)
+            let title = match cam_name {
+                .Some(cn) => "Camera EXIF: $cn"
+                .None => "Camera EXIF details present"
+            }
+            let detail_parts: Vec<str> = [
+                "Unsigned camera metadata was found in the file header. Camera EXIF is easy to copy, edit, or strip and does not cryptographically prove a real photograph."
+            ]
+            if cam.lens is .Some(l) {
+                if !l.trim().is_empty() {
+                    detail_parts.push("Lens: ${l.trim()}.")
+                }
+            }
+            steps.push(prov_types.JourneyStep {
+                id: "unverified-camera"
+                kind: .ExifCamera
+                tone: .Neutral
+                badge: .UnverifiedClue
+                title: move title
+                detail: std.text.join(detail_parts, " ")
+                timestamp: cam.captured_at.clone()
+            })
+        }
+
+        // 3. Unsigned IPTC DigitalSourceType clue
+        if fc.digital_source is .Some(dst) {
+            let clean_label = std.text.replace(dst.label, " (IPTC)", "")
+            let is_ai_edit = ascii_lower(dst.code).contains("compositewithtrained")
+                || ascii_lower(dst.code).contains("algorithmicallyenhanced")
+            let detail = if dst.is_ai && is_ai_edit {
+                "Unsigned IPTC metadata labels this file as AI-assisted editing (${dst.code}). Treat as an editable hint."
+            } else if dst.is_ai {
+                "Unsigned IPTC metadata labels this file as AI-generated media (${dst.code}). Because metadata is editable, treat this as a hint rather than proof."
+            } else if dst.is_capture {
+                "Unsigned IPTC metadata labels this file as a device capture (${dst.code}). Treat as an editable hint, not cryptographic proof."
+            } else {
+                "Unsigned IPTC source-type metadata (${dst.code}) is embedded in the file."
+            }
+            steps.push(prov_types.JourneyStep {
+                id: "unverified-iptc"
+                kind: .IptcSource
+                tone: if dst.is_ai { .Ai } else { .Neutral }
+                badge: .UnverifiedClue
+                title: "Unsigned IPTC label: $clean_label"
+                detail: move detail
+                timestamp: .None
+            })
+        }
+    }
+
+    // 4. Unsigned software clues (deduped against C2PA claim generators)
+    let unverified_sw: Vec<str> = []
+    if input.forensics is .Some(fc) {
+        for sw in fc.software_tools {
+            let clean = sanitize_text(sw, 120u64)
+            if !clean.is_empty() && !vec_contains_str(c2pa_generators_lower, ascii_lower(clean)) {
+                push_unique_ci(mut unverified_sw, clean)
+            }
+        }
+    }
+    if input.metadata is .Some(md) {
+        for entry in md.entries {
+            if !entry.redacted && !entry.value.is_empty() {
+                let tail = ascii_lower(last_colon_tail(entry.key))
+                if tail == "software" || tail == "creatortool" || tail == "generator" {
+                    let clean = sanitize_text(entry.value, 120u64)
+                    if !clean.is_empty() && !vec_contains_str(c2pa_generators_lower, ascii_lower(clean)) {
+                        push_unique_ci(mut unverified_sw, clean)
+                    }
+                }
+            }
+        }
+    }
+    if !unverified_sw.is_empty() {
+        let has_ai_sw = false
+        let has_edit_sw = false
+        for sw in unverified_sw {
+            if matches_ai_generator_software(sw) {
+                has_ai_sw = true
+            }
+            if matches_editing_software(sw) {
+                has_edit_sw = true
+            }
+        }
+        let shown: Vec<str> = []
+        let lim = if unverified_sw.len() < 4u64 { unverified_sw.len() } else { 4u64 }
+        for i in 0u64..lim {
+            shown.push(unverified_sw[i].clone())
+        }
+        let sw_list = std.text.join(shown, ", ")
+        let title = if has_ai_sw {
+            "File metadata names an AI image tool"
+        } else if has_edit_sw {
+            "File metadata names an editing app"
+        } else {
+            "File metadata names software"
+        }
+        let detail = if has_ai_sw {
+            "Unsigned metadata references a known AI generator tool ($sw_list). Software tags can be edited or left behind by other apps, so treat this as a clue."
+        } else {
+            "Unsigned metadata references software that saved or edited the file ($sw_list). Editing alone does not imply AI generation."
+        }
+        steps.push(prov_types.JourneyStep {
+            id: "unverified-software"
+            kind: .SoftwareClue
+            tone: if has_ai_sw { .Ai } else { .Neutral }
+            badge: .UnverifiedClue
+            title: move title
+            detail: move detail
+            timestamp: .None
+        })
+    }
+
+    // 5. Hidden AI prompt / workflow metadata fields (NEVER expose contents!)
+    if input.metadata is .Some(md) {
+        let ai_fields: Vec<str> = []
+        for entry in md.entries {
+            if (entry.redacted || is_ai_redacted_field(entry.key)) && is_ai_redacted_field(entry.key) {
+                push_unique_ci(mut ai_fields, entry.key)
+            }
+        }
+        if !ai_fields.is_empty() {
+            let shown: Vec<str> = []
+            let lim = if ai_fields.len() < 4u64 { ai_fields.len() } else { 4u64 }
+            for i in 0u64..lim {
+                shown.push("${ai_fields[i]} (hidden)")
+            }
+            steps.push(prov_types.JourneyStep {
+                id: "unverified-ai-params"
+                kind: .AiMetadataClue
+                tone: .Ai
+                badge: .UnverifiedClue
+                title: "Hidden AI generator settings embedded"
+                detail: "The file contains metadata fields typically written by AI image generators (${std.text.join(shown, ", ")}). Contents are withheld for privacy; metadata can still be forged or stripped."
+                timestamp: .None
+            })
+        }
+    }
+
+    // 6. JPEG compression / re-encode clue
+    if input.jpeg_fingerprint is .Some(fp) {
+        let double_comp = is_double_compression_suspected(fp)
+        if double_comp || fp.estimated_quality.is_some() {
+            let meta: Vec<str> = []
+            if fp.estimated_quality is .Some(q) {
+                meta.push("Estimated ~Q$q")
+            }
+            if fp.subsampling != .Unknown {
+                meta.push(subsampling_str(fp.subsampling))
+            }
+            meta.push(if fp.is_progressive { "Progressive" } else { "Baseline" })
+            if fp.encoder_hint == .SoftwareLibjpegPillow {
+                meta.push("Standard Annex-K tables")
+            }
+            let title = if double_comp {
+                "JPEG appears re-encoded or re-saved"
+            } else {
+                "JPEG encoding structure inspected"
+            }
+            let base = if double_comp {
+                "Quantization tables suggest this JPEG may have been saved more than once (common when forwarding through social media, browsers, or messaging apps)."
+            } else {
+                "Inspecting JPEG quantization tables provides container context only; it cannot verify whether an image is AI-generated or camera-captured."
+            }
+            steps.push(prov_types.JourneyStep {
+                id: "unverified-jpeg"
+                kind: .JpegClue
+                tone: if double_comp { .Caution } else { .Neutral }
+                badge: .UnverifiedClue
+                title: move title
+                detail: "$base (${std.text.join(meta, " · ")})"
+                timestamp: .None
+            })
+        }
+    }
+
+    // 7. Delivery clues (screenshot profile, stripped re-encode, etc.)
+    if input.forensics is .Some(fc) {
+        for clue in fc.delivery_clues {
+            steps.push(prov_types.JourneyStep {
+                id: "unverified-delivery-${clue.id}"
+                kind: .DeliveryClue
+                tone: .Caution
+                badge: .UnverifiedClue
+                title: clue.label.clone()
+                detail: clue.summary.clone()
+                timestamp: .None
+            })
+        }
+    }
+
+    let has_any = !steps.is_empty()
+    let summary = if has_any {
+        "Found ${steps.len()} embedded provenance or file-clue entries. $NON_CHRONOLOGY_DISCLAIMER"
+    } else {
+        "No signed Content Credentials or unverified file-history clues were found. Absence of history does not prove the image is human-made or unedited."
+    }
+
+    prov_types.ImageJourney {
+        has_any_steps: has_any
+        steps: move steps
+        summary: move summary
+    }
+}

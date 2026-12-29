@@ -1,0 +1,705 @@
+namespace prov_domain
+
+test "privacy summary ranks GPS as High, prompts/PII/multi as Medium, single as Low, none as Clear, and adds C2PA notice" {
+    // High on GPS (matches golden_oracle.json `jpeg-camera-leica-gps.jpg`)
+    let gps = derive_privacy_summary(PrivacySummaryInput {
+        forensics: .Some(prov_types.ForensicContext {
+            camera: .Some(prov_types.ForensicCamera {
+                make: .Some("Leica Camera AG")
+                model: .Some("LEICA M11-P")
+                captured_at: .Some("2026-12-20 14:22")
+            })
+            has_gps: true
+        })
+        c2pa: .Some(prov_types.C2paReport { manifest_present: true })
+    })
+    assert gps.risk_level == .High
+    assert gps.title == "GPS location found — strip before sharing"
+    assert gps.scrub_recommended
+    assert gps.summary.contains("Content Credentials (C2PA)")
+    assert gps.items[0].id == "location"
+    assert gps.items[0].present
+    assert gps.items[0].risk == .High
+
+    // Medium on hidden prompts (matches `metadata-params.png`)
+    let prompt_med = derive_privacy_summary(PrivacySummaryInput {
+        metadata: .Some(prov_types.MetadataSummary {
+            entries: [
+                prov_types.MetadataEntry {
+                    source: .PngText
+                    key: "parameters"
+                    value: "[Redacted for privacy]"
+                    field_path: "png-text:parameters"
+                    redacted: true
+                }
+            ]
+            redacted_prompt_count: 1u32
+        })
+    })
+    assert prompt_med.risk_level == .Medium
+    assert prompt_med.title == "Hidden file details found"
+
+    // Low on single software tag (matches `metadata-edit-tool.png`)
+    let low = derive_privacy_summary(PrivacySummaryInput {
+        forensics: .Some(prov_types.ForensicContext {
+            software_tools: ["Adobe Photoshop 25.0"]
+        })
+    })
+    assert low.risk_level == .Low
+    assert low.title == "Minor file details present"
+
+    // Clear when empty (matches `no-manifest.png`)
+    let clear = derive_privacy_summary(PrivacySummaryInput {})
+    assert clear.risk_level == .Clear
+    assert clear.title == "No hidden personal details found"
+    assert !clear.scrub_recommended
+}
+
+test "plain explainer and chat summary produce actionable guidance cards and mandatory caveats" {
+    let h = derive_headline([
+        prov_types.CheckResult {
+            scan_id: "s1"
+            checker_id: "local-metadata"
+            location: .Local
+            status: .Completed
+            findings: []
+        }
+    ])
+    let priv_sum = derive_privacy_summary(PrivacySummaryInput {
+        forensics: .Some(prov_types.ForensicContext { has_gps: true })
+    })
+    let exp = build_plain_explanation(PlainExplanationInput {
+        headline: h.clone()
+        forensics: .Some(prov_types.ForensicContext {
+            has_gps: true
+            delivery_clues: [
+                prov_types.ForensicDeliveryClue {
+                    id: "stripped-reencode"
+                    label: "Stripped"
+                    summary: "Social media re-save"
+                }
+            ]
+        })
+        privacy: .Some(move priv_sum)
+        scanned_at_utc: .Some("2026-12-29T08:00:00Z")
+    })
+    assert exp.tone == .Neutral
+    assert exp.requires_negative_caveat
+    assert exp.why_blank_note.is_some()
+    assert exp.action_cards.len() >= 2u64
+    assert exp.action_cards[0].id == "gps-privacy-scrubber"
+    assert exp.action_cards[1].id == "messaging-stripped-tip"
+
+    let chat = build_chat_summary(PlainExplanationInput {
+        headline: move h
+        scanned_at_utc: .Some("2026-12-29T08:00:00Z")
+    })
+    assert chat.contains(prov_types.NEGATIVE_CAVEAT)
+    assert chat.contains("2026-12-29")
+    assert !chat.contains("%")
+}
+
+test "assemble_report redacts sensitive prompt/GPS values and enforces 256 KiB technical details cap" {
+    let huge_segments: Vec<prov_types.ContainerSegment> = []
+    for i in 0u64..180u64 {
+        huge_segments.push(prov_types.ContainerSegment {
+            offset: i * 100u64
+            length: 100u64
+            tag: "tEXt"
+            label: "Chunk $i"
+            kind: .Metadata
+            detail: .Some(std.text.repeat("x", 100u64))
+        })
+    }
+    let report = assemble_report(AssembleReportInput {
+        scan_id: "scan-redact-1"
+        scanned_at_utc: "2026-12-29T08:15:00Z"
+        input_method: "file"
+        sha256: "3883ded45e3230e120d4b0c1f94fc724271ca876b841ed03344f9feed819ed52"
+        image_info: .Some(prov_types.ImageInfo {
+            format: .Png
+            mime: "image/png"
+            width: 512u32
+            height: 512u32
+            bytes: 12420u64
+        })
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "scan-redact-1"
+                checker_id: "local-metadata"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .Metadata
+                        technique: "png-text"
+                        detection: .Detected
+                        validation: .NotApplicable
+                        scope: .Generation
+                        ai_related: true
+                        field_path: .Some("png-text:parameters")
+                        summary: "Unsigned AI parameters present"
+                    }
+                ]
+            }
+        ]
+        metadata_summary: .Some(prov_types.MetadataSummary {
+            entries: [
+                prov_types.MetadataEntry {
+                    source: .PngText
+                    key: "parameters"
+                    value: "SECRET_PROMPT_TEXT_999"
+                    field_path: "png-text:parameters"
+                    redacted: false
+                }
+                prov_types.MetadataEntry {
+                    source: .JpegExif
+                    key: "GPSLatitude"
+                    value: "37.774929, -122.419416"
+                    field_path: "jpeg-exif:GPSLatitude"
+                    redacted: false
+                }
+            ]
+            redacted_prompt_count: 1u32
+            has_gps: true
+        })
+        watermark_report: .Some(prov_types.WatermarkReport {
+            checked: [.StealthPngInfo]
+            hits: [
+                prov_types.WatermarkHit {
+                    technique: .StealthPngInfo
+                    variant: "stealth_pngcomp"
+                    ai_related: true
+                    payload_preview: .Some("SECRET_STEALTH_PROMPT_777")
+                    summary: "Stealth PNG metadata found"
+                }
+            ]
+        })
+        container_structure: .Some(prov_types.ContainerStructure {
+            format: .Png
+            total_bytes: 12420u64
+            segments: move huge_segments
+            total_segment_count: 180u64
+        })
+    })
+
+    let json_out = export_json(report)
+    assert !json_out.contains("SECRET_PROMPT_TEXT_999")
+    assert !json_out.contains("37.774929")
+    assert !json_out.contains("SECRET_STEALTH_PROMPT_777")
+    assert json_out.contains("[Redacted for privacy]")
+    assert json_out.contains(prov_types.NEGATIVE_CAVEAT)
+    // Valid JSON roundtrip check via std.json.Doc.parse
+    let parsed_doc = std.json.Doc.parse(json_out)?
+    assert !parsed_doc.is_empty()
+
+    // Explicit 256 KiB cap test on oversized blob (> 300 KiB)
+    let big_str = std.text.repeat("A", 300_000u64)
+    let capped = cap_technical_details(big_str, prov_types.MAX_TECH_DETAILS_BYTES)
+    assert capped.truncated
+    assert capped.original_bytes == 300_000u64
+    assert capped.text.len() <= prov_types.MAX_TECH_DETAILS_BYTES
+    assert capped.text.contains("truncated to 256 KiB limit")
+
+    // Markdown & Text exports omit 64-hex hash and secrets while retaining verdict & caveat
+    let md_out = export_markdown(report)
+    assert md_out.contains("### Image Provenance — Possible AI involvement")
+    assert md_out.contains(prov_types.NEGATIVE_CAVEAT)
+    assert !md_out.contains("3883ded45e3230e120d4b0c1f94fc724271ca876b841ed03344f9feed819ed52")
+    assert !md_out.contains("SECRET_PROMPT_TEXT_999")
+
+    let txt_out = export_text(report)
+    assert txt_out.contains("Image Provenance — Possible AI involvement")
+    assert txt_out.contains(prov_types.NEGATIVE_CAVEAT)
+    assert !txt_out.contains("SECRET_PROMPT_TEXT_999")
+}
+
+test "compare_reports computes SHA-256 identity, perceptual Hamming distances, and stripped signal deltas" {
+    let report_a = assemble_report(AssembleReportInput {
+        scan_id: "cmp-a"
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        image_info: .Some(prov_types.ImageInfo {
+            format: .Jpeg
+            mime: "image/jpeg"
+            width: 4000u32
+            height: 3000u32
+            bytes: 3_500_000u64
+        })
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "cmp-a"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Capture
+                        ai_related: false
+                        summary: "Trusted Leica capture"
+                    }
+                ]
+            }
+        ]
+        c2pa_report: .Some(prov_types.C2paReport {
+            manifest_present: true
+            active_label: .Some("urn:uuid:leica")
+            trust_status: .Trusted
+        })
+        forensic_context: .Some(prov_types.ForensicContext {
+            camera: .Some(prov_types.ForensicCamera {
+                make: .Some("Leica Camera AG")
+                model: .Some("LEICA M11-P")
+                lens: .Some("Summilux-M 35mm f/1.4")
+            })
+            has_gps: true
+        })
+        perceptual_hashes: .Some(prov_types.PerceptualHashes {
+            phash: "ff00ff00ff00ff00"
+            dhash: "a5a5a5a5a5a5a5a5"
+            width: 4000u32
+            height: 3000u32
+        })
+    })
+
+    let report_b = assemble_report(AssembleReportInput {
+        scan_id: "cmp-b"
+        sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        image_info: .Some(prov_types.ImageInfo {
+            format: .Jpeg
+            mime: "image/jpeg"
+            width: 1080u32
+            height: 810u32
+            bytes: 145_000u64
+        })
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "cmp-b"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: []
+            }
+        ]
+        perceptual_hashes: .Some(prov_types.PerceptualHashes {
+            phash: "ff00ff00ff00ff03"
+            dhash: "a5a5a5a5a5a5a5a4"
+            width: 1080u32
+            height: 810u32
+        })
+    })
+
+    let diff = compare_reports(report_a, report_b, .Some(PixelDiffInput {
+        mean_abs_diff: 4.25
+        max_abs_diff: 38.0
+        changed_pixel_ratio: 0.62
+    }))
+    assert !diff.identical_bytes
+    assert diff.phash_distance == .Some(2u32)
+    assert diff.dhash_distance == .Some(1u32)
+    assert diff.similarity_band == .Some("near-identical")
+    assert diff.summary.contains("stripped")
+    assert diff.summary.contains("c2pa manifest")
+
+    let same = compare_reports(report_a, report_a, .None)
+    assert same.identical_bytes
+    assert same.similarity_band == .Some("identical-bytes")
+    assert same.summary.contains("Identical file")
+}
+
+test "CSV escaping enforces RFC 4180 quoting and neutralizes spreadsheet formula injection" {
+    assert escape_csv_cell("plain") == "plain"
+    assert escape_csv_cell("hello, world") == "\"hello, world\""
+    assert escape_csv_cell("say \"hi\"") == "\"say \"\"hi\"\"\""
+    assert escape_csv_cell("=CMD|' /C calc'!A0") == "'=CMD|' /C calc'!A0"
+    assert escape_csv_cell("+1+1") == "'+1+1"
+    assert escape_csv_cell("-2+3") == "'-2+3"
+    assert escape_csv_cell("@SUM(1+1)") == "'@SUM(1+1)"
+    assert escape_csv_cell("  =HYPERLINK(\"http://evil\")") == "\"'  =HYPERLINK(\"\"http://evil\"\")\""
+    assert escape_csv_cell("\t=1+1") == "'\t=1+1"
+
+    let items: Vec<prov_types.BatchItemSummary> = [
+        prov_types.BatchItemSummary {
+            item_index: 1u32
+            label: "=HYPERLINK(\"http://x\",\"click\")"
+            sha256: "3883ded45e3230e120d4b0c1f94fc724271ca876b841ed03344f9feed819ed52"
+            format: .Some("png")
+            width: .Some(64u32)
+            height: .Some(64u32)
+            bytes: 12420u64
+            headline_kind: .NoSignals
+            headline_title: "No background information found"
+            fusion_tier: .NoSignals
+            privacy_risk: .Clear
+        }
+        prov_types.BatchItemSummary {
+            item_index: 2u32
+            label: "Image 2"
+            sha256: "112981a2caf6af99094f3965b0dcf5e5f5d03620af072e965768f5bd1acc94e9"
+            format: .Some("jpeg")
+            width: .Some(1080u32)
+            height: .Some(720u32)
+            bytes: 98000u64
+            headline_kind: .AiProvenance
+            headline_title: "Made with AI"
+            fusion_tier: .VerifiedAi
+            privacy_risk: .High
+        }
+    ]
+    let csv = export_batch_csv(items)
+    assert csv.contains("\"'=HYPERLINK(\"\"http://x\"\",\"\"click\"\")\"")
+    assert csv.contains("no-signals")
+    assert csv.contains("ai-provenance")
+    assert csv.contains(prov_types.NEGATIVE_CAVEAT)
+
+    let batch_json = export_batch_json(items)
+    let doc = std.json.Doc.parse(batch_json)?
+    assert !doc.is_empty()
+    assert batch_json.contains("\"Image 1\"")
+    assert batch_json.contains("\"Image 2\"")
+    assert !batch_json.contains("HYPERLINK")
+    assert batch_json.contains(prov_types.NEGATIVE_CAVEAT)
+}
+
+test "golden_oracle.json parity cross-check across C2PA, AI metadata, non-AI controls, camera GPS, and stripped fixtures" {
+    // 1. ai-claim-test-root.png: Trusted (test root) -> AiProvenance/VerifiedAi; ValidUntrusted (prod) -> AiRelated/PossibleAiSignals
+    let ai_test_root = assemble_report(AssembleReportInput {
+        scan_id: "oracle-ai-tr"
+        sha256: "112981a2caf6af99094f3965b0dcf5e5f5d03620af072e965768f5bd1acc94e9"
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "oracle-ai-tr"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Generation
+                        ai_related: true
+                        summary: "trainedAlgorithmicMedia"
+                    }
+                ]
+            }
+        ]
+    })
+    assert ai_test_root.headline.kind == .AiProvenance
+    assert ai_test_root.signal_fusion.tier == .VerifiedAi
+
+    let ai_prod_anchor = assemble_report(AssembleReportInput {
+        scan_id: "oracle-ai-prod"
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "oracle-ai-prod"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .ValidUntrusted
+                        scope: .Generation
+                        ai_related: true
+                        summary: "signingCredential.untrusted"
+                    }
+                ]
+            }
+        ]
+    })
+    assert ai_prod_anchor.headline.kind == .AiRelated
+    assert ai_prod_anchor.signal_fusion.tier == .PossibleAiSignals
+
+    // 2. capture-claim-test-root.png: Trusted -> Credentials (Verified) & VerifiedCamera
+    let capture_tr = assemble_report(AssembleReportInput {
+        scan_id: "oracle-cap-tr"
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "oracle-cap-tr"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Capture
+                        ai_related: false
+                        summary: "digitalCapture"
+                    }
+                ]
+            }
+        ]
+    })
+    assert capture_tr.headline.kind == .Credentials
+    assert capture_tr.headline.tone == .Verified
+    assert capture_tr.signal_fusion.tier == .VerifiedCamera
+
+    // 3. corrupted-asset.png: Invalid -> UnverifiedCredentials & Incomplete
+    let corrupted = assemble_report(AssembleReportInput {
+        scan_id: "oracle-corrupt"
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "oracle-corrupt"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Invalid
+                        scope: .Generation
+                        ai_related: true
+                        summary: "assertion.dataHash.mismatch"
+                    }
+                ]
+            }
+        ]
+    })
+    assert corrupted.headline.kind == .UnverifiedCredentials
+    assert corrupted.signal_fusion.tier == .Incomplete
+
+    // 4. contradictory-claim-test-root.png: Trusted capture + AI gen -> Review & Conflicting
+    let contradictory = assemble_report(AssembleReportInput {
+        scan_id: "oracle-contradict"
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "oracle-contradict"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Capture
+                        ai_related: false
+                        summary: "digitalCapture"
+                    }
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Generation
+                        ai_related: true
+                        summary: "trainedAlgorithmicMedia"
+                    }
+                ]
+            }
+        ]
+    })
+    assert contradictory.headline.kind == .Review
+    assert contradictory.signal_fusion.tier == .Conflicting
+
+    // 5. remote-manifest.png: Incomplete/Inconclusive -> UnverifiedCredentials & Incomplete
+    let remote = assemble_report(AssembleReportInput {
+        scan_id: "oracle-remote"
+        c2pa_report: .Some(prov_types.C2paReport {
+            manifest_present: false
+            remote_manifest_referenced: true
+            trust_status: .Incomplete
+        })
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "oracle-remote"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Inconclusive
+                        validation: .Incomplete
+                        scope: .Unknown
+                        ai_related: false
+                        summary: "Remote manifest not fetched"
+                    }
+                ]
+            }
+        ]
+    })
+    assert remote.headline.kind == .UnverifiedCredentials
+    assert remote.signal_fusion.tier == .Incomplete
+    assert remote.credential_checks.summary.contains("never fetch external manifest URLs")
+
+    // 6. signed-photo.jpg: ValidUntrusted -> Credentials with Caution tone (amber, never green!)
+    let signed_photo = assemble_report(AssembleReportInput {
+        scan_id: "oracle-signed-photo"
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "oracle-signed-photo"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .ValidUntrusted
+                        scope: .Edit
+                        ai_related: false
+                        summary: "Valid sig outside prod trust list"
+                    }
+                ]
+            }
+        ]
+    })
+    assert signed_photo.headline.kind == .Credentials
+    assert signed_photo.headline.tone == .Caution
+    assert is_untrusted_signer_headline(signed_photo.headline)
+
+    // 7. jpeg-camera-leica-gps.jpg -> NoSignals, Shot on LEICA M11-P, Privacy High
+    let leica = assemble_report(AssembleReportInput {
+        scan_id: "oracle-leica"
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "oracle-leica"
+                checker_id: "local-metadata"
+                location: .Local
+                status: .Completed
+                findings: []
+            }
+        ]
+        forensic_context: .Some(prov_types.ForensicContext {
+            camera: .Some(prov_types.ForensicCamera {
+                make: .Some("Leica Camera AG")
+                model: .Some("LEICA M11-P")
+                lens: .Some("Summilux-M 35mm f/1.4")
+                captured_at: .Some("2026-12-20 14:22")
+            })
+            has_gps: true
+        })
+    })
+    assert leica.headline.kind == .NoSignals
+    assert leica.signal_fusion.tier == .NoSignals
+    assert leica.camera_story.title == "Shot on LEICA M11-P"
+    assert leica.privacy_summary.risk_level == .High
+
+    // 8. ai-metadata.webp (Stable Diffusion + trainedAlgorithmicMedia) -> AiRelated, PossibleAiSignals, Stable Diffusion clue, Low privacy
+    let ai_webp = assemble_report(AssembleReportInput {
+        scan_id: "oracle-ai-webp"
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "oracle-ai-webp"
+                checker_id: "local-metadata"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .Metadata
+                        technique: "xmp"
+                        detection: .Detected
+                        validation: .NotApplicable
+                        scope: .Generation
+                        ai_related: true
+                        field_path: .Some("webp-xmp:xmp:CreatorTool")
+                        summary: "Stable Diffusion"
+                    }
+                    prov_types.Finding {
+                        kind: .Metadata
+                        technique: "xmp"
+                        detection: .Detected
+                        validation: .NotApplicable
+                        scope: .Generation
+                        ai_related: true
+                        field_path: .Some("webp-xmp:iptcExt:DigitalSourceType")
+                        summary: "trainedAlgorithmicMedia"
+                    }
+                ]
+            }
+        ]
+        metadata_summary: .Some(prov_types.MetadataSummary {
+            entries: [
+                prov_types.MetadataEntry {
+                    source: .WebpXmp
+                    key: "xmp:CreatorTool"
+                    value: "Stable Diffusion"
+                    field_path: "webp-xmp:xmp:CreatorTool"
+                }
+            ]
+        })
+        forensic_context: .Some(prov_types.ForensicContext {
+            software_tools: ["Stable Diffusion"]
+            digital_source: .Some(prov_types.ForensicDigitalSource {
+                code: "trainedAlgorithmicMedia"
+                label: "AI-generated media (IPTC)"
+                is_ai: true
+            })
+        })
+    })
+    assert ai_webp.headline.kind == .AiRelated
+    assert ai_webp.signal_fusion.tier == .PossibleAiSignals
+    assert ai_webp.generator_attribution.status == .AttributedClue
+    assert ai_webp.generator_attribution.primary_generator == .Some("Stable Diffusion")
+    assert ai_webp.privacy_summary.risk_level == .Low
+}
+
+test "enforce_report_byte_cap trims genuinely >256 KiB reports and cap_technical_details respects UTF-8 boundaries" {
+    // Multi-byte UTF-8 truncation never splits a codepoint
+    let utf8_blob = std.text.repeat("a—·", 500u64)
+    let capped_utf8 = cap_technical_details(utf8_blob, 100u64)
+    assert capped_utf8.truncated
+    assert capped_utf8.text.len() <= 100u64
+    assert capped_utf8.text.contains("truncated")
+
+    // Oversized C2PA assertions (>300 KiB) get trimmed inside assemble_report & export_json
+    let giant_assertions: Vec<prov_types.C2paAssertion> = []
+    let filler = std.text.repeat("Z", 1_000u64)
+    for i in 0u64..320u64 {
+        giant_assertions.push(prov_types.C2paAssertion {
+            label: "custom.assertion.$i"
+            kind: "custom"
+            summary: filler.clone()
+        })
+    }
+    let big_report = assemble_report(AssembleReportInput {
+        scan_id: "big-cap-test"
+        c2pa_report: .Some(prov_types.C2paReport {
+            manifest_present: true
+            active_label: .Some("urn:uuid:big")
+            trust_status: .Trusted
+            assertions: move giant_assertions
+        })
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "big-cap-test"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Edit
+                        ai_related: false
+                        summary: "Trusted record"
+                    }
+                ]
+            }
+        ]
+    })
+    let exported = export_json(big_report)
+    assert exported.len() <= prov_types.MAX_TECH_DETAILS_BYTES
+    let doc = std.json.Doc.parse(exported)?
+    assert !doc.is_empty()
+    assert big_report.headline.kind == .Credentials
+    assert exported.contains("trimmed to stay within the 256 KiB")
+}

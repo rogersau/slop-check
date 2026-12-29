@@ -3,5 +3,32 @@ namespace prov_domain
 test "prov_domain smoke: default headline carries mandatory caveat" {
     let h = default_no_signals_headline()
     assert h.kind == prov_types.HeadlineKind.NoSignals
+    assert h.tone == prov_types.VerdictTone.Neutral
+    assert h.title == "No background information found"
     assert h.caveat == prov_types.NEGATIVE_CAVEAT
+}
+
+test "hex_hamming_distance computes exact bit distances and rejects invalid inputs" {
+    assert hex_hamming_distance("0000000000000000", "0000000000000000") == .Some(0u32)
+    assert hex_hamming_distance("ffffffffffffffff", "0000000000000000") == .Some(64u32)
+    assert hex_hamming_distance("a5a5a5a5a5a5a5a5", "a5a5a5a5a5a5a5a4") == .Some(1u32)
+    assert hex_hamming_distance("0f0f", "00ff") == .Some(8u32)
+    assert hex_hamming_distance("ABCD", "abcd") == .Some(0u32)
+    assert hex_hamming_distance("", "") == .None
+    assert hex_hamming_distance("abcd", "abc") == .None
+    assert hex_hamming_distance("zzzz", "0000") == .None
+}
+
+test "enum display strings produce clean kebab-case labels" {
+    assert headline_kind_str(.AiProvenance) == "ai-provenance"
+    assert headline_kind_str(.AiRelated) == "ai-related"
+    assert headline_kind_str(.Credentials) == "credentials"
+    assert headline_kind_str(.UnverifiedCredentials) == "unverified-credentials"
+    assert headline_kind_str(.NoSignals) == "no-signals"
+    assert headline_kind_str(.Incomplete) == "incomplete"
+    assert headline_kind_str(.Review) == "review"
+    assert fusion_tier_str(.VerifiedCamera) == "verified-camera"
+    assert fusion_tier_str(.StrongAiSignals) == "strong-ai-signals"
+    assert privacy_risk_str(.High) == "high"
+    assert privacy_risk_str(.Clear) == "clear"
 }

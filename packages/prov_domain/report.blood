@@ -1,0 +1,1333 @@
+namespace prov_domain
+
+// ============================================================================
+// 1. Bounded Technical Details (256 KiB Cap)
+// ============================================================================
+
+/// Result of bounding rendered technical details to <= 256 KiB on a valid UTF-8 boundary.
+@derive(std.Json, Eq, Show)
+pub struct BoundedText {
+    pub text: str
+    pub truncated: bool
+    pub original_bytes: u64
+}
+
+/// Bounds arbitrary technical text to `max_bytes` (clamped to `[64, prov_types.MAX_TECH_DETAILS_BYTES]`)
+/// without ever splitting a UTF-8 codepoint.
+pub fn cap_technical_details(text: str, max_bytes: u64) -> BoundedText {
+    let orig = text.len()
+    let limit = std.num.clamp(max_bytes, 64u64, prov_types.MAX_TECH_DETAILS_BYTES)
+    if orig <= limit {
+        return BoundedText {
+            text: text.clone()
+            truncated: false
+            original_bytes: orig
+        }
+    }
+    let suffix = "\n... [truncated to 256 KiB limit]"
+    let keep = if limit > suffix.len() {
+        limit - suffix.len()
+    } else {
+        0u64
+    }
+    let safe_end = std.text.floor_char_boundary(text, keep)
+    let b = std.text.Builder.new()
+    if safe_end > 0u64 {
+        b.push_str_range(text, 0u64, safe_end)
+    }
+    b.push_str(suffix)
+    BoundedText {
+        text: b.finish()
+        truncated: true
+        original_bytes: orig
+    }
+}
+
+/// Encodes a sanitised report to pretty JSON and enforces the <= 256 KiB technical details bound.
+pub fn format_technical_details_json(report: prov_types.FullAnalysisReport, max_bytes: u64) -> BoundedText {
+    let raw = export_json(report)
+    cap_technical_details(raw, max_bytes)
+}
+
+// ============================================================================
+// 2. Defensive Sanitisation & Report Assembly (`assemble_report`)
+// ============================================================================
+
+/// Complete input bundle for assembling a sanitised `prov_types.FullAnalysisReport`.
+pub struct AssembleReportInput {
+    pub scan_id: str = ""
+    pub scanned_at_utc: str = ""
+    pub input_method: str = "file"
+    pub sha256: str = ""
+    pub image_info: Option<prov_types.ImageInfo> = .None
+    pub validation_error: Option<prov_types.ValidationError> = .None
+    pub checks: Vec<prov_types.CheckResult> = []
+    pub metadata_summary: Option<prov_types.MetadataSummary> = .None
+    pub forensic_context: Option<prov_types.ForensicContext> = .None
+    pub container_structure: Option<prov_types.ContainerStructure> = .None
+    pub jpeg_fingerprint: Option<prov_types.JpegFingerprint> = .None
+    pub c2pa_report: Option<prov_types.C2paReport> = .None
+    pub exif_thumbnail: Option<prov_types.ExifThumbnailReport> = .None
+    pub watermark_report: Option<prov_types.WatermarkReport> = .None
+    pub perceptual_hashes: Option<prov_types.PerceptualHashes> = .None
+    pub pixel_forensics: Option<prov_types.PixelForensicsReport> = .None
+    pub recapture: Option<RecaptureContext> = .None
+    pub screenshot_context: Option<ScreenshotContext> = .None
+    pub visual_model: Option<VisualModelSignal> = .None
+    pub watermark_error: Option<str> = .None
+    pub pixel_error: Option<str> = .None
+    pub visual_error: Option<str> = .None
+}
+
+priv fn sanitise_metadata_summary(md: prov_types.MetadataSummary) -> prov_types.MetadataSummary {
+    let entries: Vec<prov_types.MetadataEntry> = []
+    let limit = if md.entries.len() < 64u64 { md.entries.len() } else { 64u64 }
+    for i in 0u64..limit {
+        let e = md.entries[i]
+        let must_redact = e.redacted || is_sensitive_redacted_key(e.key)
+        entries.push(prov_types.MetadataEntry {
+            source: e.source
+            key: sanitize_text(e.key, 128u64)
+            value: if must_redact { "[Redacted for privacy]" } else { sanitize_text(e.value, 240u64) }
+            field_path: sanitize_text(e.field_path, 160u64)
+            redacted: must_redact
+        })
+    }
+    prov_types.MetadataSummary {
+        entries: move entries
+        rule_matches: md.rule_matches.clone()
+        findings: md.findings.clone()
+        redacted_prompt_count: md.redacted_prompt_count
+        has_gps: md.has_gps
+        has_personal_info: md.has_personal_info
+        truncated: md.truncated || md.entries.len() > 64u64
+        total_bytes_read: md.total_bytes_read
+        limitations: md.limitations.clone()
+    }
+}
+
+priv fn sanitise_forensic_context(fc: prov_types.ForensicContext) -> prov_types.ForensicContext {
+    let safe_inv: Vec<prov_types.SafeMetadataEntry> = []
+    let limit = if fc.safe_inventory.len() < 80u64 { fc.safe_inventory.len() } else { 80u64 }
+    for i in 0u64..limit {
+        let item = fc.safe_inventory[i]
+        let must_redact = is_sensitive_redacted_key(item.label) || is_sensitive_redacted_key(item.id)
+        safe_inv.push(prov_types.SafeMetadataEntry {
+            id: sanitize_text(item.id, 64u64)
+            category: item.category
+            label: sanitize_text(item.label, 80u64)
+            value: if must_redact { "[Redacted for privacy]" } else { sanitize_text(item.value, 120u64) }
+            source: sanitize_text(item.source, 64u64)
+        })
+    }
+    prov_types.ForensicContext {
+        camera: fc.camera.clone()
+        blocks: fc.blocks
+        digital_source: fc.digital_source.clone()
+        color_space: fc.color_space.clone()
+        dpi: fc.dpi.clone()
+        software_tools: fc.software_tools.clone()
+        delivery_clues: fc.delivery_clues.clone()
+        safe_inventory: move safe_inv
+        has_gps: fc.has_gps
+        has_pii: fc.has_pii
+        redacted_prompt_count: fc.redacted_prompt_count
+    }
+}
+
+priv fn sanitise_container_structure(cs: prov_types.ContainerStructure) -> prov_types.ContainerStructure {
+    let segs: Vec<prov_types.ContainerSegment> = []
+    let seg_lim = if cs.segments.len() < 200u64 { cs.segments.len() } else { 200u64 }
+    for i in 0u64..seg_lim {
+        let s = cs.segments[i]
+        segs.push(prov_types.ContainerSegment {
+            offset: s.offset
+            length: s.length
+            tag: sanitize_text(s.tag, 32u64)
+            label: sanitize_text(s.label, 80u64)
+            kind: s.kind
+            detail: match s.detail {
+                .Some(d) => .Some(sanitize_text(d, 120u64))
+                .None => .None
+            }
+        })
+    }
+    let strs: Vec<prov_types.PrintableStringItem> = []
+    let str_lim = if cs.printable_strings.len() < 64u64 { cs.printable_strings.len() } else { 64u64 }
+    for i in 0u64..str_lim {
+        let ps = cs.printable_strings[i]
+        strs.push(prov_types.PrintableStringItem {
+            offset: ps.offset
+            text: sanitize_text(ps.text, 120u64)
+            encoding: ps.encoding.clone()
+        })
+    }
+    prov_types.ContainerStructure {
+        format: cs.format
+        total_bytes: cs.total_bytes
+        segments: move segs
+        total_segment_count: cs.total_segment_count
+        truncated: cs.truncated || cs.segments.len() > 200u64 || cs.printable_strings.len() > 64u64
+        has_c2pa_marker: cs.has_c2pa_marker
+        trailing_bytes: cs.trailing_bytes
+        trailing_offset: cs.trailing_offset
+        printable_strings: move strs
+        limitations: cs.limitations.clone()
+    }
+}
+
+priv fn sanitise_watermark_report(wm: prov_types.WatermarkReport) -> prov_types.WatermarkReport {
+    let hits: Vec<prov_types.WatermarkHit> = []
+    for h in wm.hits {
+        let preview: Option<str> = match h.payload_preview {
+            .Some(p) => if h.technique == .StealthPngInfo {
+                .Some("[Redacted for privacy]")
+            } else {
+                .Some(sanitize_text(p, 80u64))
+            }
+            .None => .None
+        }
+        hits.push(prov_types.WatermarkHit {
+            technique: h.technique
+            variant: sanitize_text(h.variant, 64u64)
+            ai_related: h.ai_related
+            payload_preview: move preview
+            bit_accuracy: h.bit_accuracy
+            summary: sanitize_text(h.summary, 240u64)
+        })
+    }
+    prov_types.WatermarkReport {
+        checked: wm.checked.clone()
+        hits: move hits
+        findings: wm.findings.clone()
+        limitations: wm.limitations.clone()
+    }
+}
+
+priv fn enforce_report_byte_cap(move report: prov_types.FullAnalysisReport) -> prov_types.FullAnalysisReport {
+    let cur = move report
+    if std.json.encode(cur).len() <= prov_types.MAX_TECH_DETAILS_BYTES {
+        return cur
+    }
+    // Step 1: trim heavy container printable_strings & segments
+    if cur.container_structure is .Some(cs) {
+        let trimmed_cs = prov_types.ContainerStructure {
+            format: cs.format
+            total_bytes: cs.total_bytes
+            segments: []
+            total_segment_count: cs.total_segment_count
+            truncated: true
+            has_c2pa_marker: cs.has_c2pa_marker
+            trailing_bytes: cs.trailing_bytes
+            trailing_offset: cs.trailing_offset
+            printable_strings: []
+            limitations: ["Container segment details trimmed to stay within the 256 KiB technical details limit."]
+        }
+        cur.container_structure = .Some(move trimmed_cs)
+    }
+    if std.json.encode(cur).len() <= prov_types.MAX_TECH_DETAILS_BYTES {
+        return cur
+    }
+    // Step 2: trim forensic safe_inventory
+    if cur.forensic_context is .Some(fc) {
+        let trimmed_fc = prov_types.ForensicContext {
+            camera: fc.camera.clone()
+            blocks: fc.blocks
+            digital_source: fc.digital_source.clone()
+            color_space: fc.color_space.clone()
+            dpi: fc.dpi.clone()
+            software_tools: fc.software_tools.clone()
+            delivery_clues: fc.delivery_clues.clone()
+            safe_inventory: []
+            has_gps: fc.has_gps
+            has_pii: fc.has_pii
+            redacted_prompt_count: fc.redacted_prompt_count
+        }
+        cur.forensic_context = .Some(move trimmed_fc)
+    }
+    if std.json.encode(cur).len() <= prov_types.MAX_TECH_DETAILS_BYTES {
+        return cur
+    }
+    // Step 3: trim raw metadata entries while preserving findings & counts
+    if cur.metadata_summary is .Some(md) {
+        let lims = md.limitations.clone()
+        lims.push("Raw metadata entries trimmed to stay within the 256 KiB technical details limit.")
+        let trimmed_md = prov_types.MetadataSummary {
+            entries: []
+            rule_matches: []
+            findings: md.findings.clone()
+            redacted_prompt_count: md.redacted_prompt_count
+            has_gps: md.has_gps
+            has_personal_info: md.has_personal_info
+            truncated: true
+            total_bytes_read: md.total_bytes_read
+            limitations: move lims
+        }
+        cur.metadata_summary = .Some(move trimmed_md)
+    }
+    if std.json.encode(cur).len() <= prov_types.MAX_TECH_DETAILS_BYTES {
+        return cur
+    }
+    // Step 4: trim bulky C2PA assertion summaries if still above 256 KiB
+    if cur.c2pa_report is .Some(c2pa) {
+        let lims = c2pa.limitations.clone()
+        lims.push("Raw C2PA assertion list trimmed to stay within the 256 KiB technical details limit.")
+        let trimmed_c2pa = prov_types.C2paReport {
+            manifest_present: c2pa.manifest_present
+            remote_manifest_referenced: c2pa.remote_manifest_referenced
+            active_label: c2pa.active_label.clone()
+            trust_status: c2pa.trust_status
+            validation_codes: c2pa.validation_codes.clone()
+            signature: c2pa.signature.clone()
+            claim_generators: c2pa.claim_generators.clone()
+            assertions: []
+            actions: c2pa.actions.clone()
+            ingredients: c2pa.ingredients.clone()
+            findings: c2pa.findings.clone()
+            trust_snapshot: c2pa.trust_snapshot.clone()
+            limitations: move lims
+        }
+        cur.c2pa_report = .Some(move trimmed_c2pa)
+    }
+    cur
+}
+
+/// Assembles all domain verdicts, stories, privacy summary, and sanitised technical details
+/// into a single `prov_types.FullAnalysisReport` bounded to <= 256 KiB with zero sensitive leakage.
+pub fn assemble_report(input: AssembleReportInput) -> prov_types.FullAnalysisReport {
+    let clean_metadata: Option<prov_types.MetadataSummary> = match input.metadata_summary {
+        .Some(md) => .Some(sanitise_metadata_summary(md))
+        .None => .None
+    }
+    let clean_forensics: Option<prov_types.ForensicContext> = match input.forensic_context {
+        .Some(fc) => .Some(sanitise_forensic_context(fc))
+        .None => .None
+    }
+    let clean_container: Option<prov_types.ContainerStructure> = match input.container_structure {
+        .Some(cs) => .Some(sanitise_container_structure(cs))
+        .None => .None
+    }
+    let clean_watermarks: Option<prov_types.WatermarkReport> = match input.watermark_report {
+        .Some(wm) => .Some(sanitise_watermark_report(wm))
+        .None => .None
+    }
+
+    let base_headline = derive_headline(input.checks)
+    let fusion = fuse_detection_signals(FusionInput {
+        checks: input.checks.clone()
+        watermarks: clean_watermarks.clone()
+        jpeg_fingerprint: input.jpeg_fingerprint.clone()
+        pixel_forensics: input.pixel_forensics.clone()
+        recapture: input.recapture.clone()
+        screenshot_context: input.screenshot_context.clone()
+        visual_model: input.visual_model.clone()
+        visual_scan_mode: .None
+        watermark_error: input.watermark_error.clone()
+        pixel_error: input.pixel_error.clone()
+        visual_error: input.visual_error.clone()
+    })
+
+    // Unify headline with Layer 4 visual model only when visual model actually flagged AI
+    let visual_flagged_ai = false
+    for layer in fusion.layers {
+        if layer.id == .VisualModel && layer.status == .AiClue {
+            visual_flagged_ai = true
+        }
+    }
+    let unified_headline = if visual_flagged_ai
+        && base_headline.kind == .NoSignals
+        && (fusion.tier == .StrongAiSignals || fusion.tier == .PossibleAiSignals)
+    {
+        prov_types.Headline {
+            kind: .AiRelated
+            tone: .Ai
+            title: fusion.title.clone()
+            detail: fusion.subtitle.clone()
+            caveat: prov_types.NEGATIVE_CAVEAT
+            coverage: base_headline.coverage.clone()
+        }
+    } else if visual_flagged_ai && base_headline.kind == .Credentials && fusion.tier == .Conflicting {
+        prov_types.Headline {
+            kind: .Review
+            tone: .Conflict
+            title: fusion.title.clone()
+            detail: fusion.subtitle.clone()
+            caveat: prov_types.NEGATIVE_CAVEAT
+            coverage: base_headline.coverage.clone()
+        }
+    } else {
+        move base_headline
+    }
+
+    let cred_checks = match input.c2pa_report {
+        .Some(c2pa) => derive_credential_checks(c2pa)
+        .None => prov_types.CredentialChecksSummary {}
+    }
+
+    let camera_story = derive_camera_story(CameraStoryInput {
+        forensics: clean_forensics.clone()
+        metadata: clean_metadata.clone()
+        c2pa: input.c2pa_report.clone()
+    })
+
+    let remote_findings: Vec<prov_types.Finding> = []
+    for check in input.checks {
+        if check.status == .Completed && check.location == .Provider {
+            for f in check.findings {
+                remote_findings.push(f.clone())
+            }
+        }
+    }
+    let gen_attr = derive_generator_attribution(GeneratorAttributionInput {
+        c2pa: input.c2pa_report.clone()
+        watermarks: clean_watermarks.clone()
+        metadata: clean_metadata.clone()
+        forensics: clean_forensics.clone()
+        remote_findings: move remote_findings
+        visual_model: input.visual_model.clone()
+    })
+
+    let journey = derive_image_journey(ImageJourneyInput {
+        c2pa: input.c2pa_report.clone()
+        forensics: clean_forensics.clone()
+        metadata: clean_metadata.clone()
+        jpeg_fingerprint: input.jpeg_fingerprint.clone()
+    })
+
+    let privacy = derive_privacy_summary(PrivacySummaryInput {
+        forensics: clean_forensics.clone()
+        metadata: clean_metadata.clone()
+        c2pa: input.c2pa_report.clone()
+    })
+
+    let trust_snap = match input.c2pa_report {
+        .Some(c2pa) => c2pa.trust_snapshot.clone()
+        .None => prov_types.C2paTrustSnapshot {}
+    }
+
+    let clean_sha = if is_hex_sha256(input.sha256) {
+        ascii_lower(input.sha256.trim())
+    } else {
+        sanitize_text(input.sha256, 64u64)
+    }
+
+    let report = prov_types.FullAnalysisReport {
+        schema_version: prov_types.SCHEMA_VERSION
+        app_version: prov_types.APP_VERSION
+        scanned_at_utc: sanitize_text(input.scanned_at_utc, 48u64)
+        scan_id: sanitize_text(input.scan_id, 64u64)
+        input_method: sanitize_text(input.input_method, 32u64)
+        sha256: move clean_sha
+        image_info: input.image_info.clone()
+        validation_error: input.validation_error.clone()
+        checks: input.checks.clone()
+        headline: move unified_headline
+        signal_fusion: move fusion
+        credential_checks: move cred_checks
+        camera_story: move camera_story
+        generator_attribution: move gen_attr
+        image_journey: move journey
+        privacy_summary: move privacy
+        metadata_summary: move clean_metadata
+        forensic_context: move clean_forensics
+        container_structure: move clean_container
+        jpeg_fingerprint: input.jpeg_fingerprint.clone()
+        c2pa_report: input.c2pa_report.clone()
+        exif_thumbnail: input.exif_thumbnail.clone()
+        watermark_report: move clean_watermarks
+        perceptual_hashes: input.perceptual_hashes.clone()
+        pixel_forensics: input.pixel_forensics.clone()
+        trust_snapshot: move trust_snap
+        caveat: prov_types.NEGATIVE_CAVEAT
+    }
+
+    enforce_report_byte_cap(move report)
+}
+
+// ============================================================================
+// 3. Sanitised Exporters (`export_json`, `export_markdown`, `export_text`)
+// ============================================================================
+
+/// Exports a sanitised, pretty-formatted JSON report via `@derive(std.Json)`.
+/// Re-sanitises metadata entries defensively so GPS/prompts/PII can never leak.
+pub fn export_json(report: prov_types.FullAnalysisReport) -> str {
+    let safe_md: Option<prov_types.MetadataSummary> = match report.metadata_summary {
+        .Some(md) => .Some(sanitise_metadata_summary(md))
+        .None => .None
+    }
+    let safe_fc: Option<prov_types.ForensicContext> = match report.forensic_context {
+        .Some(fc) => .Some(sanitise_forensic_context(fc))
+        .None => .None
+    }
+    let safe_wm: Option<prov_types.WatermarkReport> = match report.watermark_report {
+        .Some(wm) => .Some(sanitise_watermark_report(wm))
+        .None => .None
+    }
+    let clean = prov_types.FullAnalysisReport {
+        schema_version: report.schema_version
+        app_version: report.app_version.clone()
+        scanned_at_utc: report.scanned_at_utc.clone()
+        scan_id: report.scan_id.clone()
+        input_method: report.input_method.clone()
+        sha256: report.sha256.clone()
+        image_info: report.image_info.clone()
+        validation_error: report.validation_error.clone()
+        checks: report.checks.clone()
+        headline: report.headline.clone()
+        signal_fusion: report.signal_fusion.clone()
+        credential_checks: report.credential_checks.clone()
+        camera_story: report.camera_story.clone()
+        generator_attribution: report.generator_attribution.clone()
+        image_journey: report.image_journey.clone()
+        privacy_summary: report.privacy_summary.clone()
+        metadata_summary: move safe_md
+        forensic_context: move safe_fc
+        container_structure: report.container_structure.clone()
+        jpeg_fingerprint: report.jpeg_fingerprint.clone()
+        c2pa_report: report.c2pa_report.clone()
+        exif_thumbnail: report.exif_thumbnail.clone()
+        watermark_report: move safe_wm
+        perceptual_hashes: report.perceptual_hashes.clone()
+        pixel_forensics: report.pixel_forensics.clone()
+        trust_snapshot: report.trust_snapshot.clone()
+        caveat: if report.caveat.is_empty() { prov_types.NEGATIVE_CAVEAT } else { report.caveat.clone() }
+    }
+    let capped = enforce_report_byte_cap(move clean)
+    let pretty = std.json.encode_pretty(capped)
+    if pretty.len() <= prov_types.MAX_TECH_DETAILS_BYTES {
+        pretty
+    } else {
+        std.json.encode(capped)
+    }
+}
+
+/// Exports a sanitised Markdown summary card.
+/// Omits filenames, full source URLs, raw GPS coordinates, prompt text, and 64-hex hashes.
+pub fn export_markdown(report: prov_types.FullAnalysisReport) -> str {
+    let lines: Vec<str> = [
+        "### Image Provenance — ${report.headline.title}"
+        ""
+        "> ${report.headline.detail}"
+        ""
+    ]
+
+    if report.image_info is .Some(info) {
+        let fmt = std.text.ascii_upper_str(prov_types.ImageFormat.as_str(info.format))
+        lines.push("- **File:** $fmt · ${info.width} × ${info.height} px · ${format_bytes(info.bytes)}")
+    }
+
+    lines.push("- **Unified assessment:** ${report.signal_fusion.title} (${report.signal_fusion.strength_label})")
+    for layer in report.signal_fusion.layers {
+        let kind_tag = if layer.id == .ProvenanceWatermarks { "Proof" } else { "Clue" }
+        lines.push("  - **${layer.title}** ($kind_tag): ${layer.badge} — ${layer.summary}")
+    }
+
+    if report.generator_attribution.status != .None {
+        lines.push("- **Generator attribution (${report.generator_attribution.confidence}):** ${report.generator_attribution.summary}")
+    }
+    if report.camera_story.has_camera_story {
+        lines.push("- **Camera EXIF (unverified):** ${report.camera_story.title}")
+    }
+    if report.credential_checks.present {
+        lines.push("- **Content Credentials:** ${report.credential_checks.summary}")
+    }
+    if report.privacy_summary.risk_level == .High {
+        lines.push("- **Privacy note:** GPS location tags present in file (coordinates omitted)")
+    } else if report.privacy_summary.risk_level == .Medium {
+        lines.push("- **Privacy note:** ${report.privacy_summary.title} (sensitive values omitted)")
+    }
+
+    if !report.headline.coverage.completed.is_empty() {
+        lines.push("- **Checks completed:** ${std.text.join(report.headline.coverage.completed, ", ")}")
+    }
+    if !report.headline.coverage.failed.is_empty() {
+        lines.push("- **Checks failed:** ${std.text.join(report.headline.coverage.failed, ", ")}")
+    }
+    if !report.headline.coverage.unavailable.is_empty() {
+        lines.push("- **Checks unavailable:** ${std.text.join(report.headline.coverage.unavailable, ", ")}")
+    }
+    if !report.scanned_at_utc.is_empty() {
+        lines.push("- **Scan time (UTC):** ${report.scanned_at_utc}")
+    }
+
+    let caveat = if report.caveat.is_empty() { prov_types.NEGATIVE_CAVEAT } else { report.caveat.clone() }
+    lines.push("")
+    lines.push("_${caveat}_")
+    std.text.join(lines, "\n")
+}
+
+/// Exports a sanitised plain-text report suitable for clipboard or CLI output.
+pub fn export_text(report: prov_types.FullAnalysisReport) -> str {
+    let lines: Vec<str> = [
+        "Image Provenance — ${report.headline.title}"
+        report.headline.detail.clone()
+    ]
+
+    if report.image_info is .Some(info) {
+        let fmt = std.text.ascii_upper_str(prov_types.ImageFormat.as_str(info.format))
+        lines.push("")
+        lines.push("File: $fmt · ${info.width} × ${info.height} px · ${format_bytes(info.bytes)}")
+    }
+
+    if !report.signal_fusion.layers.is_empty() {
+        lines.push("")
+        lines.push("Multi-layer check summary: ${report.signal_fusion.title} (${report.signal_fusion.strength_label})")
+        for layer in report.signal_fusion.layers {
+            let kind_tag = if layer.id == .ProvenanceWatermarks { "Proof" } else { "Clue" }
+            lines.push("  - ${layer.title} ($kind_tag): ${layer.badge} — ${layer.summary}")
+        }
+    }
+
+    if report.credential_checks.present {
+        lines.push("")
+        lines.push("Credential verification: ${report.credential_checks.summary}")
+        for c in report.credential_checks.checks {
+            let st = match c.status {
+                .Passed => "Passed"
+                .Failed => "Failed"
+                .NotEstablished => "Not established"
+            }
+            lines.push("  - ${c.label}: $st — ${c.detail}")
+        }
+    }
+
+    if report.camera_story.has_camera_story {
+        lines.push("")
+        lines.push("Camera metadata (editable, not proof): ${report.camera_story.title}")
+    }
+
+    if report.privacy_summary.risk_level != .Clear {
+        lines.push("")
+        lines.push("Privacy (${privacy_risk_str(report.privacy_summary.risk_level)}): ${report.privacy_summary.title}")
+    }
+
+    if !report.scanned_at_utc.is_empty() {
+        lines.push("")
+        lines.push("Scan time (UTC): ${report.scanned_at_utc}")
+    }
+
+    let cov_lines: Vec<str> = []
+    for c in report.headline.coverage.completed {
+        cov_lines.push("$c: completed")
+    }
+    for f in report.headline.coverage.failed {
+        cov_lines.push("$f: failed")
+    }
+    for u in report.headline.coverage.unavailable {
+        cov_lines.push("$u: unavailable")
+    }
+    for s in report.headline.coverage.skipped {
+        cov_lines.push("$s: not run")
+    }
+    if !cov_lines.is_empty() {
+        lines.push("")
+        for cl in move cov_lines {
+            lines.push(move cl)
+        }
+    }
+
+    let caveat = if report.caveat.is_empty() { prov_types.NEGATIVE_CAVEAT } else { report.caveat.clone() }
+    lines.push("")
+    lines.push(move caveat)
+    std.text.join(lines, "\n")
+}
+
+// ============================================================================
+// 4. Report Comparison (`compare_reports`)
+// ============================================================================
+
+/// Optional pixel-level difference summary computed by forensics between two decoded images.
+@derive(std.Json, Copy, Show)
+pub struct PixelDiffInput {
+    pub mean_abs_diff: f64 = 0.0
+    pub max_abs_diff: f64 = 0.0
+    pub changed_pixel_ratio: f64 = 0.0
+}
+
+/// Maps perceptual hash Hamming distances to an honest visual similarity band.
+pub fn classify_similarity_band(
+    phash_dist: Option<u32>,
+    dhash_dist: Option<u32>,
+    identical_bytes: bool,
+) -> Option<str> {
+    if identical_bytes {
+        return .Some("identical-bytes")
+    }
+    let best_dist: Option<u32> = match (phash_dist, dhash_dist) {
+        (.Some(p), .Some(d)) => .Some(if p < d { p } else { d })
+        (.Some(p), .None) => .Some(p)
+        (.None, .Some(d)) => .Some(d)
+        (.None, .None) => .None
+    }
+    match best_dist {
+        .Some(d) => {
+            if d <= 4u32 {
+                .Some("near-identical")
+            } else if d <= 10u32 {
+                .Some("similar-reencoded")
+            } else if d <= 18u32 {
+                .Some("related-or-edited")
+            } else {
+                .Some("different")
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn signal_diff(a: Option<str>, b: Option<str>) -> prov_types.CompareDiff {
+    match (a, b) {
+        (.None, .None) => .Absent
+        (.Some(_), .None) => .Stripped
+        (.None, .Some(_)) => .Added
+        (.Some(va), .Some(vb)) => if va == vb { .Kept } else { .Changed }
+    }
+}
+
+priv fn compare_diff_no_strip(a: Option<str>, b: Option<str>) -> prov_types.CompareDiff {
+    match (a, b) {
+        (.None, .None) => .Absent
+        (.None, .Some(_)) => .Added
+        (.Some(_), .None) => .Changed
+        (.Some(va), .Some(vb)) => if va == vb { .Kept } else { .Changed }
+    }
+}
+
+priv fn push_signal_row(
+    mut rows: Vec<prov_types.CompareRow>,
+    id: str,
+    group: str,
+    label: str,
+    a: Option<str>,
+    b: Option<str>,
+) {
+    let diff = signal_diff(a, b)
+    let lv = match a {
+        .Some(v) => v.clone()
+        .None => "—"
+    }
+    let rv = match b {
+        .Some(v) => v.clone()
+        .None => "—"
+    }
+    rows.push(prov_types.CompareRow {
+        id: id.clone()
+        group: group.clone()
+        label: label.clone()
+        left_value: move lv
+        right_value: move rv
+        diff
+    })
+}
+
+priv fn push_prop_row(
+    mut rows: Vec<prov_types.CompareRow>,
+    id: str,
+    group: str,
+    label: str,
+    a: Option<str>,
+    b: Option<str>,
+) {
+    let diff = compare_diff_no_strip(a, b)
+    let lv = match a {
+        .Some(v) => v.clone()
+        .None => "—"
+    }
+    let rv = match b {
+        .Some(v) => v.clone()
+        .None => "—"
+    }
+    rows.push(prov_types.CompareRow {
+        id: id.clone()
+        group: group.clone()
+        label: label.clone()
+        left_value: move lv
+        right_value: move rv
+        diff
+    })
+}
+
+priv fn format_watermark_report_short(report: prov_types.FullAnalysisReport) -> Option<str> {
+    let parts: Vec<str> = []
+    if report.watermark_report is .Some(wm) {
+        for hit in wm.hits {
+            let lbl = watermark_label(hit)
+            push_unique_str(mut parts, "$lbl (${hit.variant})")
+        }
+    }
+    for check in report.checks {
+        if check.status == .Completed {
+            for f in check.findings {
+                if f.kind == .Watermark && f.detection == .Detected {
+                    let lbl = match f.issuer {
+                        .Some(iss) => "$iss (${f.technique})"
+                        .None => "Watermark (${f.technique})"
+                    }
+                    push_unique_str(mut parts, lbl)
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(parts, "; "))
+    }
+}
+
+priv fn format_jpeg_fp_short(fp_opt: Option<prov_types.JpegFingerprint>) -> Option<str> {
+    let .Some(fp) = fp_opt else {
+        return .None
+    }
+    let parts: Vec<str> = []
+    if fp.estimated_quality is .Some(q) {
+        parts.push("~Q$q")
+    }
+    if fp.subsampling != .Unknown {
+        parts.push(subsampling_str(fp.subsampling))
+    }
+    if fp.encoder_hint == .SoftwareLibjpegPillow {
+        parts.push("Standard tables")
+    } else {
+        parts.push("Custom tables")
+    }
+    if is_double_compression_suspected(fp) {
+        parts.push("re-saved?")
+    }
+    .Some(std.text.join(parts, " · "))
+}
+
+priv fn format_sha_prefix(sha: str) -> Option<str> {
+    let t = sha.trim()
+    if t.is_empty() {
+        return .None
+    }
+    if t.len() <= 12u64 {
+        return .Some(t.clone())
+    }
+    let b = std.text.Builder.new()
+    b.push_str_range(t, 0u64, 12u64)
+    b.push_str("…")
+    .Some(b.finish())
+}
+
+/// Compares two sanitised `FullAnalysisReport`s across SHA-256 identity, dimensions,
+/// perceptual hash Hamming distances, verdict/fusion/C2PA/metadata deltas, and optional pixel diff.
+pub fn compare_reports(
+    report_a: prov_types.FullAnalysisReport,
+    report_b: prov_types.FullAnalysisReport,
+    pixel_diff_opt: Option<PixelDiffInput>,
+) -> prov_types.CompareReport {
+    let identical_bytes = !report_a.sha256.is_empty()
+        && !report_b.sha256.is_empty()
+        && std.text.eq_ignore_ascii_case(report_a.sha256.trim(), report_b.sha256.trim())
+
+    let phash_dist: Option<u32> = match (report_a.perceptual_hashes, report_b.perceptual_hashes) {
+        (.Some(ha), .Some(hb)) => hex_hamming_distance(ha.phash, hb.phash)
+        (.Some(_), .None) | (.None, .Some(_)) | (.None, .None) => .None
+    }
+    let dhash_dist: Option<u32> = match (report_a.perceptual_hashes, report_b.perceptual_hashes) {
+        (.Some(ha), .Some(hb)) => hex_hamming_distance(ha.dhash, hb.dhash)
+        (.Some(_), .None) | (.None, .Some(_)) | (.None, .None) => .None
+    }
+    let similarity_band = classify_similarity_band(phash_dist, dhash_dist, identical_bytes)
+
+    let rows: Vec<prov_types.CompareRow> = []
+
+    // Verdict & Fusion deltas
+    push_prop_row(
+        mut rows,
+        "headline",
+        "Verdict",
+        "Headline verdict",
+        .Some("${headline_kind_str(report_a.headline.kind)} (${report_a.headline.title})"),
+        .Some("${headline_kind_str(report_b.headline.kind)} (${report_b.headline.title})"),
+    )
+    push_prop_row(
+        mut rows,
+        "fusion-tier",
+        "Verdict",
+        "4-layer fusion tier",
+        .Some("${fusion_tier_str(report_a.signal_fusion.tier)} (${report_a.signal_fusion.title})"),
+        .Some("${fusion_tier_str(report_b.signal_fusion.tier)} (${report_b.signal_fusion.title})"),
+    )
+
+    // Layer 1: Content Credentials & Watermarks
+    let left_c2pa: Option<str> = match report_a.c2pa_report {
+        .Some(c) => if c.manifest_present { .Some("Present") } else { .None }
+        .None => .None
+    }
+    let right_c2pa: Option<str> = match report_b.c2pa_report {
+        .Some(c) => if c.manifest_present { .Some("Present") } else { .None }
+        .None => .None
+    }
+    let left_trust: Option<str> = match report_a.c2pa_report {
+        .Some(c) => if c.manifest_present { .Some(c2pa_trust_str(c.trust_status)) } else { .None }
+        .None => .None
+    }
+    let right_trust: Option<str> = match report_b.c2pa_report {
+        .Some(c) => if c.manifest_present { .Some(c2pa_trust_str(c.trust_status)) } else { .None }
+        .None => .None
+    }
+    push_signal_row(mut rows, "c2pa-manifest", "Content Credentials", "C2PA manifest", left_c2pa, right_c2pa)
+    push_signal_row(mut rows, "c2pa-trust", "Content Credentials", "Verification state", left_trust, right_trust)
+    push_signal_row(
+        mut rows,
+        "watermarks",
+        "Content Credentials",
+        "Watermarks (open / provider)",
+        format_watermark_report_short(report_a),
+        format_watermark_report_short(report_b),
+    )
+
+    // Layer 2: Metadata deltas
+    let left_iptc: Option<str> = match report_a.forensic_context {
+        .Some(fc) => match fc.digital_source {
+            .Some(d) => .Some(d.label.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+    let right_iptc: Option<str> = match report_b.forensic_context {
+        .Some(fc) => match fc.digital_source {
+            .Some(d) => .Some(d.label.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+    let left_cam: Option<str> = match report_a.forensic_context {
+        .Some(fc) => match fc.camera {
+            .Some(c) => format_camera_name(c.make, c.model)
+            .None => .None
+        }
+        .None => .None
+    }
+    let right_cam: Option<str> = match report_b.forensic_context {
+        .Some(fc) => match fc.camera {
+            .Some(c) => format_camera_name(c.make, c.model)
+            .None => .None
+        }
+        .None => .None
+    }
+    let left_lens: Option<str> = match report_a.forensic_context {
+        .Some(fc) => match fc.camera {
+            .Some(c) => c.lens.clone()
+            .None => .None
+        }
+        .None => .None
+    }
+    let right_lens: Option<str> = match report_b.forensic_context {
+        .Some(fc) => match fc.camera {
+            .Some(c) => c.lens.clone()
+            .None => .None
+        }
+        .None => .None
+    }
+    let left_sw: Option<str> = match report_a.forensic_context {
+        .Some(fc) => if fc.software_tools.is_empty() { .None } else { .Some(std.text.join(fc.software_tools, ", ")) }
+        .None => .None
+    }
+    let right_sw: Option<str> = match report_b.forensic_context {
+        .Some(fc) => if fc.software_tools.is_empty() { .None } else { .Some(std.text.join(fc.software_tools, ", ")) }
+        .None => .None
+    }
+    let left_gps: Option<str> = if report_a.privacy_summary.risk_level == .High { .Some("Present (withheld)") } else { .None }
+    let right_gps: Option<str> = if report_b.privacy_summary.risk_level == .High { .Some("Present (withheld)") } else { .None }
+
+    let left_has_prompt = match report_a.metadata_summary {
+        .Some(md) => md.redacted_prompt_count > 0u32
+        .None => false
+    } || match report_a.forensic_context {
+        .Some(fc) => fc.redacted_prompt_count > 0u32
+        .None => false
+    }
+    let right_has_prompt = match report_b.metadata_summary {
+        .Some(md) => md.redacted_prompt_count > 0u32
+        .None => false
+    } || match report_b.forensic_context {
+        .Some(fc) => fc.redacted_prompt_count > 0u32
+        .None => false
+    }
+
+    push_signal_row(mut rows, "iptc-dst", "Metadata", "IPTC DigitalSourceType", left_iptc, right_iptc)
+    push_signal_row(
+        mut rows,
+        "generator-attr",
+        "Metadata",
+        "Generator attribution",
+        report_a.generator_attribution.primary_generator,
+        report_b.generator_attribution.primary_generator,
+    )
+    push_signal_row(mut rows, "software", "Metadata", "Software / editing app", left_sw, right_sw)
+    push_signal_row(mut rows, "camera", "Metadata", "Camera (Make / Model)", left_cam, right_cam)
+    push_signal_row(mut rows, "lens", "Metadata", "Lens", left_lens, right_lens)
+    push_signal_row(mut rows, "gps", "Metadata", "GPS tags", left_gps, right_gps)
+    push_signal_row(
+        mut rows,
+        "prompt",
+        "Metadata",
+        "Prompt / parameter text",
+        if left_has_prompt { .Some("Present (withheld)") } else { .None },
+        if right_has_prompt { .Some("Present (withheld)") } else { .None },
+    )
+
+    // Layer 3: Pixel forensics & optional pixel diff
+    if report_a.pixel_forensics.is_some() || report_b.pixel_forensics.is_some() {
+        let left_pf: Option<str> = match report_a.pixel_forensics {
+            .Some(pf) => if pf.analyzed {
+                match classify_pixel_anomaly_level(pf) {
+                    .Notable => .Some("Notable anomalies")
+                    .Mild => .Some("Mild variations")
+                    .None => .Some("Typical")
+                }
+            } else { .None }
+            .None => .None
+        }
+        let right_pf: Option<str> = match report_b.pixel_forensics {
+            .Some(pf) => if pf.analyzed {
+                match classify_pixel_anomaly_level(pf) {
+                    .Notable => .Some("Notable anomalies")
+                    .Mild => .Some("Mild variations")
+                    .None => .Some("Typical")
+                }
+            } else { .None }
+            .None => .None
+        }
+        push_prop_row(mut rows, "pixel-overall", "Pixel Forensics", "Pixel forensics overall", left_pf, right_pf)
+    }
+
+    if pixel_diff_opt is .Some(pd) {
+        let pct_changed = format_rate_as_percent(pd.changed_pixel_ratio)
+        let mad_str = fmt_f64_safe(pd.mean_abs_diff, 2u64)
+        let max_str = fmt_f64_safe(pd.max_abs_diff, 1u64)
+        rows.push(prov_types.CompareRow {
+            id: "pixel-diff"
+            group: "Pixel Forensics"
+            label: "Decoded pixel delta"
+            left_value: "Reference (A)"
+            right_value: "MAD $mad_str · Max $max_str · $pct_changed pixels differ"
+            diff: if pd.changed_pixel_ratio == 0.0 && pd.mean_abs_diff == 0.0 { .Kept } else { .Changed }
+        })
+    }
+
+    // File & Container deltas
+    let left_fmt: Option<str> = match report_a.image_info {
+        .Some(i) => .Some(std.text.ascii_upper_str(prov_types.ImageFormat.as_str(i.format)))
+        .None => .None
+    }
+    let right_fmt: Option<str> = match report_b.image_info {
+        .Some(i) => .Some(std.text.ascii_upper_str(prov_types.ImageFormat.as_str(i.format)))
+        .None => .None
+    }
+    let left_dims: Option<str> = match report_a.image_info {
+        .Some(i) => .Some("${i.width} × ${i.height}")
+        .None => .None
+    }
+    let right_dims: Option<str> = match report_b.image_info {
+        .Some(i) => .Some("${i.width} × ${i.height}")
+        .None => .None
+    }
+    let left_size: Option<str> = match report_a.image_info {
+        .Some(i) => .Some(format_bytes(i.bytes))
+        .None => .None
+    }
+    let right_size: Option<str> = match report_b.image_info {
+        .Some(i) => .Some(format_bytes(i.bytes))
+        .None => .None
+    }
+    let left_icc: Option<str> = match report_a.forensic_context {
+        .Some(fc) => fc.color_space.clone()
+        .None => .None
+    }
+    let right_icc: Option<str> = match report_b.forensic_context {
+        .Some(fc) => fc.color_space.clone()
+        .None => .None
+    }
+
+    push_prop_row(mut rows, "format", "File", "Format", left_fmt, right_fmt)
+    let left_jfp = format_jpeg_fp_short(report_a.jpeg_fingerprint)
+    let right_jfp = format_jpeg_fp_short(report_b.jpeg_fingerprint)
+    if left_jfp.is_some() || right_jfp.is_some() {
+        push_prop_row(mut rows, "jpeg-fingerprint", "File", "JPEG fingerprint", left_jfp, right_jfp)
+    }
+    push_signal_row(mut rows, "icc", "File", "ICC colour profile", left_icc, right_icc)
+    push_prop_row(mut rows, "dimensions", "File", "Dimensions", left_dims, right_dims)
+    push_prop_row(mut rows, "size", "File", "File size", left_size, right_size)
+    push_prop_row(
+        mut rows,
+        "sha256",
+        "File",
+        "SHA-256 bytes",
+        format_sha_prefix(report_a.sha256),
+        format_sha_prefix(report_b.sha256),
+    )
+
+    // Summary takeaway counting provenance/metadata retention vs stripping
+    let total_in_a = 0u64
+    let kept_count = 0u64
+    let stripped_labels: Vec<str> = []
+    for row in rows {
+        if row.group == "Content Credentials" || row.group == "Metadata" {
+            if row.left_value != "—" {
+                total_in_a = total_in_a + 1u64
+                if row.diff == .Kept {
+                    kept_count = kept_count + 1u64
+                }
+            }
+            if row.diff == .Stripped {
+                stripped_labels.push(ascii_lower(row.label))
+            }
+        }
+    }
+
+    let summary = if identical_bytes {
+        "Identical file — both specimens have the exact same SHA-256 fingerprint."
+    } else if !stripped_labels.is_empty() {
+        let stripped_str = std.text.join(stripped_labels, ", ")
+        "Copy B kept $kept_count of $total_in_a provenance signals found in A and stripped $stripped_str — consistent with a re-encoded, messaging, or screenshot copy."
+    } else if left_dims != right_dims || left_fmt != right_fmt {
+        "The two files differ in dimensions or encoding, which indicates re-exporting or resizing."
+    } else {
+        "The two files contain different bytes with matching provenance fields."
+    }
+
+    prov_types.CompareReport {
+        left_sha256: report_a.sha256.clone()
+        right_sha256: report_b.sha256.clone()
+        identical_bytes
+        phash_distance: phash_dist
+        dhash_distance: dhash_dist
+        similarity_band: move similarity_band
+        rows: move rows
+        summary: move summary
+    }
+}
+
+// ============================================================================
+// 5. Batch Summary & Sanitised Exporters (`export_batch_csv`, `export_batch_json`)
+// ============================================================================
+
+/// Summarizes a `FullAnalysisReport` into an anonymous, filename-free `BatchItemSummary`.
+pub fn summarize_batch_item(item_index: u32, report: prov_types.FullAnalysisReport) -> prov_types.BatchItemSummary {
+    let fmt: Option<str> = match report.image_info {
+        .Some(i) => .Some(std.text.ascii_upper_str(prov_types.ImageFormat.as_str(i.format)))
+        .None => .None
+    }
+    let width: Option<u32> = match report.image_info {
+        .Some(i) => .Some(i.width)
+        .None => .None
+    }
+    let height: Option<u32> = match report.image_info {
+        .Some(i) => .Some(i.height)
+        .None => .None
+    }
+    let bytes = match report.image_info {
+        .Some(i) => i.bytes
+        .None => 0u64
+    }
+    let err: Option<str> = match report.validation_error {
+        .Some(ve) => .Some(sanitize_text(ve.message, 160u64))
+        .None => .None
+    }
+    prov_types.BatchItemSummary {
+        item_index
+        label: "Image $item_index"
+        sha256: if is_hex_sha256(report.sha256) { ascii_lower(report.sha256.trim()) } else { "" }
+        format: move fmt
+        width
+        height
+        bytes
+        headline_kind: report.headline.kind
+        headline_title: strip_line_breaks(report.headline.title)
+        fusion_tier: report.signal_fusion.tier
+        privacy_risk: report.privacy_summary.risk_level
+        error: move err
+    }
+}
+
+priv fn is_formula_trigger(b: u8) -> bool {
+    b == 61u8 || b == 43u8 || b == 45u8 || b == 64u8
+}
+
+priv fn needs_formula_neutralization(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let first = s.byte(0u64)
+    if is_formula_trigger(first) || first == 9u8 || first == 13u8 {
+        return true
+    }
+    // Also check leading whitespace (` `, `\t`, `\r`, `\n`) followed by `=`, `+`, `-`, `@`
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            i = i + 1u64
+        } else {
+            return i > 0u64 && is_formula_trigger(b)
+        }
+    }
+    false
+}
+
+/// Escapes a single CSV cell using RFC 4180 quoting and neutralizes spreadsheet
+/// formula-injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`, or leading whitespace + trigger).
+pub fn escape_csv_cell(raw: str) -> str {
+    let text = if needs_formula_neutralization(raw) {
+        "'$raw"
+    } else {
+        raw.clone()
+    }
+    let needs_quote = for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == 34u8 || b == 44u8 || b == 10u8 || b == 13u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_quote {
+        return text
+    }
+    let escaped = std.text.replace(text, "\"", "\"\"")
+    "\"$escaped\""
+}
+
+/// Exports sanitised batch summaries as RFC 4180 + formula-injection-safe CSV.
+pub fn export_batch_csv(items: Vec<prov_types.BatchItemSummary>) -> str {
+    let headers: Vec<str> = [
+        "Specimen"
+        "Item Index"
+        "SHA-256"
+        "Format"
+        "Dimensions"
+        "Bytes"
+        "Headline Kind"
+        "Headline Title"
+        "Fusion Tier"
+        "Privacy Risk"
+        "Error"
+        "Caveat"
+    ]
+    let header_cells: Vec<str> = []
+    for h in headers {
+        header_cells.push(escape_csv_cell(h))
+    }
+    let lines: Vec<str> = [std.text.join(header_cells, ",")]
+
+    for item in items {
+        let specimen = if item.label.trim().is_empty() {
+            "Image ${item.item_index}"
+        } else {
+            strip_line_breaks(item.label)
+        }
+        let sha = if is_hex_sha256(item.sha256) {
+            ascii_lower(item.sha256.trim())
+        } else {
+            ""
+        }
+        let fmt = match item.format {
+            .Some(f) => std.text.ascii_upper_str(strip_line_breaks(f))
+            .None => ""
+        }
+        let dims = match (item.width, item.height) {
+            (.Some(w), .Some(h)) => if w > 0u32 && h > 0u32 { "${w}x${h}" } else { "" }
+            (.Some(_), .None) | (.None, .Some(_)) | (.None, .None) => ""
+        }
+        let err = match item.error {
+            .Some(e) => strip_line_breaks(e)
+            .None => ""
+        }
+        let raw_cells: Vec<str> = [
+            move specimen
+            "${item.item_index}"
+            move sha
+            move fmt
+            move dims
+            "${item.bytes}"
+            headline_kind_str(item.headline_kind)
+            strip_line_breaks(item.headline_title)
+            fusion_tier_str(item.fusion_tier)
+            privacy_risk_str(item.privacy_risk)
+            move err
+            prov_types.NEGATIVE_CAVEAT
+        ]
+        let esc_cells: Vec<str> = []
+        for c in raw_cells {
+            esc_cells.push(escape_csv_cell(c))
+        }
+        lines.push(std.text.join(esc_cells, ","))
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct BatchExportCounts {
+    pub ai_provenance: u32 = 0u32
+    pub ai_related: u32 = 0u32
+    pub credentials: u32 = 0u32
+    pub unverified_credentials: u32 = 0u32
+    pub no_signals: u32 = 0u32
+    pub review: u32 = 0u32
+    pub incomplete: u32 = 0u32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BatchExportEnvelope {
+    pub schema_version: u32 = prov_types.SCHEMA_VERSION
+    pub app_version: str = prov_types.APP_VERSION
+    pub total_count: u64 = 0u64
+    pub counts: BatchExportCounts = BatchExportCounts {}
+    pub privacy_notice: str = BATCH_PRIVACY_NOTICE
+    pub caveat: str = prov_types.NEGATIVE_CAVEAT
+    pub items: Vec<prov_types.BatchItemSummary> = []
+}
+
+/// Exports sanitised batch summaries as pretty JSON wrapped with schema/counts/caveat metadata.
+pub fn export_batch_json(items: Vec<prov_types.BatchItemSummary>) -> str {
+    let counts = BatchExportCounts {}
+    let clean_items: Vec<prov_types.BatchItemSummary> = []
+
+    for item in items {
+        match item.headline_kind {
+            .AiProvenance => counts.ai_provenance = counts.ai_provenance + 1u32
+            .AiRelated => counts.ai_related = counts.ai_related + 1u32
+            .Credentials => counts.credentials = counts.credentials + 1u32
+            .UnverifiedCredentials => counts.unverified_credentials = counts.unverified_credentials + 1u32
+            .NoSignals => counts.no_signals = counts.no_signals + 1u32
+            .Review => counts.review = counts.review + 1u32
+            .Incomplete => counts.incomplete = counts.incomplete + 1u32
+        }
+        clean_items.push(prov_types.BatchItemSummary {
+            item_index: item.item_index
+            label: "Image ${item.item_index}"
+            sha256: if is_hex_sha256(item.sha256) { ascii_lower(item.sha256.trim()) } else { "" }
+            format: match item.format {
+                .Some(f) => .Some(std.text.ascii_upper_str(strip_line_breaks(f)))
+                .None => .None
+            }
+            width: item.width
+            height: item.height
+            bytes: item.bytes
+            headline_kind: item.headline_kind
+            headline_title: strip_line_breaks(item.headline_title)
+            fusion_tier: item.fusion_tier
+            privacy_risk: item.privacy_risk
+            error: match item.error {
+                .Some(e) => .Some(sanitize_text(e, 160u64))
+                .None => .None
+            }
+        })
+    }
+
+    let envelope = BatchExportEnvelope {
+        schema_version: prov_types.SCHEMA_VERSION
+        app_version: prov_types.APP_VERSION
+        total_count: clean_items.len()
+        counts
+        privacy_notice: BATCH_PRIVACY_NOTICE
+        caveat: prov_types.NEGATIVE_CAVEAT
+        items: move clean_items
+    }
+    "${std.json.encode_pretty(envelope)}\n"
+}
