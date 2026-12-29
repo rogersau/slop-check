@@ -1,0 +1,837 @@
+namespace prov_domain
+
+priv fn assert_xml_entities_valid(doc: str) {
+    let n = doc.len()
+    let i = 0u64
+    while i < n {
+        if doc.byte(i) == 38u8 {
+            let valid = std.text.matches_at(doc, i, "&amp;")
+                || std.text.matches_at(doc, i, "&lt;")
+                || std.text.matches_at(doc, i, "&gt;")
+                || std.text.matches_at(doc, i, "&quot;")
+                || std.text.matches_at(doc, i, "&#39;")
+            assert valid
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn assert_valid_svg_envelope(svg: str) {
+    assert svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"630\" viewBox=\"0 0 1200 630\"")
+    assert svg.ends_with("</svg>\n")
+    assert_xml_entities_valid(svg)
+    assert svg.contains("SLOP CHECK · PROVENANCE FACTS")
+    assert svg.contains("4-LAYER SIGNAL FUSION · PROOF VS CLUE")
+    assert svg.contains("Signature &amp; Watermarks")
+    assert svg.contains("File Info &amp; Tags")
+    assert svg.contains("Pixel Check")
+    assert svg.contains("Visual AI Scan")
+    assert svg.contains("PROOF")
+    assert svg.contains("CLUE")
+    assert svg.contains(prov_types.NEGATIVE_CAVEAT)
+    assert svg.contains("PRIVACY-SAFE SUMMARY CARD")
+    assert !svg.contains("<script")
+    assert !svg.contains("javascript:")
+    assert !svg.contains("onload=")
+    assert !svg.contains("onerror=")
+    assert !svg.contains("onclick=")
+}
+
+priv fn assert_valid_printable_html_envelope(html: str) {
+    assert html.starts_with("<!doctype html>\n<html lang=\"en\">")
+    assert html.ends_with("</html>\n")
+    assert_xml_entities_valid(html)
+    assert html.contains("Content-Security-Policy")
+    assert html.contains("default-src 'none'")
+    assert html.contains("name=\"referrer\" content=\"no-referrer\"")
+    assert html.contains("@media print")
+    assert html.contains("SLOP CHECK · PROVENANCE FACTS")
+    assert html.contains(prov_types.NEGATIVE_CAVEAT)
+    assert !html.contains("<script")
+    assert !html.contains("javascript:")
+    assert !html.contains("onload=")
+    assert !html.contains("onerror=")
+    assert !html.contains("onclick=")
+    assert !html.contains(prov_types.TRUST_SNAPSHOT_SOURCE)
+}
+
+test "render_verdict_card_svg renders crisp 1200x630 Swiss SVG across all verdict tones with mandatory caveat" {
+    let valid_sha = "3883ded45e3230e120d4b0c1f94fc724271ca876b841ed03344f9feed819ed52"
+    let img = prov_types.ImageInfo {
+        format: .Png
+        mime: "image/png"
+        width: 1200u32
+        height: 800u32
+        bytes: 245_760u64
+    }
+
+    // 1. Verified AI provenance -> safety-orange (#ff4d00)
+    let ai_rep = assemble_report(AssembleReportInput {
+        scan_id: "vc-ai"
+        scanned_at_utc: "2026-12-29T09:15:00Z"
+        sha256: valid_sha.clone()
+        image_info: .Some(img.clone())
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "vc-ai"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Generation
+                        ai_related: true
+                        summary: "trainedAlgorithmicMedia"
+                    }
+                ]
+            }
+        ]
+    })
+    let ai_svg = render_verdict_card_svg(ai_rep)
+    assert_valid_svg_envelope(ai_svg)
+    assert ai_svg.contains("fill=\"#ff4d00\"")
+    assert ai_svg.contains("VERIFIED AI PROVENANCE")
+    assert ai_svg.contains("Made with AI")
+    assert ai_svg.contains("2026-12-29 UTC")
+    assert ai_svg.contains("PNG · 1200 × 800 px · 240 KB")
+    assert ai_svg.contains("SHA-256 3883ded45e32…")
+    // Never emit full 64-hex hash on shareable card
+    assert !ai_svg.contains(valid_sha)
+
+    // 2. Verified camera capture -> verified-green (#137a45)
+    let cam_rep = assemble_report(AssembleReportInput {
+        scan_id: "vc-cam"
+        scanned_at_utc: "2026-12-29T09:16:00Z"
+        sha256: valid_sha.clone()
+        image_info: .Some(img.clone())
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "vc-cam"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Capture
+                        ai_related: false
+                        summary: "digitalCapture"
+                    }
+                ]
+            }
+        ]
+    })
+    let cam_svg = render_verdict_card_svg(cam_rep)
+    assert_valid_svg_envelope(cam_svg)
+    assert cam_svg.contains("fill=\"#137a45\"")
+    assert cam_svg.contains("VERIFIED CAMERA")
+    assert cam_svg.contains("Image history found")
+
+    // 3. Conflicting provenance -> conflict-crimson (#d92d20)
+    let conflict_rep = assemble_report(AssembleReportInput {
+        scan_id: "vc-conflict"
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "vc-conflict"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Capture
+                        ai_related: false
+                        summary: "digitalCapture"
+                    }
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Generation
+                        ai_related: true
+                        summary: "trainedAlgorithmicMedia"
+                    }
+                ]
+            }
+        ]
+    })
+    let conflict_svg = render_verdict_card_svg(conflict_rep)
+    assert_valid_svg_envelope(conflict_svg)
+    assert conflict_svg.contains("fill=\"#d92d20\"")
+    assert conflict_svg.contains("CONFLICTING SIGNALS")
+    assert conflict_svg.contains("Conflicting information found")
+
+    // 4. Signed untrusted signer -> caution-amber (#c27c00), NEVER verified-green!
+    let untrusted_rep = assemble_report(AssembleReportInput {
+        scan_id: "vc-caution"
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "vc-caution"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .ValidUntrusted
+                        scope: .Edit
+                        ai_related: false
+                        summary: "Signer not in trust list"
+                    }
+                ]
+            }
+        ]
+    })
+    let caution_svg = render_verdict_card_svg(untrusted_rep)
+    assert_valid_svg_envelope(caution_svg)
+    assert caution_svg.contains("fill=\"#c27c00\"")
+    assert caution_svg.contains("SIGNER UNVERIFIED")
+    assert !caution_svg.contains("VERIFIED CAMERA")
+    assert !caution_svg.contains("VERIFIED RECORD")
+
+    // 5. Clean no-signals -> proof-blue (#1d44ff) + mandatory caveat
+    let clean_rep = assemble_report(AssembleReportInput {
+        scan_id: "vc-clean"
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "vc-clean"
+                checker_id: "local-metadata"
+                location: .Local
+                status: .Completed
+                findings: []
+            }
+        ]
+    })
+    let clean_svg = render_verdict_card_svg(clean_rep)
+    assert_valid_svg_envelope(clean_svg)
+    assert clean_svg.contains("fill=\"#1d44ff\"")
+    assert clean_svg.contains("NO SIGNALS FOUND")
+    assert clean_svg.contains("No background information found")
+
+    // 6. Unverified / invalid credentials & Incomplete -> caution-amber (#c27c00)
+    let invalid_rep = assemble_report(AssembleReportInput {
+        scan_id: "vc-invalid"
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "vc-invalid"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Invalid
+                        scope: .Generation
+                        ai_related: true
+                        summary: "assertion.dataHash.mismatch"
+                    }
+                ]
+            }
+        ]
+    })
+    let invalid_svg = render_verdict_card_svg(invalid_rep)
+    assert_valid_svg_envelope(invalid_svg)
+    assert invalid_svg.contains("fill=\"#c27c00\"")
+    assert invalid_svg.contains("RECORD UNVERIFIED")
+
+    let incomplete_rep = assemble_report(AssembleReportInput {
+        scan_id: "vc-incomplete"
+        checks: []
+    })
+    let incomplete_svg = render_verdict_card_svg(incomplete_rep)
+    assert_valid_svg_envelope(incomplete_svg)
+    assert incomplete_svg.contains("fill=\"#c27c00\"")
+    assert incomplete_svg.contains("CHECKS INCOMPLETE")
+}
+
+test "verdict card strips percentage scores, ignores invalid sha256, and wraps long headlines cleanly" {
+    assert strip_percentages("Bit match 99.4% · strong") == "Bit match · strong"
+    assert strip_percentages("Detected 100 % AI") == "Detected AI"
+    assert strip_percentages("4-layer check 1200x800") == "4-layer check 1200x800"
+
+    let rep = prov_types.FullAnalysisReport {
+        scanned_at_utc: "NOT-A-DATE"
+        sha256: "not-a-valid-sha256-filename.jpg"
+        headline: prov_types.Headline {
+            kind: .AiRelated
+            tone: .Ai
+            title: "Very long headline mentioning 98.5% confidence across multiple layers that should wrap cleanly onto two Swiss display lines without overflowing"
+            detail: "Detail with 87% score stripped cleanly."
+            caveat: prov_types.NEGATIVE_CAVEAT
+        }
+        signal_fusion: prov_types.SignalFusion {
+            tier: .PossibleAiSignals
+            title: "Possible AI signals (91.2%)"
+            subtitle: "Single clue found"
+            strength_label: "Single clue"
+            layers: [
+                prov_types.FusionLayerSummary {
+                    id: .ProvenanceWatermarks
+                    title: "Provenance"
+                    status: .AiClue
+                    badge: "95.8% match"
+                    summary: "Watermark bit match 95.8% detected."
+                }
+            ]
+        }
+    }
+    let data = build_verdict_card_data(rep)
+    assert data.sha256_prefix == .None
+    assert data.utc_date == "LOCAL SCAN"
+    assert !data.heading.contains("98.5%")
+    assert !data.detail.contains("87%")
+    assert !data.fusion_line.contains("91.2%")
+    assert !data.layers[0].badge.contains("95.8%")
+    assert !data.layers[0].note.contains("95.8%")
+    assert data.layers.len() == 4u64
+    assert data.layers[3].status == .NotRun
+
+    let svg = render_verdict_card_svg(rep)
+    assert_valid_svg_envelope(svg)
+    assert !svg.contains("not-a-valid-sha256")
+    assert !svg.contains("98.5%")
+    assert !svg.contains("95.8%")
+}
+
+test "export_printable_html renders complete standalone Swiss report with all required sections and @media print" {
+    let report = assemble_report(AssembleReportInput {
+        scan_id: "html-full-1"
+        scanned_at_utc: "2026-12-29T10:30:00Z"
+        input_method: "file"
+        sha256: "3883ded45e3230e120d4b0c1f94fc724271ca876b841ed03344f9feed819ed52"
+        image_info: .Some(prov_types.ImageInfo {
+            format: .Jpeg
+            mime: "image/jpeg"
+            width: 4000u32
+            height: 3000u32
+            bytes: 3_145_728u64
+        })
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "html-full-1"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Edit
+                        ai_related: true
+                        issuer: .Some("Adobe Inc.")
+                        model: .Some("Adobe Firefly")
+                        field_path: .Some("c2pa.actions[1]")
+                        summary: "Trusted C2PA record declares AI-assisted editing."
+                    }
+                ]
+                limitations: ["Online OCSP revocation was not fetched in local offline mode."]
+            }
+            prov_types.CheckResult {
+                scan_id: "html-full-1"
+                checker_id: "local-metadata"
+                location: .Local
+                status: .Completed
+                findings: []
+            }
+        ]
+        c2pa_report: .Some(prov_types.C2paReport {
+            manifest_present: true
+            active_label: .Some("urn:uuid:adobe-edit-1")
+            trust_status: .Trusted
+            validation_codes: prov_types.C2paValidationCodes {
+                success: [
+                    "assertion.dataHash.match"
+                    "claimSignature.validated"
+                    "signingCredential.trusted"
+                ]
+            }
+            signature: .Some(prov_types.C2paSignatureInfo {
+                issuer: .Some("Adobe Inc.")
+                common_name: .Some("Adobe Firefly C2PA")
+                time: .Some("2026-12-28T14:00:00Z")
+                alg: .Some("ES256")
+            })
+            claim_generators: ["Adobe Firefly/3.0"]
+            actions: [
+                prov_types.C2paAction {
+                    action: "c2pa.edited"
+                    ai_related: true
+                    scope: .Edit
+                }
+            ]
+            ingredients: [
+                prov_types.C2paIngredient {
+                    title: .Some("SECRET_STUDIO_RAW_999.DNG")
+                    relationship: .Some("parentOf")
+                    ai_related: false
+                }
+            ]
+        })
+        forensic_context: .Some(prov_types.ForensicContext {
+            camera: .Some(prov_types.ForensicCamera {
+                make: .Some("Leica Camera AG")
+                model: .Some("LEICA M11-P")
+                lens: .Some("Summilux-M 35mm f/1.4")
+                focal_length: .Some("35mm")
+                aperture: .Some("f/2.0")
+                iso: .Some("ISO 200")
+                captured_at: .Some("2026-12-20 14:22")
+            })
+            blocks: prov_types.ForensicContainerBlocks {
+                has_exif: true
+                has_xmp: true
+                has_icc: true
+                has_c2pa: true
+            }
+            color_space: .Some("Display P3")
+            dpi: .Some("300 DPI")
+            software_tools: ["Adobe Photoshop 26.0"]
+            safe_inventory: [
+                prov_types.SafeMetadataEntry {
+                    id: "exif-color-space"
+                    category: .Camera
+                    label: "Color Space"
+                    value: "Display P3"
+                    source: "jpeg-exif"
+                }
+            ]
+            has_gps: true
+        })
+        container_structure: .Some(prov_types.ContainerStructure {
+            format: .Jpeg
+            total_bytes: 3_145_728u64
+            total_segment_count: 14u64
+            has_c2pa_marker: true
+        })
+        jpeg_fingerprint: .Some(prov_types.JpegFingerprint {
+            estimated_quality: .Some(92u32)
+            subsampling: .S420
+            encoder_hint: .HardwareCameraCustom
+            quant_table_count: 2u32
+            notes: ["Custom quantization tables observed."]
+        })
+        exif_thumbnail: .Some(prov_types.ExifThumbnailReport {
+            present: true
+            width: .Some(160u32)
+            height: .Some(120u32)
+            byte_length: 8192u64
+            verdict: .Matches
+            dhash_distance: .Some(1u32)
+            summary: "Embedded thumbnail matches the main image."
+        })
+        watermark_report: .Some(prov_types.WatermarkReport {
+            checked: [.StealthPngInfo, .SdDwtDct]
+            hits: []
+        })
+        perceptual_hashes: .Some(prov_types.PerceptualHashes {
+            phash: "ff00ff00ff00ff00"
+            dhash: "a5a5a5a5a5a5a5a5"
+            width: 4000u32
+            height: 3000u32
+        })
+        pixel_forensics: .Some(prov_types.PixelForensicsReport {
+            analyzed: true
+            width: 4000u32
+            height: 3000u32
+            indicators: [
+                prov_types.PixelSignalIndicator {
+                    id: "ela-splice"
+                    label: "Error Level Analysis"
+                    status: .Typical
+                    score: 0.15
+                    summary: "Uniform JPEG compression residual."
+                }
+            ]
+        })
+    })
+
+    let html = export_printable_html(report)
+    assert_valid_printable_html_envelope(html)
+    // All 9 core report sections present
+    assert html.contains("AI editing found")
+    assert html.contains("Evidence strength:")
+    assert html.contains("4-Layer signal fusion")
+    assert html.contains("Credential checks (C2PA)")
+    assert html.contains("Recorded C2PA declarations")
+    assert html.contains("Image binding")
+    assert html.contains("Trusted signer")
+    assert html.contains("Camera story")
+    assert html.contains(CAMERA_FRAMING_NOTICE)
+    assert html.contains("Shot on LEICA M11-P")
+    assert html.contains("Summilux-M 35mm f/1.4")
+    assert html.contains(CAMERA_STORY_CAVEAT)
+    assert html.contains("Generator attribution")
+    assert html.contains("Adobe Firefly")
+    assert html.contains("Image journey")
+    assert html.contains(NON_CHRONOLOGY_DISCLAIMER)
+    assert html.contains("Privacy summary")
+    assert html.contains("GPS location found")
+    assert html.contains("Forensic summary")
+    assert html.contains("JPEG encoding fingerprint")
+    assert html.contains("~Q92")
+    assert html.contains("Embedded EXIF thumbnail check")
+    assert html.contains("Local watermark inspection")
+    assert html.contains("Perceptual fingerprints")
+    assert html.contains("ff00ff00ff00ff00")
+    assert html.contains("Pixel forensics")
+    assert html.contains("Error Level Analysis")
+    assert html.contains("Check coverage")
+    assert html.contains("How to interpret this report")
+    assert html.contains("3883ded45e3230e120d4b0c1f94fc724271ca876b841ed03344f9feed819ed52")
+    // Ingredient filename never leaks
+    assert !html.contains("SECRET_STUDIO_RAW_999")
+}
+
+test "adversarial XSS payloads and raw URLs are strictly escaped or blocked in both SVG and printable HTML" {
+    let xss_script = "<script>alert('xss')</script>"
+    let xss_img = "<img src=x onerror=\"alert(1)\">"
+    let xss_attr = "\" onload=\"alert(2)\" & 'single'"
+    let xss_js = "javascript:alert(3) and JaVaScRiPt:void(0)"
+    let raw_url = "https://private.example.com/uploads/secret_file.png?token=abc"
+
+    let evil_report = prov_types.FullAnalysisReport {
+        scanned_at_utc: "<script>2026-01-01</script>"
+        input_method: "<img src=x>"
+        sha256: "<script>alert(0)</script>"
+        headline: prov_types.Headline {
+            kind: .AiRelated
+            tone: .Ai
+            title: "Verdict $xss_script $xss_js"
+            detail: "Detail $xss_img $xss_attr $raw_url"
+            caveat: prov_types.NEGATIVE_CAVEAT
+        }
+        signal_fusion: prov_types.SignalFusion {
+            tier: .PossibleAiSignals
+            title: "Fusion $xss_script"
+            subtitle: "Sub $raw_url $xss_js"
+            strength_label: "Clue & <tag>"
+            layers: [
+                prov_types.FusionLayerSummary {
+                    id: .ProvenanceWatermarks
+                    title: "Layer <1>"
+                    status: .AiClue
+                    badge: "<svg onload=x>"
+                    summary: "Note $xss_script $raw_url $xss_js"
+                }
+            ]
+        }
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "xss-1"
+                checker_id: "local-metadata"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .Metadata
+                        technique: "xmp<tag>"
+                        detection: .Detected
+                        validation: .NotApplicable
+                        scope: .Generation
+                        ai_related: true
+                        issuer: .Some("Issuer $xss_attr")
+                        field_path: .Some("xmp:$xss_script")
+                        summary: "Summary $xss_img $xss_js $raw_url"
+                    }
+                ]
+            }
+        ]
+        camera_story: prov_types.CameraStory {
+            has_camera_story: true
+            title: "Shot on $xss_script"
+            subtitle: "Lens $xss_img"
+            pills: [
+                prov_types.CameraSpecPill {
+                    id: "lens"
+                    label: "Lens & <glass>"
+                    value: "$xss_attr"
+                }
+            ]
+        }
+        generator_attribution: prov_types.GeneratorAttribution {
+            status: .AttributedClue
+            primary_generator: .Some("Gen $xss_script")
+            summary: "Attr $xss_js $raw_url"
+        }
+        image_journey: prov_types.ImageJourney {
+            has_any_steps: true
+            summary: "Journey $xss_script"
+            steps: [
+                prov_types.JourneyStep {
+                    id: "s1"
+                    kind: .SoftwareClue
+                    tone: .Ai
+                    badge: .UnverifiedClue
+                    title: "Step $xss_img"
+                    detail: "Step detail $xss_attr $xss_js"
+                }
+            ]
+        }
+    }
+
+    let svg = render_verdict_card_svg(evil_report)
+    assert svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"630\" viewBox=\"0 0 1200 630\"")
+    assert svg.ends_with("</svg>\n")
+    assert_xml_entities_valid(svg)
+    assert !svg.contains("<script")
+    assert !svg.contains("<img")
+    assert !svg.contains("javascript:")
+    assert !svg.contains("JaVaScRiPt:")
+    assert !svg.contains("private.example.com")
+    assert !svg.contains("secret_file.png")
+    assert svg.contains("&lt;script&gt;")
+    assert svg.contains("[blocked]")
+    assert svg.contains("[url omitted]")
+    assert svg.contains("&quot;")
+    assert svg.contains("&#39;")
+    assert svg.contains("&amp;")
+
+    let html = export_printable_html(evil_report)
+    assert html.starts_with("<!doctype html>\n<html lang=\"en\">")
+    assert html.ends_with("</html>\n")
+    assert_xml_entities_valid(html)
+    assert !html.contains("<script")
+    assert !html.contains("<img")
+    assert !html.contains("javascript:")
+    assert !html.contains("JaVaScRiPt:")
+    assert !html.contains("private.example.com")
+    assert !html.contains("secret_file.png")
+    assert !html.contains("onload=\"alert")
+    assert !html.contains("onerror=\"alert")
+    assert html.contains("&lt;script&gt;")
+    assert html.contains("&lt;img")
+    assert html.contains("[blocked]")
+    assert html.contains("[url omitted]")
+    assert html.contains("&quot;")
+    assert html.contains("&#39;")
+    assert html.contains("&amp;")
+}
+
+test "zero leakage of GPS coordinates, prompts, PII, stealth payloads, printable strings, and ingredient filenames in SVG and printable HTML" {
+    // Raw un-assembled FullAnalysisReport directly carrying unsanitised sensitive payloads!
+    let raw_sensitive_report = prov_types.FullAnalysisReport {
+        scan_id: "leak-check"
+        scanned_at_utc: "2026-12-29T11:00:00Z"
+        sha256: "3883ded45e3230e120d4b0c1f94fc724271ca876b841ed03344f9feed819ed52"
+        headline: default_no_signals_headline()
+        signal_fusion: fuse_detection_signals(FusionInput {})
+        metadata_summary: .Some(prov_types.MetadataSummary {
+            entries: [
+                prov_types.MetadataEntry {
+                    source: .PngText
+                    key: "parameters"
+                    value: "SECRET_RAW_PROMPT_ALPHA_999"
+                    field_path: "png-text:parameters"
+                    redacted: false
+                }
+                prov_types.MetadataEntry {
+                    source: .JpegExif
+                    key: "GPSLatitude"
+                    value: "37.774929, -122.419416"
+                    field_path: "jpeg-exif:GPSLatitude"
+                    redacted: false
+                }
+                prov_types.MetadataEntry {
+                    source: .JpegExif
+                    key: "Artist"
+                    value: "SECRET_ARTIST_JANE_DOE"
+                    field_path: "jpeg-exif:Artist"
+                    redacted: false
+                }
+            ]
+            has_gps: true
+            has_personal_info: true
+            redacted_prompt_count: 1u32
+        })
+        forensic_context: .Some(prov_types.ForensicContext {
+            has_gps: true
+            has_pii: true
+            redacted_prompt_count: 1u32
+            safe_inventory: [
+                prov_types.SafeMetadataEntry {
+                    id: "exif-gps"
+                    category: .Camera
+                    label: "GPS Position"
+                    value: "-33.868611, 151.209295"
+                    source: "jpeg-exif"
+                }
+                prov_types.SafeMetadataEntry {
+                    id: "exif-prompt"
+                    category: .Png
+                    label: "User Comment"
+                    value: "SECRET_INVENTORY_PROMPT_BETA"
+                    source: "png-text"
+                }
+                prov_types.SafeMetadataEntry {
+                    id: "exif-serial"
+                    category: .Camera
+                    label: "Body Serial Number"
+                    value: "SECRET_SERIAL_887766"
+                    source: "jpeg-exif"
+                }
+                prov_types.SafeMetadataEntry {
+                    id: "exif-filename"
+                    category: .File
+                    label: "Original File Name"
+                    value: "SECRET_PRIVATE_FAMILY_VACATION.JPG"
+                    source: "jpeg-exif"
+                }
+                prov_types.SafeMetadataEntry {
+                    id: "exif-safe-color"
+                    category: .Camera
+                    label: "Color Space"
+                    value: "sRGB"
+                    source: "jpeg-exif"
+                }
+            ]
+        })
+        c2pa_report: .Some(prov_types.C2paReport {
+            manifest_present: true
+            active_label: .Some("urn:uuid:leak-test")
+            trust_status: .Trusted
+            ingredients: [
+                prov_types.C2paIngredient {
+                    title: .Some("PRIVATE_CLIENT_SHOOT_0042.CR3")
+                    relationship: .Some("parentOf")
+                    ai_related: false
+                }
+            ]
+        })
+        container_structure: .Some(prov_types.ContainerStructure {
+            format: .Jpeg
+            total_bytes: 64_000u64
+            printable_strings: [
+                prov_types.PrintableStringItem {
+                    offset: 128u64
+                    text: "SECRET_PRINTABLE_CONTAINER_DUMP_XYZ"
+                }
+            ]
+        })
+        watermark_report: .Some(prov_types.WatermarkReport {
+            checked: [.StealthPngInfo]
+            hits: [
+                prov_types.WatermarkHit {
+                    technique: .StealthPngInfo
+                    variant: "stealth_pngcomp"
+                    ai_related: true
+                    payload_preview: .Some("SECRET_STEALTH_ALPHA_PROMPT_777")
+                    summary: "Stealth PNG metadata found"
+                }
+            ]
+        })
+    }
+
+    let svg = render_verdict_card_svg(raw_sensitive_report)
+    let html = export_printable_html(raw_sensitive_report)
+
+    let forbidden: Vec<str> = [
+        "SECRET_RAW_PROMPT_ALPHA_999"
+        "37.774929"
+        "-122.419416"
+        "-33.868611"
+        "151.209295"
+        "SECRET_ARTIST_JANE_DOE"
+        "SECRET_INVENTORY_PROMPT_BETA"
+        "SECRET_SERIAL_887766"
+        "SECRET_PRIVATE_FAMILY_VACATION"
+        "PRIVATE_CLIENT_SHOOT_0042"
+        "SECRET_PRINTABLE_CONTAINER_DUMP_XYZ"
+        "SECRET_STEALTH_ALPHA_PROMPT_777"
+    ]
+    for secret in forbidden {
+        assert !svg.contains(secret)
+        assert !html.contains(secret)
+    }
+    // Non-sensitive safe inventory entry IS preserved cleanly in HTML
+    assert html.contains("Color Space")
+    assert html.contains("sRGB")
+    assert html.contains("coordinates redacted")
+    assert html.contains("redacted for privacy")
+}
+
+test "printable HTML handles remote-manifest refusal, untrusted signer amber tone, control chars, and data URI blocking" {
+    let remote_rep = assemble_report(AssembleReportInput {
+        scan_id: "html-remote"
+        c2pa_report: .Some(prov_types.C2paReport {
+            manifest_present: false
+            remote_manifest_referenced: true
+            trust_status: .Incomplete
+        })
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "html-remote"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Inconclusive
+                        validation: .Incomplete
+                        scope: .Unknown
+                        ai_related: false
+                        summary: "Remote manifest refused; data:text/html,<script>x</script> blocked"
+                    }
+                ]
+            }
+        ]
+    })
+    let remote_html = export_printable_html(remote_rep)
+    assert_valid_printable_html_envelope(remote_html)
+    assert remote_html.contains("tone-caution")
+    assert remote_html.contains("never fetch external manifest URLs")
+    assert !remote_html.contains("data:text/html")
+    assert !remote_html.contains("<script")
+    assert remote_html.contains("[blocked]")
+
+    // Untrusted signed non-AI credential -> tone-caution (never tone-verified green!)
+    let untrusted_rep = assemble_report(AssembleReportInput {
+        scan_id: "html-untrusted"
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "html-untrusted"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .ValidUntrusted
+                        scope: .Edit
+                        ai_related: false
+                        summary: "Valid signature from untrusted CA"
+                    }
+                ]
+            }
+        ]
+    })
+    let untrusted_html = export_printable_html(untrusted_rep)
+    assert_valid_printable_html_envelope(untrusted_html)
+    assert untrusted_html.contains("tone-bar tone-caution")
+    assert untrusted_html.contains("SIGNER UNVERIFIED")
+    assert !untrusted_html.contains("tone-bar tone-verified")
+
+    // Control characters stripped & UTF-8 preserved cleanly
+    assert escape_xml_html("A\u{0000}B\u{0007}C\u{007F}—·×") == "ABC—·×"
+    assert escape_xml_html("&<>\"'") == "&amp;&lt;&gt;&quot;&#39;"
+}

@@ -1,0 +1,787 @@
+namespace prov_domain
+
+priv fn tone_css_class(tone: prov_types.VerdictTone) -> str {
+    match tone {
+        .Ai => "tone-ai"
+        .Verified => "tone-verified"
+        .Caution => "tone-caution"
+        .Conflict => "tone-conflict"
+        .Neutral => "tone-neutral"
+    }
+}
+
+priv fn layer_css_class(status: prov_types.FusionLayerStatus) -> str {
+    match status {
+        .AiVerified | .AiClue => "tone-ai"
+        .AuthenticSignal => "tone-verified"
+        .Anomaly | .Error => "tone-conflict"
+        .Inconclusive => "tone-caution"
+        .Clean | .NotRun => "tone-muted"
+    }
+}
+
+priv fn validation_label_str(v: prov_types.CredentialValidation) -> str {
+    match v {
+        .Trusted => "Signature and signer verified"
+        .ValidUntrusted => "Valid signature; signer not trusted"
+        .Invalid => "Verification failed"
+        .Incomplete => "Verification incomplete"
+        .NotPresent => "No record found"
+        .NotApplicable => "Not a signed record"
+    }
+}
+
+priv fn detection_label_str(d: prov_types.Detection) -> str {
+    match d {
+        .Detected => "detected"
+        .NotDetected => "not detected"
+        .Inconclusive => "inconclusive"
+    }
+}
+
+priv fn cred_status_label(st: prov_types.CredentialCheckStatus) -> str {
+    match st {
+        .Passed => "Passed"
+        .Failed => "Failed"
+        .NotEstablished => "Not established"
+    }
+}
+
+priv fn cred_status_css(st: prov_types.CredentialCheckStatus) -> str {
+    match st {
+        .Passed => "tone-verified"
+        .Failed => "tone-conflict"
+        .NotEstablished => "tone-caution"
+    }
+}
+
+priv fn journey_badge_label(b: prov_types.JourneyVerificationBadge) -> str {
+    match b {
+        .VerifiedTrusted => "Verified (trusted)"
+        .VerifiedUntrusted => "Valid sig (untrusted)"
+        .VerificationFailed => "Verification failed"
+        .VerificationIncomplete => "Incomplete"
+        .UnverifiedClue => "Unverified clue"
+    }
+}
+
+priv fn journey_tone_css(t: prov_types.JourneyStepTone) -> str {
+    match t {
+        .Verified => "tone-verified"
+        .Ai => "tone-ai"
+        .Caution => "tone-caution"
+        .Warn => "tone-conflict"
+        .Neutral => "tone-muted"
+    }
+}
+
+priv fn privacy_risk_css(r: prov_types.PrivacyRiskLevel) -> str {
+    match r {
+        .High => "tone-conflict"
+        .Medium => "tone-caution"
+        .Low => "tone-neutral"
+        .Clear => "tone-verified"
+    }
+}
+
+priv fn thumb_verdict_label(v: prov_types.ExifThumbnailVerdict) -> str {
+    match v {
+        .Matches => "Matches main image"
+        .MinorDiff => "Minor differences"
+        .Mismatch => "Mismatch with main image"
+        .NotPresent => "Not present"
+        .Unavailable => "Unavailable"
+    }
+}
+
+priv fn container_format_str(f: prov_types.ContainerFormat) -> str {
+    match f {
+        .Jpeg => "JPEG"
+        .Png => "PNG"
+        .Webp => "WebP"
+        .Avif => "AVIF"
+        .Unknown => "Unknown"
+    }
+}
+
+priv fn pixel_status_label(s: prov_types.PixelSignalStatus) -> str {
+    match s {
+        .Elevated => "Elevated"
+        .Typical => "Typical"
+        .Inconclusive => "Inconclusive"
+    }
+}
+
+priv fn pixel_status_css(s: prov_types.PixelSignalStatus) -> str {
+    match s {
+        .Elevated => "tone-caution"
+        .Typical => "tone-verified"
+        .Inconclusive => "tone-muted"
+    }
+}
+
+priv fn push_html_ul(mut b: std.text.Builder, items: Vec<str>, max_chars: u64) {
+    b.push_str("<ul>\n")
+    for item in items {
+        b.push_str("<li>${safe_markup_text(item, max_chars)}</li>\n")
+    }
+    b.push_str("</ul>\n")
+}
+
+priv fn push_printable_css(mut b: std.text.Builder) {
+    b.push_str("<style>\n")
+    b.push_str(":root{color-scheme:light;--paper:#f2f3ee;--surface:#eceee8;--bubble:#ffffff;--ink:#0e0e0c;--muted:#565a52;--line:#c2c6bc;--ai:#ff4d00;--ai-bg:#fff1eb;--ai-fg:#b83600;--ok:#137a45;--ok-bg:#ebf9f1;--ok-fg:#0e6336;--proof:#1d44ff;--proof-bg:#eef1ff;--proof-fg:#1d44ff;--caution:#c27c00;--caution-bg:#fef7e6;--caution-fg:#8c5900;--warn:#d92d20;--warn-bg:#fef0ee;--warn-fg:#b42318}\n")
+    b.push_str("*{box-sizing:border-box}\n")
+    b.push_str("body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 'Helvetica Neue',Helvetica,Arial,system-ui,sans-serif;-webkit-font-smoothing:antialiased}\n")
+    b.push_str("main{max-width:900px;margin:2rem auto;background:var(--bubble);border:2px solid var(--ink);border-radius:4px;box-shadow:6px 6px 0 rgb(14 14 12 / 16%);overflow:hidden}\n")
+    b.push_str(".masthead{background:var(--ink);color:#ffffff;padding:1rem 2rem;display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}\n")
+    b.push_str(".brand{display:flex;align-items:center;gap:.6rem;font-weight:800;letter-spacing:.08em;font-size:.9rem;text-transform:uppercase}\n")
+    b.push_str(".brand-mark{display:inline-block;width:12px;height:12px;background:var(--ai);border-radius:2px}\n")
+    b.push_str(".masthead-meta{font:600 .8rem/1.3 ui-monospace,'SF Mono',Menlo,Consolas,monospace;color:#d6dad2}\n")
+    b.push_str(".tone-bar{height:8px;width:100%}\n")
+    b.push_str(".tone-bar.tone-ai{background:var(--ai)}.tone-bar.tone-verified{background:var(--ok)}.tone-bar.tone-caution{background:var(--caution)}.tone-bar.tone-conflict{background:var(--warn)}.tone-bar.tone-neutral{background:var(--proof)}\n")
+    b.push_str(".content{padding:1.75rem 2rem 2rem}\n")
+    b.push_str("header.verdict-head{padding-bottom:1.25rem;border-bottom:2px solid var(--ink);margin-bottom:1.5rem}\n")
+    b.push_str("h1{font-size:1.9rem;line-height:1.18;margin:.6rem 0 .4rem;font-weight:800;letter-spacing:-.01em}\n")
+    b.push_str(".lead{font-size:1.05rem;color:var(--muted);margin:.25rem 0 0}\n")
+    b.push_str("h2{font-size:.82rem;font-weight:800;letter-spacing:.09em;text-transform:uppercase;color:var(--ink);border-bottom:1.5px solid var(--ink);padding-bottom:.35rem;margin:1.75rem 0 .85rem;font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace}\n")
+    b.push_str("h3{font-size:1rem;margin:.25rem 0 .35rem;font-weight:700}\n")
+    b.push_str("p{margin:.45rem 0}\n")
+    b.push_str("ul{margin:.45rem 0;padding-left:1.25rem}\n")
+    b.push_str("li{margin:.32rem 0}\n")
+    b.push_str("code{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;font-size:.86em;overflow-wrap:anywhere;background:var(--surface);padding:.1rem .3rem;border-radius:3px}\n")
+    b.push_str(".mono{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace}\n")
+    b.push_str(".muted{color:var(--muted)}\n")
+    b.push_str(".small{font-size:.86rem}\n")
+    b.push_str(".badge,.pill{display:inline-block;padding:.16rem .5rem;border-radius:3px;border:1.5px solid var(--line);font:700 .74rem/1.3 ui-monospace,'SF Mono',Menlo,Consolas,monospace;text-transform:uppercase;letter-spacing:.04em;vertical-align:middle}\n")
+    b.push_str(".tone-ai{background:var(--ai-bg);color:var(--ai-fg);border-color:var(--ai)}\n")
+    b.push_str(".tone-verified{background:var(--ok-bg);color:var(--ok-fg);border-color:var(--ok)}\n")
+    b.push_str(".tone-caution{background:var(--caution-bg);color:var(--caution-fg);border-color:var(--caution)}\n")
+    b.push_str(".tone-conflict{background:var(--warn-bg);color:var(--warn-fg);border-color:var(--warn)}\n")
+    b.push_str(".tone-neutral{background:var(--proof-bg);color:var(--proof-fg);border-color:var(--proof)}\n")
+    b.push_str(".tone-muted{background:var(--surface);color:var(--muted);border-color:var(--line)}\n")
+    b.push_str(".note{padding:.9rem 1.1rem;background:var(--paper);border:1.5px solid var(--line);border-left:4px solid var(--ink);border-radius:3px;margin:1rem 0}\n")
+    b.push_str(".caveat-box{padding:1rem 1.15rem;background:var(--paper);border:2px solid var(--ink);border-radius:3px;margin:1.25rem 0}\n")
+    b.push_str(".layer-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.85rem;margin:.85rem 0}\n")
+    b.push_str(".layer-card{padding:.85rem;background:var(--paper);border:1.5px solid var(--line);border-radius:3px}\n")
+    b.push_str(".layer-head{display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap;margin-bottom:.35rem}\n")
+    b.push_str(".pill-row{display:flex;flex-wrap:wrap;gap:.45rem;margin:.6rem 0}\n")
+    b.push_str(".spec-pill{padding:.22rem .55rem;background:var(--paper);border:1px solid var(--line);border-radius:3px;font-size:.84rem}\n")
+    b.push_str("dl{display:grid;grid-template-columns:11rem minmax(0,1fr);gap:.3rem 1rem;font-size:.9rem;margin:.5rem 0}\n")
+    b.push_str("dt{color:var(--muted);font-weight:600}\n")
+    b.push_str("dd{margin:0;overflow-wrap:anywhere}\n")
+    b.push_str(".finding,.step-item{padding:.75rem 0;border-bottom:1px solid var(--line)}\n")
+    b.push_str("table{width:100%;border-collapse:collapse;font-size:.86rem;margin:.65rem 0}\n")
+    b.push_str("th,td{text-align:left;padding:.4rem .55rem;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}\n")
+    b.push_str("th{font:700 .74rem/1.3 ui-monospace,'SF Mono',Menlo,Consolas,monospace;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);background:var(--paper)}\n")
+    b.push_str("footer{margin-top:1.75rem;padding-top:1rem;border-top:2px solid var(--ink);font-size:.82rem;color:var(--muted)}\n")
+    b.push_str("@media(max-width:680px){main{margin:0;border:0;border-radius:0;box-shadow:none}.content{padding:1.25rem}.layer-grid{grid-template-columns:1fr}dl{grid-template-columns:1fr}dt{margin-top:.35rem}}\n")
+    b.push_str("@media print{body{background:#ffffff;color:#0e0e0c}main{margin:0;border:0;border-radius:0;box-shadow:none;max-width:none}.content{padding:1rem 0 0}.masthead,.tone-bar,.badge,.pill,.note,.caveat-box,.layer-card{-webkit-print-color-adjust:exact;print-color-adjust:exact}section,.layer-card,.finding,.step-item,.note,.caveat-box,tr{break-inside:avoid}h2,h3{break-after:avoid}.print-help{display:none}}\n")
+    b.push_str("</style>\n")
+}
+
+priv fn export_printable_html_impl(report: prov_types.FullAnalysisReport) -> str {
+    // Defensive privacy sanitization (identical guarantees to `export_json`, zero leaks even on raw input)
+    let safe_md: Option<prov_types.MetadataSummary> = match report.metadata_summary {
+        .Some(md) => .Some(sanitise_metadata_summary(md))
+        .None => .None
+    }
+    let safe_fc: Option<prov_types.ForensicContext> = match report.forensic_context {
+        .Some(fc) => .Some(sanitise_forensic_context(fc))
+        .None => .None
+    }
+    let safe_cs: Option<prov_types.ContainerStructure> = match report.container_structure {
+        .Some(cs) => .Some(sanitise_container_structure(cs))
+        .None => .None
+    }
+    let safe_c2pa: Option<prov_types.C2paReport> = match report.c2pa_report {
+        .Some(c2pa) => .Some(sanitise_c2pa_report(c2pa))
+        .None => .None
+    }
+    let safe_wm: Option<prov_types.WatermarkReport> = match report.watermark_report {
+        .Some(wm) => .Some(sanitise_watermark_report(wm))
+        .None => .None
+    }
+
+    let eff_tone = resolve_effective_tone(report)
+    let tone_cls = tone_css_class(eff_tone)
+    let badge_lbl = resolve_verdict_badge(report.headline, report.signal_fusion, eff_tone)
+    let safe_title = safe_markup_text(report.headline.title, 180u64)
+    let safe_detail = safe_markup_text(report.headline.detail, 360u64)
+    let utc_hdr = match extract_strict_utc_day(report.scanned_at_utc) {
+        .Some(day) => "SCAN $day UTC"
+        .None => "LOCAL EVIDENCE REPORT"
+    }
+
+    let b = std.text.Builder.new()
+    b.push_str("<!doctype html>\n")
+    b.push_str("<html lang=\"en\">\n<head>\n")
+    b.push_str("<meta charset=\"utf-8\">\n")
+    b.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    b.push_str("<meta name=\"referrer\" content=\"no-referrer\">\n")
+    b.push_str("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n")
+    b.push_str("<title>Slop Check · Provenance Facts — $safe_title</title>\n")
+    push_printable_css(mut b)
+    b.push_str("</head>\n<body>\n<main>\n")
+
+    // Swiss Masthead & Tone Accent Bar
+    b.push_str("<div class=\"masthead\">\n")
+    b.push_str("<div class=\"brand\"><span class=\"brand-mark\" aria-hidden=\"true\"></span>SLOP CHECK · PROVENANCE FACTS</div>\n")
+    b.push_str("<div class=\"masthead-meta\">${escape_xml_html(utc_hdr)}</div>\n")
+    b.push_str("</div>\n")
+    b.push_str("<div class=\"tone-bar $tone_cls\" aria-hidden=\"true\"></div>\n")
+    b.push_str("<div class=\"content\">\n")
+
+    // 1. Headline & Evidence Strength
+    b.push_str("<header class=\"verdict-head\">\n")
+    b.push_str("<span class=\"badge $tone_cls\">${escape_xml_html(badge_lbl)}</span>\n")
+    b.push_str("<h1>$safe_title</h1>\n")
+    b.push_str("<p class=\"lead\">$safe_detail</p>\n")
+    b.push_str("</header>\n")
+
+    if !report.checks.is_empty() {
+        let ev = derive_evidence_guide(report.checks)
+        b.push_str("<section class=\"note\">\n")
+        b.push_str("<h3>Evidence strength: ${safe_markup_text(ev.label, 120u64)}</h3>\n")
+        b.push_str("<p>${safe_markup_text(ev.explanation, 320u64)}</p>\n")
+        b.push_str("<p class=\"small\"><strong>What to do next:</strong> ${safe_markup_text(ev.next_step, 280u64)}</p>\n")
+        b.push_str("</section>\n")
+    }
+
+    // Image & Scan Metadata (strictly privacy-safe: no filename, no source URL)
+    b.push_str("<section>\n<h2>Specimen &amp; scan summary</h2>\n<dl>\n")
+    let scan_time_str = if report.scanned_at_utc.trim().is_empty() {
+        "Not recorded"
+    } else {
+        safe_markup_text(report.scanned_at_utc, 48u64)
+    }
+    b.push_str("<dt>Scan time (UTC)</dt><dd>$scan_time_str</dd>\n")
+    b.push_str("<dt>Input method</dt><dd>${safe_markup_text(report.input_method, 32u64)}</dd>\n")
+    if report.image_info is .Some(info) {
+        let fmt = std.text.ascii_upper_str(prov_types.ImageFormat.as_str(info.format))
+        b.push_str("<dt>Image</dt><dd>$fmt · ${info.width} × ${info.height} px · ${format_bytes(info.bytes)} (${info.bytes} bytes)</dd>\n")
+    }
+    let sha_display = if is_hex_sha256(report.sha256) {
+        "<code>${ascii_lower(report.sha256.trim())}</code>"
+    } else {
+        "Unavailable"
+    }
+    b.push_str("<dt>SHA-256</dt><dd>$sha_display</dd>\n")
+    if report.validation_error is .Some(ve) {
+        b.push_str("<dt>Validation notice</dt><dd>${safe_markup_text(ve.message, 240u64)}</dd>\n")
+    }
+    b.push_str("</dl>\n</section>\n")
+
+    // 2. 4-Layer Signal Fusion
+    b.push_str("<section>\n<h2>4-Layer signal fusion</h2>\n")
+    b.push_str("<p><strong>${safe_markup_text(report.signal_fusion.title, 160u64)}</strong> <span class=\"pill $tone_cls\">${safe_markup_text(report.signal_fusion.strength_label, 80u64)}</span></p>\n")
+    if !report.signal_fusion.subtitle.is_empty() {
+        b.push_str("<p>${safe_markup_text(report.signal_fusion.subtitle, 360u64)}</p>\n")
+    }
+    if !report.signal_fusion.reasons.is_empty() {
+        push_html_ul(mut b, report.signal_fusion.reasons, 260u64)
+    }
+    if !report.signal_fusion.layers.is_empty() {
+        b.push_str("<div class=\"layer-grid\">\n")
+        for layer in report.signal_fusion.layers {
+            let kind_tag = if layer.id == .ProvenanceWatermarks { "PROOF" } else { "CLUE" }
+            let kind_cls = if layer.id == .ProvenanceWatermarks { "tone-neutral" } else { "tone-caution" }
+            let lcls = layer_css_class(layer.status)
+            b.push_str("<div class=\"layer-card\">\n")
+            b.push_str("<div class=\"layer-head\"><span class=\"pill $kind_cls\">$kind_tag</span><span class=\"pill $lcls\">${safe_markup_text(layer.badge, 64u64)}</span></div>\n")
+            b.push_str("<h3>${safe_markup_text(layer.title, 96u64)}</h3>\n")
+            b.push_str("<p class=\"small\">${safe_markup_text(layer.summary, 280u64)}</p>\n")
+            if !layer.detail_rows.is_empty() {
+                b.push_str("<ul class=\"small\">\n")
+                for row in layer.detail_rows {
+                    let tech_part = match row.tech {
+                        .Some(t) => " (${safe_markup_text(t, 48u64)})"
+                        .None => ""
+                    }
+                    b.push_str("<li><strong>${safe_markup_text(row.label, 80u64)}$tech_part: ${safe_markup_text(row.status, 48u64)}</strong> — ${safe_markup_text(row.note, 220u64)}</li>\n")
+                }
+                b.push_str("</ul>\n")
+            }
+            if !layer.caveat.is_empty() {
+                b.push_str("<p class=\"small muted\">${safe_markup_text(layer.caveat, 260u64)}</p>\n")
+            }
+            b.push_str("</div>\n")
+        }
+        b.push_str("</div>\n")
+    }
+    if !report.signal_fusion.caveat.is_empty() {
+        b.push_str("<p class=\"small muted\">${safe_markup_text(report.signal_fusion.caveat, 320u64)}</p>\n")
+    }
+    b.push_str("</section>\n")
+
+    // 3. Credential Checks & Recorded C2PA History
+    b.push_str("<section>\n<h2>Credential checks (C2PA)</h2>\n")
+    if !report.credential_checks.summary.is_empty() {
+        b.push_str("<p>${safe_markup_text(report.credential_checks.summary, 320u64)}</p>\n")
+    } else if !report.credential_checks.present {
+        b.push_str("<p>No embedded C2PA Content Credentials were found in this file.</p>\n")
+    }
+    if !report.credential_checks.checks.is_empty() {
+        b.push_str("<ul>\n")
+        for chk in report.credential_checks.checks {
+            let st_lbl = cred_status_label(chk.status)
+            let st_cls = cred_status_css(chk.status)
+            b.push_str("<li><span class=\"pill $st_cls\">$st_lbl</span> <strong>${safe_markup_text(chk.label, 80u64)}</strong> — ${safe_markup_text(chk.detail, 260u64)}</li>\n")
+        }
+        b.push_str("</ul>\n")
+    }
+    if safe_c2pa is .Some(c2pa) {
+        if c2pa.manifest_present || c2pa.remote_manifest_referenced {
+            b.push_str("<dl>\n")
+            b.push_str("<dt>Trust status</dt><dd>${escape_xml_html(c2pa_trust_str(c2pa.trust_status))}</dd>\n")
+            if c2pa.signature is .Some(sig) {
+                if sig.issuer is .Some(iss) {
+                    b.push_str("<dt>Named issuer</dt><dd>${safe_markup_text(iss, 140u64)}</dd>\n")
+                }
+                if sig.common_name is .Some(cn) {
+                    b.push_str("<dt>Signer CN</dt><dd>${safe_markup_text(cn, 140u64)}</dd>\n")
+                }
+                if sig.time is .Some(tm) {
+                    b.push_str("<dt>Signature time</dt><dd>${safe_markup_text(tm, 64u64)}</dd>\n")
+                }
+                if sig.alg is .Some(alg) {
+                    b.push_str("<dt>Algorithm</dt><dd><code>${safe_markup_text(alg, 48u64)}</code></dd>\n")
+                }
+            }
+            if !c2pa.claim_generators.is_empty() {
+                b.push_str("<dt>Claim generators</dt><dd>${safe_markup_text(std.text.join(c2pa.claim_generators, ", "), 240u64)}</dd>\n")
+            }
+            b.push_str("</dl>\n")
+        }
+        if derive_recorded_history(c2pa) is .Some(hist) {
+            b.push_str("<h3>Recorded C2PA declarations</h3>\n")
+            b.push_str("<p>${safe_markup_text(hist.verification, 260u64)}</p>\n")
+            b.push_str("<p class=\"small muted\">${safe_markup_text(hist.disclosure, 280u64)}</p>\n")
+            if !hist.entries.is_empty() {
+                b.push_str("<ul>\n")
+                for ent in hist.entries {
+                    b.push_str("<li><strong>${safe_markup_text(ent.label, 96u64)}</strong> — ${safe_markup_text(ent.description, 240u64)}</li>\n")
+                }
+                b.push_str("</ul>\n")
+            }
+            if hist.omitted_actions > 0u64 {
+                b.push_str("<p class=\"small muted\">${hist.omitted_actions} additional action declarations were omitted from this summary.</p>\n")
+            }
+            if hist.source_count > 0u64 {
+                b.push_str("<p class=\"small\">Source items listed: ${hist.source_count}. Explicit AI-related source declarations: ${hist.ai_source_count}. Source filenames are omitted and source files were not downloaded.</p>\n")
+            }
+        }
+    }
+    b.push_str("</section>\n")
+
+    // 4. Camera Story
+    b.push_str("<section>\n<h2>Camera story</h2>\n")
+    b.push_str("<p class=\"small muted\">${escape_xml_html(CAMERA_FRAMING_NOTICE)}</p>\n")
+    let cam_title = if report.camera_story.title.is_empty() {
+        "No camera or lens metadata found"
+    } else {
+        safe_markup_text(report.camera_story.title, 160u64)
+    }
+    b.push_str("<h3>$cam_title</h3>\n")
+    if !report.camera_story.subtitle.is_empty() {
+        b.push_str("<p>${safe_markup_text(report.camera_story.subtitle, 360u64)}</p>\n")
+    }
+    if !report.camera_story.pills.is_empty() {
+        b.push_str("<div class=\"pill-row\">\n")
+        for p in report.camera_story.pills {
+            b.push_str("<span class=\"spec-pill\"><strong>${safe_markup_text(p.label, 48u64)}:</strong> ${safe_markup_text(p.value, 96u64)}</span>\n")
+        }
+        b.push_str("</div>\n")
+    }
+    if !report.camera_story.consistency_cues.is_empty() {
+        b.push_str("<ul>\n")
+        for cue in report.camera_story.consistency_cues {
+            let ccls = if cue.tone == .Caution { "tone-caution" } else { "tone-neutral" }
+            let clbl = if cue.tone == .Caution { "Caution" } else { "Info" }
+            b.push_str("<li><span class=\"pill $ccls\">$clbl</span> ${safe_markup_text(cue.message, 320u64)}</li>\n")
+        }
+        b.push_str("</ul>\n")
+    }
+    let cam_caveat = if report.camera_story.caveat.is_empty() { CAMERA_STORY_CAVEAT } else { report.camera_story.caveat }
+    b.push_str("<p class=\"small muted\">${safe_markup_text(cam_caveat, 280u64)}</p>\n")
+    b.push_str("</section>\n")
+
+    // 5. Generator Attribution
+    b.push_str("<section>\n<h2>Generator attribution</h2>\n")
+    let attr_cls = match report.generator_attribution.status {
+        .AttributedVerified => "tone-ai"
+        .AttributedClue => "tone-caution"
+        .UnknownUnmarked | .None => "tone-muted"
+    }
+    let attr_conf = if report.generator_attribution.confidence.is_empty() {
+        "none"
+    } else {
+        safe_markup_text(report.generator_attribution.confidence, 48u64)
+    }
+    b.push_str("<p><span class=\"pill $attr_cls\">Confidence: $attr_conf</span>")
+    if report.generator_attribution.primary_generator is .Some(pg) {
+        b.push_str(" <strong>${safe_markup_text(pg, 120u64)}</strong>")
+        if report.generator_attribution.primary_family is .Some(pf) {
+            b.push_str(" <span class=\"muted\">(${safe_markup_text(pf, 80u64)})</span>")
+        }
+    }
+    b.push_str("</p>\n")
+    let attr_summary = if report.generator_attribution.summary.is_empty() {
+        "No verified or metadata-level AI generator attribution was found in this file."
+    } else {
+        safe_markup_text(report.generator_attribution.summary, 360u64)
+    }
+    b.push_str("<p>$attr_summary</p>\n")
+    if !report.generator_attribution.entries.is_empty() {
+        b.push_str("<ul>\n")
+        for ent in report.generator_attribution.entries {
+            let ecls = if ent.trust_level == .Verified { "tone-ai" } else { "tone-caution" }
+            let elbl = if ent.trust_level == .Verified { "Verified" } else { "Clue" }
+            let src_part = match ent.source_field {
+                .Some(sf) => " (${safe_markup_text(sf, 96u64)})"
+                .None => ""
+            }
+            b.push_str("<li><span class=\"pill $ecls\">$elbl</span> <strong>${safe_markup_text(ent.tool_name, 96u64)}</strong>$src_part — ${safe_markup_text(ent.summary, 280u64)}</li>\n")
+        }
+        b.push_str("</ul>\n")
+    }
+    b.push_str("</section>\n")
+
+    // 6. Image Journey
+    b.push_str("<section>\n<h2>Image journey</h2>\n")
+    b.push_str("<p class=\"small muted\">${escape_xml_html(NON_CHRONOLOGY_DISCLAIMER)}</p>\n")
+    let j_summary = if report.image_journey.summary.is_empty() {
+        "No embedded provenance or file-history steps were recorded."
+    } else {
+        safe_markup_text(report.image_journey.summary, 360u64)
+    }
+    b.push_str("<p>$j_summary</p>\n")
+    if !report.image_journey.steps.is_empty() {
+        for step in report.image_journey.steps {
+            let scls = journey_tone_css(step.tone)
+            let sbadge = journey_badge_label(step.badge)
+            b.push_str("<div class=\"step-item\">\n")
+            b.push_str("<p><span class=\"pill $scls\">$sbadge</span> <strong>${safe_markup_text(step.title, 140u64)}</strong>")
+            if step.timestamp is .Some(ts) {
+                if !ts.trim().is_empty() {
+                    b.push_str(" <span class=\"mono small muted\">· ${safe_markup_text(ts, 48u64)}</span>")
+                }
+            }
+            b.push_str("</p>\n")
+            b.push_str("<p class=\"small\">${safe_markup_text(step.detail, 320u64)}</p>\n")
+            b.push_str("</div>\n")
+        }
+    }
+    b.push_str("</section>\n")
+
+    // 7. Privacy Summary
+    b.push_str("<section>\n<h2>Privacy summary</h2>\n")
+    let pcls = privacy_risk_css(report.privacy_summary.risk_level)
+    let plbl = std.text.ascii_upper_str(privacy_risk_str(report.privacy_summary.risk_level))
+    let ptitle = if report.privacy_summary.title.is_empty() {
+        "Privacy check summary"
+    } else {
+        safe_markup_text(report.privacy_summary.title, 160u64)
+    }
+    b.push_str("<p><span class=\"pill $pcls\">Risk: $plbl</span> <strong>$ptitle</strong></p>\n")
+    if !report.privacy_summary.summary.is_empty() {
+        b.push_str("<p>${safe_markup_text(report.privacy_summary.summary, 380u64)}</p>\n")
+    }
+    if !report.privacy_summary.items.is_empty() {
+        b.push_str("<table>\n<thead><tr><th>Category</th><th>Status</th><th>Detail (sensitive values withheld)</th></tr></thead>\n<tbody>\n")
+        for item in report.privacy_summary.items {
+            let icls = if item.present { privacy_risk_css(item.risk) } else { "tone-muted" }
+            let ist = if item.present { "Present" } else { "None" }
+            b.push_str("<tr><td><strong>${safe_markup_text(item.label, 64u64)}</strong></td><td><span class=\"pill $icls\">$ist</span></td><td>${safe_markup_text(item.summary, 280u64)}</td></tr>\n")
+        }
+        b.push_str("</tbody>\n</table>\n")
+    }
+    b.push_str("</section>\n")
+
+    // 8. Forensic Summary (Findings, Metadata/Context, Container, JPEG, Thumbnail, Watermarks, Hashes, Pixel Forensics, Coverage)
+    b.push_str("<section>\n<h2>Forensic summary &amp; technical evidence</h2>\n")
+
+    // 8a. Findings across completed checks
+    let all_findings: Vec<prov_types.Finding> = []
+    for chk in report.checks {
+        if chk.status == .Completed {
+            for f in chk.findings {
+                all_findings.push(f.clone())
+            }
+        }
+    }
+    b.push_str("<h3>Checker findings</h3>\n")
+    if all_findings.is_empty() {
+        b.push_str("<p class=\"muted\">No findings were produced by the completed checks.</p>\n")
+    } else {
+        for f in all_findings {
+            b.push_str("<div class=\"finding\">\n")
+            b.push_str("<p><strong>${safe_markup_text(f.technique, 64u64)}</strong> · ${escape_xml_html(detection_label_str(f.detection))}</p>\n")
+            if !f.summary.is_empty() {
+                b.push_str("<p>${safe_markup_text(f.summary, 320u64)}</p>\n")
+            }
+            b.push_str("<dl>\n")
+            b.push_str("<dt>Validation</dt><dd>${escape_xml_html(validation_label_str(f.validation))}</dd>\n")
+            b.push_str("<dt>Scope</dt><dd>${escape_xml_html(finding_scope_str(f.scope))}</dd>\n")
+            if f.field_path is .Some(fp) {
+                b.push_str("<dt>Evidence field</dt><dd><code>${safe_markup_text(fp, 160u64)}</code></dd>\n")
+            }
+            if f.issuer is .Some(iss) {
+                b.push_str("<dt>Named issuer</dt><dd>${safe_markup_text(iss, 140u64)}</dd>\n")
+            }
+            if f.model is .Some(mdl) {
+                b.push_str("<dt>Model</dt><dd>${safe_markup_text(mdl, 120u64)}</dd>\n")
+            }
+            b.push_str("</dl>\n</div>\n")
+        }
+    }
+
+    // 8b. Forensic context & sanitised safe metadata inventory
+    if safe_fc is .Some(fc) {
+        b.push_str("<h3>Metadata &amp; container context</h3>\n<dl>\n")
+        let blocks: Vec<str> = []
+        if fc.blocks.has_exif { blocks.push("EXIF") }
+        if fc.blocks.has_xmp { blocks.push("XMP") }
+        if fc.blocks.has_iptc { blocks.push("IPTC") }
+        if fc.blocks.has_icc { blocks.push("ICC") }
+        if fc.blocks.has_c2pa { blocks.push("C2PA") }
+        if fc.blocks.has_png_text { blocks.push("PNG text") }
+        let block_str = if blocks.is_empty() { "None detected" } else { std.text.join(blocks, ", ") }
+        b.push_str("<dt>Embedded blocks</dt><dd>$block_str</dd>\n")
+        if fc.digital_source is .Some(dst) {
+            b.push_str("<dt>IPTC DigitalSourceType</dt><dd>${safe_markup_text(dst.label, 140u64)} (<code>${safe_markup_text(dst.code, 96u64)}</code>)</dd>\n")
+        }
+        if fc.color_space is .Some(cs) {
+            b.push_str("<dt>Color profile</dt><dd>${safe_markup_text(cs, 96u64)}</dd>\n")
+        }
+        if fc.dpi is .Some(dpi) {
+            b.push_str("<dt>Resolution</dt><dd>${safe_markup_text(dpi, 64u64)}</dd>\n")
+        }
+        if !fc.software_tools.is_empty() {
+            b.push_str("<dt>Software tags (unverified)</dt><dd>${safe_markup_text(std.text.join(fc.software_tools, ", "), 220u64)}</dd>\n")
+        }
+        if fc.has_gps {
+            b.push_str("<dt>GPS metadata</dt><dd>Present in file (coordinates redacted)</dd>\n")
+        }
+        if fc.has_pii {
+            b.push_str("<dt>Owner / device IDs</dt><dd>Present in file (values redacted)</dd>\n")
+        }
+        if fc.redacted_prompt_count > 0u32 {
+            b.push_str("<dt>Hidden prompts / notes</dt><dd>${fc.redacted_prompt_count} field(s) redacted for privacy</dd>\n")
+        }
+        b.push_str("</dl>\n")
+
+        let safe_rows: Vec<prov_types.SafeMetadataEntry> = []
+        for item in fc.safe_inventory {
+            if !is_sensitive_redacted_key(item.label)
+                && !is_sensitive_redacted_key(item.id)
+                && !is_filename_or_url_key(item.label)
+                && !is_filename_or_url_key(item.id)
+                && item.value != "[Redacted for privacy]"
+            {
+                safe_rows.push(item.clone())
+            }
+        }
+        if !safe_rows.is_empty() {
+            b.push_str("<table>\n<thead><tr><th>Field</th><th>Value</th><th>Source</th></tr></thead>\n<tbody>\n")
+            let lim = if safe_rows.len() < 32u64 { safe_rows.len() } else { 32u64 }
+            for i in 0u64..lim {
+                let row = safe_rows[i]
+                b.push_str("<tr><td>${safe_markup_text(row.label, 80u64)}</td><td>${safe_markup_text(row.value, 140u64)}</td><td><code>${safe_markup_text(row.source, 64u64)}</code></td></tr>\n")
+            }
+            b.push_str("</tbody>\n</table>\n")
+        }
+    } else if safe_md is .Some(md) {
+        if md.has_gps || md.has_personal_info || md.redacted_prompt_count > 0u32 {
+            b.push_str("<h3>Metadata privacy flags</h3>\n<dl>\n")
+            if md.has_gps {
+                b.push_str("<dt>GPS metadata</dt><dd>Present in file (coordinates redacted)</dd>\n")
+            }
+            if md.has_personal_info {
+                b.push_str("<dt>Owner / device IDs</dt><dd>Present in file (values redacted)</dd>\n")
+            }
+            if md.redacted_prompt_count > 0u32 {
+                b.push_str("<dt>Hidden prompts / notes</dt><dd>${md.redacted_prompt_count} field(s) redacted for privacy</dd>\n")
+            }
+            b.push_str("</dl>\n")
+        }
+    }
+
+    // 8c. Container structure (printable_strings always omitted)
+    if safe_cs is .Some(cs) {
+        b.push_str("<h3>Container structure</h3>\n<dl>\n")
+        b.push_str("<dt>Container</dt><dd>${escape_xml_html(container_format_str(cs.format))} · ${format_bytes(cs.total_bytes)} · ${cs.total_segment_count} segment(s)</dd>\n")
+        b.push_str("<dt>C2PA marker</dt><dd>${if cs.has_c2pa_marker { "Detected" } else { "Not detected" }}</dd>\n")
+        if cs.trailing_bytes > 0u64 {
+            b.push_str("<dt>Trailing bytes</dt><dd>${cs.trailing_bytes} byte(s) after image end</dd>\n")
+        }
+        b.push_str("</dl>\n")
+    }
+
+    // 8d. JPEG fingerprint
+    if report.jpeg_fingerprint is .Some(jfp) {
+        b.push_str("<h3>JPEG encoding fingerprint</h3>\n<dl>\n")
+        if jfp.estimated_quality is .Some(q) {
+            b.push_str("<dt>Estimated quality</dt><dd>~Q$q</dd>\n")
+        }
+        b.push_str("<dt>Subsampling</dt><dd>${escape_xml_html(subsampling_str(jfp.subsampling))}</dd>\n")
+        b.push_str("<dt>Scan mode</dt><dd>${if jfp.is_progressive { "Progressive" } else { "Baseline" }}</dd>\n")
+        b.push_str("<dt>Encoder hint</dt><dd><code>${escape_xml_html(jpeg_encoder_hint_str(jfp.encoder_hint))}</code></dd>\n")
+        b.push_str("<dt>Quantization tables</dt><dd>${jfp.quant_table_count}</dd>\n")
+        b.push_str("</dl>\n")
+        if !jfp.notes.is_empty() {
+            push_html_ul(mut b, jfp.notes, 220u64)
+        }
+    }
+
+    // 8e. EXIF thumbnail check
+    if report.exif_thumbnail is .Some(th) {
+        if th.present || th.verdict != .NotPresent {
+            b.push_str("<h3>Embedded EXIF thumbnail check</h3>\n<dl>\n")
+            b.push_str("<dt>Verdict</dt><dd>${escape_xml_html(thumb_verdict_label(th.verdict))}</dd>\n")
+            if th.width is .Some(w) && th.height is .Some(h) {
+                b.push_str("<dt>Dimensions</dt><dd>${w} × ${h} px (${format_bytes(th.byte_length)})</dd>\n")
+            }
+            if th.dhash_distance is .Some(dd) {
+                b.push_str("<dt>dHash distance</dt><dd>$dd</dd>\n")
+            }
+            if !th.summary.is_empty() {
+                b.push_str("<dt>Summary</dt><dd>${safe_markup_text(th.summary, 240u64)}</dd>\n")
+            }
+            b.push_str("</dl>\n")
+        }
+    }
+
+    // 8f. Open & stealth watermark report (sanitised: StealthPngInfo preview redacted)
+    if safe_wm is .Some(wm) {
+        if !wm.checked.is_empty() || !wm.hits.is_empty() {
+            b.push_str("<h3>Local watermark inspection</h3>\n")
+            if !wm.checked.is_empty() {
+                let names: Vec<str> = []
+                for t in wm.checked {
+                    names.push(watermark_technique_str(t))
+                }
+                b.push_str("<p class=\"small\">Decoders checked: <code>${escape_xml_html(std.text.join(names, ", "))}</code></p>\n")
+            }
+            if wm.hits.is_empty() {
+                b.push_str("<p class=\"small muted\">No open or stealth watermarks detected.</p>\n")
+            } else {
+                b.push_str("<ul>\n")
+                for hit in wm.hits {
+                    let bit_part = match hit.bit_accuracy {
+                        .Some(acc) => " (bit match ${format_rate_as_percent(acc)})"
+                        .None => ""
+                    }
+                    b.push_str("<li><strong>${safe_markup_text(watermark_label(hit), 80u64)}</strong> [<code>${safe_markup_text(hit.variant, 64u64)}</code>]$bit_part — ${safe_markup_text(hit.summary, 240u64)}</li>\n")
+                }
+                b.push_str("</ul>\n")
+            }
+        }
+    }
+
+    // 8g. Perceptual hashes
+    if report.perceptual_hashes is .Some(ph) {
+        b.push_str("<h3>Perceptual fingerprints</h3>\n<dl>\n")
+        b.push_str("<dt>pHash (64-bit)</dt><dd><code>${safe_markup_text(ph.phash, 32u64)}</code></dd>\n")
+        b.push_str("<dt>dHash (64-bit)</dt><dd><code>${safe_markup_text(ph.dhash, 32u64)}</code></dd>\n")
+        b.push_str("</dl>\n")
+    }
+
+    // 8h. Pixel forensics
+    if report.pixel_forensics is .Some(pf) {
+        if pf.analyzed {
+            let level = classify_pixel_anomaly_level(pf)
+            let level_str = match level {
+                .Notable => "Notable anomalies"
+                .Mild => "Mild variations"
+                .None => "Typical"
+            }
+            b.push_str("<h3>Pixel forensics (heuristic clues only)</h3>\n")
+            b.push_str("<p>Overall assessment: <strong>$level_str</strong> (${pf.width} × ${pf.height} px analyzed)</p>\n")
+            if !pf.indicators.is_empty() {
+                b.push_str("<table>\n<thead><tr><th>Signal</th><th>Status</th><th>Summary</th></tr></thead>\n<tbody>\n")
+                for ind in pf.indicators {
+                    let icls = pixel_status_css(ind.status)
+                    let ilbl = pixel_status_label(ind.status)
+                    b.push_str("<tr><td><strong>${safe_markup_text(ind.label, 80u64)}</strong></td><td><span class=\"pill $icls\">$ilbl</span></td><td>${safe_markup_text(ind.summary, 240u64)}</td></tr>\n")
+                }
+                b.push_str("</tbody>\n</table>\n")
+            }
+        }
+    }
+
+    // 8i. Coverage & limitations
+    let cov_lines: Vec<str> = []
+    for c in report.headline.coverage.completed {
+        cov_lines.push("$c: completed")
+    }
+    for f in report.headline.coverage.failed {
+        cov_lines.push("$f: failed")
+    }
+    for u in report.headline.coverage.unavailable {
+        cov_lines.push("$u: unavailable")
+    }
+    for s in report.headline.coverage.skipped {
+        cov_lines.push("$s: not run")
+    }
+    b.push_str("<h3>Check coverage</h3>\n")
+    if cov_lines.is_empty() {
+        b.push_str("<p class=\"small muted\">No individual checker coverage rows were recorded.</p>\n")
+    } else {
+        push_html_ul(mut b, cov_lines, 180u64)
+    }
+
+    let lims: Vec<str> = []
+    for chk in report.checks {
+        for l in chk.limitations {
+            push_unique_str(mut lims, l)
+        }
+    }
+    if safe_md is .Some(md) {
+        for l in md.limitations {
+            push_unique_str(mut lims, l)
+        }
+    }
+    if safe_c2pa is .Some(c2pa) {
+        for l in c2pa.limitations {
+            push_unique_str(mut lims, l)
+        }
+    }
+    if safe_wm is .Some(wm) {
+        for l in wm.limitations {
+            push_unique_str(mut lims, l)
+        }
+    }
+    if report.pixel_forensics is .Some(pf) {
+        for l in pf.limitations {
+            push_unique_str(mut lims, l)
+        }
+    }
+    if !lims.is_empty() {
+        b.push_str("<h3>Limitations</h3>\n")
+        push_html_ul(mut b, lims, 260u64)
+    }
+    b.push_str("</section>\n")
+
+    // 9. Mandatory Negative Caveat
+    b.push_str("<section class=\"caveat-box\">\n")
+    b.push_str("<h2>How to interpret this report</h2>\n")
+    b.push_str("<p><strong>${escape_xml_html(prov_types.NEGATIVE_CAVEAT)}</strong></p>\n")
+    if !report.caveat.trim().is_empty() && report.caveat.trim() != prov_types.NEGATIVE_CAVEAT {
+        b.push_str("<p class=\"small\">${safe_markup_text(report.caveat, 320u64)}</p>\n")
+    }
+    b.push_str("<p class=\"small muted\">Parsing Content Credentials is not verification; a valid cryptographic signature does not prove trusted identity or scene authenticity; editable metadata is never proof of authorship.</p>\n")
+    b.push_str("</section>\n")
+
+    // Footer (deliberately omits `trust_snapshot.source` URL!)
+    let snap_date = safe_markup_text(report.trust_snapshot.retrieved_at, 32u64)
+    let app_ver = safe_markup_text(report.app_version, 32u64)
+    b.push_str("<footer>\n")
+    b.push_str("<p>Trust snapshot: $snap_date (${report.trust_snapshot.certificate_count} bundled CAs) · App version $app_ver · Schema v${report.schema_version}</p>\n")
+    b.push_str("<p>This report contains no original image, filename, source link, GPS coordinates, or prompt text.</p>\n")
+    b.push_str("<p class=\"print-help\">Use your browser&#39;s Print command to print this report or save it as a PDF.</p>\n")
+    b.push_str("</footer>\n")
+
+    b.push_str("</div>\n</main>\n</body>\n</html>\n")
+    b.finish()
+}

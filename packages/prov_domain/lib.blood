@@ -976,3 +976,209 @@ pub fn jpeg_encoder_hint_str(h: prov_types.JpegEncoderHint) -> str {
         .Unknown => "unknown"
     }
 }
+
+// --- Shared XML/HTML escaping, URL/scheme redaction & report re-exports (pure, caps: []) ---
+
+/// Escapes XML 1.0 / HTML5 metacharacters (`&`, `<`, `>`, `"`, `'`) and strips
+/// XML-illegal ASCII control characters (`< 0x20` except `\t`, `\n`, `\r`, plus `0x7F`).
+priv fn escape_xml_html(raw: str) -> str {
+    let b = std.text.Builder.new()
+    for cp in raw.chars() {
+        if cp == 38u32 {
+            b.push_str("&amp;")
+        } else if cp == 60u32 {
+            b.push_str("&lt;")
+        } else if cp == 62u32 {
+            b.push_str("&gt;")
+        } else if cp == 34u32 {
+            b.push_str("&quot;")
+        } else if cp == 39u32 {
+            b.push_str("&#39;")
+        } else if cp == 9u32 {
+            b.push_byte(9u8)
+        } else if cp == 10u32 {
+            b.push_byte(10u8)
+        } else if cp == 13u32 {
+            b.push_byte(13u8)
+        } else if cp < 0x20u32 || cp == 0x7Fu32 {
+            ()
+        } else {
+            let _ = b.push_scalar(cp)
+        }
+    }
+    b.finish()
+}
+
+priv fn is_url_stop_byte(b: u8) -> bool {
+    b == 32u8
+        || b == 9u8
+        || b == 10u8
+        || b == 13u8
+        || b == 60u8
+        || b == 62u8
+        || b == 34u8
+        || b == 39u8
+        || b == 41u8
+        || b == 93u8
+}
+
+/// Neutralizes raw `http://` / `https://` URLs and active script URI schemes
+/// (`javascript:`, `vbscript:`) before rendering into privacy-safe SVG or HTML outputs.
+priv fn redact_urls_and_schemes(raw: str) -> str {
+    let n = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    let low = ascii_lower(raw)
+    let b = std.text.Builder.new()
+    let chunk_start = 0u64
+    let i = 0u64
+    while i < n {
+        let boundary_ok = if i == 0u64 {
+            true
+        } else {
+            !std.text.is_ascii_alnum(low.byte(i - 1u64))
+        }
+        if boundary_ok
+            && (std.text.matches_at(low, i, "https://") || std.text.matches_at(low, i, "http://"))
+        {
+            if i > chunk_start {
+                b.push_str_range(raw, chunk_start, i - chunk_start)
+            }
+            let j = i
+            while j < n && !is_url_stop_byte(raw.byte(j)) {
+                j = j + 1u64
+            }
+            b.push_str("[url omitted]")
+            i = j
+            chunk_start = j
+            continue
+        }
+        if boundary_ok
+            && (std.text.matches_at(low, i, "javascript:")
+                || std.text.matches_at(low, i, "vbscript:")
+                || std.text.matches_at(low, i, "data:"))
+        {
+            if i > chunk_start {
+                b.push_str_range(raw, chunk_start, i - chunk_start)
+            }
+            let j = i
+            while j < n && !is_url_stop_byte(raw.byte(j)) {
+                j = j + 1u64
+            }
+            b.push_str("[blocked]")
+            i = j
+            chunk_start = j
+            continue
+        }
+        i = i + 1u64
+    }
+    if chunk_start == 0u64 {
+        return raw.clone()
+    }
+    if chunk_start < n {
+        b.push_str_range(raw, chunk_start, n - chunk_start)
+    }
+    b.finish()
+}
+
+/// Sanitizes, redacts raw URLs/script schemes, and XML/HTML-escapes dynamic text.
+priv fn safe_markup_text(raw: str, max_chars: u64) -> str {
+    let cleaned = sanitize_text(raw, max_chars)
+    let redacted = redact_urls_and_schemes(cleaned)
+    escape_xml_html(redacted)
+}
+
+/// Strips percentage tokens (e.g. `95%`, `99.4 %`) so verdict cards never show calibrated-looking percentages.
+priv fn strip_percentages(raw: str) -> str {
+    let n = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    let b = std.text.Builder.new()
+    let chunk_start = 0u64
+    let i = 0u64
+    while i < n {
+        let b0 = raw.byte(i)
+        let left_ok = if i == 0u64 {
+            true
+        } else {
+            !std.text.is_ascii_alnum(raw.byte(i - 1u64))
+        }
+        if left_ok && std.text.is_ascii_digit(b0) {
+            let j = i
+            while j < n && std.text.is_ascii_digit(raw.byte(j)) {
+                j = j + 1u64
+            }
+            if j + 1u64 < n && raw.byte(j) == 46u8 && std.text.is_ascii_digit(raw.byte(j + 1u64)) {
+                j = j + 1u64
+                while j < n && std.text.is_ascii_digit(raw.byte(j)) {
+                    j = j + 1u64
+                }
+            }
+            while j < n && raw.byte(j) == 32u8 {
+                j = j + 1u64
+            }
+            if j < n && raw.byte(j) == 37u8 {
+                if i > chunk_start {
+                    b.push_str_range(raw, chunk_start, i - chunk_start)
+                }
+                i = j + 1u64
+                chunk_start = i
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    if chunk_start < n {
+        b.push_str_range(raw, chunk_start, n - chunk_start)
+    }
+    let joined = std.text.replace(b.finish(), "()", "")
+    sanitize_text(joined, 400u64)
+}
+
+/// Strictly validates a leading `YYYY-MM-DD` UTC date prefix (digits only).
+priv fn extract_strict_utc_day(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.len() < 10u64 {
+        return .None
+    }
+    if t.byte(4u64) != 45u8 || t.byte(7u64) != 45u8 {
+        return .None
+    }
+    let digit_positions: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 8u64, 9u64]
+    for pos in digit_positions {
+        if !std.text.is_ascii_digit(t.byte(pos)) {
+            return .None
+        }
+    }
+    let b = std.text.Builder.new()
+    b.push_str_range(t, 0u64, 10u64)
+    .Some(b.finish())
+}
+
+/// Returns true for metadata keys that may hold raw filenames or source URLs.
+priv fn is_filename_or_url_key(field: str) -> bool {
+    let tail_norm = normalize_key_alnum(last_colon_tail(field))
+    tail_norm == "filename"
+        || tail_norm == "originalfilename"
+        || tail_norm == "rawfilename"
+        || tail_norm == "sourcefile"
+        || tail_norm == "filepath"
+        || tail_norm == "documentname"
+        || tail_norm == "sourceurl"
+        || tail_norm == "url"
+        || tail_norm == "webstatement"
+}
+
+/// Renders a crisp, self-contained 1200x630 Swiss "Provenance Facts" shareable SVG verdict card.
+/// Pure, zero I/O, strictly XML-escaped, privacy-safe (no raw filename/URL/GPS/prompts/scripts).
+pub fn render_verdict_card_svg(report: prov_types.FullAnalysisReport) -> str {
+    render_verdict_card_svg_impl(report)
+}
+
+/// Exports a standalone, self-contained printable HTML5 provenance report with `@media print`
+/// Swiss specimen CSS, strict HTML escaping, defensive privacy sanitization, and zero scripts.
+pub fn export_printable_html(report: prov_types.FullAnalysisReport) -> str {
+    export_printable_html_impl(report)
+}
