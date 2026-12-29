@@ -276,7 +276,7 @@ pub fn analyze_c2pa_with_snapshot_at_time_with_crypto(
         push_unique_str(mut codes.success, "assertion.hashedURI.match")
     }
 
-    // Asset hard-binding verification codes (`c2pa.hash.data` / `c2pa.hash.bmff*` / honest unsupported)
+    // Asset hard-binding verification codes (`c2pa.hash.data` / `c2pa.hash.bmff*` / `c2pa.hash.boxes` / honest unsupported)
     if active.multiple_hard_bindings {
         codes.failure.push("assertion.multipleHardBindings")
     } else if active.has_data_hash {
@@ -295,15 +295,17 @@ pub fn analyze_c2pa_with_snapshot_at_time_with_crypto(
         } else {
             codes.failure.push("assertion.bmffHash.mismatch")
         }
-    } else if active.has_unsupported_hard_binding {
-        let hb_lbl = active.unsupported_hard_binding_label.clone() ?? "c2pa.hash.boxes"
-        if hb_lbl == "c2pa.hash.boxes" {
-            codes.informational.push("assertion.boxesHash.unsupported")
-            limitations.push("This manifest uses c2pa.hash.boxes hard-binding, which is not supported by this pure-Blood local verifier.")
+    } else if active.has_boxes_hash {
+        if active.boxes_hash_malformed {
+            codes.failure.push("assertion.boxesHash.malformed")
+        } else if active.boxes_hash_ok {
+            codes.success.push("assertion.boxesHash.match")
         } else {
-            codes.informational.push("assertion.collectionHash.unsupported")
-            limitations.push("This manifest uses c2pa.hash.collection.data hard-binding, which is not supported by this pure-Blood local verifier.")
+            codes.failure.push("assertion.boxesHash.mismatch")
         }
+    } else if active.has_unsupported_hard_binding {
+        codes.informational.push("assertion.collectionHash.unsupported")
+        limitations.push("This manifest uses c2pa.hash.collection.data hard-binding, which is not supported by this pure-Blood local verifier.")
     } else {
         codes.failure.push("claim.hardBindings.missing")
     }
@@ -707,6 +709,7 @@ priv fn derive_trust_status(
     let sig_ok = has_code(codes.success, "claimSignature.validated")
     let hash_ok = has_code(codes.success, "assertion.dataHash.match")
         || has_code(codes.success, "assertion.bmffHash.match")
+        || has_code(codes.success, "assertion.boxesHash.match")
     if !sig_ok || !hash_ok {
         return .Incomplete
     }

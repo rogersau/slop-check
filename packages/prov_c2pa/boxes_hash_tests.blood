@@ -1,0 +1,872 @@
+namespace prov_c2pa
+
+// Comprehensive test suite for C2PA 2.x Box Hash Assertion (`c2pa.hash.boxes`):
+// - Signed PNG, JPEG (single- & multi-packet APP11, SOS with FF 00 stuffing + RST0), and WebP (odd-size pad)
+// - Multi-box concatenation, per-entry alg overrides (sha256/sha384/sha512), optional pad, C2PA aliases
+// - 1-bit tamper detection (`Invalid` + `assertion.boxesHash.mismatch`)
+// - Unhashed non-C2PA box attacks, spoofed extra caBX/APP11, omitted boxes, trailing bytes (`Invalid` + `assertion.boxesHash.malformed`)
+// - Malformed CBOR schema violations & multiple hard bindings rejection
+
+priv fn bh_test_identity(tag: u8) -> (Vec<u8>, Vec<u8>, [u8; 32]) {
+    let root_seed = test_seed(tag)
+    let leaf_seed = test_seed(tag + 1u8)
+    let root_cert = test_mint_ed25519_cert(
+        1u64, "BoxHash Root", "TestCA", "BoxHash Root", "TestCA",
+        test_der_utctime("220101000000Z"), test_der_utctime("350101000000Z"),
+        root_seed, root_seed,
+        [test_ext_basic_constraints(true, .None), test_ext_key_usage(0x04u8, 2u8)]
+    )
+    let leaf_cert = test_mint_ed25519_cert(
+        2u64, "BoxHash Root", "TestCA", "BoxHash Signer", "TestSigner",
+        test_der_utctime("240101000000Z"), test_der_utctime("320101000000Z"),
+        leaf_seed, root_seed,
+        [
+            test_ext_basic_constraints(false, .None),
+            test_ext_key_usage(0x80u8, 7u8),
+            test_ext_eku(OID_EKU_EMAIL_PROTECTION, false)
+        ]
+    )
+    (test_pem_from_ders([root_cert]), move leaf_cert, leaf_seed)
+}
+
+priv fn bh_make_png_chunk(ctype: [u8; 4], payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12 + payload.len())
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(ctype)
+    out.push_bytes(payload)
+    out.push_u32_be(0u32)
+    out.into_vec()
+}
+
+priv fn bh_make_jpeg_seg(marker: u8, payload: [u8]) -> Vec<u8> {
+    let seg_len = 2 + payload.len()
+    let out = std.bytes.Bytes.with_capacity(2 + seg_len)
+    out.push_byte(0xffu8)
+    out.push_byte(marker)
+    out.push_u16_be(seg_len.to_u16())
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn bh_make_jpeg_app11_single(en: u16, jumbf_store: [u8]) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(8 + jumbf_store.len())
+    payload.push_bytes(b"JP")
+    payload.push_u16_be(en)
+    payload.push_u32_be(1u32)
+    payload.push_bytes(jumbf_store)
+    bh_make_jpeg_seg(0xebu8, payload.view_of())
+}
+
+priv fn bh_make_jpeg_app11_split(en: u16, jumbf_store: [u8], split_at: u64) -> (Vec<u8>, Vec<u8>) {
+    // Packet 1: JP + en + seq(1) + jumbf[0..split_at]
+    let p1 = std.bytes.Bytes.with_capacity(8 + split_at)
+    p1.push_bytes(b"JP")
+    p1.push_u16_be(en)
+    p1.push_u32_be(1u32)
+    p1.push_bytes(jumbf_store[0..split_at])
+    let seg1 = bh_make_jpeg_seg(0xebu8, p1.view_of())
+
+    // Packet 2 (continuation): JP + en + seq(2) + repeated LBox(4)+TBox(4) + jumbf[split_at..]
+    let rest_len = jumbf_store.len() - split_at
+    let p2 = std.bytes.Bytes.with_capacity(16 + rest_len)
+    p2.push_bytes(b"JP")
+    p2.push_u16_be(en)
+    p2.push_u32_be(2u32)
+    p2.push_bytes(jumbf_store[0..8])
+    p2.push_bytes(jumbf_store[split_at..])
+    let seg2 = bh_make_jpeg_seg(0xebu8, p2.view_of())
+    (move seg1, move seg2)
+}
+
+priv fn bh_make_webp_chunk(fourcc: [u8; 4], payload: [u8]) -> Vec<u8> {
+    let pad: u64 = payload.len() & 1
+    let out = std.bytes.Bytes.with_capacity(8 + payload.len() + pad)
+    out.push_bytes(fourcc)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    if pad == 1 {
+        out.push_byte(0u8)
+    }
+    out.into_vec()
+}
+
+priv fn bh_assemble_webp(chunks: [Vec<u8>]) -> Vec<u8> {
+    let body_len: u64 = 4
+    for c in chunks {
+        body_len += c.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(8 + body_len)
+    out.push_bytes(b"RIFF")
+    out.push_u32_le(body_len.to_u32())
+    out.push_bytes(b"WEBP")
+    for c in chunks {
+        out.push_bytes(c)
+    }
+    out.into_vec()
+}
+
+priv fn bh_sign_store(
+    boxes_cbor: [u8],
+    leaf_cert: Vec<u8>,
+    leaf_seed: [u8; 32],
+    manifest_label: str
+) -> Vec<u8> {
+    let hb_box = make_cbor_assertion_jumb("c2pa.hash.boxes", boxes_cbor)
+    let mbox = test_build_signed_manifest_jumb(
+        manifest_label,
+        [move hb_box],
+        ["c2pa.hash.boxes"],
+        [leaf_cert.clone()],
+        leaf_seed
+    )
+    test_make_jumb_box(UUID_C2PA_STORE, "c2pa", [move mbox])
+}
+
+priv fn bh_assemble_png(chunks: [Vec<u8>]) -> Vec<u8> {
+    let total: u64 = 8
+    for c in chunks {
+        total += c.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(PNG_SIG)
+    for c in chunks {
+        out.push_bytes(c)
+    }
+    out.into_vec()
+}
+
+priv fn bh_concat(parts: [Vec<u8>]) -> Vec<u8> {
+    let total: u64 = 0
+    for p in parts {
+        total += p.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for p in parts {
+        out.push_bytes(p)
+    }
+    out.into_vec()
+}
+
+test "c2pa.hash.boxes PNG: valid signed manifest, C2PA alias, sha384/sha512, pad, and 1-bit tamper" {
+    let (root_pem, leaf_cert, leaf_seed) = bh_test_identity(80u8)
+    let (other_pem, _, _) = bh_test_identity(90u8)
+
+    let ihdr = bh_make_png_chunk(b"IHDR", b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00")
+    let text = bh_make_png_chunk(b"tEXt", b"Comment\x00box-hash-png")
+    let idat1 = bh_make_png_chunk(b"IDAT", b"PIXELS_PART_1")
+    let idat2 = bh_make_png_chunk(b"IDAT", b"PIXELS_PART_2")
+    let iend = bh_make_png_chunk(b"IEND", b"")
+
+    // Entry 0: ["IHDR", "tEXt"] hashed with sha384 (+ optional pad)
+    let h0 = std.crypto.Sha384.new()
+    h0.update(ihdr)
+    h0.update(text)
+    let d0 = h0.finish()
+
+    // Entry 2: ["IDAT", "IDAT", "IEND"] hashed with sha512
+    let h2 = std.crypto.Sha512.new()
+    h2.update(idat1)
+    h2.update(idat2)
+    h2.update(iend)
+    let d2 = h2.finish()
+
+    // 1. Using `"C2PA"` alias with omitted `"hash"` field
+    let enc = cbor.Encoder.new()
+    enc.map(1)
+    enc.text("boxes")
+    enc.array(3)
+    enc.map(4)
+    enc.text("names")
+    enc.array(2)
+    enc.text("IHDR")
+    enc.text("tEXt")
+    enc.text("alg")
+    enc.text("sha384")
+    enc.text("hash")
+    enc.bytes(d0)
+    enc.text("pad")
+    enc.bytes(b"\x00\x00\x00\x00")
+    enc.map(1)
+    enc.text("names")
+    enc.array(1)
+    enc.text("C2PA")
+    enc.map(3)
+    enc.text("names")
+    enc.array(3)
+    enc.text("IDAT")
+    enc.text("IDAT")
+    enc.text("IEND")
+    enc.text("alg")
+    enc.text("sha512")
+    enc.text("hash")
+    enc.bytes(d2)
+    let store = bh_sign_store(enc.finish(), leaf_cert, leaf_seed, "urn:uuid:png-boxes-ok")
+    let cabx = bh_make_png_chunk(b"caBX", store)
+    let png = bh_assemble_png([ihdr.clone(), text.clone(), move cabx, idat1.clone(), idat2.clone(), iend.clone()])
+
+    let rep = analyze_c2pa(png, root_pem)
+    assert rep.manifest_present
+    assert rep.trust_status == .Trusted
+    assert contains_str(rep.validation_codes.success, "assertion.boxesHash.match")
+    assert contains_str(rep.validation_codes.success, "claimSignature.validated")
+    assert contains_str(rep.validation_codes.success, "signingCredential.trusted")
+    assert rep.validation_codes.failure.is_empty()
+
+    // Same valid PNG against untrusted root -> ValidUntrusted (still boxesHash.match)
+    let rep_untrusted = analyze_c2pa(png, other_pem)
+    assert rep_untrusted.trust_status == .ValidUntrusted
+    assert contains_str(rep_untrusted.validation_codes.success, "assertion.boxesHash.match")
+    assert contains_str(rep_untrusted.validation_codes.failure, "signingCredential.untrusted")
+
+    // 2. 1-bit tamper inside second IDAT chunk -> Invalid + assertion.boxesHash.mismatch
+    let .Some(pix_pos) = find_bytes_from(png, b"PIXELS_PART_2", 0) else { assert false; return }
+    let tampered = png.clone()
+    tampered[pix_pos + 3] = tampered[pix_pos + 3] ^ 0x01u8
+    let rep_bad = analyze_c2pa(tampered, root_pem)
+    assert rep_bad.trust_status == .Invalid
+    assert contains_str(rep_bad.validation_codes.failure, "assertion.boxesHash.mismatch")
+    assert !contains_str(rep_bad.validation_codes.success, "assertion.boxesHash.match")
+
+    // 3. Trailing smuggled bytes after IEND -> Invalid + assertion.boxesHash.malformed
+    let trailing = png.clone()
+    trailing.push(0x41u8)
+    trailing.push(0x42u8)
+    let rep_trail = analyze_c2pa(trailing, root_pem)
+    assert rep_trail.trust_status == .Invalid
+    assert contains_str(rep_trail.validation_codes.failure, "assertion.boxesHash.malformed")
+}
+
+test "c2pa.hash.boxes JPEG: single & multi-packet APP11, SOS with FF 00 + RST0, non-C2PA APP11, and 1-bit tamper" {
+    let (root_pem, leaf_cert, leaf_seed) = bh_test_identity(100u8)
+
+    let soi: Vec<u8> = [0xffu8, 0xd8u8]
+    let app0 = bh_make_jpeg_seg(0xe0u8, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")
+    let non_c2pa_app11 = bh_make_jpeg_seg(0xebu8, b"HDR_GAIN_MAP_NON_C2PA")
+    let dqt = bh_make_jpeg_seg(0xdbu8, b"\x00\x08\x06\x06\x07\x06\x05\x08")
+    let sof0 = bh_make_jpeg_seg(0xc0u8, b"\x08\x00\x01\x00\x01\x01\x01\x11\x00")
+    let dht = bh_make_jpeg_seg(0xc4u8, b"\x00\x00\x01\x05\x01\x01\x01\x01")
+    let dri = bh_make_jpeg_seg(0xddu8, b"\x00\x04")
+    let com = bh_make_jpeg_seg(0xfeu8, b"jpeg-box-hash-comment")
+    // SOS header + entropy-coded scan containing FF 00 byte-stuffing AND FF D0 (RST0) restart marker!
+    let sos_hdr = bh_make_jpeg_seg(0xdau8, b"\x01\x01\x00\x00\x3f\x00")
+    let sos_entropy: Vec<u8> = [
+        0x12u8, 0x34u8, 0xffu8, 0x00u8, 0x56u8, 0x78u8,
+        0xffu8, 0xd0u8, 0x9au8, 0xbcu8, 0xdeu8, 0xf0u8
+    ]
+    let sos = bh_concat([move sos_hdr, move sos_entropy])
+    let eoi: Vec<u8> = [0xffu8, 0xd9u8]
+
+    let h_pre = std.crypto.Sha256.new()
+    h_pre.update(soi)
+    h_pre.update(app0)
+    let d_pre = h_pre.finish()
+
+    let h_post = std.crypto.Sha256.new()
+    h_post.update(non_c2pa_app11)
+    h_post.update(dqt)
+    h_post.update(sof0)
+    h_post.update(dht)
+    h_post.update(dri)
+    h_post.update(com)
+    h_post.update(sos)
+    h_post.update(eoi)
+    let d_post = h_post.finish()
+
+    // Build c2pa.hash.boxes using default claim alg (sha256) and `"C2PA"` for the C2PA APP11 segment(s)
+    let enc = cbor.Encoder.new()
+    enc.map(1)
+    enc.text("boxes")
+    enc.array(3)
+    enc.map(2)
+    enc.text("names")
+    enc.array(2)
+    enc.text("SOI")
+    enc.text("APP0")
+    enc.text("hash")
+    enc.bytes(d_pre)
+    enc.map(2)
+    enc.text("names")
+    enc.array(1)
+    enc.text("C2PA")
+    enc.text("hash")
+    enc.null()
+    enc.map(2)
+    enc.text("names")
+    enc.array(8)
+    enc.text("APP11")
+    enc.text("DQT")
+    enc.text("SOF0")
+    enc.text("DHT")
+    enc.text("DRI")
+    enc.text("COM")
+    enc.text("SOS")
+    enc.text("EOI")
+    enc.text("hash")
+    enc.bytes(d_post)
+    let boxes_cbor = enc.finish()
+
+    let store = bh_sign_store(boxes_cbor, leaf_cert, leaf_seed, "urn:uuid:jpeg-boxes-ok")
+
+    // 1. Single-packet APP11 C2PA JPEG -> Trusted + assertion.boxesHash.match
+    let app11_c2pa = bh_make_jpeg_app11_single(1u16, store)
+    let jpg_single = bh_concat([
+        soi.clone(), app0.clone(), move app11_c2pa, non_c2pa_app11.clone(),
+        dqt.clone(), sof0.clone(), dht.clone(), dri.clone(), com.clone(), sos.clone(), eoi.clone()
+    ])
+    let r_single = analyze_c2pa(jpg_single, root_pem)
+    assert r_single.manifest_present
+    assert r_single.trust_status == .Trusted
+    assert contains_str(r_single.validation_codes.success, "assertion.boxesHash.match")
+    assert r_single.validation_codes.failure.is_empty()
+
+    // 2. Multi-packet APP11 C2PA JPEG (split across 2 consecutive APP11 segments) covered by single "C2PA" -> Trusted!
+    let (pkt1, pkt2) = bh_make_jpeg_app11_split(2u16, store, 64)
+    let jpg_multi = bh_concat([
+        soi.clone(), app0.clone(), move pkt1, move pkt2, non_c2pa_app11.clone(),
+        dqt.clone(), sof0.clone(), dht.clone(), dri.clone(), com.clone(), sos.clone(), eoi.clone()
+    ])
+    let r_multi = analyze_c2pa(jpg_multi, root_pem)
+    assert r_multi.manifest_present
+    assert r_multi.trust_status == .Trusted
+    assert contains_str(r_multi.validation_codes.success, "assertion.boxesHash.match")
+    assert r_multi.validation_codes.failure.is_empty()
+
+    // 2b. Single-packet APP11 C2PA JPEG named `"APP11"` directly (instead of `"C2PA"`) -> Trusted!
+    let enc_app11 = cbor.Encoder.new()
+    enc_app11.map(1)
+    enc_app11.text("boxes")
+    enc_app11.array(3)
+    enc_app11.map(2)
+    enc_app11.text("names")
+    enc_app11.array(2)
+    enc_app11.text("SOI")
+    enc_app11.text("APP0")
+    enc_app11.text("hash")
+    enc_app11.bytes(d_pre)
+    enc_app11.map(2)
+    enc_app11.text("names")
+    enc_app11.array(1)
+    enc_app11.text("APP11")
+    enc_app11.text("hash")
+    enc_app11.null()
+    enc_app11.map(2)
+    enc_app11.text("names")
+    enc_app11.array(8)
+    enc_app11.text("APP11")
+    enc_app11.text("DQT")
+    enc_app11.text("SOF0")
+    enc_app11.text("DHT")
+    enc_app11.text("DRI")
+    enc_app11.text("COM")
+    enc_app11.text("SOS")
+    enc_app11.text("EOI")
+    enc_app11.text("hash")
+    enc_app11.bytes(d_post)
+    let store_app11 = bh_sign_store(enc_app11.finish(), leaf_cert, leaf_seed, "urn:uuid:jpeg-boxes-app11")
+    let jpg_app11 = bh_concat([
+        soi.clone(), app0.clone(), bh_make_jpeg_app11_single(3u16, store_app11), non_c2pa_app11.clone(),
+        dqt.clone(), sof0.clone(), dht.clone(), dri.clone(), com.clone(), sos.clone(), eoi.clone()
+    ])
+    let r_app11 = analyze_c2pa(jpg_app11, root_pem)
+    assert r_app11.trust_status == .Trusted
+    assert contains_str(r_app11.validation_codes.success, "assertion.boxesHash.match")
+
+    // 2c. Multi-packet APP11 C2PA JPEG with explicit `["C2PA", "C2PA"]` -> Trusted!
+    let enc_two_c2pa = cbor.Encoder.new()
+    enc_two_c2pa.map(1)
+    enc_two_c2pa.text("boxes")
+    enc_two_c2pa.array(3)
+    enc_two_c2pa.map(2)
+    enc_two_c2pa.text("names")
+    enc_two_c2pa.array(2)
+    enc_two_c2pa.text("SOI")
+    enc_two_c2pa.text("APP0")
+    enc_two_c2pa.text("hash")
+    enc_two_c2pa.bytes(d_pre)
+    enc_two_c2pa.map(2)
+    enc_two_c2pa.text("names")
+    enc_two_c2pa.array(2)
+    enc_two_c2pa.text("C2PA")
+    enc_two_c2pa.text("C2PA")
+    enc_two_c2pa.text("hash")
+    enc_two_c2pa.null()
+    enc_two_c2pa.map(2)
+    enc_two_c2pa.text("names")
+    enc_two_c2pa.array(8)
+    enc_two_c2pa.text("APP11")
+    enc_two_c2pa.text("DQT")
+    enc_two_c2pa.text("SOF0")
+    enc_two_c2pa.text("DHT")
+    enc_two_c2pa.text("DRI")
+    enc_two_c2pa.text("COM")
+    enc_two_c2pa.text("SOS")
+    enc_two_c2pa.text("EOI")
+    enc_two_c2pa.text("hash")
+    enc_two_c2pa.bytes(d_post)
+    let store_two = bh_sign_store(enc_two_c2pa.finish(), leaf_cert, leaf_seed, "urn:uuid:jpeg-boxes-two-c2pa")
+    let (tp1, tp2) = bh_make_jpeg_app11_split(4u16, store_two, 72)
+    let jpg_two = bh_concat([
+        soi, app0, move tp1, move tp2, non_c2pa_app11,
+        dqt, sof0, dht, dri, com, sos, eoi
+    ])
+    let r_two = analyze_c2pa(jpg_two, root_pem)
+    assert r_two.trust_status == .Trusted
+    assert contains_str(r_two.validation_codes.success, "assertion.boxesHash.match")
+
+    // 3. 1-bit tamper inside SOS entropy-coded payload (after RST0) -> Invalid + assertion.boxesHash.mismatch!
+    let jpg_tampered = jpg_single.clone()
+    let tamper_at = jpg_tampered.len() - 4 // inside SOS entropy bytes right before EOI
+    jpg_tampered[tamper_at] = jpg_tampered[tamper_at] ^ 0x01u8
+    let r_tampered = analyze_c2pa(jpg_tampered, root_pem)
+    assert r_tampered.trust_status == .Invalid
+    assert contains_str(r_tampered.validation_codes.failure, "assertion.boxesHash.mismatch")
+
+    // 4. Trailing bytes appended after EOI -> Invalid + assertion.boxesHash.malformed!
+    let jpg_trail = jpg_single.clone()
+    jpg_trail.push(0x99u8)
+    let r_trail = analyze_c2pa(jpg_trail, root_pem)
+    assert r_trail.trust_status == .Invalid
+    assert contains_str(r_trail.validation_codes.failure, "assertion.boxesHash.malformed")
+}
+
+test "c2pa.hash.boxes WebP: valid signed RIFF sub-chunks with odd-length pad and 1-bit tamper" {
+    let (root_pem, leaf_cert, leaf_seed) = bh_test_identity(120u8)
+
+    let vp8x = bh_make_webp_chunk(b"VP8X", b"\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    let iccp = bh_make_webp_chunk(b"ICCP", b"ICC_PROFILE_BYTES") // odd length (17) -> padded to 18
+    let vp8_odd = bh_make_webp_chunk(b"VP8 ", b"WEBP_IMAGE_PAYLOAD_ODD!") // odd length (23) -> padded to 24
+    let exif = bh_make_webp_chunk(b"EXIF", b"Exif\x00\x00MM\x00\x2a")
+    let xmp = bh_make_webp_chunk(b"XMP ", b"<x:xmpmeta/>")
+
+    let h_before = std.crypto.Sha256.new()
+    h_before.update(vp8x)
+    h_before.update(iccp)
+    h_before.update(vp8_odd)
+    let d_before = h_before.finish()
+
+    let h_after = std.crypto.Sha256.new()
+    h_after.update(exif)
+    h_after.update(xmp)
+    let d_after = h_after.finish()
+
+    let enc = cbor.Encoder.new()
+    enc.map(1)
+    enc.text("boxes")
+    enc.array(3)
+    enc.map(3)
+    enc.text("names")
+    enc.array(3)
+    enc.text("VP8X")
+    enc.text("ICCP")
+    enc.text("VP8 ")
+    enc.text("alg")
+    enc.text("sha256")
+    enc.text("hash")
+    enc.bytes(d_before)
+    enc.map(2)
+    enc.text("names")
+    enc.array(1)
+    enc.text("C2PA")
+    enc.text("hash")
+    enc.null()
+    enc.map(2)
+    enc.text("names")
+    enc.array(2)
+    enc.text("EXIF")
+    enc.text("XMP ")
+    enc.text("hash")
+    enc.bytes(d_after)
+    let store = bh_sign_store(enc.finish(), leaf_cert, leaf_seed, "urn:uuid:webp-boxes-ok")
+    let c2pa_chunk = bh_make_webp_chunk(b"C2PA", store)
+
+    let webp = bh_assemble_webp([vp8x, iccp, vp8_odd, move c2pa_chunk, exif, xmp])
+    let rep = analyze_c2pa(webp, root_pem)
+    assert rep.manifest_present
+    assert rep.trust_status == .Trusted
+    assert contains_str(rep.validation_codes.success, "assertion.boxesHash.match")
+    assert contains_str(rep.validation_codes.success, "claimSignature.validated")
+    assert contains_str(rep.validation_codes.success, "signingCredential.trusted")
+    assert rep.validation_codes.failure.is_empty()
+
+    // 1-bit tamper inside VP8 payload -> Invalid + assertion.boxesHash.mismatch
+    let .Some(vp8_pos) = find_bytes_from(webp, b"WEBP_IMAGE_PAYLOAD_ODD!", 0) else { assert false; return }
+    let webp_bad = webp.clone()
+    webp_bad[vp8_pos + 5] = webp_bad[vp8_pos + 5] ^ 0x01u8
+    let rep_bad = analyze_c2pa(webp_bad, root_pem)
+    assert rep_bad.trust_status == .Invalid
+    assert contains_str(rep_bad.validation_codes.failure, "assertion.boxesHash.mismatch")
+
+    // 1-bit tamper inside EXIF chunk -> Invalid + assertion.boxesHash.mismatch
+    let .Some(exif_pos) = find_bytes_from(webp, b"Exif\x00\x00", 0) else { assert false; return }
+    let webp_bad_exif = webp.clone()
+    webp_bad_exif[exif_pos] = webp_bad_exif[exif_pos] ^ 0x01u8
+    let rep_bad_exif = analyze_c2pa(webp_bad_exif, root_pem)
+    assert rep_bad_exif.trust_status == .Invalid
+    assert contains_str(rep_bad_exif.validation_codes.failure, "assertion.boxesHash.mismatch")
+}
+
+test "c2pa.hash.boxes adversarial: unhashed non-C2PA boxes fail closed across PNG, JPEG, WebP" {
+    let (root_pem, leaf_cert, leaf_seed) = bh_test_identity(140u8)
+
+    // 1. PNG attack: IDAT has `"hash": null` (leaving pixel data unhashed!) -> Invalid + assertion.boxesHash.malformed
+    let ihdr = bh_make_png_chunk(b"IHDR", b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00")
+    let idat = bh_make_png_chunk(b"IDAT", b"UNHASHED_PIXELS")
+    let iend = bh_make_png_chunk(b"IEND", b"")
+    let enc_png = cbor.Encoder.new()
+    enc_png.map(1)
+    enc_png.text("boxes")
+    enc_png.array(4)
+    enc_png.map(2)
+    enc_png.text("names")
+    enc_png.array(1)
+    enc_png.text("IHDR")
+    enc_png.text("hash")
+    enc_png.bytes(std.crypto.sha256(ihdr))
+    enc_png.map(2)
+    enc_png.text("names")
+    enc_png.array(1)
+    enc_png.text("caBX")
+    enc_png.text("hash")
+    enc_png.null()
+    enc_png.map(2)
+    enc_png.text("names")
+    enc_png.array(1)
+    enc_png.text("IDAT")
+    enc_png.text("hash")
+    enc_png.null()
+    enc_png.map(2)
+    enc_png.text("names")
+    enc_png.array(1)
+    enc_png.text("IEND")
+    enc_png.text("hash")
+    enc_png.bytes(std.crypto.sha256(iend))
+    let store_png = bh_sign_store(enc_png.finish(), leaf_cert, leaf_seed, "urn:uuid:png-unhashed-idat")
+    let png_attack = bh_assemble_png([ihdr.clone(), bh_make_png_chunk(b"caBX", store_png), idat.clone(), iend.clone()])
+    let r_png_atk = analyze_c2pa(png_attack, root_pem)
+    assert r_png_atk.trust_status == .Invalid
+    assert contains_str(r_png_atk.validation_codes.failure, "assertion.boxesHash.malformed")
+    assert !contains_str(r_png_atk.validation_codes.success, "assertion.boxesHash.match")
+
+    // 2. PNG attack: spoofed SECOND caBX chunk left unhashed -> Invalid + assertion.boxesHash.malformed
+    let spoof_cabx = bh_make_png_chunk(b"caBX", b"FAKE_UNHASHED_PAYLOAD")
+    let enc_spoof = cbor.Encoder.new()
+    enc_spoof.map(1)
+    enc_spoof.text("boxes")
+    enc_spoof.array(4)
+    enc_spoof.map(2)
+    enc_spoof.text("names")
+    enc_spoof.array(1)
+    enc_spoof.text("IHDR")
+    enc_spoof.text("hash")
+    enc_spoof.bytes(std.crypto.sha256(ihdr))
+    enc_spoof.map(2)
+    enc_spoof.text("names")
+    enc_spoof.array(2)
+    enc_spoof.text("caBX")
+    enc_spoof.text("caBX")
+    enc_spoof.text("hash")
+    enc_spoof.null()
+    enc_spoof.map(2)
+    enc_spoof.text("names")
+    enc_spoof.array(1)
+    enc_spoof.text("IDAT")
+    enc_spoof.text("hash")
+    enc_spoof.bytes(std.crypto.sha256(idat))
+    enc_spoof.map(2)
+    enc_spoof.text("names")
+    enc_spoof.array(1)
+    enc_spoof.text("IEND")
+    enc_spoof.text("hash")
+    enc_spoof.bytes(std.crypto.sha256(iend))
+    let store_spoof = bh_sign_store(enc_spoof.finish(), leaf_cert, leaf_seed, "urn:uuid:png-spoof-cabx")
+    let png_spoof = bh_assemble_png([ihdr.clone(), bh_make_png_chunk(b"caBX", store_spoof), move spoof_cabx, idat.clone(), iend.clone()])
+    let r_spoof = analyze_c2pa(png_spoof, root_pem)
+    assert r_spoof.trust_status == .Invalid
+    assert contains_str(r_spoof.validation_codes.failure, "assertion.boxesHash.malformed")
+
+    // 3. JPEG attack: non-C2PA APP11 or SOS left unhashed -> Invalid + assertion.boxesHash.malformed
+    let soi: Vec<u8> = [0xffu8, 0xd8u8]
+    let non_c2pa_app11 = bh_make_jpeg_seg(0xebu8, b"EVIL_UNHASHED_APP11")
+    let sos_hdr = bh_make_jpeg_seg(0xdau8, b"\x01\x01\x00\x00\x3f\x00")
+    let sos = bh_concat([move sos_hdr, [0x42u8, 0x43u8]])
+    let eoi: Vec<u8> = [0xffu8, 0xd9u8]
+
+    let enc_jpg = cbor.Encoder.new()
+    enc_jpg.map(1)
+    enc_jpg.text("boxes")
+    enc_jpg.array(5)
+    enc_jpg.map(2)
+    enc_jpg.text("names")
+    enc_jpg.array(1)
+    enc_jpg.text("SOI")
+    enc_jpg.text("hash")
+    enc_jpg.bytes(std.crypto.sha256(soi))
+    enc_jpg.map(2)
+    enc_jpg.text("names")
+    enc_jpg.array(1)
+    enc_jpg.text("C2PA")
+    enc_jpg.text("hash")
+    enc_jpg.null()
+    enc_jpg.map(2)
+    enc_jpg.text("names")
+    enc_jpg.array(1)
+    enc_jpg.text("APP11")
+    enc_jpg.text("hash")
+    enc_jpg.null()
+    enc_jpg.map(2)
+    enc_jpg.text("names")
+    enc_jpg.array(1)
+    enc_jpg.text("SOS")
+    enc_jpg.text("hash")
+    enc_jpg.bytes(std.crypto.sha256(sos))
+    enc_jpg.map(2)
+    enc_jpg.text("names")
+    enc_jpg.array(1)
+    enc_jpg.text("EOI")
+    enc_jpg.text("hash")
+    enc_jpg.bytes(std.crypto.sha256(eoi))
+    let store_jpg = bh_sign_store(enc_jpg.finish(), leaf_cert, leaf_seed, "urn:uuid:jpg-unhashed-app11")
+    let jpg_atk = bh_concat([soi, bh_make_jpeg_app11_single(1u16, store_jpg), non_c2pa_app11, sos, eoi])
+    let r_jpg_atk = analyze_c2pa(jpg_atk, root_pem)
+    assert r_jpg_atk.trust_status == .Invalid
+    assert contains_str(r_jpg_atk.validation_codes.failure, "assertion.boxesHash.malformed")
+
+    // 4. WebP attack: VP8 omitted hash -> Invalid + assertion.boxesHash.malformed
+    let vp8 = bh_make_webp_chunk(b"VP8 ", b"UNHASHED_WEBP_PIXELS")
+    let enc_webp = cbor.Encoder.new()
+    enc_webp.map(1)
+    enc_webp.text("boxes")
+    enc_webp.array(2)
+    enc_webp.map(1)
+    enc_webp.text("names")
+    enc_webp.array(1)
+    enc_webp.text("VP8 ")
+    enc_webp.map(2)
+    enc_webp.text("names")
+    enc_webp.array(1)
+    enc_webp.text("C2PA")
+    enc_webp.text("hash")
+    enc_webp.null()
+    let store_webp = bh_sign_store(enc_webp.finish(), leaf_cert, leaf_seed, "urn:uuid:webp-unhashed-vp8")
+    let webp_atk = bh_assemble_webp([vp8, bh_make_webp_chunk(b"C2PA", store_webp)])
+    let r_webp_atk = analyze_c2pa(webp_atk, root_pem)
+    assert r_webp_atk.trust_status == .Invalid
+    assert contains_str(r_webp_atk.validation_codes.failure, "assertion.boxesHash.malformed")
+}
+
+test "c2pa.hash.boxes malformed CBOR, omitted boxes, unsupported alg, and multiple hard bindings" {
+    let (root_pem, leaf_cert, leaf_seed) = bh_test_identity(160u8)
+
+    let ihdr = bh_make_png_chunk(b"IHDR", b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00")
+    let idat = bh_make_png_chunk(b"IDAT", b"DATA")
+    let iend = bh_make_png_chunk(b"IEND", b"")
+
+    // 1. Corrupt/truncated CBOR bytes inside c2pa.hash.boxes -> Invalid + assertion.boxesHash.malformed
+    let bad_cbor: Vec<u8> = [0xa1u8, 0x65u8, 0x62u8, 0x6fu8] // truncated CBOR map
+    let store_bad_cbor = bh_sign_store(bad_cbor, leaf_cert, leaf_seed, "urn:uuid:bad-cbor")
+    let png_bad_cbor = bh_assemble_png([ihdr.clone(), bh_make_png_chunk(b"caBX", store_bad_cbor), idat.clone(), iend.clone()])
+    let r_bad_cbor = analyze_c2pa(png_bad_cbor, root_pem)
+    assert r_bad_cbor.trust_status == .Invalid
+    assert contains_str(r_bad_cbor.validation_codes.failure, "assertion.boxesHash.malformed")
+
+    // 2. Empty `boxes: []` -> Invalid + assertion.boxesHash.malformed
+    let enc_empty = cbor.Encoder.new()
+    enc_empty.map(1)
+    enc_empty.text("boxes")
+    enc_empty.array(0)
+    let store_empty = bh_sign_store(enc_empty.finish(), leaf_cert, leaf_seed, "urn:uuid:empty-boxes")
+    let png_empty = bh_assemble_png([ihdr.clone(), bh_make_png_chunk(b"caBX", store_empty), idat.clone(), iend.clone()])
+    let r_empty = analyze_c2pa(png_empty, root_pem)
+    assert r_empty.trust_status == .Invalid
+    assert contains_str(r_empty.validation_codes.failure, "assertion.boxesHash.malformed")
+
+    // 3. Omitted trailing box (missing IEND) -> Invalid + assertion.boxesHash.malformed
+    let enc_omit = cbor.Encoder.new()
+    enc_omit.map(1)
+    enc_omit.text("boxes")
+    enc_omit.array(3)
+    enc_omit.map(2)
+    enc_omit.text("names")
+    enc_omit.array(1)
+    enc_omit.text("IHDR")
+    enc_omit.text("hash")
+    enc_omit.bytes(std.crypto.sha256(ihdr))
+    enc_omit.map(2)
+    enc_omit.text("names")
+    enc_omit.array(1)
+    enc_omit.text("caBX")
+    enc_omit.text("hash")
+    enc_omit.null()
+    enc_omit.map(2)
+    enc_omit.text("names")
+    enc_omit.array(1)
+    enc_omit.text("IDAT")
+    enc_omit.text("hash")
+    enc_omit.bytes(std.crypto.sha256(idat))
+    let store_omit = bh_sign_store(enc_omit.finish(), leaf_cert, leaf_seed, "urn:uuid:omit-iend")
+    let png_omit = bh_assemble_png([ihdr.clone(), bh_make_png_chunk(b"caBX", store_omit), idat.clone(), iend.clone()])
+    let r_omit = analyze_c2pa(png_omit, root_pem)
+    assert r_omit.trust_status == .Invalid
+    assert contains_str(r_omit.validation_codes.failure, "assertion.boxesHash.malformed")
+
+    // 4. Unsupported digest algorithm ("md5") -> Invalid + assertion.boxesHash.malformed
+    let enc_md5 = cbor.Encoder.new()
+    enc_md5.map(1)
+    enc_md5.text("boxes")
+    enc_md5.array(3)
+    enc_md5.map(3)
+    enc_md5.text("names")
+    enc_md5.array(1)
+    enc_md5.text("IHDR")
+    enc_md5.text("alg")
+    enc_md5.text("md5")
+    enc_md5.text("hash")
+    enc_md5.bytes(b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10")
+    enc_md5.map(2)
+    enc_md5.text("names")
+    enc_md5.array(1)
+    enc_md5.text("caBX")
+    enc_md5.text("hash")
+    enc_md5.null()
+    enc_md5.map(2)
+    enc_md5.text("names")
+    enc_md5.array(2)
+    enc_md5.text("IDAT")
+    enc_md5.text("IEND")
+    enc_md5.text("hash")
+    enc_md5.bytes(std.crypto.sha256(bh_concat([idat.clone(), iend.clone()])))
+    let store_md5 = bh_sign_store(enc_md5.finish(), leaf_cert, leaf_seed, "urn:uuid:md5-alg")
+    let png_md5 = bh_assemble_png([ihdr.clone(), bh_make_png_chunk(b"caBX", store_md5), idat.clone(), iend.clone()])
+    let r_md5 = analyze_c2pa(png_md5, root_pem)
+    assert r_md5.trust_status == .Invalid
+    assert contains_str(r_md5.validation_codes.failure, "assertion.boxesHash.malformed")
+
+    // 5. Wrong hash type (text instead of bytes/null) -> Invalid + assertion.boxesHash.malformed
+    let enc_bad_hash = cbor.Encoder.new()
+    enc_bad_hash.map(1)
+    enc_bad_hash.text("boxes")
+    enc_bad_hash.array(1)
+    enc_bad_hash.map(2)
+    enc_bad_hash.text("names")
+    enc_bad_hash.array(1)
+    enc_bad_hash.text("IHDR")
+    enc_bad_hash.text("hash")
+    enc_bad_hash.text("not-bytes")
+    let store_bad_hash = bh_sign_store(enc_bad_hash.finish(), leaf_cert, leaf_seed, "urn:uuid:bad-hash-type")
+    let png_bad_hash = bh_assemble_png([ihdr.clone(), bh_make_png_chunk(b"caBX", store_bad_hash), idat.clone(), iend.clone()])
+    let r_bad_hash = analyze_c2pa(png_bad_hash, root_pem)
+    assert r_bad_hash.trust_status == .Invalid
+    assert contains_str(r_bad_hash.validation_codes.failure, "assertion.boxesHash.malformed")
+
+    // 5b. Mixed unhashed entry ["IHDR", "caBX"] with hash: null -> Invalid + assertion.boxesHash.malformed
+    let enc_mixed = cbor.Encoder.new()
+    enc_mixed.map(1)
+    enc_mixed.text("boxes")
+    enc_mixed.array(2)
+    enc_mixed.map(2)
+    enc_mixed.text("names")
+    enc_mixed.array(2)
+    enc_mixed.text("IHDR")
+    enc_mixed.text("caBX")
+    enc_mixed.text("hash")
+    enc_mixed.null()
+    enc_mixed.map(2)
+    enc_mixed.text("names")
+    enc_mixed.array(2)
+    enc_mixed.text("IDAT")
+    enc_mixed.text("IEND")
+    enc_mixed.text("hash")
+    enc_mixed.bytes(std.crypto.sha256(bh_concat([idat.clone(), iend.clone()])))
+    let store_mixed = bh_sign_store(enc_mixed.finish(), leaf_cert, leaf_seed, "urn:uuid:mixed-unhashed")
+    let png_mixed = bh_assemble_png([ihdr.clone(), bh_make_png_chunk(b"caBX", store_mixed), idat.clone(), iend.clone()])
+    let r_mixed = analyze_c2pa(png_mixed, root_pem)
+    assert r_mixed.trust_status == .Invalid
+    assert contains_str(r_mixed.validation_codes.failure, "assertion.boxesHash.malformed")
+
+    // 5c. Out-of-order box names (["IEND", "IDAT"]) -> Invalid + assertion.boxesHash.malformed
+    let enc_order = cbor.Encoder.new()
+    enc_order.map(1)
+    enc_order.text("boxes")
+    enc_order.array(3)
+    enc_order.map(2)
+    enc_order.text("names")
+    enc_order.array(1)
+    enc_order.text("IHDR")
+    enc_order.text("hash")
+    enc_order.bytes(std.crypto.sha256(ihdr))
+    enc_order.map(2)
+    enc_order.text("names")
+    enc_order.array(1)
+    enc_order.text("caBX")
+    enc_order.text("hash")
+    enc_order.null()
+    enc_order.map(2)
+    enc_order.text("names")
+    enc_order.array(2)
+    enc_order.text("IEND")
+    enc_order.text("IDAT")
+    enc_order.text("hash")
+    enc_order.bytes(std.crypto.sha256(bh_concat([iend.clone(), idat.clone()])))
+    let store_order = bh_sign_store(enc_order.finish(), leaf_cert, leaf_seed, "urn:uuid:bad-order")
+    let png_order = bh_assemble_png([ihdr.clone(), bh_make_png_chunk(b"caBX", store_order), idat.clone(), iend.clone()])
+    let r_order = analyze_c2pa(png_order, root_pem)
+    assert r_order.trust_status == .Invalid
+    assert contains_str(r_order.validation_codes.failure, "assertion.boxesHash.malformed")
+
+    // 5d. Empty hash byte string & non-bytes pad -> Invalid + assertion.boxesHash.malformed
+    let enc_empty_hash = cbor.Encoder.new()
+    enc_empty_hash.map(1)
+    enc_empty_hash.text("boxes")
+    enc_empty_hash.array(1)
+    enc_empty_hash.map(3)
+    enc_empty_hash.text("names")
+    enc_empty_hash.array(1)
+    enc_empty_hash.text("IHDR")
+    enc_empty_hash.text("hash")
+    enc_empty_hash.bytes(b"")
+    enc_empty_hash.text("pad")
+    enc_empty_hash.u64(1u64)
+    let store_empty_hash = bh_sign_store(enc_empty_hash.finish(), leaf_cert, leaf_seed, "urn:uuid:empty-hash")
+    let png_empty_hash = bh_assemble_png([ihdr.clone(), bh_make_png_chunk(b"caBX", store_empty_hash), idat.clone(), iend.clone()])
+    let r_empty_hash = analyze_c2pa(png_empty_hash, root_pem)
+    assert r_empty_hash.trust_status == .Invalid
+    assert contains_str(r_empty_hash.validation_codes.failure, "assertion.boxesHash.malformed")
+
+    // 6. Multiple hard bindings (c2pa.hash.boxes + c2pa.hash.data) -> Invalid + assertion.multipleHardBindings
+    let h_tail = std.crypto.sha256(bh_concat([idat.clone(), iend.clone()]))
+    let enc_ok = cbor.Encoder.new()
+    enc_ok.map(1)
+    enc_ok.text("boxes")
+    enc_ok.array(3)
+    enc_ok.map(2)
+    enc_ok.text("names")
+    enc_ok.array(1)
+    enc_ok.text("IHDR")
+    enc_ok.text("hash")
+    enc_ok.bytes(std.crypto.sha256(ihdr))
+    enc_ok.map(2)
+    enc_ok.text("names")
+    enc_ok.array(1)
+    enc_ok.text("caBX")
+    enc_ok.text("hash")
+    enc_ok.null()
+    enc_ok.map(2)
+    enc_ok.text("names")
+    enc_ok.array(2)
+    enc_ok.text("IDAT")
+    enc_ok.text("IEND")
+    enc_ok.text("hash")
+    enc_ok.bytes(h_tail)
+    let boxes_box = make_cbor_assertion_jumb("c2pa.hash.boxes", enc_ok.finish())
+    let png_multi_hb = test_build_signed_png_with_hard_binding(
+        [move boxes_box],
+        ["c2pa.hash.boxes"],
+        [],
+        [leaf_cert],
+        leaf_seed,
+        "c2pa.hash.data"
+    )
+    let r_multi_hb = analyze_c2pa(png_multi_hb, root_pem)
+    assert r_multi_hb.trust_status == .Invalid
+    assert contains_str(r_multi_hb.validation_codes.failure, "assertion.multipleHardBindings")
+}

@@ -5,7 +5,7 @@ namespace prov_c2pa
 // 2. Cryptographic RFC 3161 sigTst / sigTst2 verification (messageImprint, CMS SignerInfo, TSA EKU)
 // 3. Embedded ancestor / ingredient manifest cryptographic verification
 // 4. Strict RFC 5280 chain enforcement (pathLenConstraint, unrecognized critical extensions)
-// 5. BMFF v1 vs v2 offset handling, nested /meta/... & /moov/... xpaths, and honest c2pa.hash.boxes / collection.data
+// 5. BMFF v1 vs v2 offset handling, nested /meta/... & /moov/... xpaths, c2pa.hash.boxes verification, and honest c2pa.hash.collection.data
 
 // --- Pure-Blood DER / X.509 / CMS / COSE / JUMBF test builders (real Ed25519 signatures) ---
 
@@ -529,11 +529,41 @@ priv fn test_build_signed_png_with_hard_binding(
             final_cbor = cand_cbor
         }
         final_cbor
-    } else {
-        // c2pa.hash.boxes or c2pa.hash.collection.data
+    } else if hard_binding_label == "c2pa.hash.boxes" {
+        // Real C2PA 2.x Box Hash over dummy_png's IHDR (8..33), unhashed caBX, and IDAT+IEND (45..)
+        let ihdr_digest = std.crypto.sha256(dummy_png[8..33])
+        let tail_digest = std.crypto.sha256(suffix)
         let benc = cbor.Encoder.new()
         benc.map(1)
         benc.text("boxes")
+        benc.array(3)
+        benc.map(3)
+        benc.text("names")
+        benc.array(1)
+        benc.text("IHDR")
+        benc.text("alg")
+        benc.text("sha256")
+        benc.text("hash")
+        benc.bytes(ihdr_digest)
+        benc.map(2)
+        benc.text("names")
+        benc.array(1)
+        benc.text("caBX")
+        benc.text("hash")
+        benc.null()
+        benc.map(2)
+        benc.text("names")
+        benc.array(2)
+        benc.text("IDAT")
+        benc.text("IEND")
+        benc.text("hash")
+        benc.bytes(tail_digest)
+        benc.finish()
+    } else {
+        // c2pa.hash.collection.data
+        let benc = cbor.Encoder.new()
+        benc.map(1)
+        benc.text("uris")
         benc.array(0)
         benc.finish()
     }
@@ -1435,7 +1465,7 @@ test "BMFF v1 vs v2 offset handling and nested /meta/iloc & /moov/trak xpaths" {
     assert contains_str(r_avif_v2_bad.validation_codes.failure, "assertion.bmffHash.mismatch")
 }
 
-test "c2pa.hash.boxes and c2pa.hash.collection.data report honest Incomplete without claim.hardBindings.missing" {
+test "c2pa.hash.boxes verifies cryptographically and c2pa.hash.collection.data reports honest Incomplete" {
     let root_seed = test_seed(70u8)
     let leaf_seed = test_seed(71u8)
     let root_cert = test_mint_ed25519_cert(
@@ -1456,21 +1486,21 @@ test "c2pa.hash.boxes and c2pa.hash.collection.data report honest Incomplete wit
     )
     let root_pem = test_pem_from_ders([root_cert])
 
-    // 1. c2pa.hash.boxes -> Incomplete + assertion.boxesHash.unsupported (NOT claim.hardBindings.missing!)
+    // 1. Valid signed PNG with c2pa.hash.boxes -> Trusted + assertion.boxesHash.match!
     let png_boxes = test_build_signed_png_with_hard_binding(
         [], [], [], [leaf_cert.clone()], leaf_seed, "c2pa.hash.boxes"
     )
     let r_boxes = analyze_c2pa(png_boxes, root_pem)
     assert r_boxes.manifest_present
-    assert r_boxes.trust_status == .Incomplete
+    assert r_boxes.trust_status == .Trusted
     assert contains_str(r_boxes.validation_codes.success, "claimSignature.validated")
     assert contains_str(r_boxes.validation_codes.success, "signingCredential.trusted")
-    assert contains_str(r_boxes.validation_codes.informational, "assertion.boxesHash.unsupported")
+    assert contains_str(r_boxes.validation_codes.success, "assertion.boxesHash.match")
+    assert !contains_str(r_boxes.validation_codes.informational, "assertion.boxesHash.unsupported")
     assert !contains_str(r_boxes.validation_codes.failure, "claim.hardBindings.missing")
     assert r_boxes.validation_codes.failure.is_empty()
-    assert any_str_contains(r_boxes.limitations, "c2pa.hash.boxes")
 
-    // 2. c2pa.hash.collection.data -> Incomplete + assertion.collectionHash.unsupported
+    // 2. c2pa.hash.collection.data -> honest Incomplete + assertion.collectionHash.unsupported
     let png_coll = test_build_signed_png_with_hard_binding(
         [], [], [], [leaf_cert], leaf_seed, "c2pa.hash.collection.data"
     )

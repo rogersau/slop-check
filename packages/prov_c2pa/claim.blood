@@ -1,7 +1,7 @@
 namespace prov_c2pa
 
 // CBOR C2PA v1/v2 claim & assertion parsing, assertion hash verification,
-// hard-binding (`c2pa.hash.data` & `c2pa.hash.bmff.v2`) verification,
+// hard-binding (`c2pa.hash.data`, `c2pa.hash.bmff*`, `c2pa.hash.boxes`) verification,
 // ingredient traversal, and contradictory-claim detection.
 
 const MAX_CBOR_DEPTH: u64 = 32
@@ -77,12 +77,15 @@ priv struct ParsedManifestData {
     ingredient_refs: Vec<IngredientRef> = []
     has_data_hash: bool = false
     has_bmff_hash: bool = false
+    has_boxes_hash: bool = false
     has_unsupported_hard_binding: bool = false
     unsupported_hard_binding_label: Option<str> = .None
     data_hash_ok: bool = false
     data_hash_malformed: bool = false
     bmff_hash_ok: bool = false
     bmff_hash_malformed: bool = false
+    boxes_hash_ok: bool = false
+    boxes_hash_malformed: bool = false
     hard_binding_redacted: bool = false
     multiple_hard_bindings: bool = false
     unverified_assertion_present: bool = false
@@ -439,7 +442,7 @@ priv fn parse_manifest_data(
                 summary: "$count recorded action(s)"
             })
         } else if lbl == "c2pa.hash.data" {
-            if out.has_data_hash || out.has_bmff_hash || out.has_unsupported_hard_binding || out.multiple_hard_bindings {
+            if out.has_data_hash || out.has_bmff_hash || out.has_boxes_hash || out.has_unsupported_hard_binding || out.multiple_hard_bindings {
                 out.multiple_hard_bindings = true
                 out.data_hash_ok = false
             } else {
@@ -462,7 +465,7 @@ priv fn parse_manifest_data(
                 }
             }
         } else if lbl == "c2pa.hash.bmff" || lbl == "c2pa.hash.bmff.v2" || lbl == "c2pa.hash.bmff.v3" {
-            if out.has_data_hash || out.has_bmff_hash || out.has_unsupported_hard_binding || out.multiple_hard_bindings {
+            if out.has_data_hash || out.has_bmff_hash || out.has_boxes_hash || out.has_unsupported_hard_binding || out.multiple_hard_bindings {
                 out.multiple_hard_bindings = true
                 out.bmff_hash_ok = false
             } else {
@@ -491,8 +494,36 @@ priv fn parse_manifest_data(
                     })
                 }
             }
-        } else if lbl == "c2pa.hash.boxes" || lbl == "c2pa.hash.collection.data" {
-            if out.has_data_hash || out.has_bmff_hash || out.has_unsupported_hard_binding || out.multiple_hard_bindings {
+        } else if lbl == "c2pa.hash.boxes" {
+            if out.has_data_hash || out.has_bmff_hash || out.has_boxes_hash || out.has_unsupported_hard_binding || out.multiple_hard_bindings {
+                out.multiple_hard_bindings = true
+                out.boxes_hash_ok = false
+            } else {
+                out.has_boxes_hash = true
+                if verify_hard_binding {
+                    let (ok, malformed, summary) = verify_boxes_hash_cbor(
+                        content,
+                        default_alg,
+                        image_bytes,
+                        container_exclusions
+                    )
+                    out.boxes_hash_ok = ok
+                    out.boxes_hash_malformed = malformed
+                    out.assertions.push(prov_types.C2paAssertion {
+                        label: lbl
+                        kind: "hard-binding"
+                        summary
+                    })
+                } else {
+                    out.assertions.push(prov_types.C2paAssertion {
+                        label: lbl
+                        kind: "hard-binding"
+                        summary: "Ancestor box hash"
+                    })
+                }
+            }
+        } else if lbl == "c2pa.hash.collection.data" {
+            if out.has_data_hash || out.has_bmff_hash || out.has_boxes_hash || out.has_unsupported_hard_binding || out.multiple_hard_bindings {
                 out.multiple_hard_bindings = true
             } else {
                 out.has_unsupported_hard_binding = true

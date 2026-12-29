@@ -1,0 +1,662 @@
+namespace prov_c2pa
+
+// Pure-Blood C2PA 2.x Box Hash Assertion (`c2pa.hash.boxes`) verification
+// for JPEG, PNG, and WebP containers.
+// Zero `std.Unsafe`, zero C FFI, zero filesystem/network I/O (wasm32-unknown-unknown portable).
+
+priv struct ContainerBox {
+    name: str
+    alt_name: Option<str> = .None
+    start: u64
+    end: u64
+    is_c2pa: bool = false
+}
+
+priv struct BoxHashEntry {
+    names: Vec<str> = []
+    alg: str
+    has_hash: bool = false
+    hash: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+priv struct MatchedBoxSpan {
+    entry_idx: u64
+    start_box_idx: u64
+    end_box_idx: u64
+}
+
+priv fn is_printable_ascii_fourcc(b: [u8]) -> bool {
+    if b.len() != 4 {
+        return false
+    }
+    for i in 0..4 {
+        if b[i] < 0x20u8 || b[i] > 0x7eu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn range_covered_by_exclusions(r: ByteRange, exclusions: [ByteRange]) -> bool {
+    let r_end = r.start + r.length
+    for ex in exclusions {
+        let ex_end = ex.start + ex.length
+        if ex.start <= r.start && ex_end >= r_end {
+            return true
+        }
+    }
+    false
+}
+
+priv fn box_matches_name(b: ContainerBox, want: str) -> bool {
+    if b.name == want {
+        return true
+    }
+    if b.alt_name is .Some(alt) {
+        return alt == want
+    }
+    false
+}
+
+priv fn jpeg_marker_name(marker: u8) -> str {
+    if marker == 0xd8u8 { return "SOI" }
+    if marker == 0xd9u8 { return "EOI" }
+    if marker == 0xdau8 { return "SOS" }
+    if marker == 0xdbu8 { return "DQT" }
+    if marker == 0xdcu8 { return "DNL" }
+    if marker == 0xddu8 { return "DRI" }
+    if marker == 0xdeu8 { return "DHP" }
+    if marker == 0xdfu8 { return "EXP" }
+    if marker == 0xc0u8 { return "SOF0" }
+    if marker == 0xc1u8 { return "SOF1" }
+    if marker == 0xc2u8 { return "SOF2" }
+    if marker == 0xc3u8 { return "SOF3" }
+    if marker == 0xc4u8 { return "DHT" }
+    if marker == 0xc5u8 { return "SOF5" }
+    if marker == 0xc6u8 { return "SOF6" }
+    if marker == 0xc7u8 { return "SOF7" }
+    if marker == 0xc8u8 { return "JPG" }
+    if marker == 0xc9u8 { return "SOF9" }
+    if marker == 0xcau8 { return "SOF10" }
+    if marker == 0xcbu8 { return "SOF11" }
+    if marker == 0xccu8 { return "DAC" }
+    if marker == 0xcdu8 { return "SOF13" }
+    if marker == 0xceu8 { return "SOF14" }
+    if marker == 0xcfu8 { return "SOF15" }
+    if marker == 0xe0u8 { return "APP0" }
+    if marker == 0xe1u8 { return "APP1" }
+    if marker == 0xe2u8 { return "APP2" }
+    if marker == 0xe3u8 { return "APP3" }
+    if marker == 0xe4u8 { return "APP4" }
+    if marker == 0xe5u8 { return "APP5" }
+    if marker == 0xe6u8 { return "APP6" }
+    if marker == 0xe7u8 { return "APP7" }
+    if marker == 0xe8u8 { return "APP8" }
+    if marker == 0xe9u8 { return "APP9" }
+    if marker == 0xeau8 { return "APP10" }
+    if marker == 0xebu8 { return "APP11" }
+    if marker == 0xecu8 { return "APP12" }
+    if marker == 0xedu8 { return "APP13" }
+    if marker == 0xeeu8 { return "APP14" }
+    if marker == 0xefu8 { return "APP15" }
+    if marker == 0xfeu8 { return "COM" }
+    if marker == 0x01u8 { return "TEM" }
+    if marker == 0xd0u8 { return "RST0" }
+    if marker == 0xd1u8 { return "RST1" }
+    if marker == 0xd2u8 { return "RST2" }
+    if marker == 0xd3u8 { return "RST3" }
+    if marker == 0xd4u8 { return "RST4" }
+    if marker == 0xd5u8 { return "RST5" }
+    if marker == 0xd6u8 { return "RST6" }
+    if marker == 0xd7u8 { return "RST7" }
+    if marker == 0xf0u8 { return "JPG0" }
+    if marker == 0xf1u8 { return "JPG1" }
+    if marker == 0xf2u8 { return "JPG2" }
+    if marker == 0xf3u8 { return "JPG3" }
+    if marker == 0xf4u8 { return "JPG4" }
+    if marker == 0xf5u8 { return "JPG5" }
+    if marker == 0xf6u8 { return "JPG6" }
+    if marker == 0xf7u8 { return "JPG7" }
+    if marker == 0xf8u8 { return "JPG8" }
+    if marker == 0xf9u8 { return "JPG9" }
+    if marker == 0xfau8 { return "JPG10" }
+    if marker == 0xfbu8 { return "JPG11" }
+    if marker == 0xfcu8 { return "JPG12" }
+    if marker == 0xfdu8 { return "JPG13" }
+    "UNKNOWN"
+}
+
+priv fn enumerate_png_boxes(
+    data: [u8],
+    container_exclusions: [ByteRange]
+) -> (Vec<ContainerBox>, Option<str>) {
+    let boxes: Vec<ContainerBox> = []
+    if data.len() < 8 || !std.bytes.starts_with(data, PNG_SIG) {
+        return (move boxes, .Some("Invalid PNG signature during c2pa.hash.boxes check"))
+    }
+    let pos: u64 = 8
+    let saw_iend = false
+    while pos < data.len() {
+        if boxes.len() >= MAX_CONTAINER_SEGMENTS {
+            return (move boxes, .Some("PNG chunk count exceeded safety limit during c2pa.hash.boxes check"))
+        }
+        if pos + 12 > data.len() {
+            return (move boxes, .Some("Truncated PNG chunk header during c2pa.hash.boxes check"))
+        }
+        let length = std.bytes.load_u32_be(data, pos).to_u64()
+        let ctype = data[(pos + 4)..(pos + 8)]
+        if !is_printable_ascii_fourcc(ctype) {
+            return (move boxes, .Some("Invalid PNG chunk type during c2pa.hash.boxes check"))
+        }
+        if length > data.len() - pos - 12 {
+            return (move boxes, .Some("Truncated PNG chunk payload during c2pa.hash.boxes check"))
+        }
+        let chunk_total = 12 + length
+        let chunk_end = pos + chunk_total
+        let is_c2pa = std.bytes.eq(ctype, b"caBX")
+            && range_covered_by_exclusions(ByteRange { start: pos, length: chunk_total }, container_exclusions)
+        let alt_name: Option<str> = if is_c2pa { .Some("C2PA") } else { .None }
+        boxes.push(ContainerBox {
+            name: std.text.from_utf8_lossy(ctype)
+            alt_name
+            start: pos
+            end: chunk_end
+            is_c2pa
+        })
+        pos = chunk_end
+        if std.bytes.eq(ctype, b"IEND") {
+            saw_iend = true
+            break
+        }
+    }
+    if !saw_iend {
+        return (move boxes, .Some("PNG container missing IEND chunk during c2pa.hash.boxes check"))
+    }
+    if pos != data.len() {
+        return (move boxes, .Some("Trailing unparsed bytes after PNG IEND during c2pa.hash.boxes check"))
+    }
+    (move boxes, .None)
+}
+
+priv fn enumerate_jpeg_boxes(
+    data: [u8],
+    container_exclusions: [ByteRange]
+) -> (Vec<ContainerBox>, Option<str>) {
+    let boxes: Vec<ContainerBox> = []
+    if data.len() < 4 || data[0] != 0xffu8 || data[1] != 0xd8u8 {
+        return (move boxes, .Some("Invalid JPEG SOI header during c2pa.hash.boxes check"))
+    }
+    boxes.push(ContainerBox {
+        name: "SOI"
+        alt_name: .None
+        start: 0
+        end: 2
+        is_c2pa: false
+    })
+    let pos: u64 = 2
+    let saw_eoi = false
+    while pos < data.len() {
+        if boxes.len() >= MAX_CONTAINER_SEGMENTS {
+            return (move boxes, .Some("JPEG segment count exceeded safety limit during c2pa.hash.boxes check"))
+        }
+        if data[pos] != 0xffu8 {
+            return (move boxes, .Some("Expected JPEG marker prefix during c2pa.hash.boxes check"))
+        }
+        let seg_start = pos
+        while pos < data.len() && data[pos] == 0xffu8 {
+            pos += 1
+        }
+        if pos >= data.len() {
+            return (move boxes, .Some("Truncated JPEG marker during c2pa.hash.boxes check"))
+        }
+        let marker = data[pos]
+        pos += 1
+        if marker == 0x00u8 {
+            return (move boxes, .Some("Unexpected stuffed zero byte outside JPEG scan during c2pa.hash.boxes check"))
+        }
+        if marker == 0xd9u8 {
+            boxes.push(ContainerBox {
+                name: "EOI"
+                alt_name: .None
+                start: seg_start
+                end: pos
+                is_c2pa: false
+            })
+            saw_eoi = true
+            break
+        }
+        if marker == 0xd8u8 || marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd7u8) {
+            boxes.push(ContainerBox {
+                name: jpeg_marker_name(marker)
+                alt_name: .None
+                start: seg_start
+                end: pos
+                is_c2pa: false
+            })
+            continue
+        }
+        if pos + 2 > data.len() {
+            return (move boxes, .Some("Truncated JPEG marker segment length during c2pa.hash.boxes check"))
+        }
+        let seg_len = std.bytes.load_u16_be(data, pos).to_u64()
+        if seg_len < 2 || seg_len > data.len() - pos {
+            return (move boxes, .Some("Invalid or truncated JPEG marker segment during c2pa.hash.boxes check"))
+        }
+        let seg_end = pos + seg_len
+        if marker == 0xdau8 {
+            // SOS includes scan header plus entropy-coded scan payload up to the next non-RST marker (typically EOI).
+            let p = seg_end
+            let found_next_marker = false
+            while p < data.len() {
+                if data[p] == 0xffu8 {
+                    let q = p
+                    while q < data.len() && data[q] == 0xffu8 {
+                        q += 1
+                    }
+                    if q >= data.len() {
+                        return (move boxes, .Some("Truncated JPEG marker inside SOS scan during c2pa.hash.boxes check"))
+                    }
+                    let next_m = data[q]
+                    if next_m == 0x00u8 || (next_m >= 0xd0u8 && next_m <= 0xd7u8) {
+                        p = q + 1
+                        continue
+                    }
+                    seg_end = p
+                    found_next_marker = true
+                    break
+                }
+                p += 1
+            }
+            if !found_next_marker {
+                return (move boxes, .Some("Truncated JPEG SOS scan without terminating marker during c2pa.hash.boxes check"))
+            }
+            boxes.push(ContainerBox {
+                name: "SOS"
+                alt_name: .None
+                start: seg_start
+                end: seg_end
+                is_c2pa: false
+            })
+            pos = seg_end
+            continue
+        }
+        let mname = jpeg_marker_name(marker)
+        let is_c2pa = marker == 0xebu8
+            && range_covered_by_exclusions(
+                ByteRange { start: seg_start, length: seg_end - seg_start },
+                container_exclusions
+            )
+        let alt_name: Option<str> = if is_c2pa { .Some("C2PA") } else { .None }
+        boxes.push(ContainerBox {
+            name: mname
+            alt_name
+            start: seg_start
+            end: seg_end
+            is_c2pa
+        })
+        pos = seg_end
+    }
+    if !saw_eoi {
+        return (move boxes, .Some("JPEG container missing EOI marker during c2pa.hash.boxes check"))
+    }
+    if pos != data.len() {
+        return (move boxes, .Some("Trailing unparsed bytes after JPEG EOI during c2pa.hash.boxes check"))
+    }
+    (move boxes, .None)
+}
+
+priv fn enumerate_webp_boxes(
+    data: [u8],
+    container_exclusions: [ByteRange]
+) -> (Vec<ContainerBox>, Option<str>) {
+    let boxes: Vec<ContainerBox> = []
+    if data.len() < 12 || !std.bytes.eq(data[0..4], b"RIFF") || !std.bytes.eq(data[8..12], b"WEBP") {
+        return (move boxes, .Some("Invalid WebP RIFF header during c2pa.hash.boxes check"))
+    }
+    let riff_size = std.bytes.load_u32_le(data, 4).to_u64()
+    if riff_size < 4 || riff_size != data.len() - 8 {
+        return (move boxes, .Some("WebP RIFF size mismatch or trailing bytes during c2pa.hash.boxes check"))
+    }
+    let pos: u64 = 12
+    while pos < data.len() {
+        if boxes.len() >= MAX_CONTAINER_SEGMENTS {
+            return (move boxes, .Some("WebP chunk count exceeded safety limit during c2pa.hash.boxes check"))
+        }
+        if pos + 8 > data.len() {
+            return (move boxes, .Some("Truncated WebP RIFF chunk header during c2pa.hash.boxes check"))
+        }
+        let fourcc = data[pos..(pos + 4)]
+        if !is_printable_ascii_fourcc(fourcc) {
+            return (move boxes, .Some("Invalid WebP chunk FourCC during c2pa.hash.boxes check"))
+        }
+        let csize = std.bytes.load_u32_le(data, pos + 4).to_u64()
+        if csize > data.len() - pos - 8 {
+            return (move boxes, .Some("Truncated WebP RIFF chunk payload during c2pa.hash.boxes check"))
+        }
+        let pad: u64 = csize & 1
+        let chunk_len = if pad == 1 && (8 + csize + 1) <= data.len() - pos {
+            8 + csize + 1
+        } else {
+            8 + csize
+        }
+        let chunk_end = pos + chunk_len
+        let is_c2pa = std.bytes.eq(fourcc, b"C2PA")
+            && range_covered_by_exclusions(ByteRange { start: pos, length: chunk_len }, container_exclusions)
+        boxes.push(ContainerBox {
+            name: std.text.from_utf8_lossy(fourcc)
+            alt_name: .None
+            start: pos
+            end: chunk_end
+            is_c2pa
+        })
+        pos = chunk_end
+    }
+    if boxes.is_empty() {
+        return (move boxes, .Some("WebP container has no RIFF sub-chunks during c2pa.hash.boxes check"))
+    }
+    (move boxes, .None)
+}
+
+priv fn enumerate_container_boxes(
+    image_bytes: [u8],
+    container_exclusions: [ByteRange]
+) -> (Vec<ContainerBox>, Option<str>) {
+    let kind = detect_container_kind(image_bytes)
+    match kind {
+        .Png => enumerate_png_boxes(image_bytes, container_exclusions)
+        .Jpeg => enumerate_jpeg_boxes(image_bytes, container_exclusions)
+        .Webp => enumerate_webp_boxes(image_bytes, container_exclusions)
+        .Avif => ([], .Some("c2pa.hash.boxes is not supported for ISOBMFF/AVIF containers"))
+        .Unknown => ([], .Some("c2pa.hash.boxes encountered unsupported image container format"))
+    }
+}
+
+priv fn parse_boxes_hash_entries(
+    raw: [u8],
+    default_alg: str
+) -> (Vec<BoxHashEntry>, Option<str>) {
+    let entries: Vec<BoxHashEntry> = []
+    let doc_opt: Option<cbor.Doc> = try { .Some(cbor.Doc.parse_with(raw, cbor_safe_opts())?) } catch {
+        cbor.Error { at: _, fault: _ } => .None
+    }
+    let .Some(doc) = doc_opt else {
+        return (move entries, .Some("Malformed CBOR in c2pa.hash.boxes"))
+    }
+    let root = doc.root()
+    if doc.kind(root) != .Map {
+        return (move entries, .Some("c2pa.hash.boxes root is not a CBOR map"))
+    }
+
+    let fallback_alg = default_alg.clone()
+    if doc.get_text(root, raw, "alg") is .Some(top_alg_id) {
+        if doc.kind(top_alg_id) != .Null {
+            let .Some(a) = doc.as_str(top_alg_id, raw) else {
+                return (move entries, .Some("c2pa.hash.boxes top-level alg is not text"))
+            }
+            if a.is_empty() {
+                return (move entries, .Some("c2pa.hash.boxes top-level alg is empty"))
+            }
+            fallback_alg = a
+        }
+    }
+
+    let .Some(boxes_arr) = doc.get_text(root, raw, "boxes") else {
+        return (move entries, .Some("c2pa.hash.boxes missing boxes array"))
+    }
+    if doc.kind(boxes_arr) != .Array {
+        return (move entries, .Some("c2pa.hash.boxes boxes field is not an array"))
+    }
+
+    let total_names: u64 = 0
+    let bit = doc.array_iter(boxes_arr)
+    while bit.next(doc) is .Some(item) {
+        if entries.len() >= MAX_CONTAINER_SEGMENTS {
+            return (move entries, .Some("c2pa.hash.boxes exceeded maximum box entry count"))
+        }
+        if doc.kind(item) != .Map {
+            return (move entries, .Some("c2pa.hash.boxes entry is not a CBOR map"))
+        }
+
+        let .Some(names_id) = doc.get_text(item, raw, "names") else {
+            return (move entries, .Some("c2pa.hash.boxes entry missing names array"))
+        }
+        if doc.kind(names_id) != .Array {
+            return (move entries, .Some("c2pa.hash.boxes entry names is not an array"))
+        }
+        let names: Vec<str> = []
+        let nit = doc.array_iter(names_id)
+        while nit.next(doc) is .Some(nid) {
+            total_names += 1
+            if total_names > MAX_CONTAINER_SEGMENTS {
+                return (move entries, .Some("c2pa.hash.boxes exceeded maximum box name count"))
+            }
+            let .Some(nstr) = doc.as_str(nid, raw) else {
+                return (move entries, .Some("c2pa.hash.boxes box name is not text"))
+            }
+            if nstr.is_empty() {
+                return (move entries, .Some("c2pa.hash.boxes box name is empty"))
+            }
+            names.push(nstr)
+        }
+        if names.is_empty() {
+            return (move entries, .Some("c2pa.hash.boxes entry has empty names array"))
+        }
+
+        let entry_alg = fallback_alg.clone()
+        if doc.get_text(item, raw, "alg") is .Some(aid) {
+            if doc.kind(aid) != .Null {
+                let .Some(a) = doc.as_str(aid, raw) else {
+                    return (move entries, .Some("c2pa.hash.boxes entry alg is not text"))
+                }
+                if a.is_empty() {
+                    return (move entries, .Some("c2pa.hash.boxes entry alg is empty"))
+                }
+                entry_alg = a
+            }
+        }
+
+        if doc.get_text(item, raw, "pad") is .Some(pid) {
+            let pk = doc.kind(pid)
+            if pk != .Bytes && pk != .Null {
+                return (move entries, .Some("c2pa.hash.boxes entry pad is not bytes"))
+            }
+        }
+
+        let has_hash = false
+        let hash_vec: Vec<u8> = []
+        if doc.get_text(item, raw, "hash") is .Some(hid) {
+            let hk = doc.kind(hid)
+            if hk == .Null {
+                has_hash = false
+            } else if hk == .Bytes {
+                let .Some(hslice) = doc.as_bytes(hid, raw) else {
+                    return (move entries, .Some("c2pa.hash.boxes entry hash could not be read as bytes"))
+                }
+                if hslice.is_empty() {
+                    return (move entries, .Some("c2pa.hash.boxes entry hash is empty"))
+                }
+                let hbuf = std.bytes.Bytes.with_capacity(hslice.len())
+                hbuf.push_bytes(hslice)
+                hash_vec = hbuf.into_vec()
+                has_hash = true
+            } else {
+                return (move entries, .Some("c2pa.hash.boxes entry hash must be bytes or null"))
+            }
+        }
+
+        entries.push(BoxHashEntry {
+            names: move names
+            alg: entry_alg
+            has_hash
+            hash: move hash_vec
+        })
+    }
+
+    if entries.is_empty() {
+        return (move entries, .Some("c2pa.hash.boxes has empty boxes array"))
+    }
+    (move entries, .None)
+}
+
+priv fn hash_box_ranges(
+    alg: str,
+    image_bytes: [u8],
+    boxes: [ContainerBox],
+    start_idx: u64,
+    end_idx: u64
+) -> Option<Vec<u8>> {
+    let lower = std.text.ascii_lower_str(alg)
+    if lower == "sha256" || lower == "sha-256" || lower == "" {
+        let h = std.crypto.Sha256.new()
+        for i in start_idx..end_idx {
+            let b = boxes[i]
+            h.update(image_bytes[b.start..b.end])
+        }
+        let d = h.finish()
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_bytes(d)
+        return .Some(out.into_vec())
+    }
+    if lower == "sha384" || lower == "sha-384" {
+        let h = std.crypto.Sha384.new()
+        for i in start_idx..end_idx {
+            let b = boxes[i]
+            h.update(image_bytes[b.start..b.end])
+        }
+        let d = h.finish()
+        let out = std.bytes.Bytes.with_capacity(48)
+        out.push_bytes(d)
+        return .Some(out.into_vec())
+    }
+    if lower == "sha512" || lower == "sha-512" {
+        let h = std.crypto.Sha512.new()
+        for i in start_idx..end_idx {
+            let b = boxes[i]
+            h.update(image_bytes[b.start..b.end])
+        }
+        let d = h.finish()
+        let out = std.bytes.Bytes.with_capacity(64)
+        out.push_bytes(d)
+        return .Some(out.into_vec())
+    }
+    .None
+}
+
+priv fn verify_boxes_hash_cbor(
+    raw: [u8],
+    default_alg: str,
+    image_bytes: [u8],
+    container_exclusions: [ByteRange]
+) -> (bool, bool, str) {
+    // Phase 1: Parse and validate CBOR box hash assertion schema.
+    let (entries, parse_err) = parse_boxes_hash_entries(raw, default_alg)
+    if parse_err is .Some(err_msg) {
+        return (false, true, err_msg)
+    }
+
+    // Phase 2: Enumerate top-level container boxes/segments in exact file order.
+    let (container_boxes, enum_err) = enumerate_container_boxes(image_bytes, container_exclusions)
+    if enum_err is .Some(err_msg) {
+        return (false, true, err_msg)
+    }
+
+    // Phase 3: Verify exact sequential box alignment, fail closed on unhashed non-C2PA boxes,
+    // and ensure 100% container coverage without skipped boxes.
+    let spans: Vec<MatchedBoxSpan> = []
+    let matched_c2pa_ranges: Vec<ByteRange> = []
+    let hashed_non_c2pa_boxes: u64 = 0
+    let box_idx: u64 = 0
+
+    for entry_idx in 0..entries.len() {
+        let entry = entries[entry_idx]
+        let span_start = box_idx
+        for name_idx in 0..entry.names.len() {
+            if box_idx >= container_boxes.len() {
+                return (false, true, "c2pa.hash.boxes references more boxes than present in container")
+            }
+            let want_name = entry.names[name_idx]
+            let cbox = container_boxes[box_idx]
+            if !box_matches_name(cbox, want_name) {
+                return (false, true, "c2pa.hash.boxes box sequence does not match container boxes")
+            }
+            if !entry.has_hash && !cbox.is_c2pa {
+                return (false, true, "c2pa.hash.boxes leaves non-C2PA container box unhashed")
+            }
+            if cbox.is_c2pa {
+                matched_c2pa_ranges.push(ByteRange { start: cbox.start, length: cbox.end - cbox.start })
+            } else if entry.has_hash {
+                hashed_non_c2pa_boxes += 1
+            }
+            box_idx += 1
+
+            // Multi-packet JPEG APP11 JUMBF store: a single unhashed `"C2PA"` name covers
+            // all contiguous C2PA APP11 packets unless another unhashed `"C2PA"`/`"APP11"` entry follows.
+            if !entry.has_hash && want_name == "C2PA" && name_idx + 1 == entry.names.len() {
+                let next_expects_c2pa = if entry_idx + 1 < entries.len() {
+                    let next_entry = entries[entry_idx + 1]
+                    let next_first = next_entry.names[0]
+                    !next_entry.has_hash && (next_first == "C2PA" || next_first == "APP11")
+                } else {
+                    false
+                }
+                if !next_expects_c2pa {
+                    while box_idx < container_boxes.len()
+                        && container_boxes[box_idx].is_c2pa
+                        && container_boxes[box_idx].name == "APP11"
+                    {
+                        let extra = container_boxes[box_idx]
+                        matched_c2pa_ranges.push(ByteRange { start: extra.start, length: extra.end - extra.start })
+                        box_idx += 1
+                    }
+                }
+            }
+        }
+        spans.push(MatchedBoxSpan {
+            entry_idx
+            start_box_idx: span_start
+            end_box_idx: box_idx
+        })
+    }
+
+    if box_idx != container_boxes.len() {
+        return (false, true, "c2pa.hash.boxes does not cover all container boxes")
+    }
+    if hashed_non_c2pa_boxes == 0 {
+        return (false, true, "c2pa.hash.boxes does not hash any non-C2PA image boxes")
+    }
+
+    for ce in container_exclusions {
+        if !range_covered_by_exclusions(ce, matched_c2pa_ranges) {
+            return (false, true, "c2pa.hash.boxes does not cover embedded C2PA container box")
+        }
+    }
+
+    // Phase 4: Verify cryptographic digests in constant time over exact raw box bytes.
+    let any_mismatch = false
+    for span in spans {
+        let entry = entries[span.entry_idx]
+        if !entry.has_hash {
+            continue
+        }
+        let computed_opt = hash_box_ranges(
+            entry.alg,
+            image_bytes,
+            container_boxes,
+            span.start_box_idx,
+            span.end_box_idx
+        )
+        let .Some(computed) = computed_opt else {
+            return (false, true, "Unsupported digest algorithm in c2pa.hash.boxes")
+        }
+        if !std.crypto.ct_eq(computed, entry.hash) {
+            any_mismatch = true
+        }
+    }
+
+    if any_mismatch {
+        (false, false, "Container box hash mismatch")
+    } else {
+        (true, false, "Verified container box hash")
+    }
+}
