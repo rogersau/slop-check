@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { C2paReport } from "../analysis/c2paReport";
 import type { ForensicContext } from "../analysis/forensicContext";
 import type { MetadataReport } from "../analysis/metadata";
@@ -10,8 +10,23 @@ import {
   type ScrubOutputFormat,
   type ScrubResult,
 } from "../analysis/privacyScrubber";
+import {
+  inspectSensitiveLocalDetails,
+  type LocalGpsLocation,
+  type LocalSensitiveDetails,
+  type LocalSensitivePrompt,
+} from "../analysis/sensitiveInspector";
 import { derivePrivacySummary, type PrivacyCheckItem } from "../domain/privacySummary";
-import { AlertIcon, DownloadIcon, InfoIcon, LockIcon, PinIcon } from "./icons";
+import {
+  AlertIcon,
+  ArrowUpRightIcon,
+  CopyIcon,
+  DownloadIcon,
+  EyeIcon,
+  InfoIcon,
+  LockIcon,
+  PinIcon,
+} from "./icons";
 import "./PrivacyScrubberCard.css";
 
 export type PrivacyScrubberCardProps = {
@@ -51,9 +66,182 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function PrivacyItemRow({ item }: { item: PrivacyCheckItem }) {
+type RevealUiState = {
+  forBlob: Blob | null;
+  loading: boolean;
+  details: LocalSensitiveDetails | null;
+  showGps: boolean;
+  showPrompts: boolean;
+  copiedKey: string | null;
+};
+
+function GpsRevealPanel({
+  gps,
+  copied,
+  onCopy,
+}: {
+  gps: LocalGpsLocation | null;
+  copied: boolean;
+  onCopy: (value: string) => void;
+}) {
+  if (!gps) {
+    return (
+      <div className="privacy-reveal-box" role="region" aria-label="Local GPS details">
+        <p className="privacy-reveal-note">
+          GPS tags are present in this file, but no readable latitude/longitude numbers were found.
+        </p>
+      </div>
+    );
+  }
+
   return (
-    <li className="privacy-check-item" data-severity={item.severity} data-found={item.found}>
+    <div className="privacy-reveal-box" role="region" aria-label="Local GPS coordinates">
+      <p className="privacy-reveal-banner">
+        <LockIcon className="privacy-note-lock" />
+        <span>
+          Decoded locally on your device only — omitted from all copied summaries and saved reports.
+        </span>
+      </p>
+      <dl className="privacy-gps-grid">
+        <div>
+          <dt>Coordinates (DMS)</dt>
+          <dd>
+            <code>{gps.dmsText}</code>
+          </dd>
+        </div>
+        <div>
+          <dt>Decimal</dt>
+          <dd>
+            <code>{gps.decimalText}</code>
+          </dd>
+        </div>
+        {gps.altitudeMeters !== null ? (
+          <div>
+            <dt>Altitude</dt>
+            <dd>{gps.altitudeMeters} m</dd>
+          </div>
+        ) : null}
+        {gps.timestampUtc ? (
+          <div>
+            <dt>GPS timestamp</dt>
+            <dd>{gps.timestampUtc}</dd>
+          </div>
+        ) : null}
+        {gps.directionDegrees !== null ? (
+          <div>
+            <dt>Compass heading</dt>
+            <dd>{gps.directionDegrees}°</dd>
+          </div>
+        ) : null}
+      </dl>
+      <div className="privacy-reveal-actions">
+        <button
+          type="button"
+          className="button button-small"
+          onClick={() => onCopy(gps.decimalText)}
+        >
+          <CopyIcon />
+          {copied ? "Copied coordinates" : "Copy coordinates"}
+        </button>
+        <a
+          className="button button-small privacy-map-link"
+          href={gps.osmUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          OpenStreetMap
+          <ArrowUpRightIcon />
+        </a>
+        <a
+          className="button button-small privacy-map-link"
+          href={gps.googleMapsUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Google Maps
+          <ArrowUpRightIcon />
+        </a>
+      </div>
+      <p className="privacy-reveal-note">
+        No map tiles are loaded here. Clicking a map link opens that external website with these
+        coordinates.
+      </p>
+    </div>
+  );
+}
+
+function PromptsRevealPanel({
+  prompts,
+  copiedKey,
+  onCopy,
+}: {
+  prompts: LocalSensitivePrompt[];
+  copiedKey: string | null;
+  onCopy: (key: string, value: string) => void;
+}) {
+  if (prompts.length === 0) {
+    return (
+      <div className="privacy-reveal-box" role="region" aria-label="Local prompt details">
+        <p className="privacy-reveal-note">
+          Prompt or note metadata tags are present, but no plain text could be decoded locally.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="privacy-reveal-box" role="region" aria-label="Local prompt details">
+      <p className="privacy-reveal-banner">
+        <LockIcon className="privacy-note-lock" />
+        <span>
+          Shown locally on your device only — omitted from all copied summaries and saved reports.
+        </span>
+      </p>
+      <div className="privacy-prompt-list">
+        {prompts.map((prompt) => (
+          <div key={prompt.id} className="privacy-prompt-item">
+            <div className="privacy-prompt-head">
+              <strong>{prompt.label}</strong>
+              <span className="privacy-prompt-source">{prompt.source}</span>
+              <button
+                type="button"
+                className="button button-small"
+                onClick={() => onCopy(prompt.id, prompt.text)}
+              >
+                <CopyIcon />
+                {copiedKey === prompt.id ? "Copied" : "Copy"}
+              </button>
+            </div>
+            <pre className="privacy-prompt-pre">{prompt.text}</pre>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function PrivacyItemRow({
+  item,
+  canReveal,
+  revealed,
+  loading,
+  onToggleReveal,
+  revealContent,
+}: {
+  item: PrivacyCheckItem;
+  canReveal?: boolean;
+  revealed?: boolean;
+  loading?: boolean;
+  onToggleReveal?: () => void;
+  revealContent?: ReactNode;
+}) {
+  return (
+    <li
+      className="privacy-check-item"
+      data-severity={item.severity}
+      data-found={item.found}
+      data-revealed={revealed ? "true" : undefined}
+    >
       <div className="privacy-check-top">
         <span className="privacy-check-label">
           {item.id === "location" && item.found ? (
@@ -71,6 +259,31 @@ function PrivacyItemRow({ item }: { item: PrivacyCheckItem }) {
       </div>
       <p className="privacy-check-detail">{item.plainDetail}</p>
       {item.technicalHint ? <p className="privacy-check-hint">{item.technicalHint}</p> : null}
+      {canReveal && onToggleReveal ? (
+        <div className="privacy-reveal-trigger-row">
+          <button
+            type="button"
+            className="privacy-reveal-btn"
+            aria-expanded={Boolean(revealed)}
+            disabled={loading}
+            onClick={onToggleReveal}
+          >
+            <EyeIcon />
+            <span>
+              {loading
+                ? "Reading on device…"
+                : revealed
+                  ? item.id === "location"
+                    ? "Hide GPS coordinates"
+                    : "Hide prompt data"
+                  : item.id === "location"
+                    ? "Reveal GPS coordinates (local only)"
+                    : "Reveal prompt / workflow (local only)"}
+            </span>
+          </button>
+        </div>
+      ) : null}
+      {revealed ? revealContent : null}
     </li>
   );
 }
@@ -102,14 +315,140 @@ export function PrivacyScrubberCard({
     result: null,
     error: null,
   });
+  const [revealState, setRevealState] = useState<RevealUiState>({
+    forBlob: blob,
+    loading: false,
+    details: null,
+    showGps: false,
+    showPrompts: false,
+    copiedKey: null,
+  });
 
   const runIdRef = useRef(0);
+  const revealRunIdRef = useRef(0);
 
   const selectedFormat = formatChoice.forBlob === blob ? formatChoice.format : recommendedFormat;
   const activeScrub =
     scrubState.forBlob === blob
       ? scrubState
       : { forBlob: blob, status: "idle" as const, result: null, error: null };
+  const activeReveal: RevealUiState =
+    revealState.forBlob === blob
+      ? revealState
+      : {
+          forBlob: blob,
+          loading: false,
+          details: null,
+          showGps: false,
+          showPrompts: false,
+          copiedKey: null,
+        };
+
+  async function handleToggleReveal(kind: "gps" | "prompts") {
+    if (!blob) return;
+    const currentlyShown = kind === "gps" ? activeReveal.showGps : activeReveal.showPrompts;
+    if (currentlyShown) {
+      setRevealState({
+        ...activeReveal,
+        forBlob: blob,
+        showGps: kind === "gps" ? false : activeReveal.showGps,
+        showPrompts: kind === "prompts" ? false : activeReveal.showPrompts,
+      });
+      return;
+    }
+    if (activeReveal.details) {
+      setRevealState({
+        ...activeReveal,
+        forBlob: blob,
+        showGps: kind === "gps" ? true : activeReveal.showGps,
+        showPrompts: kind === "prompts" ? true : activeReveal.showPrompts,
+      });
+      return;
+    }
+    const targetBlob = blob;
+    const runId = ++revealRunIdRef.current;
+    setRevealState({
+      ...activeReveal,
+      forBlob: targetBlob,
+      loading: true,
+    });
+    try {
+      const details = await inspectSensitiveLocalDetails(targetBlob);
+      if (runId !== revealRunIdRef.current) return;
+      setRevealState({
+        forBlob: targetBlob,
+        loading: false,
+        details,
+        showGps: kind === "gps" ? true : activeReveal.showGps,
+        showPrompts: kind === "prompts" ? true : activeReveal.showPrompts,
+        copiedKey: null,
+      });
+    } catch {
+      if (runId !== revealRunIdRef.current) return;
+      setRevealState({
+        forBlob: targetBlob,
+        loading: false,
+        details: { gps: null, prompts: [] },
+        showGps: kind === "gps" ? true : activeReveal.showGps,
+        showPrompts: kind === "prompts" ? true : activeReveal.showPrompts,
+        copiedKey: null,
+      });
+    }
+  }
+
+  async function handleCopySensitive(key: string, value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setRevealState((prev) => ({ ...prev, forBlob: blob, copiedKey: key }));
+      setTimeout(() => {
+        setRevealState((prev) => (prev.copiedKey === key ? { ...prev, copiedKey: null } : prev));
+      }, 2_000);
+    } catch {
+      // Clipboard blocked; text remains selectable in UI.
+    }
+  }
+
+  function renderPrivacyRow(item: PrivacyCheckItem) {
+    if (item.id === "location" && item.found && blob) {
+      return (
+        <PrivacyItemRow
+          key={item.id}
+          item={item}
+          canReveal
+          revealed={activeReveal.showGps}
+          loading={activeReveal.loading && !activeReveal.details}
+          onToggleReveal={() => void handleToggleReveal("gps")}
+          revealContent={
+            <GpsRevealPanel
+              gps={activeReveal.details?.gps ?? null}
+              copied={activeReveal.copiedKey === "gps"}
+              onCopy={(val) => void handleCopySensitive("gps", val)}
+            />
+          }
+        />
+      );
+    }
+    if (item.id === "prompts" && item.found && blob) {
+      return (
+        <PrivacyItemRow
+          key={item.id}
+          item={item}
+          canReveal
+          revealed={activeReveal.showPrompts}
+          loading={activeReveal.loading && !activeReveal.details}
+          onToggleReveal={() => void handleToggleReveal("prompts")}
+          revealContent={
+            <PromptsRevealPanel
+              prompts={activeReveal.details?.prompts ?? []}
+              copiedKey={activeReveal.copiedKey}
+              onCopy={(key, val) => void handleCopySensitive(key, val)}
+            />
+          }
+        />
+      );
+    }
+    return <PrivacyItemRow key={item.id} item={item} />;
+  }
 
   const activeFormatInfo =
     SCRUB_OUTPUT_FORMATS.find((item) => item.format === selectedFormat) ?? SCRUB_OUTPUT_FORMATS[0]!;
@@ -191,9 +530,7 @@ export function PrivacyScrubberCard({
         <div className="privacy-checklist-wrap">
           {foundItems.length > 0 ? (
             <ul className="privacy-checklist" aria-label="Privacy details found">
-              {foundItems.map((item) => (
-                <PrivacyItemRow key={item.id} item={item} />
-              ))}
+              {foundItems.map((item) => renderPrivacyRow(item))}
             </ul>
           ) : null}
           {clearItems.length > 0 ? (
@@ -204,18 +541,14 @@ export function PrivacyScrubberCard({
                   : `See all ${summary.items.length} privacy checks`}
               </summary>
               <ul className="privacy-checklist">
-                {clearItems.map((item) => (
-                  <PrivacyItemRow key={item.id} item={item} />
-                ))}
+                {clearItems.map((item) => renderPrivacyRow(item))}
               </ul>
             </details>
           ) : null}
         </div>
       ) : (
         <ul className="privacy-checklist" aria-label="Privacy checklist">
-          {summary.items.map((item) => (
-            <PrivacyItemRow key={item.id} item={item} />
-          ))}
+          {summary.items.map((item) => renderPrivacyRow(item))}
         </ul>
       )}
 

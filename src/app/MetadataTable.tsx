@@ -4,12 +4,18 @@ import type {
   SafeMetadataEntry,
   SafeMetadataRedactionKind,
 } from "../analysis/forensicContext";
-import { LockIcon } from "./icons";
+import {
+  inspectSensitiveLocalDetails,
+  type LocalSensitiveDetails,
+} from "../analysis/sensitiveInspector";
+import { ArrowUpRightIcon, CopyIcon, EyeIcon, LockIcon } from "./icons";
 import "./MetadataTable.css";
 
 export type MetadataTableProps = {
   /** Safe, bounded metadata entries (e.g. from forensics.metadataInventory). */
   entries: SafeMetadataEntry[];
+  /** Optional immutable image Blob for on-demand local-only GPS/prompt reveal. */
+  blob?: Blob | null;
   /** Optional section heading; defaults to "File & metadata table". */
   title?: string;
   /** Optional max rows rendered initially before "Show all" (defaults to 40). */
@@ -53,6 +59,7 @@ function formatByteHint(bytes: number | undefined): string | null {
 
 export function MetadataTable({
   entries,
+  blob = null,
   title = "File & metadata table",
   initialLimit = 40,
 }: MetadataTableProps) {
@@ -64,7 +71,70 @@ export function MetadataTable({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copyStatusText, setCopyStatusText] = useState("");
   const [manualCopy, setManualCopy] = useState<{ label: string; value: string } | null>(null);
+  const [sensitiveReveal, setSensitiveReveal] = useState<{
+    forBlob: Blob | null;
+    open: boolean;
+    loading: boolean;
+    details: LocalSensitiveDetails | null;
+  }>({ forBlob: blob, open: false, loading: false, details: null });
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const revealRunRef = useRef(0);
+
+  const activeReveal =
+    sensitiveReveal.forBlob === blob
+      ? sensitiveReveal
+      : { forBlob: blob, open: false, loading: false, details: null };
+
+  const hasRevealableRedactions = useMemo(
+    () =>
+      Boolean(blob) &&
+      entries.some(
+        (entry) =>
+          entry.redacted && (entry.redactionKind === "gps" || entry.redactionKind === "prompt"),
+      ),
+    [blob, entries],
+  );
+
+  async function handleToggleSensitiveReveal() {
+    if (!blob) return;
+    if (activeReveal.open) {
+      setSensitiveReveal({ ...activeReveal, forBlob: blob, open: false });
+      return;
+    }
+    if (activeReveal.details) {
+      setSensitiveReveal({ ...activeReveal, forBlob: blob, open: true });
+      return;
+    }
+    const targetBlob = blob;
+    const runId = ++revealRunRef.current;
+    setSensitiveReveal({ forBlob: targetBlob, open: true, loading: true, details: null });
+    try {
+      const details = await inspectSensitiveLocalDetails(targetBlob);
+      if (runId !== revealRunRef.current) return;
+      setSensitiveReveal({ forBlob: targetBlob, open: true, loading: false, details });
+    } catch {
+      if (runId !== revealRunRef.current) return;
+      setSensitiveReveal({
+        forBlob: targetBlob,
+        open: true,
+        loading: false,
+        details: { gps: null, prompts: [] },
+      });
+    }
+  }
+
+  async function handleCopySensitiveText(id: string, label: string, value: string) {
+    setManualCopy(null);
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedId(id);
+      setCopyStatusText(`Copied ${label}.`);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedId(null), 2_000);
+    } catch {
+      setManualCopy({ label, value });
+    }
+  }
 
   useEffect(() => {
     return () => {
@@ -163,8 +233,114 @@ export function MetadataTable({
               {categoryCounts.redacted} redacted
             </span>
           ) : null}
+          {hasRevealableRedactions ? (
+            <button
+              type="button"
+              className="metadata-reveal-toggle"
+              aria-expanded={activeReveal.open}
+              disabled={activeReveal.loading}
+              onClick={() => void handleToggleSensitiveReveal()}
+            >
+              <EyeIcon className="metadata-pill-icon" />
+              {activeReveal.loading
+                ? "Reading locally…"
+                : activeReveal.open
+                  ? "Hide GPS & prompts"
+                  : "Reveal GPS & prompts (local)"}
+            </button>
+          ) : null}
         </div>
       </div>
+
+      {activeReveal.open && activeReveal.details ? (
+        <div
+          className="metadata-sensitive-panel"
+          role="region"
+          aria-label="Locally revealed GPS and prompts"
+        >
+          <p className="metadata-sensitive-note">
+            <LockIcon className="metadata-pill-icon" />
+            <span>
+              Shown on this device only — never included in copied summaries or downloaded reports.
+            </span>
+          </p>
+          {activeReveal.details.gps ? (
+            <div className="metadata-sensitive-block">
+              <div className="metadata-sensitive-head">
+                <strong>GPS location ({activeReveal.details.gps.source.toUpperCase()})</strong>
+                <div className="metadata-sensitive-actions">
+                  <button
+                    type="button"
+                    className="metadata-copy-btn"
+                    onClick={() =>
+                      void handleCopySensitiveText(
+                        "local-gps",
+                        "GPS coordinates",
+                        activeReveal.details!.gps!.decimalText,
+                      )
+                    }
+                  >
+                    <CopyIcon className="metadata-pill-icon" />
+                    {copiedId === "local-gps" ? "Copied" : "Copy"}
+                  </button>
+                  <a
+                    className="metadata-copy-btn metadata-ext-link"
+                    href={activeReveal.details.gps.osmUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    OSM
+                    <ArrowUpRightIcon className="metadata-pill-icon" />
+                  </a>
+                  <a
+                    className="metadata-copy-btn metadata-ext-link"
+                    href={activeReveal.details.gps.googleMapsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    Maps
+                    <ArrowUpRightIcon className="metadata-pill-icon" />
+                  </a>
+                </div>
+              </div>
+              <p className="metadata-gps-line">
+                <code>{activeReveal.details.gps.dmsText}</code>{" "}
+                <span className="metadata-source-tag">
+                  ({activeReveal.details.gps.decimalText})
+                </span>
+                {activeReveal.details.gps.altitudeMeters !== null
+                  ? ` · ${activeReveal.details.gps.altitudeMeters} m`
+                  : ""}
+                {activeReveal.details.gps.timestampUtc
+                  ? ` · ${activeReveal.details.gps.timestampUtc}`
+                  : ""}
+              </p>
+            </div>
+          ) : null}
+          {activeReveal.details.prompts.map((prompt) => (
+            <div key={prompt.id} className="metadata-sensitive-block">
+              <div className="metadata-sensitive-head">
+                <strong>
+                  {prompt.label} <span className="metadata-source-tag">({prompt.source})</span>
+                </strong>
+                <button
+                  type="button"
+                  className="metadata-copy-btn"
+                  onClick={() => void handleCopySensitiveText(prompt.id, prompt.label, prompt.text)}
+                >
+                  {copiedId === prompt.id ? "Copied" : "Copy"}
+                </button>
+              </div>
+              <pre className="metadata-sensitive-pre">{prompt.text}</pre>
+            </div>
+          ))}
+          {!activeReveal.details.gps && activeReveal.details.prompts.length === 0 ? (
+            <p className="metadata-source-tag">
+              No readable GPS coordinates or prompt text could be decoded from this file.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
 
       {entries.length === 0 ? (
         <p className="metadata-empty-state">No metadata entries were extracted from this image.</p>

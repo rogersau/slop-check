@@ -1920,7 +1920,10 @@ export function ResultView({
             </div>
 
             {!checking && (local?.forensics?.metadataInventory?.length ?? 0) > 0 ? (
-              <MetadataTable entries={local?.forensics?.metadataInventory ?? []} />
+              <MetadataTable
+                entries={local?.forensics?.metadataInventory ?? []}
+                blob={state.bytes}
+              />
             ) : null}
 
             {remoteCheckSection}

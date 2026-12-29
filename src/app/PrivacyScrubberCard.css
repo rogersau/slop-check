@@ -229,6 +229,149 @@
   overflow-wrap: anywhere;
 }
 
+.privacy-check-item[data-revealed="true"] {
+  grid-column: 1 / -1;
+}
+
+.privacy-reveal-trigger-row {
+  margin-top: 4px;
+}
+
+.privacy-reveal-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 5px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line-strong);
+  background: var(--bubble);
+  color: var(--ink);
+  font: 700 0.78rem / 1.2 var(--font-sans);
+  cursor: pointer;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease;
+}
+
+.privacy-reveal-btn:hover:not(:disabled) {
+  border-color: var(--ink);
+  background: var(--surface);
+}
+
+.privacy-reveal-btn svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.privacy-reveal-box {
+  margin-top: 8px;
+  padding: 12px 13px;
+  border-radius: var(--radius-sm);
+  background: var(--bubble);
+  border: 1px solid var(--line-strong);
+  display: grid;
+  gap: 10px;
+}
+
+.privacy-reveal-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 0.76rem;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.privacy-gps-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 8px 14px;
+}
+
+.privacy-gps-grid dt {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.privacy-gps-grid dd {
+  margin: 2px 0 0;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.privacy-gps-grid code {
+  font-size: 0.82rem;
+}
+
+.privacy-reveal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.privacy-map-link {
+  text-decoration: none;
+}
+
+.privacy-reveal-note {
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.privacy-prompt-list {
+  display: grid;
+  gap: 10px;
+}
+
+.privacy-prompt-item {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+}
+
+.privacy-prompt-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 0.82rem;
+}
+
+.privacy-prompt-source {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--muted);
+  margin-right: auto;
+}
+
+.privacy-prompt-pre {
+  margin: 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: var(--ink);
+  max-height: 18rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .privacy-checklist-more > summary {
   cursor: pointer;
   font-size: 0.84rem;
@@ -452,7 +595,8 @@
   }
 
   .privacy-scrub-btn,
-  .privacy-redownload-btn {
+  .privacy-redownload-btn,
+  .privacy-reveal-btn {
     width: 100%;
     min-height: 44px;
   }
