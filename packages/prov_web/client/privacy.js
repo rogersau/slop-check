@@ -8,6 +8,7 @@ import {
   clamp,
 } from "./dom.js";
 import { icon } from "./icons.js";
+import { isAvifBytes } from "./wasm.js";
 
 function detectFormat(bytes) {
   if (!bytes || bytes.length < 4) return { mime: "application/octet-stream", ext: "bin" };
@@ -104,13 +105,18 @@ function renderPrivacySummary(report) {
 }
 
 function renderScrubber(ctx, item) {
+  // Exact original bytes — never mutated.
   const bytes = item.bytes;
+  const itemMime =
+    item.mime || (item.report && item.report.image_info && item.report.image_info.mime) || "";
   let method = "lossless";
   let keepIcc = false;
   let targetFmt = 0;
   let quality = 92;
   let cleanBytes = null;
   let cleanMeta = null;
+  let busy = false;
+  let runSeq = 0;
 
   const statusEl = h("p", { class: "inline-status", id: "scrub-status", role: "status", "aria-live": "polite" });
   const resultBox = h("div", { class: "scrub-result", id: "scrub-result", hidden: true });
@@ -190,6 +196,7 @@ function renderScrubber(ctx, item) {
   );
 
   function invalidate() {
+    runSeq += 1;
     cleanBytes = null;
     cleanMeta = null;
     downloadBtn.disabled = true;
@@ -202,19 +209,51 @@ function renderScrubber(ctx, item) {
       type: "button",
       class: "button-primary",
       id: "scrub-run-btn",
-      onClick: () => {
-        statusEl.textContent = "Scrubbing locally in Blood Wasm…";
+      onClick: async () => {
+        if (busy) return;
+        const seq = ++runSeq;
+        const runMethod = method;
+        const runKeepIcc = keepIcc;
+        const runTargetFmt = targetFmt;
+        const runQuality = quality;
+        const isAvif = isAvifBytes(bytes, itemMime);
+
+        busy = true;
+        runBtn.disabled = true;
+        downloadBtn.disabled = true;
+        statusEl.textContent =
+          runMethod === "reencode" && isAvif
+            ? "Decoding AVIF locally and re-encoding cleanly in Blood Wasm…"
+            : "Scrubbing locally in Blood Wasm…";
         statusEl.dataset.tone = "neutral";
         try {
           let out;
-          if (method === "lossless") {
-            out = ctx.wasm.scrubLossless(bytes, keepIcc);
+          let usedAvifRgba = false;
+          if (runMethod === "lossless") {
+            out = ctx.wasm.scrubLossless(bytes, runKeepIcc);
             cleanMeta = detectFormat(out);
             if (cleanMeta.ext === "bin") cleanMeta = { ...detectFormat(bytes) };
           } else {
-            out = ctx.wasm.scrubReencode(bytes, targetFmt, quality);
-            cleanMeta = targetFmt === 0 ? { mime: "image/png", ext: "png" } : { mime: "image/jpeg", ext: "jpg" };
+            if (typeof ctx.wasm.scrubReencodeAuto === "function") {
+              out = await ctx.wasm.scrubReencodeAuto(
+                bytes,
+                itemMime,
+                runTargetFmt,
+                runQuality,
+              );
+              usedAvifRgba =
+                isAvif &&
+                typeof ctx.wasm.hasExport === "function" &&
+                ctx.wasm.hasExport("prov_wasm_scrub_reencode_rgba");
+            } else {
+              out = ctx.wasm.scrubReencode(bytes, runTargetFmt, runQuality);
+            }
+            cleanMeta =
+              runTargetFmt === 0
+                ? { mime: "image/png", ext: "png" }
+                : { mime: "image/jpeg", ext: "jpg" };
           }
+          if (seq !== runSeq) return;
           if (!out || out.length === 0) throw new Error("Scrubber returned no bytes.");
           cleanBytes = out;
           downloadBtn.disabled = false;
@@ -226,6 +265,13 @@ function renderScrubber(ctx, item) {
             delta >= 0
               ? `Removed ${formatBytes(delta)} (${pctText})`
               : `Added ${formatBytes(Math.abs(delta))} (${pctText.replace("-", "")})`;
+          const fmtLabel = runTargetFmt === 0 ? "PNG" : `JPEG Q${runQuality}`;
+          const methodNote =
+            runMethod === "lossless"
+              ? `Lossless byte strip via prov_wasm_scrub_lossless (${runKeepIcc ? "ICC kept" : "ICC stripped"}). Metadata, GPS, XMP, IPTC, and C2PA credentials are removed; pixels are untouched.`
+              : usedAvifRgba
+                ? `Fresh metadata-free re-encode via browser-decoded AVIF RGBA + prov_wasm_scrub_reencode_rgba (${fmtLabel}). Original AVIF bytes remain untouched; pixels are re-encoded without metadata.`
+                : `Fresh metadata-free re-encode via prov_wasm_scrub_reencode (${fmtLabel}). Pixel values are re-encoded without metadata.`;
           clear(resultBox);
           resultBox.hidden = false;
           resultBox.append(
@@ -236,17 +282,12 @@ function renderScrubber(ctx, item) {
               h("div", {}, h("span", { class: "stat-label" }, "Clean copy"), h("strong", {}, formatBytes(cleanSize))),
               h("div", {}, h("span", { class: "stat-label" }, "Size delta"), h("strong", {}, deltaText)),
             ),
-            h(
-              "p",
-              { class: "small muted" },
-              method === "lossless"
-                ? `Lossless byte strip via prov_wasm_scrub_lossless (${keepIcc ? "ICC kept" : "ICC stripped"}). Metadata, GPS, XMP, IPTC, and C2PA credentials are removed; pixels are untouched.`
-                : `Fresh metadata-free re-encode via prov_wasm_scrub_reencode (${targetFmt === 0 ? "PNG" : `JPEG Q${quality}`}). Pixel values are re-encoded without metadata.`,
-            ),
+            h("p", { class: "small muted" }, methodNote),
           );
           statusEl.textContent = `Clean copy ready · ${formatBytes(cleanSize)} (${deltaText}). Original remains untouched in memory only.`;
           statusEl.dataset.tone = "ok";
         } catch (err) {
+          if (seq !== runSeq) return;
           invalidate();
           statusEl.textContent = err && err.message ? err.message : "Metadata scrubbing is not supported for this file.";
           statusEl.dataset.tone = "error";
@@ -256,11 +297,14 @@ function renderScrubber(ctx, item) {
             h(
               "p",
               { class: "small muted" },
-              method === "lossless"
+              runMethod === "lossless"
                 ? "Lossless stripping supports JPEG, PNG, and WebP. For AVIF files choose Clean pixel re-encode instead."
                 : "This file could not be decoded for re-encoding within the safety bounds.",
             ),
           );
+        } finally {
+          busy = false;
+          runBtn.disabled = false;
         }
       },
     },
