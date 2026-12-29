@@ -1,0 +1,525 @@
+namespace prov_web
+
+// Bounded RFC 7578 `multipart/form-data` and `application/x-www-form-urlencoded` parsers.
+// Enforces hard limits (12 MiB total body, max 8 parts, max 16 KiB cumulative headers)
+// and extracts exact binary file payloads without UTF-8 coercion or byte mutation.
+
+pub const MAX_MULTIPART_BODY: u64 = prov_types.MAX_MULTIPART_BODY_BYTES
+pub const MAX_MULTIPART_PARTS: u64 = 8u64
+pub const MAX_PART_HEADER_BYTES: u64 = 16_384u64
+pub const MAX_PART_HEADERS: u64 = 32u64
+pub const MAX_BOUNDARY_LEN: u64 = 70u64
+pub const MAX_FORM_BODY_BYTES: u64 = 65_536u64
+
+@derive(Copy, Eq, Show)
+pub enum MultipartErrorCode {
+    InvalidContentType
+    MissingBoundary
+    InvalidBoundary
+    BodyTooLarge
+    TooManyParts
+    HeadersTooLarge
+    MalformedHeaders
+    MissingDisposition
+    TruncatedBody
+}
+
+@derive(Eq, Show)
+pub struct MultipartError {
+    pub code: MultipartErrorCode
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct MultipartPart {
+    pub name: str
+    pub filename: Option<str> = .None
+    pub content_type: Option<str> = .None
+    pub data: Vec<u8> = []
+}
+
+@derive(Eq, Show)
+pub struct MultipartForm {
+    pub parts: Vec<MultipartPart> = []
+}
+
+/// Returns the first part whose `name` matches `field_name`.
+pub fn MultipartForm.find_part(form: MultipartForm, field_name: str) -> Option<MultipartPart> {
+    for part in form.parts {
+        if part.name == field_name {
+            return .Some(part.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the UTF-8 text of the first part named `field_name`, if present and valid UTF-8.
+pub fn MultipartForm.text_field(form: MultipartForm, field_name: str) -> Option<str> {
+    for part in form.parts {
+        if part.name == field_name {
+            return try {
+                let s = std.bytes.to_str(part.data.view_of())?
+                Option.Some(s)
+            } catch {
+                std.Malformed { .. } => Option.None
+            }
+        }
+    }
+    .None
+}
+
+/// Returns true when the checkbox field `field_name` is present and truthy.
+pub fn MultipartForm.checkbox_enabled(form: MultipartForm, field_name: str) -> bool {
+    match form.text_field(field_name) {
+        .Some(v) => is_truthy_checkbox(v)
+        .None => false
+    }
+}
+
+/// Recognizes HTML checkbox truthy values (`"1"`, `"true"`, `"on"`, `"yes"`).
+pub fn is_truthy_checkbox(raw: str) -> bool {
+    let t = std.text.ascii_lower_str(raw.trim())
+    t == "1" || t == "true" || t == "on" || t == "yes"
+}
+
+/// Parses an `application/x-www-form-urlencoded` request body with a strict byte bound.
+pub fn parse_urlencoded_form(body: [u8], max_bytes: u64 = MAX_FORM_BODY_BYTES) -> Result<Vec<(str, str)>, str> {
+    let cap = if max_bytes > MAX_FORM_BODY_BYTES { MAX_FORM_BODY_BYTES } else { max_bytes }
+    if body.len() > cap {
+        return .Err("Form submission exceeds the maximum allowed size.")
+    }
+    let text = try {
+        std.bytes.to_str(body)?
+    } catch {
+        std.Malformed { .. } => return .Err("Form submission is not valid UTF-8.")
+    }
+    .Ok(http.Form.parse(text))
+}
+
+/// Parses a URL query string byte slice (`?` already stripped) into decoded `(key, value)` pairs.
+pub fn parse_query_params(query: [u8]) -> Vec<(str, str)> {
+    if query.is_empty() || query.len() > 8_192u64 {
+        return []
+    }
+    let text = try {
+        std.bytes.to_str(query)?
+    } catch {
+        std.Malformed { .. } => return []
+    }
+    http.Form.parse(text)
+}
+
+/// Looks up the first form/query field matching `key`.
+pub fn form_field(pairs: [(str, str)], key: str) -> Option<str> {
+    http.Form.get_cloned(pairs, key)
+}
+
+priv fn is_valid_boundary_byte(b: u8) -> bool {
+    // RFC 2046 §5.1.1 bchars: DIGIT / ALPHA / ' ( ) + _ , - . / : = ? SP
+    if b >= 0x30u8 && b <= 0x39u8 { return true }
+    if b >= 0x41u8 && b <= 0x5Au8 { return true }
+    if b >= 0x61u8 && b <= 0x7Au8 { return true }
+    b == 0x20u8 || b == 0x27u8 || b == 0x28u8 || b == 0x29u8
+        || b == 0x2Bu8 || b == 0x2Cu8 || b == 0x2Du8 || b == 0x2Eu8
+        || b == 0x2Fu8 || b == 0x3Au8 || b == 0x3Du8 || b == 0x3Fu8
+        || b == 0x5Fu8
+}
+
+/// Extracts and validates the `boundary` parameter from a `multipart/form-data` Content-Type header.
+pub fn extract_multipart_boundary(content_type: str) -> Result<str, MultipartError> {
+    let trimmed = content_type.trim()
+    if trimmed.is_empty() {
+        return .Err(MultipartError {
+            code: .InvalidContentType
+            message: "Missing Content-Type header for multipart upload."
+        })
+    }
+    let semi_opt: Option<u64> = try {
+        Option.Some(trimmed.find(";")?)
+    } catch {
+        std.NotFound => Option.None
+    }
+    let media_type = match semi_opt {
+        .Some(idx) => std.text.ascii_lower_str(trimmed[0u64..idx].trim())
+        .None => std.text.ascii_lower_str(trimmed)
+    }
+    if media_type != "multipart/form-data" {
+        return .Err(MultipartError {
+            code: .InvalidContentType
+            message: "Expected multipart/form-data upload."
+        })
+    }
+    let .Some(first_semi) = semi_opt else {
+        return .Err(MultipartError {
+            code: .MissingBoundary
+            message: "Multipart Content-Type header is missing its boundary parameter."
+        })
+    }
+    let params_str = trimmed[first_semi + 1u64..trimmed.len()]
+    let boundary_opt: Option<str> = parse_header_param(params_str, "boundary")
+    let .Some(boundary) = boundary_opt else {
+        return .Err(MultipartError {
+            code: .MissingBoundary
+            message: "Multipart Content-Type header is missing its boundary parameter."
+        })
+    }
+    if boundary.is_empty() || boundary.len() > MAX_BOUNDARY_LEN {
+        return .Err(MultipartError {
+            code: .InvalidBoundary
+            message: "Multipart boundary length is invalid."
+        })
+    }
+    if boundary.byte(boundary.len() - 1u64) == 0x20u8 {
+        return .Err(MultipartError {
+            code: .InvalidBoundary
+            message: "Multipart boundary cannot end with a space."
+        })
+    }
+    for i in 0u64..boundary.len() {
+        if !is_valid_boundary_byte(boundary.byte(i)) {
+            return .Err(MultipartError {
+                code: .InvalidBoundary
+                message: "Multipart boundary contains an invalid character."
+            })
+        }
+    }
+    .Ok(boundary)
+}
+
+/// Parses a semicolon-separated RFC header parameter list (`name="..."; filename="..."` or unquoted).
+priv fn parse_header_param(raw: view str, wanted: str) -> Option<str> {
+    let n = raw.len()
+    let pos = 0u64
+    let wanted_low = std.text.ascii_lower_str(wanted)
+    while pos < n {
+        while pos < n && (raw.byte(pos) == 0x20u8 || raw.byte(pos) == 0x09u8 || raw.byte(pos) == 0x3Bu8) {
+            pos = pos + 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let key_start = pos
+        while pos < n && raw.byte(pos) != 0x3Du8 && raw.byte(pos) != 0x3Bu8 {
+            pos = pos + 1u64
+        }
+        let key_raw = raw[key_start..pos].trim()
+        if pos >= n || raw.byte(pos) == 0x3Bu8 {
+            pos = pos + 1u64
+            continue
+        }
+        // Skip '='
+        pos = pos + 1u64
+        while pos < n && (raw.byte(pos) == 0x20u8 || raw.byte(pos) == 0x09u8) {
+            pos = pos + 1u64
+        }
+        let val = ""
+        if pos < n && raw.byte(pos) == 0x22u8 {
+            // Quoted string with RFC backslash escapes
+            pos = pos + 1u64
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while pos < n {
+                let b = raw.byte(pos)
+                if b == 0x5Cu8 && pos + 1u64 < n {
+                    buf.push_byte(raw.byte(pos + 1u64))
+                    pos = pos + 2u64
+                } else if b == 0x22u8 {
+                    pos = pos + 1u64
+                    closed = true
+                    break
+                } else {
+                    buf.push_byte(b)
+                    pos = pos + 1u64
+                }
+            }
+            if !closed {
+                return .None
+            }
+            val = try {
+                buf.to_str()?
+            } catch {
+                std.Malformed { .. } => return .None
+            }
+            while pos < n && raw.byte(pos) != 0x3Bu8 {
+                pos = pos + 1u64
+            }
+        } else {
+            let val_start = pos
+            while pos < n && raw.byte(pos) != 0x3Bu8 {
+                pos = pos + 1u64
+            }
+            val = raw[val_start..pos].trim()
+        }
+        if std.text.ascii_lower_str(key_raw) == wanted_low {
+            return .Some(move val)
+        }
+        if pos < n && raw.byte(pos) == 0x3Bu8 {
+            pos = pos + 1u64
+        }
+    }
+    .None
+}
+
+/// Finds the first index `>= start` where `haystack[idx..]` begins with `needle`, or `.None`.
+priv fn find_bytes_from(haystack: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let nlen = needle.len()
+    let hlen = haystack.len()
+    if nlen == 0u64 || start > hlen || nlen > hlen - start {
+        return .None
+    }
+    let first = needle[0u64]
+    let limit = hlen - nlen + 1u64
+    let pos = start
+    while pos < limit {
+        let hit = std.bytes.find_byte(haystack, pos, limit, first)
+        if hit >= limit {
+            return .None
+        }
+        if std.bytes.eq(haystack[hit..hit + nlen], needle) {
+            return .Some(hit)
+        }
+        pos = hit + 1u64
+    }
+    .None
+}
+
+priv fn skip_ows_bytes(data: [u8], pos: u64) -> u64 {
+    let cur = pos
+    while cur < data.len() && (data[cur] == 0x20u8 || data[cur] == 0x09u8) {
+        cur = cur + 1u64
+    }
+    cur
+}
+
+priv struct ParsedPartHeaders {
+    name: str
+    filename: Option<str>
+    content_type: Option<str>
+}
+
+priv fn parse_part_header_block(hdr_bytes: [u8]) -> Result<ParsedPartHeaders, MultipartError> {
+    let hdr_str = try {
+        std.bytes.to_str(hdr_bytes)?
+    } catch {
+        std.Malformed { .. } => return .Err(MultipartError {
+            code: .MalformedHeaders
+            message: "Multipart part headers are not valid UTF-8."
+        })
+    }
+
+    let name_opt: Option<str> = .None
+    let filename_opt: Option<str> = .None
+    let ct_opt: Option<str> = .None
+    let saw_form_data = false
+    let line_count = 0u64
+
+    let pos = 0u64
+    let n = hdr_str.len()
+    while pos < n {
+        if line_count >= MAX_PART_HEADERS {
+            return .Err(MultipartError {
+                code: .HeadersTooLarge
+                message: "Multipart part exceeded maximum header count."
+            })
+        }
+        let line_end = n
+        let next_pos = n
+        let crlf_opt: Option<u64> = try {
+            Option.Some(hdr_str.find_from("\r\n", pos)?)
+        } catch {
+            std.NotFound => Option.None
+        }
+        if crlf_opt is .Some(idx) {
+            line_end = idx
+            next_pos = idx + 2u64
+        }
+        let line = hdr_str[pos..line_end]
+        pos = next_pos
+        if line.is_empty() {
+            continue
+        }
+        line_count = line_count + 1u64
+
+        let colon_opt: Option<u64> = try {
+            Option.Some(line.find(":")?)
+        } catch {
+            std.NotFound => Option.None
+        }
+        let .Some(colon) = colon_opt else {
+            return .Err(MultipartError {
+                code: .MalformedHeaders
+                message: "Malformed multipart part header line."
+            })
+        }
+        let hname = std.text.ascii_lower_str(line[0u64..colon].trim())
+        let hval = line[colon + 1u64..line.len()].trim()
+        if hname == "content-disposition" {
+            let semi_opt: Option<u64> = try {
+                Option.Some(hval.find(";")?)
+            } catch {
+                std.NotFound => Option.None
+            }
+            let disp_type = match semi_opt {
+                .Some(sidx) => std.text.ascii_lower_str(hval[0u64..sidx].trim())
+                .None => std.text.ascii_lower_str(hval)
+            }
+            if disp_type != "form-data" {
+                return .Err(MultipartError {
+                    code: .MissingDisposition
+                    message: "Multipart part Content-Disposition must be form-data."
+                })
+            }
+            saw_form_data = true
+            if semi_opt is .Some(sidx) {
+                let pview = hval[sidx + 1u64..hval.len()]
+                name_opt = parse_header_param(pview, "name")
+                filename_opt = parse_header_param(pview, "filename")
+            }
+        } else if hname == "content-type" {
+            if !hval.is_empty() {
+                ct_opt = .Some(hval.clone())
+            }
+        }
+    }
+
+    if !saw_form_data {
+        return .Err(MultipartError {
+            code: .MissingDisposition
+            message: "Multipart part is missing a Content-Disposition header."
+        })
+    }
+    let .Some(field_name) = name_opt else {
+        return .Err(MultipartError {
+            code: .MissingDisposition
+            message: "Multipart part Content-Disposition is missing a name parameter."
+        })
+    }
+    if field_name.is_empty() {
+        return .Err(MultipartError {
+            code: .MissingDisposition
+            message: "Multipart part field name cannot be empty."
+        })
+    }
+    .Ok(ParsedPartHeaders {
+        name: move field_name
+        filename: move filename_opt
+        content_type: move ct_opt
+    })
+}
+
+/// Parses an RFC 7578 `multipart/form-data` body with strict resource bounds and exact binary preservation.
+pub fn parse_multipart(
+    content_type: str,
+    body: [u8],
+    max_body: u64 = MAX_MULTIPART_BODY,
+) -> Result<MultipartForm, MultipartError> {
+    let effective_max = if max_body > MAX_MULTIPART_BODY { MAX_MULTIPART_BODY } else { max_body }
+    if body.len() > effective_max {
+        return .Err(MultipartError {
+            code: .BodyTooLarge
+            message: "Upload exceeds the 12 MiB multipart body limit."
+        })
+    }
+    let boundary = extract_multipart_boundary(content_type)?
+    let dash_boundary = "--$boundary"
+    let crlf_dash_boundary = "\r\n--$boundary"
+    let dash_b: [u8] = dash_boundary
+    let crlf_dash_b: [u8] = crlf_dash_boundary
+
+    // Locate initial boundary delimiter (either at byte 0 or after an RFC 2046 preamble).
+    let start_delim = if body.len() >= dash_b.len() && std.bytes.eq(body[0u64..dash_b.len()], dash_b) {
+        0u64
+    } else {
+        match find_bytes_from(body, crlf_dash_b, 0u64) {
+            .Some(idx) => idx + 2u64
+            .None => return .Err(MultipartError {
+                code: .TruncatedBody
+                message: "Multipart opening boundary was not found."
+            })
+        }
+    }
+
+    let pos = start_delim + dash_b.len()
+    let parts: Vec<MultipartPart> = []
+    let cumulative_header_bytes = 0u64
+
+    loop {
+        if pos + 2u64 <= body.len() && body[pos] == 0x2Du8 && body[pos + 1u64] == 0x2Du8 {
+            // Closing boundary `--<boundary>--`
+            return .Ok(MultipartForm { parts: move parts })
+        }
+        // Skip optional linear whitespace before CRLF after boundary
+        pos = skip_ows_bytes(body, pos)
+        if pos + 2u64 > body.len() || body[pos] != 0x0Du8 || body[pos + 1u64] != 0x0Au8 {
+            return .Err(MultipartError {
+                code: .TruncatedBody
+                message: "Malformed or truncated multipart boundary line."
+            })
+        }
+        pos = pos + 2u64
+
+        if parts.len() >= MAX_MULTIPART_PARTS {
+            return .Err(MultipartError {
+                code: .TooManyParts
+                message: "Upload contains more than the maximum 8 multipart fields."
+            })
+        }
+
+        // Bounded scan for `\r\n\r\n` terminating this part's headers
+        let hdr_start = pos
+        let remaining_hdr_budget = if cumulative_header_bytes >= MAX_PART_HEADER_BYTES {
+            0u64
+        } else {
+            MAX_PART_HEADER_BYTES - cumulative_header_bytes
+        }
+        let scan_end = std.num.min<u64>(body.len(), hdr_start + remaining_hdr_budget + 4u64)
+        let sep_opt = find_bytes_from(body[0u64..scan_end], b"\r\n\r\n", hdr_start)
+        let .Some(hdr_end) = sep_opt else {
+            if scan_end < body.len() {
+                return .Err(MultipartError {
+                    code: .HeadersTooLarge
+                    message: "Multipart headers exceed the 16 KiB limit."
+                })
+            }
+            return .Err(MultipartError {
+                code: .MalformedHeaders
+                message: "Multipart part headers are missing terminating blank line."
+            })
+        }
+
+        let hdr_len = hdr_end - hdr_start
+        cumulative_header_bytes = cumulative_header_bytes + hdr_len
+        if cumulative_header_bytes > MAX_PART_HEADER_BYTES {
+            return .Err(MultipartError {
+                code: .HeadersTooLarge
+                message: "Multipart headers exceed the 16 KiB limit."
+            })
+        }
+
+        let parsed_hdrs = parse_part_header_block(body[hdr_start..hdr_end])?
+        let data_start = hdr_end + 4u64
+
+        // Find exact `\r\n--<boundary>` ending this part's binary payload
+        let .Some(next_delim) = find_bytes_from(body, crlf_dash_b, data_start) else {
+            return .Err(MultipartError {
+                code: .TruncatedBody
+                message: "Multipart upload ended before closing boundary."
+            })
+        }
+
+        let data_len = next_delim - data_start
+        let data_vec: Vec<u8> = Vec.with_capacity(data_len)
+        if data_len > 0u64 {
+            data_vec.push_bytes(body[data_start..next_delim])
+        }
+
+        parts.push(MultipartPart {
+            name: move parsed_hdrs.name
+            filename: move parsed_hdrs.filename
+            content_type: move parsed_hdrs.content_type
+            data: move data_vec
+        })
+
+        pos = next_delim + crlf_dash_b.len()
+    }
+}
