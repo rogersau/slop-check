@@ -734,6 +734,21 @@ pub fn apply_env_to_web_state(mut state: WebState) needs { std.sys.Env } {
     state.remote_env = load_remote_env()
 }
 
+/// Bounded HTTP head/header limits roomy enough for cloud reverse proxies (Azure App Service,
+/// Cloudflare, ALB) plus modern browser `Sec-CH-UA`/`Sec-Fetch-*` headers (Blood's default
+/// `http.MAX_HEADERS = 32` / `http.MAX_HEAD = 8192` trips HTTP 431 behind Azure ARR).
+pub const MAX_SERVER_HEAD_BYTES: u64 = 65_536u64
+pub const MAX_SERVER_HEADERS: u64 = 128u64
+
+pub fn build_http_server_config(max_body_bytes: u64) -> http.Config {
+    let effective_server_max = std.num.max<u64>(max_body_bytes, MAX_BATCH_BODY_BYTES)
+    http.Config {
+        max_body: effective_server_max
+        max_head: MAX_SERVER_HEAD_BYTES
+        max_headers: MAX_SERVER_HEADERS
+    }
+}
+
 /// Starts the zero-JavaScript Blood HTTP server using `config`.
 /// `prov_cli` invokes this directly (exact signature & capability set preserved).
 pub fn serve_web(
@@ -759,10 +774,9 @@ pub fn serve_web(
     }
     apply_env_to_web_state(mut state)
 
-    let effective_server_max = std.num.max<u64>(config.max_body_bytes, MAX_BATCH_BODY_BYTES)
     let opts = http.ServeOptions {
         addr: addr
-        config: http.Config { max_body: effective_server_max }
+        config: build_http_server_config(config.max_body_bytes)
     }
     try {
         let _ = std.sys.Random.bytes(8u64)?
