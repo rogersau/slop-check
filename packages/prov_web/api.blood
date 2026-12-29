@@ -555,7 +555,7 @@ priv fn handle_remote_provider_check(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     provider_ids: [str],
     now_epoch_ms: i64,
-) -> http.Response needs { http.Client } {
+) -> http.Response needs { http.Client, std.sys.Fs } {
     let any_rem = any_remote_provider_available(state.remote_env)
     if provider_ids.is_empty() || provider_ids.len() > 2u64 {
         return api_error(400u16, "invalid_provider", "Select 1 or 2 supported remote providers.", any_rem)
@@ -640,7 +640,13 @@ priv fn handle_remote_provider_check(
         let resv = std.sync.Shared.with_mutex<WebRuntimeState, QuotaReservation>(
             store,
             |mut st: WebRuntimeState| -> QuotaReservation {
-                reserve_daily_quota(mut st.quota_store, pid, daily_cap, now_epoch_secs)
+                reserve_daily_quota_persisted(
+                    mut st.quota_store,
+                    state.remote_env.quota_state_path,
+                    pid,
+                    daily_cap,
+                    now_epoch_secs,
+                )
             },
         )
         if !resv.ok {
@@ -746,7 +752,7 @@ pub fn handle_api_check(
     now_ns: u64,
     now_utc: str,
     now_epoch_ms: i64 = 0i64,
-) -> http.Response needs { http.Client, prov_avif.AvifSys } {
+) -> http.Response needs { http.Client, std.sys.Fs, prov_avif.AvifSys } {
     let any_rem = any_remote_provider_available(state.remote_env)
 
     // 1. Exact Origin and Sec-Fetch-Site enforcement before reading body bytes.

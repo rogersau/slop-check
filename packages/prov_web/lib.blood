@@ -55,6 +55,9 @@ priv const ROUTE_EXPORT_HTML_GET: u32 = 17u32
 priv const ROUTE_EXPORT_HTML_POST: u32 = 18u32
 priv const ROUTE_EXPORT_VCARD_GET: u32 = 19u32
 priv const ROUTE_EXPORT_VCARD_POST: u32 = 20u32
+priv const ROUTE_LOUPE: u32 = 21u32
+priv const ROUTE_RECTIFY: u32 = 22u32
+priv const ROUTE_CROP_SCREENSHOT: u32 = 23u32
 
 /// Registers all `prov_web` routes into `b`.
 pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -78,6 +81,9 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(http.Method.Post, "/export/html", ROUTE_EXPORT_HTML_POST)?
     b.add(http.Method.Get, "/export/verdict-card", ROUTE_EXPORT_VCARD_GET)?
     b.add(http.Method.Post, "/export/verdict-card", ROUTE_EXPORT_VCARD_POST)?
+    b.add(http.Method.Post, "/loupe", ROUTE_LOUPE)?
+    b.add(http.Method.Post, "/rectify", ROUTE_RECTIFY)?
+    b.add(http.Method.Post, "/crop-screenshot", ROUTE_CROP_SCREENSHOT)?
 }
 
 /// Compiles a standalone `http.Router` for the full `prov_web` route table.
@@ -120,10 +126,17 @@ priv fn handle_inspect(
     let .Some(img_part) = form.find_part("image") else {
         return html_error(400u16, "No image received", "Missing File", "Choose a JPEG, PNG, WebP, or AVIF image file to inspect.")
     }
+    let query = parse_query_params(req.query())
+    let lab = parse_lab_controls_form(form, query)
     let opts = InspectOptions {
         deep_forensics: form.checkbox_enabled("deep_forensics")
         reveal_sensitive: form.checkbox_enabled("reveal_sensitive")
         input_method: "file"
+        ela_quality: lab.ela_quality
+        ghost_q: lab.ghost_q
+        level_slice: lab.level_slice
+        level_min: lab.level_min
+        level_max: lab.level_max
     }
     let scan_id = next_scan_id(store)
     let t0 = std.sys.Clock.now()
@@ -189,10 +202,16 @@ priv fn handle_sample(
         .Some(v) => is_truthy_checkbox(v)
         .None => false
     }
+    let lab = parse_lab_controls_query(params.view_of())
     let opts = InspectOptions {
         deep_forensics: deep
         reveal_sensitive: false
         input_method: "sample"
+        ela_quality: lab.ela_quality
+        ghost_q: lab.ghost_q
+        level_slice: lab.level_slice
+        level_min: lab.level_min
+        level_max: lab.level_max
     }
     let scan_id = next_scan_id(store)
     let t0 = std.sys.Clock.now()
@@ -525,10 +544,16 @@ priv fn handle_export_get(
         .Some(v) => is_truthy_checkbox(v)
         .None => false
     }
+    let lab = parse_lab_controls_query(params.view_of())
     let opts = InspectOptions {
         deep_forensics: deep
         reveal_sensitive: false
         input_method: "sample"
+        ela_quality: lab.ela_quality
+        ghost_q: lab.ghost_q
+        level_slice: lab.level_slice
+        level_min: lab.level_min
+        level_max: lab.level_max
     }
     let scan_id = next_scan_id(store)
     match run_local_inspection(
@@ -613,7 +638,8 @@ pub layer ProvWebApp(move state: WebState): http.App needs {
     prov_avif.AvifSys,
     prov_openssl.OpenSslSys,
 } {
-    let store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>> = create_runtime_store()
+    let store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>> =
+        create_runtime_store_for_state(state)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_routes(mut b)?
@@ -711,6 +737,24 @@ pub layer ProvWebApp(move state: WebState): http.App needs {
                     return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
                 }
                 handle_url_check(req)
+            }
+            ROUTE_LOUPE => {
+                if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+                    return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
+                }
+                handle_loupe(req, state)
+            }
+            ROUTE_RECTIFY => {
+                if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+                    return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
+                }
+                handle_rectify(req, state)
+            }
+            ROUTE_CROP_SCREENSHOT => {
+                if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+                    return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
+                }
+                handle_crop_screenshot(req, state)
             }
             _ => html_error(404u16, "Page not found", "404", "The requested page does not exist on this workbench.")
         }

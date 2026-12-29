@@ -1,0 +1,1465 @@
+namespace prov_web
+
+// Zero-JavaScript post-inspection forensic tools that never persist uploaded images:
+// - `POST /loupe`: exact pixel RGB/YCbCr readout + nearest-neighbor zoomed grid PNG
+// - `POST /rectify`: 4-corner Hartley DLT perspective rectification + optional FFT descreen
+// - `POST /crop-screenshot`: editable bounds or auto screenshot-crop with clean PNG output
+// Every derived preview/crop/rectification is an in-memory copy; original bytes remain untouched.
+
+pub const MAX_TOOL_PARTS: u64 = 16u64
+
+priv struct ToolImage {
+    pub bytes: Vec<u8>
+    pub info: prov_types.ImageInfo
+    pub sample_name: Option<str>
+}
+
+priv fn tool_field_any(
+    form: MultipartForm,
+    query: [(str, str)],
+    key: str,
+) -> Option<str> {
+    match form.text_field(key) {
+        .Some(v) => if v.trim().is_empty() { form_field(query, key) } else { .Some(v) }
+        .None => form_field(query, key)
+    }
+}
+
+priv fn tool_parse_multipart(req: http.Request, state: WebState, label: str) -> Result<MultipartForm, http.Response> {
+    let ct = req.header("content-type") ?? ""
+    match parse_multipart_with_limits(ct, req.body_bytes(), state.max_body_bytes, MAX_TOOL_PARTS) {
+        .Ok(f) => .Ok(move f)
+        .Err(e) => {
+            let st = if e.code == .BodyTooLarge { 413u16 } else { 400u16 }
+            .Err(html_error(st, "$label upload could not be read", "Upload Error", e.message))
+        }
+    }
+}
+
+priv fn load_tool_image(
+    form: MultipartForm,
+    query: [(str, str)],
+    state: WebState,
+) -> Result<ToolImage, http.Response> needs { std.sys.Fs } {
+    if form.find_part("image") is .Some(part) {
+        if part.data.is_empty() {
+            return .Err(html_error(400u16, "Empty image file", "Validation Error", "Choose a non-empty image file."))
+        }
+        let info = match prov_formats.validate_image_bytes(part.data.view_of()) {
+            .Ok(ii) => ii
+            .Err(ve) => {
+                let st = match ve.code {
+                    .TooLarge => 413u16
+                    .Unsupported | .Animation => 415u16
+                    .Dimensions | .Malformed => 422u16
+                    .Empty | .ReadFailed => 400u16
+                }
+                return .Err(html_error(st, "Image could not be read", "Validation Error", ve.message, ve.tip))
+            }
+        }
+        return .Ok(ToolImage {
+            bytes: move part.data
+            info
+            sample_name: .None
+        })
+    }
+    let raw_sample = tool_field_any(form, query, "sample") ?? (tool_field_any(form, query, "name") ?? "")
+    if raw_sample.trim().is_empty() {
+        return .Err(html_error(
+            400u16,
+            "No image received",
+            "Missing File",
+            "Upload an image file (multipart field 'image') or select one of the four allowlisted bundled samples.",
+        ))
+    }
+    let .Some(safe_name) = resolve_sample_filename(raw_sample) else {
+        return .Err(html_error(
+            400u16,
+            "Invalid sample name",
+            "Bad Request",
+            "Only the four bundled sample files are permitted.",
+        ))
+    }
+    let full_path = std.path.join(state.examples_dir, safe_name)
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(full_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return .Err(html_error(
+                404u16,
+                "Sample file unavailable",
+                "Not Found",
+                "The requested bundled sample file could not be read from the server examples directory.",
+            ))
+        }
+    }
+    let info = match prov_formats.validate_image_bytes(bytes.view_of()) {
+        .Ok(ii) => ii
+        .Err(ve) => {
+            let st = match ve.code {
+                .TooLarge => 413u16
+                .Unsupported | .Animation => 415u16
+                .Dimensions | .Malformed => 422u16
+                .Empty | .ReadFailed => 400u16
+            }
+            return .Err(html_error(st, "Image could not be read", "Validation Error", ve.message, ve.tip))
+        }
+    }
+    .Ok(ToolImage {
+        bytes: move bytes
+        info
+        sample_name: .Some(safe_name)
+    })
+}
+
+priv fn encode_tool_png(img: view image.Image) -> Option<Vec<u8>> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    try {
+        let png = image.png_encode(img)?
+        Option.Some(move png)
+    } catch {
+        err => {
+            let _ = err
+            Option.None
+        }
+    }
+}
+
+priv fn parse_tool_f64(raw: Option<str>) -> Option<f64> {
+    let .Some(s) = raw else { return .None }
+    let t = s.trim()
+    if t.is_empty() || t.len() > 64u64 {
+        return .None
+    }
+    try {
+        let v = std.num.parse_f64(t)?
+        if !std.f64.is_finite(v) { Option.None } else { Option.Some(v) }
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+}
+
+priv fn parse_tool_u32(raw: Option<str>) -> Option<u32> {
+    let .Some(s) = raw else { return .None }
+    let t = s.trim()
+    if t.is_empty() || t.len() > 6u64 {
+        return .None
+    }
+    try {
+        let v = std.num.parse_u64(t)?
+        if v > 4_294_967_295u64 { Option.None } else { Option.Some(v.to_u32()) }
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None
+    }
+}
+
+priv fn format_rgb_hex(r: u8, g: u8, b: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let r1 = (r >> 4u8).to_u64()
+    let r2 = (r & 0x0Fu8).to_u64()
+    let g1 = (g >> 4u8).to_u64()
+    let g2 = (g & 0x0Fu8).to_u64()
+    let b1 = (b >> 4u8).to_u64()
+    let b2 = (b & 0x0Fu8).to_u64()
+    "#${digits[r1..(r1 + 1u64)]}${digits[r2..(r2 + 1u64)]}${digits[g1..(g1 + 1u64)]}${digits[g2..(g2 + 1u64)]}${digits[b1..(b1 + 1u64)]}${digits[b2..(b2 + 1u64)]}"
+}
+
+priv fn loupe_zoom_select_html(field_id: str, zoom: u32) -> html.Html {
+    let s8 = if zoom == 8u32 { " selected" } else { "" }
+    let s16 = if zoom == 16u32 { " selected" } else { "" }
+    let s32 = if zoom == 32u32 { " selected" } else { "" }
+    html.Html.raw_trusted("<select id=\"$field_id\" name=\"zoom\"><option value=\"8\"$s8>8×</option><option value=\"16\"$s16>16×</option><option value=\"32\"$s32>32×</option></select>")
+}
+
+priv fn loupe_zoom_select_for_field(field_id: str, zoom: u32) -> html.Html {
+    loupe_zoom_select_html(field_id, zoom)
+}
+
+// =========================================================================
+// 1. Zero-JS Forensic Pixel Loupe (`POST /loupe`)
+// =========================================================================
+
+priv fn parse_loupe_zoom(raw: Option<str>) -> u32 {
+    let .Some(v) = parse_tool_u32(raw) else { return 16u32 }
+    if v == 8u32 { return 8u32 }
+    if v == 16u32 { return 16u32 }
+    if v == 32u32 { return 32u32 }
+    16u32
+}
+
+priv fn render_loupe_grid_png(
+    decoded: view image.Image,
+    px: u32,
+    py: u32,
+    zoom: u32,
+) -> Option<Vec<u8>> {
+    let w = decoded.w.to_u64()
+    let h = decoded.h.to_u64()
+    if w == 0u64 || h == 0u64 || decoded.pixels.len() < w * h * 4u64 {
+        return .None
+    }
+    let cells = 15u64
+    let radius = 7i64
+    let z = zoom.to_u64()
+    let out_dim = cells * z
+    let out: Vec<u8> = Vec.with_capacity(out_dim * out_dim * 4u64)
+    let px_i = px.to_i64()
+    let py_i = py.to_i64()
+    for oy in 0u64..out_dim {
+        let cy = oy / z
+        let ly = oy % z
+        let sy = py_i + cy.to_i64() - radius
+        for ox in 0u64..out_dim {
+            let cx = ox / z
+            let lx = ox % z
+            let sx = px_i + cx.to_i64() - radius
+            let inside = sx >= 0i64 && sy >= 0i64 && sx.to_u64() < w && sy.to_u64() < h
+            let r = if inside { decoded.pixels[(sy.to_u64() * w + sx.to_u64()) * 4u64] } else { 0u8 }
+            let g = if inside { decoded.pixels[(sy.to_u64() * w + sx.to_u64()) * 4u64 + 1u64] } else { 0u8 }
+            let b = if inside { decoded.pixels[(sy.to_u64() * w + sx.to_u64()) * 4u64 + 2u64] } else { 0u8 }
+            let base_r = if inside { r } else if ((cx / 2u64 + cy / 2u64) & 1u64) == 0u64 { 36u8 } else { 24u8 }
+            let base_g = if inside { g } else if ((cx / 4u64 + cy / 4u64) & 1u64) == 0u64 { 36u8 } else { 24u8 }
+            let base_b = if inside { b } else if ((cx / 2u64 + cy / 2u64) & 1u64) == 0u64 { 36u8 } else { 24u8 }
+            let is_center_cell = cx == 7u64 && cy == 7u64
+            let is_center_border = is_center_cell && (lx == 0u64 || ly == 0u64 || lx == z - 1u64 || ly == z - 1u64)
+            let cross_h = cy == 7u64 && cx != 7u64 && cx >= 3u64 && cx <= 11u64 && ly == z / 2u64
+            let cross_v = cx == 7u64 && cy != 7u64 && cy >= 3u64 && cy <= 11u64 && lx == z / 2u64
+            let is_grid = lx == 0u64 || ly == 0u64
+            if is_center_border || cross_h || cross_v {
+                out.push(255u8)
+                out.push(59u8)
+                out.push(0u8)
+            } else if is_grid && inside {
+                out.push(std.num.min<u32>(255u32, base_r.to_u32() / 2u32 + 28u32).to_u8())
+                out.push(std.num.min<u32>(255u32, base_g.to_u32() / 2u32 + 28u32).to_u8())
+                out.push(std.num.min<u32>(255u32, base_b.to_u32() / 2u32 + 28u32).to_u8())
+            } else {
+                out.push(base_r)
+                out.push(base_g)
+                out.push(base_b)
+            }
+            out.push(255u8)
+        }
+    }
+    encode_tool_png(image.Image { w: out_dim.to_u32(), h: out_dim.to_u32(), pixels: move out })
+}
+
+priv fn render_loupe_swatch_png(r: u8, g: u8, b: u8) -> Option<Vec<u8>> {
+    let pix: Vec<u8> = []
+    for _ in 0u64..256u64 {
+        pix.push(r)
+        pix.push(g)
+        pix.push(b)
+        pix.push(255u8)
+    }
+    encode_tool_png(image.Image { w: 16u32, h: 16u32, pixels: move pix })
+}
+
+priv fn handle_loupe(
+    req: http.Request,
+    state: WebState,
+) -> http.Response needs { std.sys.Fs, prov_avif.AvifSys } {
+    let form = match tool_parse_multipart(req, state, "Loupe") {
+        .Ok(f) => move f
+        .Err(resp) => return resp
+    }
+    let query = parse_query_params(req.query())
+    let tool_img = match load_tool_image(form, query, state) {
+        .Ok(t) => move t
+        .Err(resp) => return resp
+    }
+    let .Some(decoded) = prov_avif.decode_any_image_with_avif(tool_img.bytes.view_of(), prov_types.PREVIEW_PIXEL_LIMIT) else {
+        return html_error(
+            422u16,
+            "Image could not be decoded for loupe inspection",
+            "Unsupported Image",
+            "The image could not be decoded within the 16 MP preview bound.",
+        )
+    }
+    if decoded.w == 0u32 || decoded.h == 0u32 {
+        return html_error(422u16, "Image has no pixels", "Validation Error", "The decoded image has zero dimensions.")
+    }
+    let raw_x = tool_field_any(form, query, "loupe.x") ?? (tool_field_any(form, query, "x") ?? "")
+    let raw_y = tool_field_any(form, query, "loupe.y") ?? (tool_field_any(form, query, "y") ?? "")
+    let .Some(click_x) = parse_tool_f64(.Some(raw_x)) else {
+        return html_error(
+            400u16,
+            "Pixel click coordinates required",
+            "Missing Coordinates",
+            "Click the image preview (loupe.x / loupe.y) or provide explicit pixel coordinates (x / y).",
+        )
+    }
+    let .Some(click_y) = parse_tool_f64(.Some(raw_y)) else {
+        return html_error(
+            400u16,
+            "Pixel click coordinates required",
+            "Missing Coordinates",
+            "Click the image preview (loupe.x / loupe.y) or provide explicit pixel coordinates (x / y).",
+        )
+    }
+    let dw_raw = tool_field_any(form, query, "display_w") ?? (tool_field_any(form, query, "preview_w") ?? "")
+    let dh_raw = tool_field_any(form, query, "display_h") ?? (tool_field_any(form, query, "preview_h") ?? "")
+    let disp_w = parse_tool_f64(.Some(dw_raw))
+    let disp_h = parse_tool_f64(.Some(dh_raw))
+    let scale_x = match disp_w {
+        .Some(dw) => if dw > 0.0 { decoded.w.to_f64() / dw } else { 1.0 }
+        .None => 1.0
+    }
+    let scale_y = match disp_h {
+        .Some(dh) => if dh > 0.0 { decoded.h.to_f64() / dh } else { 1.0 }
+        .None => 1.0
+    }
+    let px_i = std.num.clamp<i64>(std.f64.floor(click_x * scale_x).to_i64(), 0i64, (decoded.w - 1u32).to_i64())
+    let py_i = std.num.clamp<i64>(std.f64.floor(click_y * scale_y).to_i64(), 0i64, (decoded.h - 1u32).to_i64())
+    let px = px_i.to_u32()
+    let py = py_i.to_u32()
+    let zoom = parse_loupe_zoom(tool_field_any(form, query, "zoom"))
+    let pix_idx = (py.to_u64() * decoded.w.to_u64() + px.to_u64()) * 4u64
+    let r = decoded.pixels[pix_idx]
+    let g = decoded.pixels[pix_idx + 1u64]
+    let b = decoded.pixels[pix_idx + 2u64]
+    let a = decoded.pixels[pix_idx + 3u64]
+    let rf = r.to_f64()
+    let gf = g.to_f64()
+    let bf = b.to_f64()
+    let y_val = tool_clamp_byte(0.299 * rf + 0.587 * gf + 0.114 * bf)
+    let cb_val = tool_clamp_byte(128.0 - 0.168736 * rf - 0.331264 * gf + 0.5 * bf)
+    let cr_val = tool_clamp_byte(128.0 + 0.5 * rf - 0.418688 * gf - 0.081312 * bf)
+    let hex_color = format_rgb_hex(r, g, b)
+
+    let .Some(grid_png) = render_loupe_grid_png(decoded, px, py, zoom) else {
+        return html_error(500u16, "Loupe grid could not be rendered", "Render Error", "The zoomed pixel grid PNG could not be encoded.")
+    }
+    let .Some(swatch_png) = render_loupe_swatch_png(r, g, b) else {
+        return html_error(500u16, "Loupe swatch could not be rendered", "Render Error", "The colour swatch PNG could not be encoded.")
+    }
+    let grid_url = match encode_image_data_url("image/png", grid_png.view_of()) {
+        .Some(u) => u
+        .None => return html_error(500u16, "Loupe grid could not be encoded", "Render Error", "The zoomed pixel grid could not be encoded as a data URL.")
+    }
+    let swatch_url = match encode_image_data_url("image/png", swatch_png.view_of()) {
+        .Some(u) => u
+        .None => return html_error(500u16, "Loupe swatch could not be encoded", "Render Error", "The colour swatch could not be encoded as a data URL.")
+    }
+
+    let source_label = match tool_img.sample_name {
+        .Some(sname) => "Bundled sample: $sname"
+        .None => "Uploaded image (held in memory only for this response)"
+    }
+    let preview_url_opt = if tool_img.sample_name is .Some(sname) {
+        parse_safe_local_url("/sample-asset?name=$sname")
+    } else {
+        encode_image_data_url(tool_img.info.mime, tool_img.bytes.view_of())
+    }
+
+    let clickable = match preview_url_opt {
+        .Some(u) => try {
+            html.strict"""
+                <div class="loupe-click-wrap">
+                  <input type="image" name="loupe" src="$u" width="${decoded.w}" height="${decoded.h}" alt="Click a pixel in the image to inspect it" class="loupe-click-img">
+                </div>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        .None => html.Html.empty()
+    }
+
+    let refine_form = match tool_img.sample_name {
+        .Some(sname) => try {
+            let zoom_select = loupe_zoom_select_for_field("loupe-zoom", zoom)
+            html.strict"""
+                <form method="post" action="/loupe" enctype="multipart/form-data" class="pf-upload-zone">
+                  <input type="hidden" name="sample" value="$sname">
+                  <input type="hidden" name="display_w" value="${decoded.w}">
+                  <input type="hidden" name="display_h" value="${decoded.h}">
+                  <p class="small muted">Click any pixel on the image above to inspect its exact value, or enter coordinates below.</p>
+                  $clickable
+                  <div class="pf-split-2">
+                    <div class="pf-field">
+                      <label for="loupe-x">Fallback X (px)</label>
+                      <input id="loupe-x" type="number" name="x" min="0" max="${decoded.w - 1u32}" value="$px" required>
+                    </div>
+                    <div class="pf-field">
+                      <label for="loupe-y">Fallback Y (px)</label>
+                      <input id="loupe-y" type="number" name="y" min="0" max="${decoded.h - 1u32}" value="$py" required>
+                    </div>
+                  </div>
+                  <div class="pf-split-2">
+                    <div class="pf-field">
+                      <label for="loupe-zoom">Zoom</label>
+                      $zoom_select
+                    </div>
+                    <div class="pf-cta-row">
+                      <button type="submit" class="button-primary">Inspect pixel</button>
+                    </div>
+                  </div>
+                </form>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        .None => try {
+            let zoom_select = loupe_zoom_select_for_field("loupe-zoom2", zoom)
+            html.strict"""
+                <form method="post" action="/loupe" enctype="multipart/form-data" class="pf-upload-zone">
+                  <div class="pf-field">
+                    <label for="loupe-image">Re-select image (never stored on disk)</label>
+                    <input id="loupe-image" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif" required>
+                  </div>
+                  $clickable
+                  <div class="pf-split-2">
+                    <div class="pf-field">
+                      <label for="loupe-x2">X coordinate (px)</label>
+                      <input id="loupe-x2" type="number" name="x" min="0" max="${decoded.w - 1u32}" value="$px" required>
+                    </div>
+                    <div class="pf-field">
+                      <label for="loupe-y2">Y coordinate (px)</label>
+                      <input id="loupe-y2" type="number" name="y" min="0" max="${decoded.h - 1u32}" value="$py" required>
+                    </div>
+                  </div>
+                  <div class="pf-split-2">
+                    <div class="pf-field">
+                      <label for="loupe-zoom2">Zoom</label>
+                      $zoom_select
+                    </div>
+                    <div class="pf-cta-row">
+                      <button type="submit" class="button-primary">Inspect pixel</button>
+                    </div>
+                  </div>
+                </form>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+
+    let body = try {
+        html.strict"""
+            <article class="result">
+              <section class="pf-label-sheet" data-tone="neutral">
+                <div class="pf-lbl-head">
+                  <h2 class="pf-lbl-h">Forensic Pixel Loupe</h2>
+                  <span class="pf-badge pf-badge-proof">($px, $py) · ${zoom}× nearest-neighbor</span>
+                </div>
+                <div class="pf-lbl-serving"><b>Specimen</b> $source_label · ${decoded.w} × ${decoded.h} px · exact received bytes</div>
+                <div class="pf-rule-xl" aria-hidden="true"></div>
+                <div class="pf-answer">
+                  <h3><mark>Exact pixel $hex_color at column $px, row $py</mark></h3>
+                  <p class="speech-answer">Derived zoom grid is a display copy only. Original image bytes were never overwritten or stored.</p>
+                </div>
+                <dl class="pf-fingerprint-strip">
+                  <div class="pf-fp-item"><dt>RGB</dt><dd>($r, $g, $b)</dd></div>
+                  <div class="pf-fp-item"><dt>Alpha</dt><dd>$a</dd></div>
+                  <div class="pf-fp-item"><dt>Hex</dt><dd>$hex_color</dd></div>
+                  <div class="pf-fp-item"><dt>YCbCr (BT.601)</dt><dd>Y $y_val · Cb $cb_val · Cr $cr_val</dd></div>
+                </dl>
+                <div class="pf-caveat-band"><strong>Caveat:</strong> Pixel values are read from the decoded image. Decoding and preview scaling can alter displayed appearance; reads always use the decoded full-resolution original coordinates.</div>
+              </section>
+
+              <section class="pf-card" aria-labelledby="loupe-values-heading">
+                <div class="pf-card-head">
+                  <div class="pf-card-title-group">
+                    <span class="pf-card-eyebrow">Crisp Nearest-Neighbor Pixel Grid · 15 × 15 Source Pixels</span>
+                    <h3 id="loupe-values-heading" class="pf-card-title">Pixel Coordinates &amp; Colour Values</h3>
+                  </div>
+                  <a class="button button-small" href="/">Back to workbench</a>
+                </div>
+                <div class="pf-split-2">
+                  <figure class="forensic-map-card">
+                    <div class="forensic-map-head">
+                      <span class="forensic-map-title">Zoomed Pixel Grid (${zoom}×)</span>
+                      <span class="pf-badge pf-badge-neutral">Center crosshair · ($px, $py)</span>
+                    </div>
+                    <div class="forensic-map-frame"><img class="loupe-canvas-img" src="$grid_url" alt="Zoomed nearest-neighbor pixel grid centered at $px, $py"></div>
+                    <figcaption class="forensic-map-meta">Center pixel outlined in orange with crosshair arms; grid lines mark exact source pixel boundaries.</figcaption>
+                  </figure>
+                  <div class="loupe-readout">
+                    <div class="loupe-swatch-row">
+                      <img class="loupe-swatch-img" src="$swatch_url" alt="Solid colour swatch $hex_color">
+                      <div>
+                        <div class="loupe-hex">$hex_color</div>
+                        <div class="small muted">RGB ($r, $g, $b) · Alpha $a</div>
+                      </div>
+                    </div>
+                    <dl class="kv-list">
+                      <dt>Pixel coordinate</dt><dd class="mono">x = $px, y = $py</dd>
+                      <dt>YCbCr (BT.601)</dt><dd class="mono">Y $y_val · Cb $cb_val · Cr $cr_val</dd>
+                      <dt>Source dimensions</dt><dd class="mono">${decoded.w} × ${decoded.h} px</dd>
+                      <dt>Zoom</dt><dd>${zoom}× nearest-neighbor · 15 × 15 px grid</dd>
+                      <dt>Provenance inputs</dt><dd>Original bytes unchanged; loupe is derived only</dd>
+                    </dl>
+                  </div>
+                </div>
+              </section>
+
+              <section class="pf-card" aria-labelledby="loupe-refine-heading">
+                <div class="pf-card-head">
+                  <div class="pf-card-title-group">
+                    <span class="pf-card-eyebrow">Zero-JS Refinement</span>
+                    <h3 id="loupe-refine-heading" class="pf-card-title">Inspect Another Pixel</h3>
+                  </div>
+                </div>
+                $refine_form
+              </section>
+            </article>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    html_response(200u16, render_page_shell("Forensic Pixel Loupe", body))
+}
+
+// =========================================================================
+// 2. Zero-JS Poster Perspective Rectifier (`POST /rectify`)
+// =========================================================================
+
+priv struct ManualQuad {
+    pub quad: prov_forensics.PosterQuad
+    pub mode: prov_forensics.RectifyCoordMode
+}
+
+priv fn parse_quad_field(
+    form: MultipartForm,
+    query: [(str, str)],
+    field_name: str,
+) -> Result<Option<f64>, str> {
+    let .Some(raw) = tool_field_any(form, query, field_name) else { return .Ok(.None) }
+    let t = raw.trim()
+    if t.is_empty() {
+        return .Ok(.None)
+    }
+    try {
+        let v = std.num.parse_f64(t)?
+        if !std.f64.is_finite(v) {
+            return .Err("Corner field '$field_name' is not a finite number.")
+        }
+        .Ok(.Some(v))
+    } catch {
+        std.Malformed { .. } => .Err("Corner field '$field_name' is not a valid number.")
+    }
+}
+
+priv fn parse_manual_quad(
+    form: MultipartForm,
+    query: [(str, str)],
+) -> Result<Option<ManualQuad>, str> {
+    let tl_x = parse_quad_field(form, query, "tl_x")?
+    let tl_y = parse_quad_field(form, query, "tl_y")?
+    let tr_x = parse_quad_field(form, query, "tr_x")?
+    let tr_y = parse_quad_field(form, query, "tr_y")?
+    let br_x = parse_quad_field(form, query, "br_x")?
+    let br_y = parse_quad_field(form, query, "br_y")?
+    let bl_x = parse_quad_field(form, query, "bl_x")?
+    let bl_y = parse_quad_field(form, query, "bl_y")?
+    let any = tl_x.is_some() || tl_y.is_some() || tr_x.is_some() || tr_y.is_some()
+        || br_x.is_some() || br_y.is_some() || bl_x.is_some() || bl_y.is_some()
+    if !any {
+        return .Ok(.None)
+    }
+    let .Some(tlx) = tl_x else { return .Err("All eight corner fields (tl_x, tl_y, tr_x, tr_y, br_x, br_y, bl_x, bl_y) are required when supplying corners.") }
+    let .Some(tly) = tl_y else { return .Err("All eight corner fields (tl_x, tl_y, tr_x, tr_y, br_x, br_y, bl_x, bl_y) are required when supplying corners.") }
+    let .Some(trx) = tr_x else { return .Err("All eight corner fields (tl_x, tl_y, tr_x, tr_y, br_x, br_y, bl_x, bl_y) are required when supplying corners.") }
+    let .Some(try_v) = tr_y else { return .Err("All eight corner fields (tl_x, tl_y, tr_x, tr_y, br_x, br_y, bl_x, bl_y) are required when supplying corners.") }
+    let .Some(brx) = br_x else { return .Err("All eight corner fields (tl_x, tl_y, tr_x, tr_y, br_x, br_y, bl_x, bl_y) are required when supplying corners.") }
+    let .Some(bry) = br_y else { return .Err("All eight corner fields (tl_x, tl_y, tr_x, tr_y, br_x, br_y, bl_x, bl_y) are required when supplying corners.") }
+    let .Some(blx) = bl_x else { return .Err("All eight corner fields (tl_x, tl_y, tr_x, tr_y, br_x, br_y, bl_x, bl_y) are required when supplying corners.") }
+    let .Some(bly) = bl_y else { return .Err("All eight corner fields (tl_x, tl_y, tr_x, tr_y, br_x, br_y, bl_x, bl_y) are required when supplying corners.") }
+    let quad = prov_forensics.PosterQuad {
+        tl: prov_forensics.Point2D { x: tlx, y: tly }
+        tr: prov_forensics.Point2D { x: trx, y: try_v }
+        br: prov_forensics.Point2D { x: brx, y: bry }
+        bl: prov_forensics.Point2D { x: blx, y: bly }
+    }
+    let raw_mode = std.text.ascii_lower_str((tool_field_any(form, query, "coord_mode") ?? (tool_field_any(form, query, "units") ?? "auto")).trim())
+    let requested: prov_forensics.RectifyCoordMode = if raw_mode == "pixels" || raw_mode == "px" {
+        .Pixels
+    } else if raw_mode == "normalized" || raw_mode == "norm" {
+        .Normalized
+    } else {
+        .Auto
+    }
+    let eff: prov_forensics.RectifyCoordMode = if requested == .Pixels {
+        .Pixels
+    } else if requested == .Normalized {
+        .Normalized
+    } else {
+        let pts: [prov_forensics.Point2D; 4] = [quad.tl, quad.tr, quad.br, quad.bl]
+        let norm_ok = for p in pts {
+            if p.x < -0.05 || p.x > 1.05 || p.y < -0.05 || p.y > 1.05 {
+                break false
+            }
+        } else {
+            true
+        }
+        if norm_ok { .Normalized } else { .Pixels }
+    }
+    .Ok(.Some(ManualQuad { quad, mode: eff }))
+}
+
+priv struct AutoQuadChoice {
+    pub quad: prov_forensics.PosterQuad
+    pub source: str
+    pub confidence: f64
+    pub detected: bool
+    pub note: str
+}
+
+priv fn auto_detect_quad_for_tool(
+    decoded: view image.Image,
+    weights_opt: Option<Vec<u8>>,
+) -> AutoQuadChoice {
+    if weights_opt is .Some(wb) {
+        if prov_forensics.parse_poster_quad_weights(wb.view_of()) is .Some(parsed_w) {
+            let hq = prov_forensics.detect_poster_quad_hybrid(
+                decoded,
+                parsed_w,
+                prov_forensics.PosterQuadNetOptions {},
+            )
+            if hq.detected {
+                return AutoQuadChoice {
+                    quad: hq.quad
+                    source: "PosterQuadNet-v1 (hybrid edge snap: ${hq.snapped_sides}/4 sides)"
+                    confidence: hq.confidence
+                    detected: true
+                    note: "Detected framed poster boundary automatically with bundled PosterQuadNet weights."
+                }
+            }
+        }
+    }
+    let hough = prov_forensics.detect_poster_quad(decoded)
+    if hough.detected {
+        return AutoQuadChoice {
+            quad: hough.quad
+            source: "Edge/Hough quad fallback"
+            confidence: hough.confidence
+            detected: true
+            note: "Detected framed poster boundary automatically with the Edge/Hough detector."
+        }
+    }
+    AutoQuadChoice {
+        quad: prov_forensics.PosterQuad.full_frame()
+        source: "Full-frame fallback"
+        confidence: 0.0
+        detected: false
+        note: "No framed poster boundary stood out strongly enough; using full frame. Enter corner coordinates below to refine."
+    }
+}
+
+priv fn format_quad_coord(v: f64, mode: prov_forensics.RectifyCoordMode) -> str {
+    if mode == .Pixels {
+        std.text.fmt_f64_fixed(v, 2u64)
+    } else {
+        std.text.fmt_f64_fixed(v, 5u64)
+    }
+}
+
+priv fn rectify_mode_select_html(field_id: str, cur_mode: str) -> html.Html {
+    let s_norm = if cur_mode == "normalized" { " selected" } else { "" }
+    let s_px = if cur_mode == "pixels" { " selected" } else { "" }
+    html.Html.raw_trusted("<select id=\"$field_id\" name=\"coord_mode\"><option value=\"normalized\"$s_norm>Normalized (0–1)</option><option value=\"pixels\"$s_px>Pixels</option><option value=\"auto\">Auto-detect</option></select>")
+}
+
+priv fn rectify_descreen_select_html(field_id: str, use_descreen: bool) -> html.Html {
+    let s_none = if !use_descreen { " selected" } else { "" }
+    let s_fft = if use_descreen { " selected" } else { "" }
+    html.Html.raw_trusted("<select id=\"$field_id\" name=\"descreen\"><option value=\"none\"$s_none>None (crisp DLT only)</option><option value=\"fft_notch\"$s_fft>FFT notch descreen</option></select>")
+}
+
+priv fn crop_units_select_html(field_id: str) -> html.Html {
+    html.Html.raw_trusted("<select id=\"$field_id\" name=\"units\"><option value=\"pixels\" selected>Pixels (exact x, y, w, h)</option><option value=\"normalized\">Normalized (0–1 fractions)</option></select>")
+}
+
+priv fn normalized_quad_from_pixels(
+    q: prov_forensics.PosterQuad,
+    w: u32,
+    h: u32,
+) -> prov_forensics.PosterQuad {
+    let mx = std.num.max<u32>(1u32, w - 1u32).to_f64()
+    let my = std.num.max<u32>(1u32, h - 1u32).to_f64()
+    prov_forensics.PosterQuad {
+        tl: prov_forensics.Point2D { x: q.tl.x / mx, y: q.tl.y / my }
+        tr: prov_forensics.Point2D { x: q.tr.x / mx, y: q.tr.y / my }
+        br: prov_forensics.Point2D { x: q.br.x / mx, y: q.br.y / my }
+        bl: prov_forensics.Point2D { x: q.bl.x / mx, y: q.bl.y / my }
+    }
+}
+
+priv fn handle_rectify(
+    req: http.Request,
+    state: WebState,
+) -> http.Response needs { std.sys.Fs, prov_avif.AvifSys } {
+    let form = match tool_parse_multipart(req, state, "Rectify") {
+        .Ok(f) => move f
+        .Err(resp) => return resp
+    }
+    let query = parse_query_params(req.query())
+    let tool_img = match load_tool_image(form, query, state) {
+        .Ok(t) => move t
+        .Err(resp) => return resp
+    }
+    let .Some(decoded) = prov_avif.decode_any_image_with_avif(tool_img.bytes.view_of(), prov_types.PREVIEW_PIXEL_LIMIT) else {
+        return html_error(
+            422u16,
+            "Image could not be decoded for rectification",
+            "Unsupported Image",
+            "The image could not be decoded within the 16 MP preview bound.",
+        )
+    }
+    let manual = match parse_manual_quad(form, query) {
+        .Ok(m) => move m
+        .Err(msg) => return html_error(400u16, "Invalid corner coordinates", "Bad Request", msg),
+    }
+    let chosen_quad: prov_forensics.PosterQuad = prov_forensics.PosterQuad.full_frame()
+    let effective_mode: prov_forensics.RectifyCoordMode = .Normalized
+    let quad_source = ""
+    let quad_detected = false
+    let quad_confidence: f64 = 0.0
+    let quad_note = ""
+    match manual {
+        .Some(mq) => {
+            chosen_quad = mq.quad
+            effective_mode = mq.mode
+            quad_source = "Manual editable 4-corner input"
+            quad_detected = false
+            quad_confidence = 1.0
+            quad_note = "Using supplied corner coordinates."
+        }
+        .None => {
+            let auto = auto_detect_quad_for_tool(decoded, state.poster_quad_weights_bytes)
+            chosen_quad = auto.quad
+            effective_mode = .Normalized
+            quad_source = move auto.source
+            quad_detected = auto.detected
+            quad_confidence = auto.confidence
+            quad_note = move auto.note
+        }
+    }
+    let descreen_raw = std.text.ascii_lower_str((tool_field_any(form, query, "descreen") ?? "none").trim())
+    let use_descreen = descreen_raw == "fft_notch"
+    let rect_opts = prov_forensics.RectifyOptions {
+        coordinate_mode: effective_mode
+    }
+    let .Some(rect_res) = prov_forensics.rectify_poster_region(decoded, chosen_quad, rect_opts) else {
+        return html_error(
+            422u16,
+            "Perspective rectification failed",
+            "Rectify Error",
+            "The four corner coordinates do not form a valid clockwise convex quadrilateral within the image bounds.",
+            .Some("Enter corners in [TL, TR, BR, BL] order as normalized 0–1 or pixel coordinates."),
+        )
+    }
+    let used_px = rect_res.src_quad_px
+    let out_w = rect_res.image.w
+    let out_h = rect_res.image.h
+    let base_png = rect_res.png
+    let base_img = rect_res.image
+    let mut_notches = 0u32
+    let final_png: Vec<u8> = if use_descreen {
+        match prov_forensics.descreen_halftone(
+            base_img,
+            prov_forensics.DescreenOptions { method: .FftNotch },
+        ) {
+            .Some(ds) => {
+                mut_notches = ds.applied_notches
+                move ds.png
+            }
+            .None => {
+                return html_error(
+                    422u16,
+                    "Halftone descreening failed",
+                    "Descreen Error",
+                    "FFT-notch descreening could not process the rectified image within safety bounds.",
+                )
+            }
+        }
+    } else {
+        base_png
+    }
+
+    let download_raw = tool_field_any(form, query, "download").unwrap_or("")
+    let is_download = is_truthy_checkbox(download_raw)
+    if is_download {
+        let res = http.Response.bytes(200u16, move final_png)
+            .with_content_type("image/png")
+            .with_header("Content-Disposition", "attachment; filename=\"rectified-poster.png\"")
+        return apply_security_headers(move res, API_CSP)
+    }
+
+    let before_url = encode_image_data_url(tool_img.info.mime, tool_img.bytes.view_of())
+    let after_url = encode_image_data_url("image/png", final_png.view_of())
+    let before_html = match before_url {
+        .Some(u) => try { html.strict"<img class=\"tool-preview-img\" src=\"$u\" alt=\"Original image before rectification\">"? } catch { err => fallback_template_error(err) }
+        .None => try { html.strict"<p class=\"small muted\">Original preview unavailable.</p>"? } catch { err => fallback_template_error(err) }
+    }
+    let after_html = match after_url {
+        .Some(u) => try { html.strict"<img class=\"tool-preview-img\" src=\"$u\" alt=\"Perspective-rectified poster preview\">"? } catch { err => fallback_template_error(err) }
+        .None => try { html.strict"<p class=\"small muted\">Rectified preview unavailable.</p>"? } catch { err => fallback_template_error(err) }
+    }
+    let display_quad = if effective_mode == .Pixels {
+        used_px
+    } else {
+        normalized_quad_from_pixels(used_px, decoded.w, decoded.h)
+    }
+    let tl_x_s = format_quad_coord(display_quad.tl.x, effective_mode)
+    let tl_y_s = format_quad_coord(display_quad.tl.y, effective_mode)
+    let tr_x_s = format_quad_coord(display_quad.tr.x, effective_mode)
+    let tr_y_s = format_quad_coord(display_quad.tr.y, effective_mode)
+    let br_x_s = format_quad_coord(display_quad.br.x, effective_mode)
+    let br_y_s = format_quad_coord(display_quad.br.y, effective_mode)
+    let bl_x_s = format_quad_coord(display_quad.bl.x, effective_mode)
+    let bl_y_s = format_quad_coord(display_quad.bl.y, effective_mode)
+    let cur_mode = if effective_mode == .Pixels { "pixels" } else { "normalized" }
+    let conf_s = std.text.fmt_f64_fixed(quad_confidence, 3u64)
+    let detected_lbl = if quad_detected { "Auto-detected" } else { "Provided / fallback" }
+    let source_label = match tool_img.sample_name {
+        .Some(sname) => "Bundled sample: $sname"
+        .None => "Uploaded image (held in memory only for this response)"
+    }
+    let png_len = final_png.len()
+    let norm_disp = normalized_quad_from_pixels(used_px, decoded.w, decoded.h)
+    let px_tl = std.text.fmt_f64_fixed(used_px.tl.x, 1u64)
+    let px_tly = std.text.fmt_f64_fixed(used_px.tl.y, 1u64)
+    let px_tr = std.text.fmt_f64_fixed(used_px.tr.x, 1u64)
+    let px_try = std.text.fmt_f64_fixed(used_px.tr.y, 1u64)
+    let px_br = std.text.fmt_f64_fixed(used_px.br.x, 1u64)
+    let px_bry = std.text.fmt_f64_fixed(used_px.br.y, 1u64)
+    let px_bl = std.text.fmt_f64_fixed(used_px.bl.x, 1u64)
+    let px_bly = std.text.fmt_f64_fixed(used_px.bl.y, 1u64)
+    let _ = norm_disp
+
+    let corner_fields = try {
+        html.strict"""
+            <div class="pf-split-2">
+              <div class="pf-field"><label for="rect-tl-x">TL X</label><input id="rect-tl-x" type="number" step="any" name="tl_x" value="$tl_x_s" required></div>
+              <div class="pf-field"><label for="rect-tl-y">TL Y</label><input id="rect-tl-y" type="number" step="any" name="tl_y" value="$tl_y_s" required></div>
+            </div>
+            <div class="pf-split-2">
+              <div class="pf-field"><label for="rect-tr-x">TR X</label><input id="rect-tr-x" type="number" step="any" name="tr_x" value="$tr_x_s" required></div>
+              <div class="pf-field"><label for="rect-tr-y">TR Y</label><input id="rect-tr-y" type="number" step="any" name="tr_y" value="$tr_y_s" required></div>
+            </div>
+            <div class="pf-split-2">
+              <div class="pf-field"><label for="rect-br-x">BR X</label><input id="rect-br-x" type="number" step="any" name="br_x" value="$br_x_s" required></div>
+              <div class="pf-field"><label for="rect-br-y">BR Y</label><input id="rect-br-y" type="number" step="any" name="br_y" value="$br_y_s" required></div>
+            </div>
+            <div class="pf-split-2">
+              <div class="pf-field"><label for="rect-bl-x">BL X</label><input id="rect-bl-x" type="number" step="any" name="bl_x" value="$bl_x_s" required></div>
+              <div class="pf-field"><label for="rect-bl-y">BL Y</label><input id="rect-bl-y" type="number" step="any" name="bl_y" value="$bl_y_s" required></div>
+            </div>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+
+    let refine_form = match tool_img.sample_name {
+        .Some(sname) => try {
+            let mode_select = rectify_mode_select_html("rect-coord-mode", cur_mode)
+            let descreen_select = rectify_descreen_select_html("rect-descreen", use_descreen)
+            html.strict"""
+                <form method="post" action="/rectify" enctype="multipart/form-data" class="pf-upload-zone">
+                  <input type="hidden" name="sample" value="$sname">
+                  <div class="pf-split-2">
+                    <div class="pf-field">
+                      <label for="rect-coord-mode">Coordinate mode</label>
+                      $mode_select
+                    </div>
+                    <div class="pf-field">
+                      <label for="rect-descreen">Halftone descreen</label>
+                      $descreen_select
+                    </div>
+                  </div>
+                  $corner_fields
+                  <div class="pf-cta-row">
+                    <button type="submit" class="button-primary">Re-rectify preview</button>
+                    <button type="submit" name="download" value="1" class="button">Download rectified PNG</button>
+                  </div>
+                </form>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        .None => try {
+            let mode_select = rectify_mode_select_html("rect-coord-mode2", cur_mode)
+            let descreen_select = rectify_descreen_select_html("rect-descreen2", use_descreen)
+            html.strict"""
+                <form method="post" action="/rectify" enctype="multipart/form-data" class="pf-upload-zone">
+                  <div class="pf-field">
+                    <label for="rect-image">Re-select image (never stored on disk)</label>
+                    <input id="rect-image" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif" required>
+                  </div>
+                  <div class="pf-split-2">
+                    <div class="pf-field">
+                      <label for="rect-coord-mode2">Coordinate mode</label>
+                      $mode_select
+                    </div>
+                    <div class="pf-field">
+                      <label for="rect-descreen2">Halftone descreen</label>
+                      $descreen_select
+                    </div>
+                  </div>
+                  $corner_fields
+                  <div class="pf-cta-row">
+                    <button type="submit" class="button-primary">Re-rectify preview</button>
+                    <button type="submit" name="download" value="1" class="button">Download rectified PNG</button>
+                  </div>
+                </form>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+
+    let body = try {
+        html.strict"""
+            <article class="result">
+              <section class="pf-label-sheet" data-tone="neutral">
+                <div class="pf-lbl-head">
+                  <h2 class="pf-lbl-h">Poster Perspective Rectifier</h2>
+                  <span class="pf-badge pf-badge-proof">${out_w} × ${out_h} px PNG</span>
+                </div>
+                <div class="pf-lbl-serving"><b>Specimen</b> $source_label · ${decoded.w} × ${decoded.h} px · $detected_lbl</div>
+                <div class="pf-rule-xl" aria-hidden="true"></div>
+                <div class="pf-answer">
+                  <h3><mark>4-corner Hartley DLT rectification complete</mark></h3>
+                  <p class="speech-answer">$quad_note</p>
+                </div>
+                <dl class="forensic-metrics-dl">
+                  <div><dt>Quad Source</dt><dd>$quad_source</dd></div>
+                  <div><dt>Confidence</dt><dd>$conf_s</dd></div>
+                  <div><dt>Halftone Descreen</dt><dd>${if use_descreen { "FFT notch" } else { "None" }} · $mut_notches notches</dd></div>
+                  <div><dt>Used Corners (px)</dt><dd>TL ($px_tl, $px_tly) · TR ($px_tr, $px_try) · BR ($px_br, $px_bry) · BL ($px_bl, $px_bly)</dd></div>
+                  <div><dt>Output PNG</dt><dd>$png_len bytes</dd></div>
+                  <div><dt>Original bytes</dt><dd>Unchanged · derived preview only</dd></div>
+                </dl>
+                <div class="pf-caveat-band"><strong>Derived copy notice:</strong> Perspective rectification and descreening operate on a decoded in-memory copy. Original uploaded bytes were never modified or written to disk.</div>
+              </section>
+
+              <section class="pf-card" aria-labelledby="rectify-preview-heading">
+                <div class="pf-card-head">
+                  <div class="pf-card-title-group">
+                    <span class="pf-card-eyebrow">Before / After · Derived Geometry</span>
+                    <h3 id="rectify-preview-heading" class="pf-card-title">Rectified Poster Preview</h3>
+                  </div>
+                  <a class="button button-small" href="/">Back to workbench</a>
+                </div>
+                <div class="pf-split-2">
+                  <figure class="forensic-map-card">
+                    <div class="forensic-map-head"><span class="forensic-map-title">Original (Before)</span><span class="pf-badge pf-badge-neutral">${decoded.w} × ${decoded.h} px</span></div>
+                    <div class="forensic-map-frame">$before_html</div>
+                    <figcaption class="forensic-map-meta">Exact received image bytes rendered as a preview only.</figcaption>
+                  </figure>
+                  <figure class="forensic-map-card">
+                    <div class="forensic-map-head"><span class="forensic-map-title">Rectified (After)</span><span class="pf-badge pf-badge-ok">${out_w} × ${out_h} px</span></div>
+                    <div class="forensic-map-frame">$after_html</div>
+                    <figcaption class="forensic-map-meta">Derived rectified PNG ($png_len bytes). Download as an attachment below.</figcaption>
+                  </figure>
+                </div>
+              </section>
+
+              <section class="pf-card" aria-labelledby="rectify-refine-heading">
+                <div class="pf-card-head">
+                  <div class="pf-card-title-group">
+                    <span class="pf-card-eyebrow">Editable Corner Coordinates</span>
+                    <h3 id="rectify-refine-heading" class="pf-card-title">Refine Corners &amp; Re-Run Zero-JS</h3>
+                  </div>
+                </div>
+                <p class="small muted">Edit the four corner pairs in TL, TR, BR, BL order and re-submit to refine the rectification. Coordinates may be normalized 0–1 or exact pixels; coordinates are clipped/validated before DLT.</p>
+                $refine_form
+              </section>
+            </article>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    html_response(200u16, render_page_shell("Poster Rectifier", body))
+}
+
+// =========================================================================
+// 3. Zero-JS Screenshot Cropper (`POST /crop-screenshot`)
+// =========================================================================
+
+priv struct CropOutcome {
+    pub mode_label: str
+    pub kind: str
+    pub chrome_theme: str
+    pub confidence: f64
+    pub removed_area_fraction: f64
+    pub summary: str
+    pub crop_x: u32
+    pub crop_y: u32
+    pub crop_w: u32
+    pub crop_h: u32
+    pub png: Vec<u8>
+}
+
+priv fn crop_image_pixels(
+    img: view image.Image,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> Option<image.Image> {
+    if img.w == 0u32 || img.h == 0u32 || w == 0u32 || h == 0u32 {
+        return .None
+    }
+    if x >= img.w || y >= img.h || w > img.w - x || h > img.h - y {
+        return .None
+    }
+    let sw = img.w.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for row in 0u64..h.to_u64() {
+        let start = ((y.to_u64() + row) * sw + x.to_u64()) * 4u64
+        let len = w.to_u64() * 4u64
+        for i in 0u64..len {
+            out.push(img.pixels[start + i])
+        }
+    }
+    .Some(image.Image { w, h, pixels: move out })
+}
+
+priv fn parse_crop_bounds(
+    form: MultipartForm,
+    query: [(str, str)],
+) -> Result<Option<(f64, f64, f64, f64)>, str> {
+    let rx = tool_field_any(form, query, "x")
+    let ry = tool_field_any(form, query, "y")
+    let rw = tool_field_any(form, query, "w")
+    let rh = tool_field_any(form, query, "h")
+    let has_x = match rx { .Some(v) => !v.trim().is_empty(), .None => false }
+    let has_y = match ry { .Some(v) => !v.trim().is_empty(), .None => false }
+    let has_w = match rw { .Some(v) => !v.trim().is_empty(), .None => false }
+    let has_h = match rh { .Some(v) => !v.trim().is_empty(), .None => false }
+    if !has_x && !has_y && !has_w && !has_h {
+        return .Ok(.None)
+    }
+    let .Some(x) = parse_tool_f64(rx) else { return .Err("All four crop bounds (x, y, w, h) must be valid numbers.") }
+    let .Some(y) = parse_tool_f64(ry) else { return .Err("All four crop bounds (x, y, w, h) must be valid numbers.") }
+    let .Some(w) = parse_tool_f64(rw) else { return .Err("All four crop bounds (x, y, w, h) must be valid numbers.") }
+    let .Some(h) = parse_tool_f64(rh) else { return .Err("All four crop bounds (x, y, w, h) must be valid numbers.") }
+    if x < 0.0 || y < 0.0 || w <= 0.0 || h <= 0.0 {
+        return .Err("Crop bounds must have non-negative x/y and positive w/h.")
+    }
+    .Ok(.Some((x, y, w, h)))
+}
+
+priv fn handle_crop_screenshot(
+    req: http.Request,
+    state: WebState,
+) -> http.Response needs { std.sys.Fs, prov_avif.AvifSys } {
+    let form = match tool_parse_multipart(req, state, "Screenshot crop") {
+        .Ok(f) => move f
+        .Err(resp) => return resp
+    }
+    let query = parse_query_params(req.query())
+    let tool_img = match load_tool_image(form, query, state) {
+        .Ok(t) => move t
+        .Err(resp) => return resp
+    }
+    let .Some(decoded) = prov_avif.decode_any_image_with_avif(tool_img.bytes.view_of(), prov_types.PREVIEW_PIXEL_LIMIT) else {
+        return html_error(
+            422u16,
+            "Image could not be decoded for cropping",
+            "Unsupported Image",
+            "The image could not be decoded within the 16 MP preview bound.",
+        )
+    }
+    let bounds_opt = match parse_crop_bounds(form, query) {
+        .Ok(b) => move b
+        .Err(msg) => return html_error(400u16, "Invalid crop bounds", "Bad Request", msg),
+    }
+    let units_raw = std.text.ascii_lower_str((tool_field_any(form, query, "units") ?? (tool_field_any(form, query, "coord_mode") ?? "auto")).trim())
+    let download_raw = tool_field_any(form, query, "download").unwrap_or("")
+    let is_download = is_truthy_checkbox(download_raw)
+
+    let outcome_opt: Option<CropOutcome> = .None
+    match bounds_opt {
+        .Some((bx, by, bw, bh)) => {
+            let use_norm = if units_raw == "normalized" || units_raw == "norm" {
+                true
+            } else if units_raw == "pixels" || units_raw == "px" {
+                false
+            } else {
+                bx <= 1.0 && by <= 1.0 && bw <= 1.0 && bh <= 1.0 && (bx + bw) <= 1.000001 && (by + bh) <= 1.000001
+            }
+            let (cx, cy, cw, ch): (u32, u32, u32, u32) = if use_norm {
+                let rect = prov_forensics.NormalizedCropRect { x: bx, y: by, width: bw, height: bh }
+                if !prov_forensics.validate_crop_rect(rect) {
+                    return html_error(400u16, "Invalid normalized crop bounds", "Bad Request", "Normalized bounds must be finite within [0, 1] with a non-trivial crop area.")
+                }
+                prov_forensics.resolve_pixel_crop_rect(rect, decoded.w, decoded.h)
+            } else {
+                let px_f = std.f64.round(bx)
+                let py_f = std.f64.round(by)
+                let pw_f = std.f64.round(bw)
+                let ph_f = std.f64.round(bh)
+                if px_f < 0.0 || py_f < 0.0 || pw_f < 2.0 || ph_f < 2.0 {
+                    return html_error(400u16, "Invalid pixel crop bounds", "Bad Request", "Pixel bounds require x >= 0, y >= 0, w >= 2, and h >= 2.")
+                }
+                let pxi = px_f.to_u32()
+                let pyi = py_f.to_u32()
+                let pwi = pw_f.to_u32()
+                let phi = ph_f.to_u32()
+                if pxi >= decoded.w || pyi >= decoded.h || pwi > decoded.w - pxi || phi > decoded.h - pyi {
+                    return html_error(400u16, "Crop bounds outside image", "Bad Request", "The requested crop rectangle extends beyond the image dimensions.")
+                }
+                (pxi, pyi, pwi, phi)
+            }
+            let .Some(cropped) = crop_image_pixels(decoded, cx, cy, cw, ch) else {
+                return html_error(422u16, "Crop failed", "Validation Error", "The requested crop rectangle could not be extracted.")
+            }
+            let .Some(png) = encode_tool_png(cropped) else {
+                return html_error(500u16, "Crop PNG could not be encoded", "Render Error", "The cropped PNG could not be encoded.")
+            }
+            let area = (cw.to_f64() * ch.to_f64()) / (decoded.w.to_f64() * decoded.h.to_f64())
+            let removed = std.num.clamp<f64>(1.0 - area, 0.0, 1.0)
+            outcome_opt = .Some(CropOutcome {
+                mode_label: "Manual editable bounds"
+                kind: "manual"
+                chrome_theme: "custom"
+                confidence: 1.0
+                removed_area_fraction: removed
+                summary: "Cropped the decoded image to the editable bounds."
+                crop_x: cx
+                crop_y: cy
+                crop_w: cw
+                crop_h: ch
+                png: move png
+            })
+        }
+        .None => {
+            let metadata = prov_formats.parse_metadata(tool_img.bytes.view_of())
+            let fc = prov_formats.inspect_forensic_context(tool_img.bytes.view_of(), tool_img.info, metadata, .None)
+            let has_screenshot_clue = for dc in fc.delivery_clues {
+                if dc.id.contains("screenshot") {
+                    break true
+                }
+            } else {
+                false
+            }
+            let sc_opts = prov_forensics.ScreenshotCropOptions {
+                source_width: .Some(decoded.w)
+                source_height: .Some(decoded.h)
+                has_camera_exif: fc.camera.is_some()
+                has_screenshot_profile: has_screenshot_clue
+                recapture_likely_print: false
+            }
+            let sc = prov_forensics.detect_screenshot_crop_from_image(decoded, sc_opts)
+            if sc.detected {
+                let cx = sc.crop_x
+                let cy = sc.crop_y
+                let cw = sc.crop_w
+                let ch = sc.crop_h
+                let .Some(cropped) = crop_image_pixels(decoded, cx, cy, cw, ch) else {
+                    return html_error(422u16, "Crop failed", "Validation Error", "The detected screenshot crop rectangle could not be extracted.")
+                }
+                let .Some(png) = encode_tool_png(cropped) else {
+                    return html_error(500u16, "Crop PNG could not be encoded", "Render Error", "The cropped PNG could not be encoded.")
+                }
+                outcome_opt = .Some(CropOutcome {
+                    mode_label: "Auto-detected screenshot chrome"
+                    kind: sc.kind.clone()
+                    chrome_theme: sc.chrome_theme.clone()
+                    confidence: sc.confidence
+                    removed_area_fraction: sc.removed_area_fraction
+                    summary: sc.summary.clone()
+                    crop_x: cx
+                    crop_y: cy
+                    crop_w: cw
+                    crop_h: ch
+                    png: move png
+                })
+            }
+        }
+    }
+
+    let outcome = match outcome_opt {
+        .Some(o) => move o
+        .None => {
+            if is_download {
+                return html_error(
+                    422u16,
+                    "No screenshot chrome detected",
+                    "No Crop Available",
+                    "Automatic screenshot crop detection did not find UI chrome to remove. Supply explicit editable bounds to crop manually.",
+                )
+            }
+            // Render an honest no-detection card with full-frame editable bounds.
+            let full_x = "0"
+            let full_y = "0"
+            let full_w = "${decoded.w}"
+            let full_h = "${decoded.h}"
+            return render_crop_no_detection_page(tool_img, decoded, full_x, full_y, full_w, full_h)
+        }
+    }
+
+    if is_download {
+        let res = http.Response.bytes(200u16, move outcome.png)
+            .with_content_type("image/png")
+            .with_header("Content-Disposition", "attachment; filename=\"cropped-screenshot.png\"")
+        return apply_security_headers(move res, API_CSP)
+    }
+
+    let before_url = encode_image_data_url(tool_img.info.mime, tool_img.bytes.view_of())
+    let after_url = encode_image_data_url("image/png", outcome.png.view_of())
+    let before_html = match before_url {
+        .Some(u) => try { html.strict"<img class=\"tool-preview-img\" src=\"$u\" alt=\"Original screenshot before cropping\">"? } catch { err => fallback_template_error(err) }
+        .None => try { html.strict"<p class=\"small muted\">Original preview unavailable.</p>"? } catch { err => fallback_template_error(err) }
+    }
+    let after_html = match after_url {
+        .Some(u) => try { html.strict"<img class=\"tool-preview-img\" src=\"$u\" alt=\"Cropped screenshot preview\">"? } catch { err => fallback_template_error(err) }
+        .None => try { html.strict"<p class=\"small muted\">Cropped preview unavailable.</p>"? } catch { err => fallback_template_error(err) }
+    }
+    let rem_pct = std.text.fmt_f64_fixed(outcome.removed_area_fraction * 100.0, 1u64)
+    let conf_pct = std.text.fmt_f64_fixed(outcome.confidence * 100.0, 0u64)
+    let source_label = match tool_img.sample_name {
+        .Some(sname) => "Bundled sample: $sname"
+        .None => "Uploaded image (held in memory only for this response)"
+    }
+    let png_len = outcome.png.len()
+    let norm_x = std.text.fmt_f64_fixed(outcome.crop_x.to_f64() / decoded.w.to_f64(), 4u64)
+    let norm_y = std.text.fmt_f64_fixed(outcome.crop_y.to_f64() / decoded.h.to_f64(), 4u64)
+    let norm_w = std.text.fmt_f64_fixed(outcome.crop_w.to_f64() / decoded.w.to_f64(), 4u64)
+    let norm_h = std.text.fmt_f64_fixed(outcome.crop_h.to_f64() / decoded.h.to_f64(), 4u64)
+    let bounds_fields = try {
+        html.strict"""
+            <div class="pf-split-2">
+              <div class="pf-field"><label for="crop-x">X (px)</label><input id="crop-x" type="number" step="any" name="x" value="${outcome.crop_x}" required></div>
+              <div class="pf-field"><label for="crop-y">Y (px)</label><input id="crop-y" type="number" step="any" name="y" value="${outcome.crop_y}" required></div>
+            </div>
+            <div class="pf-split-2">
+              <div class="pf-field"><label for="crop-w">Width (px)</label><input id="crop-w" type="number" step="any" name="w" value="${outcome.crop_w}" required></div>
+              <div class="pf-field"><label for="crop-h">Height (px)</label><input id="crop-h" type="number" step="any" name="h" value="${outcome.crop_h}" required></div>
+            </div>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+
+    let refine_form = match tool_img.sample_name {
+        .Some(sname) => try {
+            let unit_select = crop_units_select_html("crop-units")
+            html.strict"""
+                <form method="post" action="/crop-screenshot" enctype="multipart/form-data" class="pf-upload-zone">
+                  <input type="hidden" name="sample" value="$sname">
+                  <div class="pf-field">
+                    <label for="crop-units">Bounds units</label>
+                    $unit_select
+                  </div>
+                  $bounds_fields
+                  <div class="pf-cta-row">
+                    <button type="submit" class="button-primary">Crop preview</button>
+                    <button type="submit" name="download" value="1" class="button">Download cropped PNG</button>
+                  </div>
+                </form>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        .None => try {
+            let unit_select = crop_units_select_html("crop-units2")
+            html.strict"""
+                <form method="post" action="/crop-screenshot" enctype="multipart/form-data" class="pf-upload-zone">
+                  <div class="pf-field">
+                    <label for="crop-image">Re-select image (never stored on disk)</label>
+                    <input id="crop-image" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif" required>
+                  </div>
+                  <div class="pf-field">
+                    <label for="crop-units2">Bounds units</label>
+                    $unit_select
+                  </div>
+                  $bounds_fields
+                  <div class="pf-cta-row">
+                    <button type="submit" class="button-primary">Crop preview</button>
+                    <button type="submit" name="download" value="1" class="button">Download cropped PNG</button>
+                  </div>
+                </form>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+
+    let body = try {
+        html.strict"""
+            <article class="result">
+              <section class="pf-label-sheet" data-tone="neutral">
+                <div class="pf-lbl-head">
+                  <h2 class="pf-lbl-h">Screenshot Cropper</h2>
+                  <span class="pf-badge pf-badge-proof">${outcome.crop_w} × ${outcome.crop_h} px PNG</span>
+                </div>
+                <div class="pf-lbl-serving"><b>Specimen</b> $source_label · ${decoded.w} × ${decoded.h} px · ${outcome.mode_label}</div>
+                <div class="pf-rule-xl" aria-hidden="true"></div>
+                <div class="pf-answer">
+                  <h3><mark>Crop box x=${outcome.crop_x}, y=${outcome.crop_y} · ${outcome.crop_w} × ${outcome.crop_h} px</mark></h3>
+                  <p class="speech-answer">${outcome.summary}</p>
+                </div>
+                <dl class="forensic-metrics-dl">
+                  <div><dt>Mode</dt><dd>${outcome.mode_label}</dd></div>
+                  <div><dt>Detected Layout</dt><dd>${outcome.kind} · ${outcome.chrome_theme}</dd></div>
+                  <div><dt>Confidence</dt><dd>$conf_pct%</dd></div>
+                  <div><dt>Trimmed / Removed</dt><dd>$rem_pct% of frame</dd></div>
+                  <div><dt>Normalized Crop</dt><dd>x $norm_x · y $norm_y · w $norm_w · h $norm_h</dd></div>
+                  <div><dt>Output PNG</dt><dd>$png_len bytes</dd></div>
+                </dl>
+                <div class="pf-caveat-band"><strong>Derived copy notice:</strong> Cropping is a visual preprocessing output, never provenance proof. Original uploaded bytes were not modified or written to disk.</div>
+              </section>
+
+              <section class="pf-card" aria-labelledby="crop-preview-heading">
+                <div class="pf-card-head">
+                  <div class="pf-card-title-group">
+                    <span class="pf-card-eyebrow">Before / After · Derived Crop</span>
+                    <h3 id="crop-preview-heading" class="pf-card-title">Cropped Screenshot Preview</h3>
+                  </div>
+                  <a class="button button-small" href="/">Back to workbench</a>
+                </div>
+                <div class="pf-split-2">
+                  <figure class="forensic-map-card">
+                    <div class="forensic-map-head"><span class="forensic-map-title">Original (Before)</span><span class="pf-badge pf-badge-neutral">${decoded.w} × ${decoded.h} px</span></div>
+                    <div class="forensic-map-frame">$before_html</div>
+                    <figcaption class="forensic-map-meta">Exact received image bytes rendered as a preview only.</figcaption>
+                  </figure>
+                  <figure class="forensic-map-card">
+                    <div class="forensic-map-head"><span class="forensic-map-title">Cropped (After)</span><span class="pf-badge pf-badge-ok">${outcome.crop_w} × ${outcome.crop_h} px</span></div>
+                    <div class="forensic-map-frame">$after_html</div>
+                    <figcaption class="forensic-map-meta">Derived cropped PNG ($png_len bytes). Download as an attachment below.</figcaption>
+                  </figure>
+                </div>
+              </section>
+
+              <section class="pf-card" aria-labelledby="crop-refine-heading">
+                <div class="pf-card-head">
+                  <div class="pf-card-title-group">
+                    <span class="pf-card-eyebrow">Editable Crop Bounds</span>
+                    <h3 id="crop-refine-heading" class="pf-card-title">Adjust Bounds &amp; Re-Crop Zero-JS</h3>
+                  </div>
+                </div>
+                <p class="small muted">Enter exact pixel bounds (default) or normalized 0–1 fractions and re-submit. Bounds are validated against the decoded dimensions before cropping.</p>
+                $refine_form
+              </section>
+            </article>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    html_response(200u16, render_page_shell("Screenshot Cropper", body))
+}
+
+priv fn render_crop_no_detection_page(
+    tool_img: ToolImage,
+    decoded: view image.Image,
+    fx: str,
+    fy: str,
+    fw: str,
+    fh: str,
+) -> http.Response {
+    let source_label = match tool_img.sample_name {
+        .Some(sname) => "Bundled sample: $sname"
+        .None => "Uploaded image (held in memory only for this response)"
+    }
+    let preview_url = if tool_img.sample_name is .Some(sname) {
+        parse_safe_local_url("/sample-asset?name=$sname")
+    } else {
+        encode_image_data_url(tool_img.info.mime, tool_img.bytes.view_of())
+    }
+    let preview_html = match preview_url {
+        .Some(u) => try { html.strict"<img class=\"tool-preview-img\" src=\"$u\" alt=\"Original image with no detected screenshot chrome\">"? } catch { err => fallback_template_error(err) }
+        .None => try { html.strict"<p class=\"small muted\">Preview unavailable.</p>"? } catch { err => fallback_template_error(err) }
+    }
+    let form_html = match tool_img.sample_name {
+        .Some(sname) => try {
+            html.strict"""
+                <form method="post" action="/crop-screenshot" enctype="multipart/form-data" class="pf-upload-zone">
+                  <input type="hidden" name="sample" value="$sname">
+                  <input type="hidden" name="units" value="pixels">
+                  <div class="pf-split-2">
+                    <div class="pf-field"><label for="nd-x">X (px)</label><input id="nd-x" type="number" name="x" value="$fx" required></div>
+                    <div class="pf-field"><label for="nd-y">Y (px)</label><input id="nd-y" type="number" name="y" value="$fy" required></div>
+                  </div>
+                  <div class="pf-split-2">
+                    <div class="pf-field"><label for="nd-w">Width (px)</label><input id="nd-w" type="number" name="w" value="$fw" required></div>
+                    <div class="pf-field"><label for="nd-h">Height (px)</label><input id="nd-h" type="number" name="h" value="$fh" required></div>
+                  </div>
+                  <div class="pf-cta-row">
+                    <button type="submit" class="button-primary">Crop manually</button>
+                    <button type="submit" name="download" value="1" class="button">Download PNG</button>
+                  </div>
+                </form>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        .None => try {
+            html.strict"""
+                <form method="post" action="/crop-screenshot" enctype="multipart/form-data" class="pf-upload-zone">
+                  <div class="pf-field">
+                    <label for="nd-image">Re-select image (never stored on disk)</label>
+                    <input id="nd-image" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif" required>
+                  </div>
+                  <input type="hidden" name="units" value="pixels">
+                  <div class="pf-split-2">
+                    <div class="pf-field"><label for="nd-x2">X (px)</label><input id="nd-x2" type="number" name="x" value="$fx" required></div>
+                    <div class="pf-field"><label for="nd-y2">Y (px)</label><input id="nd-y2" type="number" name="y" value="$fy" required></div>
+                  </div>
+                  <div class="pf-split-2">
+                    <div class="pf-field"><label for="nd-w2">Width (px)</label><input id="nd-w2" type="number" name="w" value="$fw" required></div>
+                    <div class="pf-field"><label for="nd-h2">Height (px)</label><input id="nd-h2" type="number" name="h" value="$fh" required></div>
+                  </div>
+                  <div class="pf-cta-row">
+                    <button type="submit" class="button-primary">Crop manually</button>
+                    <button type="submit" name="download" value="1" class="button">Download PNG</button>
+                  </div>
+                </form>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+    let body = try {
+        html.strict"""
+            <article class="result">
+              <section class="pf-label-sheet" data-tone="caution">
+                <div class="pf-lbl-head">
+                  <h2 class="pf-lbl-h">Screenshot Cropper</h2>
+                  <span class="pf-badge pf-badge-caution">No chrome detected</span>
+                </div>
+                <div class="pf-lbl-serving"><b>Specimen</b> $source_label · ${decoded.w} × ${decoded.h} px</div>
+                <div class="pf-rule-xl" aria-hidden="true"></div>
+                <div class="pf-answer">
+                  <h3><mark>No phone or social screenshot chrome was detected</mark></h3>
+                  <p class="speech-answer">Automatic screenshot crop detection did not find removable status bars, navigation chrome, letterbox bands, or social-feed borders. You can still supply explicit editable bounds below.</p>
+                </div>
+                <div class="pf-caveat-band"><strong>Derived copy notice:</strong> Cropping is a visual preprocessing output, never provenance proof. Original uploaded bytes were not modified or written to disk.</div>
+              </section>
+
+              <section class="pf-card" aria-labelledby="crop-nd-preview-heading">
+                <div class="pf-card-head">
+                  <div class="pf-card-title-group">
+                    <span class="pf-card-eyebrow">Decoded Specimen Preview</span>
+                    <h3 id="crop-nd-preview-heading" class="pf-card-title">Original Image</h3>
+                  </div>
+                  <a class="button button-small" href="/">Back to workbench</a>
+                </div>
+                <figure class="forensic-map-card">
+                  <div class="forensic-map-frame">$preview_html</div>
+                  <figcaption class="forensic-map-meta">No crop was applied. Enter manual bounds to crop a region.</figcaption>
+                </figure>
+              </section>
+
+              <section class="pf-card" aria-labelledby="crop-nd-bounds-heading">
+                <div class="pf-card-head">
+                  <div class="pf-card-title-group">
+                    <span class="pf-card-eyebrow">Manual Editable Bounds</span>
+                    <h3 id="crop-nd-bounds-heading" class="pf-card-title">Crop Region</h3>
+                  </div>
+                </div>
+                $form_html
+              </section>
+            </article>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    html_response(200u16, render_page_shell("Screenshot Cropper", body))
+}

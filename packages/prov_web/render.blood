@@ -319,6 +319,156 @@ pub fn render_home_page() -> html.Html {
                     </form>
                   </div>
                 </details>
+
+                <details class="pf-details">
+                  <summary><span class="pf-sum-left">Forensic Pixel Tools (Loupe · Poster Rectifier · Screenshot Cropper)</span><span class="pf-badge pf-badge-neutral">Zero JS · Derived copies · No storage</span></summary>
+                  <div class="pf-details-body">
+                    <div class="tool-forms-grid">
+                      <section class="pf-card" aria-labelledby="home-loupe-heading">
+                        <div class="pf-card-head">
+                          <div class="pf-card-title-group">
+                            <span class="pf-card-eyebrow">Exact Pixel Readout</span>
+                            <h3 id="home-loupe-heading" class="pf-card-title">Forensic Pixel Loupe</h3>
+                          </div>
+                          <span class="pf-badge pf-badge-neutral">RGB · Hex · YCbCr</span>
+                        </div>
+                        <form method="post" action="/loupe" enctype="multipart/form-data" class="pf-upload-zone">
+                          <div class="pf-field">
+                            <label for="home-loupe-file">Image file</label>
+                            <input id="home-loupe-file" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif">
+                          </div>
+                          <div class="pf-field">
+                            <label for="home-loupe-sample">Or bundled sample</label>
+                            <select id="home-loupe-sample" name="sample">
+                              <option value="">— Use uploaded file —</option>
+                              <option value="signed-photo.jpg">signed-photo.jpg</option>
+                              <option value="ai-metadata.webp">ai-metadata.webp</option>
+                              <option value="unmarked-ai.webp">unmarked-ai.webp</option>
+                              <option value="unmarked-photo.png">unmarked-photo.png</option>
+                            </select>
+                          </div>
+                          <div class="pf-split-2">
+                            <div class="pf-field"><label for="home-loupe-x">X (px)</label><input id="home-loupe-x" type="number" name="x" min="0" value="0" required></div>
+                            <div class="pf-field"><label for="home-loupe-y">Y (px)</label><input id="home-loupe-y" type="number" name="y" min="0" value="0" required></div>
+                          </div>
+                          <div class="pf-field">
+                            <label for="home-loupe-zoom">Nearest-neighbor zoom</label>
+                            <select id="home-loupe-zoom" name="zoom">
+                              <option value="8">8×</option>
+                              <option value="16" selected>16×</option>
+                              <option value="32">32×</option>
+                            </select>
+                          </div>
+                          <div class="pf-cta-row"><button type="submit" class="button-primary">Inspect pixel</button></div>
+                        </form>
+                      </section>
+
+                      <section class="pf-card" aria-labelledby="home-rectify-heading">
+                        <div class="pf-card-head">
+                          <div class="pf-card-title-group">
+                            <span class="pf-card-eyebrow">4-Corner Hartley DLT Geometry</span>
+                            <h3 id="home-rectify-heading" class="pf-card-title">Poster Perspective Rectifier</h3>
+                          </div>
+                          <span class="pf-badge pf-badge-neutral">PosterQuadNet / Hough · FFT notch</span>
+                        </div>
+                        <form method="post" action="/rectify" enctype="multipart/form-data" class="pf-upload-zone">
+                          <div class="pf-field">
+                            <label for="home-rect-file">Image file</label>
+                            <input id="home-rect-file" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif">
+                          </div>
+                          <div class="pf-field">
+                            <label for="home-rect-sample">Or bundled sample</label>
+                            <select id="home-rect-sample" name="sample">
+                              <option value="">— Use uploaded file —</option>
+                              <option value="signed-photo.jpg">signed-photo.jpg</option>
+                              <option value="ai-metadata.webp">ai-metadata.webp</option>
+                              <option value="unmarked-ai.webp">unmarked-ai.webp</option>
+                              <option value="unmarked-photo.png">unmarked-photo.png</option>
+                            </select>
+                          </div>
+                          <p class="small muted">Leave corners blank for automatic PosterQuadNet / Edge-Hough detection, or enter all 8 coordinates in TL, TR, BR, BL order.</p>
+                          <div class="pf-split-2">
+                            <div class="pf-field"><label for="home-tl-x">TL X</label><input id="home-tl-x" type="number" step="any" name="tl_x"></div>
+                            <div class="pf-field"><label for="home-tl-y">TL Y</label><input id="home-tl-y" type="number" step="any" name="tl_y"></div>
+                          </div>
+                          <div class="pf-split-2">
+                            <div class="pf-field"><label for="home-tr-x">TR X</label><input id="home-tr-x" type="number" step="any" name="tr_x"></div>
+                            <div class="pf-field"><label for="home-tr-y">TR Y</label><input id="home-tr-y" type="number" step="any" name="tr_y"></div>
+                          </div>
+                          <div class="pf-split-2">
+                            <div class="pf-field"><label for="home-br-x">BR X</label><input id="home-br-x" type="number" step="any" name="br_x"></div>
+                            <div class="pf-field"><label for="home-br-y">BR Y</label><input id="home-br-y" type="number" step="any" name="br_y"></div>
+                          </div>
+                          <div class="pf-split-2">
+                            <div class="pf-field"><label for="home-bl-x">BL X</label><input id="home-bl-x" type="number" step="any" name="bl_x"></div>
+                            <div class="pf-field"><label for="home-bl-y">BL Y</label><input id="home-bl-y" type="number" step="any" name="bl_y"></div>
+                          </div>
+                          <div class="pf-split-2">
+                            <div class="pf-field">
+                              <label for="home-rect-mode">Coordinate mode</label>
+                              <select id="home-rect-mode" name="coord_mode">
+                                <option value="auto" selected>Auto</option>
+                                <option value="normalized">Normalized 0–1</option>
+                                <option value="pixels">Pixels</option>
+                              </select>
+                            </div>
+                            <div class="pf-field">
+                              <label for="home-rect-descreen">Halftone descreen</label>
+                              <select id="home-rect-descreen" name="descreen">
+                                <option value="none" selected>None</option>
+                                <option value="fft_notch">FFT notch</option>
+                              </select>
+                            </div>
+                          </div>
+                          <div class="pf-cta-row">
+                            <button type="submit" class="button-primary">Rectify</button>
+                            <button type="submit" name="download" value="1" class="button">Download PNG</button>
+                          </div>
+                        </form>
+                      </section>
+
+                      <section class="pf-card" aria-labelledby="home-crop-heading">
+                        <div class="pf-card-head">
+                          <div class="pf-card-title-group">
+                            <span class="pf-card-eyebrow">Editable Bounds / Auto Chrome Crop</span>
+                            <h3 id="home-crop-heading" class="pf-card-title">Screenshot Cropper</h3>
+                          </div>
+                          <span class="pf-badge pf-badge-neutral">Phone chrome · Letterbox · Social-feed</span>
+                        </div>
+                        <form method="post" action="/crop-screenshot" enctype="multipart/form-data" class="pf-upload-zone">
+                          <div class="pf-field">
+                            <label for="home-crop-file">Image file</label>
+                            <input id="home-crop-file" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif">
+                          </div>
+                          <div class="pf-field">
+                            <label for="home-crop-sample">Or bundled sample</label>
+                            <select id="home-crop-sample" name="sample">
+                              <option value="">— Use uploaded file —</option>
+                              <option value="signed-photo.jpg">signed-photo.jpg</option>
+                              <option value="ai-metadata.webp">ai-metadata.webp</option>
+                              <option value="unmarked-ai.webp">unmarked-ai.webp</option>
+                              <option value="unmarked-photo.png">unmarked-photo.png</option>
+                            </select>
+                          </div>
+                          <p class="small muted">Leave x, y, w, h blank to auto-detect phone screenshot chrome; or enter explicit pixel bounds.</p>
+                          <div class="pf-split-2">
+                            <div class="pf-field"><label for="home-crop-x">X (px)</label><input id="home-crop-x" type="number" step="any" name="x" min="0"></div>
+                            <div class="pf-field"><label for="home-crop-y">Y (px)</label><input id="home-crop-y" type="number" step="any" name="y" min="0"></div>
+                          </div>
+                          <div class="pf-split-2">
+                            <div class="pf-field"><label for="home-crop-w">Width (px)</label><input id="home-crop-w" type="number" step="any" name="w" min="2"></div>
+                            <div class="pf-field"><label for="home-crop-h">Height (px)</label><input id="home-crop-h" type="number" step="any" name="h" min="2"></div>
+                          </div>
+                          <input type="hidden" name="units" value="pixels">
+                          <div class="pf-cta-row">
+                            <button type="submit" class="button-primary">Crop screenshot</button>
+                            <button type="submit" name="download" value="1" class="button">Download PNG</button>
+                          </div>
+                        </form>
+                      </section>
+                    </div>
+                  </div>
+                </details>
               </div>
             </section>
             """?

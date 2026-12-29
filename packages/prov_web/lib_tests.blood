@@ -946,6 +946,142 @@ test "prov_web Swiss Provenance Facts UI: tokens, pure-CSS theme toggle, sample 
     }
 }
 
+test "prov_web regression: HTTP 431 limits, Referrer-Policy, and Origin:null Sec-Fetch-Site policy" {
+    // 1. Cloud reverse-proxy friendly head/header limits (HTTP 431 regression)
+    let cfg = build_http_server_config(prov_types.MAX_MULTIPART_BODY_BYTES)
+    assert cfg.max_head >= 65_536u64
+    assert cfg.max_headers >= 128u64
+    assert MAX_SERVER_HEAD_BYTES >= 65_536u64
+    assert MAX_SERVER_HEADERS >= 128u64
+
+    // 2. Referrer-Policy: same-origin for HTML (preserves same-origin POST Origin),
+    //    no-referrer for API/asset CSPs.
+    let html_res = apply_security_headers(http.Response.text(200u16, "<p>ok</p>"), HTML_CSP)
+    assert html_res.header("Referrer-Policy") == .Some("same-origin")
+    assert html_res.header("Content-Security-Policy") == .Some(HTML_CSP)
+    assert HTML_CSP.contains("script-src 'none'")
+    let api_res = apply_security_headers(http.Response.text(200u16, "ok"), API_CSP)
+    assert api_res.header("Referrer-Policy") == .Some("no-referrer")
+    assert api_res.header("Content-Security-Policy") == .Some(API_CSP)
+
+    // 3. Origin: null + Sec-Fetch-Site: same-origin (matching Host) accepted; cross-site/missing rejected.
+    provide { std.sys.SystemFs, FixedTestClock(70_000_000_000u64) } {
+        let state = make_test_state()
+        state.allowed_origins = ["http://127.0.0.1:8080".clone()]
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            let ok_req = http.TestReq.post("/url-check")
+                .host("127.0.0.1:8080")
+                .header("Origin", "null")
+                .header("Sec-Fetch-Site", "same-origin")
+                .body_text("url=https%3A%2F%2Fexample.com%2Fphoto.jpg")
+            let ok_res = http.call_req(ok_req, test_http_cfg())
+            assert ok_res.status == 200u16
+            assert_test_res_security_headers(ok_res, HTML_CSP)
+            assert_zero_js_html(ok_res.body_text()?)
+
+            let xs_req = http.TestReq.post("/url-check")
+                .host("127.0.0.1:8080")
+                .header("Origin", "null")
+                .header("Sec-Fetch-Site", "cross-site")
+                .body_text("url=https%3A%2F%2Fexample.com%2Fphoto.jpg")
+            let xs_res = http.call_req(xs_req, test_http_cfg())
+            assert xs_res.status == 403u16
+            assert_test_res_security_headers(xs_res, HTML_CSP)
+            assert xs_res.body_text()?.contains("Cross-site request blocked")
+
+            let no_sfs_req = http.TestReq.post("/url-check")
+                .host("127.0.0.1:8080")
+                .header("Origin", "null")
+                .body_text("url=https%3A%2F%2Fexample.com%2Fphoto.jpg")
+            let no_sfs_res = http.call_req(no_sfs_req, test_http_cfg())
+            assert no_sfs_res.status == 403u16
+            assert_test_res_security_headers(no_sfs_res, HTML_CSP)
+
+            let wrong_host_req = http.TestReq.post("/url-check")
+                .host("attacker.example")
+                .header("Origin", "null")
+                .header("Sec-Fetch-Site", "same-origin")
+                .body_text("url=https%3A%2F%2Fexample.com%2Fphoto.jpg")
+            let wrong_host_res = http.call_req(wrong_host_req, test_http_cfg())
+            assert wrong_host_res.status == 403u16
+        }
+    }
+}
+
+test "prov_web quota persistence: PROV_QUOTA_STATE_PATH write/reload, UTC rollover, corrupt fail-closed & temp cleanup" {
+    // Env path parsing preserves unset/empty as exact in-memory behavior.
+    assert parse_quota_state_path_env(.None).is_none()
+    assert parse_quota_state_path_env(.Some("   ")).is_none()
+    assert parse_quota_state_path_env(.Some(" /tmp/quota.json ")) == .Some("/tmp/quota.json")
+
+    provide { std.sys.SystemFs, FixedTestClock(71_000_000_000u64) } {
+        let base = "/tmp/opencode/prov-web-quota-test"
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Fs.make_dir_all(base)?
+        let state_path = std.path.join(base, "quota-state.json")
+        let tmp_sibling = "${state_path}.tmp"
+
+        let day1_ts = 1_798_588_700i64 // 2026-12-29T23:58:20Z
+        let day2_ts = day1_ts + 200i64 // 2026-12-30T00:01:40Z
+
+        // 1. Reserve + persist atomically with ONLY utc_day + counts.{openai,google}
+        let qstore = ProviderQuotaStore {}
+        let r1 = reserve_daily_quota_persisted(mut qstore, .Some(state_path.clone()), "openai-provenance", 2u64, day1_ts)
+        assert r1.ok && r1.used == 1u64 && r1.remaining == 1u64 && r1.day_key == "2026-12-29"
+        assert std.sys.Fs.exists(state_path)?
+        assert !std.sys.Fs.exists(tmp_sibling)?
+        let saved1 = std.sys.Fs.read_text(state_path)?
+        assert saved1.contains("\"utc_day\":\"2026-12-29\"")
+        assert saved1.contains("\"counts\":{\"openai\":1,\"google\":0}")
+        assert !saved1.contains("sk-")
+        assert !saved1.contains("image")
+        assert !saved1.contains("ip")
+
+        // 2. Reload from disk into a fresh store: quota enforcement continues across restart
+        let qstore_reloaded = ProviderQuotaStore {}
+        let loaded = hydrate_quota_store_from_file(mut qstore_reloaded, state_path.clone())
+        assert loaded.status == .Loaded
+        assert loaded.utc_day == "2026-12-29"
+        assert loaded.openai == 1u64 && loaded.google == 0u64
+        assert !qstore_reloaded.corrupt_state
+        let r2 = reserve_daily_quota_persisted(mut qstore_reloaded, .Some(state_path.clone()), "openai-provenance", 2u64, day1_ts + 10i64)
+        assert r2.ok && r2.used == 2u64 && r2.remaining == 0u64
+        let r3 = reserve_daily_quota_persisted(mut qstore_reloaded, .Some(state_path.clone()), "openai-provenance", 2u64, day1_ts + 20i64)
+        assert !r3.ok
+        let _ = reserve_daily_quota_persisted(mut qstore_reloaded, .Some(state_path.clone()), "google-watermark-check", 5u64, day1_ts + 30i64)
+
+        // 3. UTC day rollover resets per-day count and persists the new UTC day
+        let r4 = reserve_daily_quota_persisted(mut qstore_reloaded, .Some(state_path.clone()), "openai-provenance", 2u64, day2_ts)
+        assert r4.ok && r4.used == 1u64 && r4.day_key == "2026-12-30"
+        assert !std.sys.Fs.exists(tmp_sibling)?
+        let saved2 = std.sys.Fs.read_text(state_path)?
+        assert saved2.contains("\"utc_day\":\"2026-12-30\"")
+        assert saved2.contains("\"counts\":{\"openai\":1,\"google\":0}")
+
+        // 4. In-memory fallback when path is unset still works exactly as before
+        let mem_store = ProviderQuotaStore {}
+        let rm1 = reserve_daily_quota_persisted(mut mem_store, .None, "openai-provenance", 1u64, day1_ts)
+        assert rm1.ok && rm1.used == 1u64
+        let rm2 = reserve_daily_quota_persisted(mut mem_store, .None, "openai-provenance", 1u64, day1_ts + 1i64)
+        assert !rm2.ok
+
+        // 5. Corrupt state fails closed safely without crashing startup
+        std.sys.write_text(state_path.clone(), "{not-json")?
+        let corrupt_store = ProviderQuotaStore {}
+        let bad_load = hydrate_quota_store_from_file(mut corrupt_store, state_path.clone())
+        assert bad_load.status == .Corrupt
+        assert corrupt_store.corrupt_state
+        let blocked = reserve_daily_quota(mut corrupt_store, "openai-provenance", 5u64, day1_ts)
+        assert !blocked.ok
+
+        // 6. Cleanup temp test file and directory
+        std.sys.Fs.remove(state_path)?
+        assert !std.sys.Fs.exists(state_path)?
+        std.sys.Fs.remove_tree(base)?
+        assert !std.sys.Fs.exists(base)?
+    }
+}
+
 test "prov_web GET /sample-asset: allowlisted thumbnails served with nosniff + private cache, path traversal blocked" {
     provide { std.sys.SystemFs, FixedTestClock(31_000_000_000u64) } {
         let state = make_test_state()

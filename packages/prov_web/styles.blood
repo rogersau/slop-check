@@ -677,7 +677,7 @@ pub fn stylesheet_css() -> str {
       color: var(--ink);
     }
 
-    input[type="file"], input[type="url"], input[type="text"] {
+    input[type="file"], input[type="url"], input[type="text"], input[type="number"] {
       width: 100%;
       min-height: 44px;
       padding: 8px 11px;
@@ -2150,6 +2150,59 @@ pub fn stylesheet_css() -> str {
       line-height: 1.4;
     }
 
+    /* ---------- Zero-JS Forensic Tools (Loupe / Rectify / Screenshot Crop) ---------- */
+    .tool-preview-img {
+      display: block;
+      width: 100%;
+      max-height: 360px;
+      object-fit: contain;
+      background: #0e0e0c;
+    }
+    .loupe-click-wrap {
+      overflow-x: auto;
+      max-width: 100%;
+      border: 2px solid var(--line-strong);
+      background: #0e0e0c;
+      padding: 6px;
+    }
+    .loupe-click-img {
+      display: block;
+      width: auto;
+      max-width: none;
+      height: auto;
+      cursor: crosshair;
+    }
+    .loupe-canvas-img {
+      display: block;
+      width: auto;
+      max-width: 100%;
+      height: auto;
+      image-rendering: pixelated;
+      border: 2px solid var(--line-strong);
+      background: #0e0e0c;
+    }
+    .loupe-readout { display: grid; gap: 12px; align-content: start; }
+    .loupe-swatch-row { display: flex; align-items: center; gap: 12px; }
+    .loupe-swatch-img {
+      width: 64px;
+      height: 48px;
+      object-fit: cover;
+      border: 2px solid var(--line-strong);
+      image-rendering: pixelated;
+      flex: none;
+    }
+    .loupe-hex {
+      font-family: var(--font-mono);
+      font-size: 1.25rem;
+      font-weight: 900;
+      color: var(--ink);
+    }
+    .tool-forms-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
     /* ---------- Embedded EXIF Thumbnail Side-by-Side & Capture Previews ---------- */
     .thumb-compare-grid,
     .capture-preview-grid {
@@ -2248,7 +2301,8 @@ pub fn stylesheet_css() -> str {
       .forensic-channels-grid,
       .ghost-frames-grid,
       .thumb-compare-grid,
-      .capture-preview-grid {
+      .capture-preview-grid,
+      .tool-forms-grid {
         grid-template-columns: minmax(0, 1fr);
       }
       .forensic-bitplanes-grid,
