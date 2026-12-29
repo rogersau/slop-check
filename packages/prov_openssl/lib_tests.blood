@@ -1,0 +1,9 @@
+namespace prov_openssl
+
+test "prov_openssl scaffold smoke: OpenSSL 3 available and rejects malformed SPKI" {
+    provide { OpenSslSys } {
+        assert openssl_available()
+        let res = verify_signature_openssl(.Es512, [0x30u8, 0x00u8], [1u8, 2u8], [3u8, 4u8])
+        assert res == .UnsupportedOrError
+    }
+}

@@ -1,0 +1,22 @@
+/// Pure-Blood WebAssembly entrypoint (`wasm32-unknown-unknown --emit cdylib` with zero host
+/// imports AND `wasm32-wasip1` WASI binary) wrapping ONLY the 5 pure core packages
+/// (`prov_types`, `prov_formats`, `prov_c2pa`, `prov_forensics`, `prov_domain`).
+Package {
+    name: "prov_wasm"
+    version: "0.1.0"
+    entry: "prov_wasm.main"
+    caps: [.Fs, .Stdio]
+    ffi: Ffi {
+        symbols: [
+            "prov_wasm_abi_version",
+            "prov_wasm_probe_bytes",
+        ]
+    }
+    deps: [
+        Dep { name: "prov_types" }
+        Dep { name: "prov_formats" }
+        Dep { name: "prov_c2pa", caps: [.Fs] }
+        Dep { name: "prov_forensics" }
+        Dep { name: "prov_domain" }
+    ]
+}

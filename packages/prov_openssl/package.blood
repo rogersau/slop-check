@@ -1,0 +1,23 @@
+/// Optional native Linux OpenSSL 3.0+ (`libcrypto`) C2PA cryptographic verification shim
+/// (`caps: []`, zero `std.Unsafe`). Supports ES256 (P-256), ES384 (P-384), ES512 (P-521),
+/// PS256/PS384/PS512 (RSA-PSS), RS256/RS384/RS512 (RSA PKCS#1 v1.5), and Ed25519 via an
+/// isolated `OSSL_LIB_CTX`, keeping the 5 pure core packages 100% Wasm-portable.
+Package {
+    name: "prov_openssl"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "prov_types" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_ossl_available",
+            "blood_ossl_verify_spki_sig",
+        ]
+        linux: Link {
+            c_sources: ["openssl_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["crypto"]
+        }
+    }
+}

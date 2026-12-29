@@ -1,0 +1,6 @@
+namespace prov_wasm
+
+test "prov_wasm scaffold smoke: ABI version and probe mask" {
+    assert prov_wasm_abi_version() == 1u32
+    assert probe_bytes_mask([]) == 0u32
+}

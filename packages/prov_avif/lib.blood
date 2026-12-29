@@ -1,0 +1,75 @@
+namespace prov_avif
+
+/// Default single-edge safety limit for AVIF/HEIF decoding.
+pub const DEFAULT_AVIF_MAX_DIM: u32 = 8192u32
+
+/// Narrow `extern service` binding the C11 `dlopen("libheif.so.1")` shim.
+/// Zero `std.Unsafe`: all crossings use slices and scalar out-params.
+pub shareable extern service AvifSys {
+    priv fn is_available() -> i32 = "blood_avif_is_available"
+    priv fn probe_dims(
+        data: [u8],
+        max_dim: u32,
+        mut out_w: u32,
+        mut out_h: u32,
+    ) -> i32 = "blood_avif_probe_dims"
+    priv fn decode_rgba(
+        data: [u8],
+        max_dim: u32,
+        mut out: [u8],
+        mut out_w: u32,
+        mut out_h: u32,
+    ) -> i32 = "blood_avif_decode_rgba"
+}
+
+/// Returns `true` when `libheif.so.1` with an AV1 decoder plugin is available at runtime.
+pub fn is_avif_decoder_available() -> bool needs { AvifSys } {
+    AvifSys.is_available() == 1i32
+}
+
+/// Probes primary image dimensions of an AVIF/HEIF buffer without decoding pixels.
+pub fn probe_avif_dimensions(bytes: [u8], max_dim: u32) -> Option<(u32, u32)> needs { AvifSys } {
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    let w = 0u32
+    let h = 0u32
+    if AvifSys.probe_dims(bytes, max_dim, mut w, mut h) != 0i32 {
+        return .None
+    }
+    if w == 0u32 || h == 0u32 {
+        return .None
+    }
+    .Some((w, h))
+}
+
+/// Decodes an AVIF/HEIF byte buffer to RGBA8 `image.Image` respecting dimension and pixel caps.
+pub fn decode_avif_rgba_bounded(
+    bytes: [u8],
+    max_dim: u32,
+    max_pixels: u64,
+) -> Option<image.Image> needs { AvifSys } {
+    let .Some((w, h)) = probe_avif_dimensions(bytes, max_dim) else {
+        return .None
+    }
+    let px_count = w.to_u64() * h.to_u64()
+    if px_count == 0u64 || px_count > max_pixels {
+        return .None
+    }
+    let out_len = px_count * 4u64
+    let pixels = std.Vec.zeroed_u8(out_len)
+    let dw = 0u32
+    let dh = 0u32
+    if AvifSys.decode_rgba(bytes, max_dim, mut pixels, mut dw, mut dh) != 0i32 {
+        return .None
+    }
+    if dw != w || dh != h {
+        return .None
+    }
+    .Some(image.Image { w: dw, h: dh, pixels: move pixels })
+}
+
+/// Decodes an AVIF/HEIF byte buffer to RGBA8 `image.Image` using `prov_types.MAX_PIXELS`.
+pub fn decode_avif_rgba(bytes: [u8]) -> Option<image.Image> needs { AvifSys } {
+    decode_avif_rgba_bounded(bytes, DEFAULT_AVIF_MAX_DIM, prov_types.MAX_PIXELS)
+}

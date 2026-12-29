@@ -1,0 +1,16 @@
+/// Interactive 100% pure-Blood terminal UI (`prov_cli tui <file>`) built on Blood's built-in
+/// `pkg/tui` (`0` JS, `0` C sources). Headless-testable via `tui.TestApp`.
+Package {
+    name: "prov_tui"
+    version: "0.1.0"
+    caps: [.Env, .Fs]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "prov_types" }
+        Dep { name: "prov_formats" }
+        Dep { name: "prov_c2pa", caps: [.Fs] }
+        Dep { name: "prov_forensics" }
+        Dep { name: "prov_domain" }
+    ]
+}

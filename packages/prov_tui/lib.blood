@@ -1,0 +1,36 @@
+namespace prov_tui
+
+/// Interactive messages for the Slop Check Provenance Facts TUI viewer.
+@derive(Copy, Eq, Show)
+pub enum TuiMsg {
+    SelectTab { idx: u64 }
+    Quit
+}
+
+/// Immutable view state rendered by `draw_inspector`.
+pub struct InspectorViewState {
+    pub title: str
+    pub headline: str
+    pub active_tab: u64 = 0u64
+}
+
+/// Renders the Swiss Provenance Facts terminal frame into `v`.
+pub fn draw_inspector(state: InspectorViewState, mut v: tui.View<TuiMsg>) {
+    let tabs: Vec<tui.kit.TabItem> = [
+        tui.kit.TabItem { label: "1:Overview" }
+        tui.kit.TabItem { label: "2:Container" }
+        tui.kit.TabItem { label: "3:Forensics" }
+        tui.kit.TabItem { label: "4:C2PA" }
+    ]
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        tui.kit.status_bar(mut v, "hdr", "SLOP CHECK · PROVENANCE FACTS", state.title)
+        tui.kit.tabs(mut v, "tabs", tabs, state.active_tab)
+        tui.kit.panel(mut v, "body", "Verdict") { mut v =>
+            v.text(state.headline, .{ bold: true })
+        }
+        tui.kit.key_hints(mut v, "keys", [
+            tui.kit.KeyHint { key: "1-4", label: "Tabs" }
+            tui.kit.KeyHint { key: "q", label: "Quit" }
+        ])
+    }
+}

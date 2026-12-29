@@ -1,0 +1,47 @@
+namespace prov_wasm
+
+/// Stable ABI version constant for the freestanding `prov_wasm` C/Wasm export surface.
+pub const PROV_WASM_ABI_VERSION: u32 = 1u32
+
+/// Pure probe helper shared by `@export("prov_wasm_probe_bytes")`, WASI `main`, and native tests.
+/// Bitmask: bit 0 = valid image container, bit 1 = C2PA manifest present, bit 2 = decodable dims.
+pub fn probe_bytes_mask(data: [u8]) -> u32 {
+    let fmt = prov_formats.analyze_formats(data, .None)
+    let c2pa = prov_c2pa.analyze_c2pa(data, [])
+    let dims = prov_forensics.probe_dimensions(data)
+    let _hl = prov_domain.default_no_signals_headline()
+    let mask = 0u32
+    if fmt is .Ok(_) {
+        mask = mask | 1u32
+    }
+    if c2pa.manifest_present {
+        mask = mask | 2u32
+    }
+    if dims is .Some(_) {
+        mask = mask | 4u32
+    }
+    mask
+}
+
+@export("prov_wasm_abi_version")
+pub fn prov_wasm_abi_version() -> u32 {
+    PROV_WASM_ABI_VERSION
+}
+
+@export("prov_wasm_probe_bytes")
+pub fn prov_wasm_probe_bytes(data: [u8]) -> u32 {
+    probe_bytes_mask(data)
+}
+
+/// WASI (`wasm32-wasip1`) smoke entrypoint.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let png_sig: [u8] = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+    let sha = prov_formats.sha256_hex(png_sig)
+    let mask = probe_bytes_mask(png_sig)
+    try {
+        std.sys.Stdio.write_out("prov_wasm v${PROV_WASM_ABI_VERSION} mask=${mask} sha=${sha}\n")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}

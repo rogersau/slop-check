@@ -1,0 +1,76 @@
+namespace prov_openssl
+
+/// Supported C2PA / X.509 signature algorithms verified via OpenSSL 3 `libcrypto`.
+@derive(Copy, Eq, Show)
+pub enum OpenSslSigAlg {
+    Es256
+    Es384
+    Es512
+    Ps256
+    Ps384
+    Ps512
+    Rs256
+    Rs384
+    Rs512
+    Ed25519
+}
+
+/// Outcome of an OpenSSL 3 signature verification call.
+@derive(Copy, Eq, Show)
+pub enum OpenSslVerifyResult {
+    Valid
+    Invalid
+    UnsupportedOrError
+}
+
+/// Narrow `extern service` binding the C11 OpenSSL 3 `libcrypto` shim.
+/// Zero `std.Unsafe`: all crossings use slices and integer scalars.
+pub shareable extern service OpenSslSys {
+    priv fn available() -> i32 = "blood_ossl_available"
+    priv fn verify_spki_sig(
+        alg: u32,
+        spki_der: [u8],
+        message: [u8],
+        signature: [u8],
+    ) -> i32 = "blood_ossl_verify_spki_sig"
+}
+
+priv fn alg_code(alg: OpenSslSigAlg) -> u32 {
+    match alg {
+        .Es256 => 1u32
+        .Es384 => 2u32
+        .Es512 => 3u32
+        .Ps256 => 4u32
+        .Ps384 => 5u32
+        .Ps512 => 6u32
+        .Rs256 => 7u32
+        .Rs384 => 8u32
+        .Rs512 => 9u32
+        .Ed25519 => 10u32
+    }
+}
+
+/// Returns `true` when OpenSSL 3 `libcrypto` and its default provider initialize cleanly.
+pub fn openssl_available() -> bool needs { OpenSslSys } {
+    OpenSslSys.available() == 1i32
+}
+
+/// Verifies a signature against an ASN.1 DER SubjectPublicKeyInfo (`spki_der`) using OpenSSL 3.
+pub fn verify_signature_openssl(
+    alg: OpenSslSigAlg,
+    spki_der: [u8],
+    message: [u8],
+    signature: [u8],
+) -> OpenSslVerifyResult needs { OpenSslSys } {
+    if spki_der.len() == 0u64 || signature.len() == 0u64 {
+        return .UnsupportedOrError
+    }
+    let rc = OpenSslSys.verify_spki_sig(alg_code(alg), spki_der, message, signature)
+    if rc == 1i32 {
+        .Valid
+    } else if rc == 0i32 {
+        .Invalid
+    } else {
+        .UnsupportedOrError
+    }
+}

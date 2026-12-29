@@ -1,0 +1,24 @@
+/// Optional native AVIF/AV1 (and HEIC) pixel decoder via dynamic `dlopen("libheif.so.1")`
+/// C11 shim (`caps: []`, zero `std.Unsafe`). Gracefully reports unavailable when `libheif.so.1`
+/// is absent at runtime, keeping the 5 pure core packages 100% Wasm-portable.
+Package {
+    name: "prov_avif"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "prov_types" }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_avif_is_available",
+            "blood_avif_probe_dims",
+            "blood_avif_decode_rgba",
+        ]
+        linux: Link {
+            c_sources: ["avif_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["dl"]
+        }
+    }
+}

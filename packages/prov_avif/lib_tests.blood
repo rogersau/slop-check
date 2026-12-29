@@ -1,0 +1,9 @@
+namespace prov_avif
+
+test "prov_avif scaffold smoke: probe rejects empty and garbage bytes cleanly" {
+    provide { AvifSys } {
+        let _avail = is_avif_decoder_available()
+        assert decode_avif_rgba([]) is .None
+        assert decode_avif_rgba([0u8, 1u8, 2u8, 3u8]) is .None
+    }
+}

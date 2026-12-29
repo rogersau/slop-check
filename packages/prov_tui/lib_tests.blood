@@ -1,0 +1,14 @@
+namespace prov_tui
+
+test "prov_tui scaffold smoke: headless TestApp renders Swiss tabs and headline" {
+    let app = tui.TestApp.new<TuiMsg>(80u16, 18u16)
+    let st = InspectorViewState {
+        title: "signed-photo.jpg"
+        headline: prov_domain.default_no_signals_headline().title
+        active_tab: 0u64
+    }
+    app.draw { mut v => draw_inspector(st, mut v) }
+    assert app.contains("SLOP CHECK")
+    assert app.contains("1:Overview")
+    assert app.contains("No background information found")
+}
