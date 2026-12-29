@@ -1,0 +1,837 @@
+namespace prov_tui
+
+// Pure Elm-architecture state model, deterministic local analysis orchestration,
+// on-demand deep pixel forensics, opt-in local-only sensitive reveal, and keyboard
+// event routing for the Swiss "SLOP CHECK · PROVENANCE FACTS" terminal inspector.
+//
+// Invariants:
+// - Exact received `image_bytes` are stored read-only and never mutated or re-encoded
+//   before detector calls.
+// - Zero external network egress: remote C2PA manifests and URLs are never fetched.
+// - `sensitive_revealed` defaults to `false`; GPS coordinates, unredacted prompts,
+//   personal/device PII, and raw container printable strings are NEVER loaded or
+//   rendered unless the user explicitly toggles `r`.
+// - `NEGATIVE_CAVEAT` is always preserved on the sanitised `FullAnalysisReport`.
+
+pub const TAB_COUNT: u64 = 5u64
+pub const TAB_OVERVIEW: u64 = 0u64
+pub const TAB_C2PA: u64 = 1u64
+pub const TAB_FORENSICS: u64 = 2u64
+pub const TAB_CONTAINER: u64 = 3u64
+pub const TAB_PRIVACY: u64 = 4u64
+
+pub const HIST_CANVAS_TAG: u32 = 101u32
+
+priv const MAX_SCROLL_OFFSET: u32 = 4096u32
+priv const MAX_LOCAL_PRINTABLE_STRINGS: u64 = 48u64
+
+/// Interactive Elm messages for the Slop Check Provenance Facts TUI viewer.
+@derive(Copy, Eq, Show)
+pub enum TuiMsg {
+    SelectTab { idx: u64 }
+    NextTab
+    PrevTab
+    ScrollBy { delta: i32 }
+    ScrollTop
+    ScrollBottom
+    ToggleDeepForensics
+    ToggleSensitiveReveal
+    ToggleHelp
+    CloseHelp
+    Quit
+}
+
+/// On-demand deep pixel forensics telemetry (computed only when user presses `d`).
+pub struct DeepForensicsState {
+    pub computed: bool = false
+    pub enabled: bool = false
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub pixel_forensics: Option<prov_types.PixelForensicsReport> = .None
+    pub ela_quality: u32 = 90u32
+    pub ela_mean_diff: Option<f64> = .None
+    pub ela_p95_diff: Option<f64> = .None
+    pub ela_max_diff: Option<f64> = .None
+    pub ela_regional_ratio: Option<f64> = .None
+    pub ela_hotspot_fraction: Option<f64> = .None
+    pub ela_status: Option<prov_types.PixelSignalStatus> = .None
+    pub ela_summary: str = ""
+    pub srm_global_std: Option<f64> = .None
+    pub srm_block_cv: Option<f64> = .None
+    pub srm_variance_ratio: Option<f64> = .None
+    pub srm_chroma_luma_ratio: Option<f64> = .None
+    pub srm_status: Option<prov_types.PixelSignalStatus> = .None
+    pub srm_summary: str = ""
+    pub fft_slope: Option<f64> = .None
+    pub fft_spike_ratio: Option<f64> = .None
+    pub fft_mid_high_ratio: Option<f64> = .None
+    pub fft_periodic_status: Option<prov_types.PixelSignalStatus> = .None
+    pub fft_periodic_summary: str = ""
+    pub fft_rolloff_summary: str = ""
+    pub histogram: Option<prov_forensics.ChannelHistogram256> = .None
+    pub copy_move: Option<prov_forensics.CopyMoveDetailedResult> = .None
+    pub recapture: Option<prov_forensics.RecaptureDetailedReport> = .None
+    pub screenshot_crop: Option<prov_forensics.ScreenshotCropResult> = .None
+    pub poster_quad: Option<prov_forensics.HybridPosterQuadResult> = .None
+    pub error: Option<str> = .None
+}
+
+/// Complete Elm model for the Provenance Facts Terminal Inspector.
+pub struct InspectorModel {
+    pub input_path: str
+    pub display_name: str
+    pub image_bytes: Vec<u8>
+    pub trust_pem_bytes: Vec<u8>
+    pub weights_opt: Option<Vec<u8>> = .None
+    pub report: prov_types.FullAnalysisReport
+    pub plain_explanation: prov_domain.PlainExplanation
+    pub evidence_guide: prov_domain.EvidenceGuide
+    pub recorded_history: Option<prov_domain.RecordedHistory> = .None
+    pub exif_thumb_detail: prov_forensics.ExifThumbnailDetailedReport
+    pub deep: DeepForensicsState = DeepForensicsState {}
+    pub sensitive_revealed: bool = false
+    pub sensitive_details: Option<prov_types.SensitiveLocalDetails> = .None
+    pub local_printable_strings: Vec<prov_types.PrintableStringItem> = []
+    pub active_tab: u64 = 0u64
+    pub scroll_y: [u32; 5] = [0u32, 0u32, 0u32, 0u32, 0u32]
+    pub show_help: bool = false
+    pub status_notice: str = ""
+    pub validation_error: Option<prov_types.ValidationError> = .None
+    pub quit_requested: bool = false
+}
+
+// =========================================================================
+// Shared Formatting & Helper Utilities
+// =========================================================================
+
+pub fn basename_of(path: str) -> str {
+    let n = path.len()
+    if n == 0u64 {
+        return "specimen"
+    }
+    let last_sep = n
+    for i in 0u64..n {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            last_sep = i
+        }
+    }
+    if last_sep == n {
+        return path.clone()
+    }
+    if last_sep + 1u64 >= n {
+        return path.clone()
+    }
+    path[(last_sep + 1u64)..n].clone()
+}
+
+pub fn format_bytes_human(bytes: u64) -> str {
+    if bytes < 1024u64 {
+        return "$bytes B"
+    }
+    if bytes < 1_048_576u64 {
+        let kb = (bytes + 512u64) / 1024u64
+        return "$kb KB"
+    }
+    let mb = bytes.to_f64() / 1_048_576.0
+    let s = std.text.fmt_f64_fixed(mb, 2u64)
+    "$s MB"
+}
+
+pub fn format_hex_offset(off: u64) -> str {
+    let b = std.text.Builder.with_capacity(10u64)
+    b.push_str("0x")
+    let width = if off > 0x00FF_FFFFu64 { 8u64 } else { 6u64 }
+    let i = width
+    while i > 0u64 {
+        i = i - 1u64
+        let shift = (i * 4u64).to_u32()
+        let nib = (off >> shift) & 0xFu64
+        let ch: u8 = if nib < 10u64 {
+            (48u64 + nib).to_u8()
+        } else {
+            (65u64 + (nib - 10u64)).to_u8()
+        }
+        if ch < 128u8 {
+            b.push_byte(ch)
+        }
+    }
+    b.finish()
+}
+
+pub fn fmt_f64_clean(val: f64, decimals: u64) -> str {
+    if !std.f64.is_finite(val) {
+        return "n/a"
+    }
+    std.text.fmt_f64_fixed(val, decimals)
+}
+
+pub fn fmt_pct_ratio(ratio_0_to_1: f64, decimals: u64) -> str {
+    if !std.f64.is_finite(ratio_0_to_1) {
+        return "n/a"
+    }
+    let pct = std.f64.clamp(ratio_0_to_1 * 100.0, 0.0, 100.0)
+    let s = std.text.fmt_f64_fixed(pct, decimals)
+    "$s%"
+}
+
+pub fn truncate_ascii_safe(s: str, max_chars: u64) -> str {
+    if s.len() <= max_chars {
+        return s.clone()
+    }
+    if max_chars <= 1u64 {
+        return "…"
+    }
+    let cut = std.text.floor_char_boundary(s, max_chars - 1u64)
+    let prefix = s[0u64..cut].clone()
+    "${prefix}…"
+}
+
+pub fn active_scroll_y(model: InspectorModel) -> u32 {
+    if model.active_tab < TAB_COUNT {
+        model.scroll_y[model.active_tab]
+    } else {
+        0u32
+    }
+}
+
+priv fn clone_slice_to_vec(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        out.push(bytes[i])
+    }
+    out
+}
+
+priv fn trust_snapshot_from_pem(trust_pem_bytes: [u8]) -> prov_types.C2paTrustSnapshot {
+    let sha = prov_formats.sha256_hex(trust_pem_bytes)
+    let count = prov_c2pa.parse_pem_certificate_count(trust_pem_bytes)
+    if sha == prov_types.TRUST_SNAPSHOT_SHA256 && count == prov_types.TRUST_SNAPSHOT_CERT_COUNT {
+        return prov_types.C2paTrustSnapshot {}
+    }
+    prov_types.C2paTrustSnapshot {
+        source: "local-pem"
+        retrieved_at: "custom"
+        sha256: move sha
+        certificate_count: count
+    }
+}
+
+priv fn has_screenshot_clue(fc: prov_types.ForensicContext) -> bool {
+    for clue in fc.delivery_clues {
+        if clue.id == "retina-screenshot" || clue.id == "screenshot" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn map_recapture_ctx(rc: prov_forensics.RecaptureDetailedReport) -> Option<prov_domain.RecaptureContext> {
+    let likelihood = if rc.likelihood_tier == "likely-print-recapture" {
+        prov_domain.RecaptureLikelihood.LikelyPrintRecapture
+    } else if rc.likelihood_tier == "possible-print-or-screen" {
+        prov_domain.RecaptureLikelihood.PossiblePrintOrScreen
+    } else {
+        prov_domain.RecaptureLikelihood.None
+    }
+    if likelihood == .None {
+        return .None
+    }
+    let surface = if rc.surface_classification == "likely-print" {
+        prov_domain.RecaptureSurface.LikelyPrint
+    } else if rc.surface_classification == "likely-screen" {
+        prov_domain.RecaptureSurface.LikelyScreen
+    } else if rc.surface_classification == "ambiguous-print-or-screen" {
+        prov_domain.RecaptureSurface.AmbiguousPrintOrScreen
+    } else {
+        prov_domain.RecaptureSurface.None
+    }
+    .Some(prov_domain.RecaptureContext {
+        likelihood
+        surface
+        summary: rc.summary.clone()
+        screen_vs_print_note: rc.screen_vs_print_note.clone()
+    })
+}
+
+priv fn map_screenshot_ctx(sc: prov_forensics.ScreenshotCropResult) -> Option<prov_domain.ScreenshotContext> {
+    if !sc.detected {
+        return .None
+    }
+    let layout_kind = if sc.kind == "letterbox" {
+        prov_domain.ScreenshotLayoutKind.Letterbox
+    } else if sc.kind == "social-feed" {
+        prov_domain.ScreenshotLayoutKind.SocialFeed
+    } else if sc.kind == "mixed-chrome" {
+        prov_domain.ScreenshotLayoutKind.MixedChrome
+    } else {
+        prov_domain.ScreenshotLayoutKind.None
+    }
+    .Some(prov_domain.ScreenshotContext {
+        detected: true
+        layout_kind
+        removed_area_fraction: sc.removed_area_fraction
+        summary: sc.summary.clone()
+    })
+}
+
+priv fn decode_bounded_image(bytes: [u8]) -> Option<image.Image> {
+    let caps = image.Caps { max_pixels: prov_types.PREVIEW_PIXEL_LIMIT, max_chunks: 4096u64 }
+    let .Some(hdr) = image.probe(bytes, caps) else { return .None }
+    if hdr.w == 0u32 || hdr.h == 0u32 { return .None }
+    if hdr.w > prov_types.MAX_SIDE || hdr.h > prov_types.MAX_SIDE { return .None }
+    let pixels = hdr.w.to_u64() * hdr.h.to_u64()
+    if pixels > prov_types.PREVIEW_PIXEL_LIMIT || pixels > prov_types.MAX_PIXELS { return .None }
+    try {
+        let decoded = image.decode(bytes, caps)?
+        .Some(move decoded)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+}
+
+priv fn derive_plain_for_report(
+    report: prov_types.FullAnalysisReport,
+    evidence: prov_domain.EvidenceGuide,
+    recapture_ctx: Option<prov_domain.RecaptureContext>,
+    screenshot_ctx: Option<prov_domain.ScreenshotContext>,
+) -> prov_domain.PlainExplanation {
+    prov_domain.build_plain_explanation(prov_domain.PlainExplanationInput {
+        headline: report.headline.clone()
+        evidence: .Some(evidence.clone())
+        fusion: .Some(report.signal_fusion.clone())
+        forensics: report.forensic_context.clone()
+        privacy: .Some(report.privacy_summary.clone())
+        recapture: recapture_ctx.clone()
+        screenshot_context: screenshot_ctx.clone()
+        can_scrub_metadata: true
+        input_method: "file"
+        scanned_at_utc: if report.scanned_at_utc.is_empty() { .None } else { .Some(report.scanned_at_utc.clone()) }
+    })
+}
+
+// =========================================================================
+// 1. Model Initialization (`init_model`)
+// =========================================================================
+
+/// Initializes a pure, testable `InspectorModel` over exact received bytes.
+/// Runs fast local provenance, C2PA, metadata, container, JPEG DQT, watermark,
+/// pHash/dHash, and EXIF thumbnail checks automatically without network egress.
+/// Leaves Deep Forensics (`d`) and Sensitive Reveal (`r`) OFF by default.
+pub fn init_model(
+    input_path: str,
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    weights_opt: Option<[u8]>,
+) -> InspectorModel {
+    let display_name = basename_of(input_path)
+    let kept_bytes = clone_slice_to_vec(image_bytes)
+    let kept_pem = clone_slice_to_vec(trust_pem_bytes)
+    let kept_weights: Option<Vec<u8>> = match weights_opt {
+        .Some(w) => .Some(clone_slice_to_vec(w))
+        .None => .None
+    }
+
+    let sha256 = prov_formats.sha256_hex(image_bytes)
+    let empty_thumb = prov_forensics.ExifThumbnailDetailedReport {
+        report: prov_types.ExifThumbnailReport {}
+    }
+
+    let val_res = prov_formats.validate_image_bytes(image_bytes)
+    let image_info = match move val_res {
+        .Ok(info) => move info
+        .Err(err) => {
+            let err_report = prov_domain.assemble_report(prov_domain.AssembleReportInput {
+                scan_id: "tui-local"
+                input_method: "file"
+                sha256: move sha256
+                image_info: .None
+                validation_error: .Some(err.clone())
+                checks: []
+            })
+            let guide = prov_domain.derive_evidence_guide(err_report.checks)
+            let plain = derive_plain_for_report(err_report, guide, .None, .None)
+            return InspectorModel {
+                input_path: input_path.clone()
+                display_name: move display_name
+                image_bytes: move kept_bytes
+                trust_pem_bytes: move kept_pem
+                weights_opt: move kept_weights
+                report: move err_report
+                plain_explanation: move plain
+                evidence_guide: move guide
+                recorded_history: .None
+                exif_thumb_detail: move empty_thumb
+                validation_error: .Some(err.clone())
+                status_notice: "Validation error: ${err.message}"
+            }
+        }
+    }
+
+    let metadata = prov_formats.parse_metadata(image_bytes)
+    let meta_check = prov_formats.build_metadata_check_result("tui-local", metadata, 0u64)
+    let snap = trust_snapshot_from_pem(trust_pem_bytes)
+    let (c2pa_rep, c2pa_chk) = prov_c2pa.check_c2pa_with_snapshot("tui-local", image_bytes, trust_pem_bytes, snap)
+
+    let checks: Vec<prov_types.CheckResult> = [
+        move c2pa_chk
+        move meta_check
+    ]
+    let c2pa_opt: Option<prov_types.C2paReport> = .Some(c2pa_rep.clone())
+
+    let forensic_context = prov_formats.inspect_forensic_context(
+        image_bytes,
+        image_info,
+        metadata,
+        c2pa_opt,
+    )
+    let container_structure = prov_formats.inspect_container_structure(image_bytes)
+    let jpeg_fingerprint = prov_formats.inspect_jpeg_fingerprint(image_bytes)
+    let exif_thumb_detail = prov_forensics.analyze_exif_thumbnail_detailed(image_bytes)
+    let phash_opt = prov_forensics.compute_perceptual_hashes(image_bytes)
+    let watermark_rep = prov_forensics.detect_watermarks(image_bytes)
+
+    let report = prov_domain.assemble_report(prov_domain.AssembleReportInput {
+        scan_id: "tui-local"
+        input_method: "file"
+        sha256: move sha256
+        image_info: .Some(move image_info)
+        validation_error: .None
+        checks: move checks
+        metadata_summary: .Some(move metadata)
+        forensic_context: .Some(move forensic_context)
+        container_structure: .Some(move container_structure)
+        jpeg_fingerprint: move jpeg_fingerprint
+        c2pa_report: .Some(c2pa_rep.clone())
+        exif_thumbnail: .Some(exif_thumb_detail.report.clone())
+        watermark_report: .Some(move watermark_rep)
+        perceptual_hashes: move phash_opt
+        pixel_forensics: .None
+        recapture: .None
+        screenshot_context: .None
+    })
+
+    let guide = prov_domain.derive_evidence_guide(report.checks)
+    let plain = derive_plain_for_report(report, guide, .None, .None)
+    let history = prov_domain.derive_recorded_history(c2pa_rep)
+
+    InspectorModel {
+        input_path: input_path.clone()
+        display_name: move display_name
+        image_bytes: move kept_bytes
+        trust_pem_bytes: move kept_pem
+        weights_opt: move kept_weights
+        report: move report
+        plain_explanation: move plain
+        evidence_guide: move guide
+        recorded_history: move history
+        exif_thumb_detail: move exif_thumb_detail
+        status_notice: "Local scan ready · press 'd' for deep forensics, '?' for shortcuts"
+    }
+}
+
+// =========================================================================
+// 2. On-Demand Deep Forensics Computation (`d`)
+// =========================================================================
+
+priv fn compute_deep_forensics(mut model: InspectorModel) {
+    let bytes = model.image_bytes.view_of()
+    let fmt_opt: Option<prov_types.ImageFormat> = match model.report.image_info {
+        .Some(info) => .Some(info.format)
+        .None => .None
+    }
+
+    match decode_bounded_image(bytes) {
+        .Some(decoded) => {
+            let pf = prov_forensics.analyze_pixel_forensics_from_image(
+                decoded,
+                prov_forensics.PixelForensicsSourceInfo {
+                    orig_bytes: bytes.len()
+                    format: fmt_opt
+                },
+            )
+            let hist = prov_forensics.compute_channel_histogram_256(decoded)
+            let ela_map = prov_forensics.render_ela_map_from_image(decoded, prov_forensics.ELA_JPEG_QUALITY)
+            let noise_map = prov_forensics.render_noise_map_from_image(decoded)
+            let fft_map = prov_forensics.render_fft_map_from_image(decoded)
+            let cm = prov_forensics.detect_copy_move_detailed_from_image(decoded, .Medium)
+
+            let quad_roi: Option<prov_forensics.PosterQuad> = .None
+            let poster_quad_opt: Option<prov_forensics.HybridPosterQuadResult> = .None
+            if model.weights_opt is .Some(wbytes) {
+                if !wbytes.is_empty() {
+                    if prov_forensics.infer_poster_quad_from_bytes(bytes, wbytes.view_of()) is .Some(hq) {
+                        if hq.detected {
+                            quad_roi = .Some(hq.quad)
+                        }
+                        poster_quad_opt = .Some(move hq)
+                    }
+                }
+            }
+            if quad_roi.is_none() {
+                let hough = prov_forensics.detect_poster_quad(decoded)
+                if hough.detected {
+                    quad_roi = .Some(hough.quad)
+                }
+            }
+
+            let rc = prov_forensics.analyze_recapture_detailed(decoded, quad_roi)
+            let is_likely_print = rc.likelihood_tier == "likely-print-recapture"
+            let has_cam = match model.report.forensic_context {
+                .Some(fc) => fc.camera.is_some()
+                .None => false
+            }
+            let has_shot = match model.report.forensic_context {
+                .Some(fc) => has_screenshot_clue(fc)
+                .None => false
+            }
+            let sc_opts = prov_forensics.ScreenshotCropOptions {
+                source_width: match model.report.image_info {
+                    .Some(i) => .Some(i.width)
+                    .None => .None
+                }
+                source_height: match model.report.image_info {
+                    .Some(i) => .Some(i.height)
+                    .None => .None
+                }
+                has_camera_exif: has_cam
+                has_screenshot_profile: has_shot
+                recapture_likely_print: is_likely_print
+            }
+            let sc = prov_forensics.detect_screenshot_crop_from_image(decoded, sc_opts)
+
+            let recapture_ctx = map_recapture_ctx(rc)
+            let screenshot_ctx = map_screenshot_ctx(sc)
+
+            let st = DeepForensicsState {
+                computed: true
+                enabled: true
+                width: decoded.w
+                height: decoded.h
+                pixel_forensics: .Some(pf.clone())
+                ela_quality: match ela_map {
+                    .Some(em) => em.quality_used
+                    .None => prov_forensics.ELA_JPEG_QUALITY
+                }
+                ela_mean_diff: match ela_map {
+                    .Some(em) => .Some(em.mean_diff)
+                    .None => match pf.ela {
+                        .Some(e) => .Some(e.mean_error)
+                        .None => .None
+                    }
+                }
+                ela_p95_diff: match ela_map {
+                    .Some(em) => .Some(em.p95_diff)
+                    .None => .None
+                }
+                ela_max_diff: match ela_map {
+                    .Some(em) => .Some(em.max_diff)
+                    .None => match pf.ela {
+                        .Some(e) => .Some(e.max_error)
+                        .None => .None
+                    }
+                }
+                ela_regional_ratio: match ela_map {
+                    .Some(em) => .Some(em.regional_ratio)
+                    .None => match pf.ela {
+                        .Some(e) => .Some(e.regional_ratio)
+                        .None => .None
+                    }
+                }
+                ela_hotspot_fraction: match ela_map {
+                    .Some(em) => .Some(em.hotspot_fraction)
+                    .None => .None
+                }
+                ela_status: match ela_map {
+                    .Some(em) => .Some(em.status)
+                    .None => .None
+                }
+                ela_summary: match ela_map {
+                    .Some(em) => em.summary.clone()
+                    .None => ""
+                }
+                srm_global_std: match noise_map {
+                    .Some(nm) => .Some(nm.global_std)
+                    .None => match pf.noise {
+                        .Some(n) => .Some(n.global_std)
+                        .None => .None
+                    }
+                }
+                srm_block_cv: match noise_map {
+                    .Some(nm) => .Some(nm.block_cv)
+                    .None => match pf.noise {
+                        .Some(n) => .Some(n.block_cv)
+                        .None => .None
+                    }
+                }
+                srm_variance_ratio: match noise_map {
+                    .Some(nm) => .Some(nm.variance_ratio)
+                    .None => .None
+                }
+                srm_chroma_luma_ratio: match noise_map {
+                    .Some(nm) => .Some(nm.chroma_luma_ratio)
+                    .None => .None
+                }
+                srm_status: match noise_map {
+                    .Some(nm) => .Some(nm.status)
+                    .None => .None
+                }
+                srm_summary: match noise_map {
+                    .Some(nm) => nm.summary.clone()
+                    .None => ""
+                }
+                fft_slope: match fft_map {
+                    .Some(fm) => .Some(fm.high_freq_slope)
+                    .None => match pf.fft {
+                        .Some(f) => .Some(f.rolloff_slope)
+                        .None => .None
+                    }
+                }
+                fft_spike_ratio: match fft_map {
+                    .Some(fm) => .Some(fm.periodic_spike_ratio)
+                    .None => match pf.fft {
+                        .Some(f) => .Some(f.peak_ratio)
+                        .None => .None
+                    }
+                }
+                fft_mid_high_ratio: match fft_map {
+                    .Some(fm) => .Some(fm.mid_high_energy_ratio)
+                    .None => match pf.fft {
+                        .Some(f) => .Some(f.high_freq_ratio)
+                        .None => .None
+                    }
+                }
+                fft_periodic_status: match fft_map {
+                    .Some(fm) => .Some(fm.periodic_status)
+                    .None => .None
+                }
+                fft_periodic_summary: match fft_map {
+                    .Some(fm) => fm.periodic_summary.clone()
+                    .None => ""
+                }
+                fft_rolloff_summary: match fft_map {
+                    .Some(fm) => fm.rolloff_summary.clone()
+                    .None => ""
+                }
+                histogram: .Some(move hist)
+                copy_move: move cm
+                recapture: .Some(move rc)
+                screenshot_crop: .Some(move sc)
+                poster_quad: move poster_quad_opt
+                error: .None
+            }
+
+            // Refresh Layer 3 signal fusion & plain explanation with deep pixel metrics.
+            let updated_fusion = prov_domain.fuse_detection_signals(prov_domain.FusionInput {
+                checks: model.report.checks.clone()
+                watermarks: model.report.watermark_report.clone()
+                jpeg_fingerprint: model.report.jpeg_fingerprint.clone()
+                pixel_forensics: .Some(pf.clone())
+                recapture: recapture_ctx.clone()
+                screenshot_context: screenshot_ctx.clone()
+            })
+            model.report.pixel_forensics = .Some(move pf)
+            model.report.signal_fusion = move updated_fusion
+            model.plain_explanation = derive_plain_for_report(
+                model.report,
+                model.evidence_guide,
+                recapture_ctx,
+                screenshot_ctx,
+            )
+            model.deep = move st
+            model.status_notice = "Deep forensics active (histogram, ELA, SRM, FFT, CFA, copy-move, recapture)"
+        }
+        .None => {
+            let pf = prov_forensics.analyze_pixel_forensics(bytes)
+            model.deep = DeepForensicsState {
+                computed: true
+                enabled: true
+                pixel_forensics: .Some(move pf)
+                error: .Some("Pixel raster decode unavailable for this container/size (e.g. AVIF without pixel decoder or oversized dimensions).")
+            }
+            model.status_notice = "Deep forensics unavailable: raster could not be decoded locally"
+        }
+    }
+}
+
+// =========================================================================
+// 3. Elm Update & Key Event Routing (`update_model`, `map_event_to_msg`)
+// =========================================================================
+
+/// Pure Elm state transition returning a `tui.Action`.
+pub fn update_model(mut model: InspectorModel, msg: TuiMsg) -> tui.Action {
+    match msg {
+        .SelectTab { idx } => {
+            let clamped = if idx >= TAB_COUNT { TAB_COUNT - 1u64 } else { idx }
+            model.active_tab = clamped
+            .Redraw
+        }
+        .NextTab => {
+            model.active_tab = (model.active_tab + 1u64) % TAB_COUNT
+            .Redraw
+        }
+        .PrevTab => {
+            model.active_tab = (model.active_tab + TAB_COUNT - 1u64) % TAB_COUNT
+            .Redraw
+        }
+        .ScrollBy { delta } => {
+            let tab = if model.active_tab < TAB_COUNT { model.active_tab } else { 0u64 }
+            let cur = model.scroll_y[tab].to_i64()
+            let next = cur + delta.to_i64()
+            let clamped = if next < 0i64 {
+                0u32
+            } else if next > MAX_SCROLL_OFFSET.to_i64() {
+                MAX_SCROLL_OFFSET
+            } else {
+                next.to_u32()
+            }
+            model.scroll_y[tab] = clamped
+            .Redraw
+        }
+        .ScrollTop => {
+            let tab = if model.active_tab < TAB_COUNT { model.active_tab } else { 0u64 }
+            model.scroll_y[tab] = 0u32
+            .Redraw
+        }
+        .ScrollBottom => {
+            let tab = if model.active_tab < TAB_COUNT { model.active_tab } else { 0u64 }
+            model.scroll_y[tab] = 200u32
+            .Redraw
+        }
+        .ToggleDeepForensics => {
+            if !model.deep.computed {
+                compute_deep_forensics(mut model)
+            } else {
+                model.deep.enabled = !model.deep.enabled
+                model.status_notice = if model.deep.enabled {
+                    "Deep forensics shown"
+                } else {
+                    "Deep forensics hidden (press 'd' to show again)"
+                }
+            }
+            .Redraw
+        }
+        .ToggleSensitiveReveal => {
+            model.sensitive_revealed = !model.sensitive_revealed
+            if model.sensitive_revealed {
+                let bytes = model.image_bytes.view_of()
+                let sens = prov_forensics.inspect_sensitive_local(bytes)
+                let strs = prov_formats.extract_printable_strings(
+                    bytes,
+                    6u64,
+                    MAX_LOCAL_PRINTABLE_STRINGS,
+                    1_048_576u64,
+                    240u64,
+                    true,
+                )
+                model.sensitive_details = .Some(move sens)
+                model.local_printable_strings = move strs
+                model.status_notice = "LOCAL ONLY sensitive reveal ON — excluded from exports (press 'r' to hide)"
+            } else {
+                model.sensitive_details = .None
+                model.local_printable_strings.clear()
+                model.status_notice = "Sensitive details redacted (default privacy mode)"
+            }
+            .Redraw
+        }
+        .ToggleHelp => {
+            model.show_help = !model.show_help
+            .Redraw
+        }
+        .CloseHelp => {
+            model.show_help = false
+            .Redraw
+        }
+        .Quit => {
+            model.quit_requested = true
+            .Quit
+        }
+    }
+}
+
+/// Maps a decoded `terminal.Event` into an optional `TuiMsg` respecting the active
+/// modal state and ignoring key-release events via `tui.matches_chord`.
+pub fn map_event_to_msg(model: InspectorModel, ev: terminal.Event) -> Option<TuiMsg> {
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        return .Some(.Quit)
+    }
+
+    let is_help_key = tui.matches_chord(tui.chord('?', 0u8), ev)
+        || tui.matches_chord(tui.chord('?', terminal.MOD_SHIFT), ev)
+
+    if model.show_help {
+        if is_help_key || tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0u8), ev) {
+            return .Some(.CloseHelp)
+        }
+        if tui.matches_chord(tui.chord('q', 0u8), ev) {
+            return .Some(.Quit)
+        }
+        return .None
+    }
+
+    if tui.matches_chord(tui.chord('q', 0u8), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0u8), ev)
+    {
+        return .Some(.Quit)
+    }
+    if is_help_key {
+        return .Some(.ToggleHelp)
+    }
+    if tui.matches_chord(tui.chord('1', 0u8), ev) { return .Some(.SelectTab { idx: TAB_OVERVIEW }) }
+    if tui.matches_chord(tui.chord('2', 0u8), ev) { return .Some(.SelectTab { idx: TAB_C2PA }) }
+    if tui.matches_chord(tui.chord('3', 0u8), ev) { return .Some(.SelectTab { idx: TAB_FORENSICS }) }
+    if tui.matches_chord(tui.chord('4', 0u8), ev) { return .Some(.SelectTab { idx: TAB_CONTAINER }) }
+    if tui.matches_chord(tui.chord('5', 0u8), ev) { return .Some(.SelectTab { idx: TAB_PRIVACY }) }
+
+    if tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0u8), ev)
+    {
+        return .Some(.PrevTab)
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0u8), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0u8), ev)
+    {
+        return .Some(.NextTab)
+    }
+
+    if tui.matches_chord(tui.chord('j', 0u8), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0u8), ev)
+    {
+        return .Some(.ScrollBy { delta: 1i32 })
+    }
+    if tui.matches_chord(tui.chord('k', 0u8), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_UP, 0u8), ev)
+    {
+        return .Some(.ScrollBy { delta: -1i32 })
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0u8), ev)
+        || tui.matches_chord(tui.chord('d', terminal.MOD_CTRL), ev)
+    {
+        return .Some(.ScrollBy { delta: 10i32 })
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0u8), ev)
+        || tui.matches_chord(tui.chord('u', terminal.MOD_CTRL), ev)
+    {
+        return .Some(.ScrollBy { delta: -10i32 })
+    }
+    if tui.matches_chord(tui.chord('g', 0u8), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_HOME, 0u8), ev)
+    {
+        return .Some(.ScrollTop)
+    }
+    if tui.matches_chord(tui.chord('G', 0u8), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_END, 0u8), ev)
+    {
+        return .Some(.ScrollBottom)
+    }
+    if tui.matches_chord(tui.chord('d', 0u8), ev) {
+        return .Some(.ToggleDeepForensics)
+    }
+    if tui.matches_chord(tui.chord('r', 0u8), ev) {
+        return .Some(.ToggleSensitiveReveal)
+    }
+    .None
+}

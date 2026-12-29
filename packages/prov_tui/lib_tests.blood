@@ -1,14 +1,416 @@
 namespace prov_tui
 
-test "prov_tui scaffold smoke: headless TestApp renders Swiss tabs and headline" {
-    let app = tui.TestApp.new<TuiMsg>(80u16, 18u16)
-    let st = InspectorViewState {
-        title: "signed-photo.jpg"
-        headline: prov_domain.default_no_signals_headline().title
-        active_tab: 0u64
+priv fn load_trust_pem_for_test() -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read("assets/trust/c2pa-trust-list.pem")?
+    } catch {
+        err => {
+            let _ = err
+            []
+        }
     }
-    app.draw { mut v => draw_inspector(st, mut v) }
+}
+
+priv fn load_fixture_for_test(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => {
+            let _ = err
+            []
+        }
+    }
+}
+
+/// Sends a simulated key press through `TestApp` + `map_event_to_msg` + `update_model`,
+/// then re-renders the frame (including direct `terminal.Grid` canvases).
+priv fn send_key(
+    mut app: tui.TestApp<TuiMsg>,
+    mut model: InspectorModel,
+    code: u32,
+    mods: u8,
+) -> tui.Action {
+    let ev = terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+    let routed = app.rt.route_event(ev)
+    let msg_opt: Option<TuiMsg> = match routed {
+        .Some(ix) => app.rt.msg_at(ix)
+        .None => map_event_to_msg(model, ev)
+    }
+    let act = match msg_opt {
+        .Some(msg) => update_model(mut model, msg)
+        .None => tui.Action.None
+    }
+    app.tick(16_000_000u64)
+    let _ = render_inspector_frame(mut app.rt, model, app.now_ns)
+    act
+}
+
+priv fn has_unicode_hist_block(screen: str) -> bool {
+    screen.contains("▁")
+        || screen.contains("▂")
+        || screen.contains("▃")
+        || screen.contains("▄")
+        || screen.contains("▅")
+        || screen.contains("▆")
+        || screen.contains("▇")
+        || screen.contains("█")
+}
+
+test "signed-photo.jpg: Swiss Overview, C2PA stamps/timestamp/ingredients, Container APP11 at 80x24, 120x36, and 120x40" {
+    provide { std.sys.SystemFs } {
+        let pem = load_trust_pem_for_test()
+        let img = load_fixture_for_test("public/examples/signed-photo.jpg")
+        assert !pem.is_empty()
+        assert !img.is_empty()
+
+        let model = init_model("public/examples/signed-photo.jpg", img.view_of(), pem.view_of(), .None)
+        let app = tui.TestApp.new<TuiMsg>(120u16, 36u16)
+        let _ = render_inspector_frame(mut app.rt, model, app.now_ns)
+
+        // 1. Overview tab checks
+        assert app.contains("SLOP CHECK")
+        assert app.contains("PROVENANCE FACTS")
+        assert app.contains("signed-photo.jpg")
+        assert app.contains("4-LAYER SIGNAL FUSION")
+        assert app.contains("No detection does not prove")
+        assert app.contains("Do this:")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+        // 2. Switch to C2PA tab via key '2'
+        let act2 = send_key(mut app, mut model, '2', 0u8)
+        assert act2 == .Redraw
+        assert model.active_tab == TAB_C2PA
+        assert app.contains("C2PA VERIFICATION STAMPS")
+        assert app.contains("Manifest Parsing")
+        assert app.contains("PARSED")
+        assert app.contains("Signature")
+        assert app.contains("Asset Binding")
+        assert app.contains("Signer Trust")
+        assert app.contains("UNTRUSTED SIGNER")
+        assert app.contains("Verified Timestamp")
+        assert app.contains("VALIDATED")
+        assert app.contains("2023-01-24T14:48:56Z")
+        assert app.contains("PASSED")
+        assert app.contains("ACTIVE CLAIM")
+        assert app.contains("C2PA Signer")
+        assert app.contains("Ps256")
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+        // Scroll down on C2PA tab to inspect Recorded History, Ingredient Chain & Limitations
+        let _ = send_key(mut app, mut model, terminal.KEY_PAGE_DOWN, 0u8)
+        assert active_scroll_y(model) == 10u32
+        assert app.contains("RECORDED HISTORY")
+        assert app.contains("INGREDIENT CHAIN")
+        assert app.contains("Declared ingredients:")
+        let _ = send_key(mut app, mut model, terminal.KEY_PAGE_DOWN, 0u8)
+        assert app.contains("LIMITATIONS")
+
+        // 3. Switch to Container tab via key '4' -> verify proportional bar, APP11 & C2PA marker
+        let _ = send_key(mut app, mut model, '4', 0u8)
+        assert model.active_tab == TAB_CONTAINER
+        assert app.contains("CONTAINER STRUCTURE")
+        assert app.contains("C2PA MARKER: PRESENT")
+        assert app.contains("APP11")
+        assert app.contains("Offset")
+        assert app.contains("0x000000")
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+        // 4. Verify responsive rendering at compact 80x24 and wide 120x40 across all 5 tabs
+        let tab_keys: Vec<u32> = ['1', '2', '3', '4', '5']
+        app.resize(80u16, 24u16)
+        for key in tab_keys {
+            let _ = send_key(mut app, mut model, key, 0u8)
+            assert app.contains("SLOP CHECK")
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+            assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+        }
+
+        app.resize(120u16, 40u16)
+        for key in tab_keys {
+            let _ = send_key(mut app, mut model, key, 0u8)
+            assert app.contains("SLOP CHECK")
+            assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+            assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+        }
+    }
+}
+
+test "ai-metadata.webp: AI headline, 4-Layer Signal Fusion, Generator Attribution & Forensics metadata" {
+    provide { std.sys.SystemFs } {
+        let pem = load_trust_pem_for_test()
+        let img = load_fixture_for_test("public/examples/ai-metadata.webp")
+        assert !img.is_empty()
+
+        let model = init_model("public/examples/ai-metadata.webp", img.view_of(), pem.view_of(), .None)
+        assert model.report.headline.kind == .AiRelated
+        assert model.report.generator_attribution.status != .None
+
+        let app = tui.TestApp.new<TuiMsg>(120u16, 36u16)
+        let _ = render_inspector_frame(mut app.rt, model, app.now_ns)
+
+        assert app.contains("SLOP CHECK")
+        assert app.contains("Possible AI involvement")
+        assert app.contains("GENERATOR ATTRIBUTION")
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+        // Scroll down on Overview to see Generator Attribution details cleanly
+        let _ = send_key(mut app, mut model, terminal.KEY_PAGE_DOWN, 0u8)
+        let screen = app.text()
+        assert screen.contains("GENERATOR ATTRIBUTION")
+        assert screen.contains("Primary generator") || screen.contains("CLUE")
+
+        // Switch to Forensics tab ('3'): metadata findings are immediately visible at scroll 0
+        let _ = send_key(mut app, mut model, '3', 0u8)
+        assert model.active_tab == TAB_FORENSICS
+        assert app.contains("METADATA FINDINGS")
+        assert app.contains("PERCEPTUAL HASHES")
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+    }
+}
+
+test "jpeg-camera-leica-gps.jpg: Camera Story + Privacy redacts GPS by default, 'r' toggles exact Sydney GPS + LOCAL ONLY" {
+    provide { std.sys.SystemFs } {
+        let pem = load_trust_pem_for_test()
+        let img = load_fixture_for_test("tests/fixtures/images/jpeg-camera-leica-gps.jpg")
+        assert !img.is_empty()
+
+        let model = init_model("tests/fixtures/images/jpeg-camera-leica-gps.jpg", img.view_of(), pem.view_of(), .None)
+        assert !model.sensitive_revealed
+        assert model.sensitive_details is .None
+        assert model.report.privacy_summary.risk_level == .High
+        assert model.report.camera_story.has_camera_story
+
+        let app = tui.TestApp.new<TuiMsg>(120u16, 36u16)
+        let _ = render_inspector_frame(mut app.rt, model, app.now_ns)
+
+        // Overview shows camera non-proof framing & must never leak GPS coordinates
+        assert !app.contains("-33.868611")
+        assert !app.contains("151.209167")
+        let _ = send_key(mut app, mut model, terminal.KEY_PAGE_DOWN, 0u8)
+        let _ = send_key(mut app, mut model, terminal.KEY_PAGE_DOWN, 0u8)
+        assert app.contains("CAMERA STORY")
+        assert app.contains("editable metadata, not proof")
+
+        // Switch to Privacy tab ('5'): default MUST redact exact GPS coordinates
+        let _ = send_key(mut app, mut model, '5', 0u8)
+        assert model.active_tab == TAB_PRIVACY
+        assert app.contains("PRIVACY RISK: HIGH")
+        assert app.contains("Location (GPS)")
+        assert app.contains("SENSITIVE DETAILS REDACTED")
+        assert !app.contains("-33.868611")
+        assert !app.contains("151.209167")
+        assert !app.contains("LOCAL ONLY — EXCLUDED FROM EXPORTS")
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+        // Press 'r' to opt into Local-Only Sensitive Reveal
+        let _ = send_key(mut app, mut model, 'r', 0u8)
+        assert model.sensitive_revealed
+        assert model.sensitive_details is .Some(_)
+        if !app.contains("-33.868611") {
+            let _ = send_key(mut app, mut model, terminal.KEY_PAGE_DOWN, 0u8)
+        }
+        assert app.contains("LOCAL ONLY — EXCLUDED FROM EXPORTS")
+        assert app.contains("-33.868611")
+        assert app.contains("151.209167")
+        assert app.contains("33°52'07.0\"S")
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+        // Press 'r' again to hide sensitive details completely
+        let _ = send_key(mut app, mut model, 'r', 0u8)
+        assert !model.sensitive_revealed
+        assert model.sensitive_details is .None
+        assert model.local_printable_strings.is_empty()
+        let _ = send_key(mut app, mut model, 'g', 0u8)
+        assert !app.contains("-33.868611")
+        assert !app.contains("151.209167")
+        assert !app.contains("LOCAL ONLY — EXCLUDED FROM EXPORTS")
+        assert app.contains("SENSITIVE DETAILS REDACTED")
+    }
+}
+
+test "png-invokeai-metadata.png: hidden AI prompt token stays redacted until 'r' reveal" {
+    provide { std.sys.SystemFs } {
+        let pem = load_trust_pem_for_test()
+        let img = load_fixture_for_test("tests/fixtures/images/png-invokeai-metadata.png")
+        assert !img.is_empty()
+
+        let model = init_model("tests/fixtures/images/png-invokeai-metadata.png", img.view_of(), pem.view_of(), .None)
+        let app = tui.TestApp.new<TuiMsg>(120u16, 36u16)
+        let _ = render_inspector_frame(mut app.rt, model, app.now_ns)
+
+        let _ = send_key(mut app, mut model, '5', 0u8)
+        assert !app.contains("SECRET_INVOKEAI_PROMPT_TOKEN")
+
+        let _ = send_key(mut app, mut model, 'r', 0u8)
+        let _ = send_key(mut app, mut model, terminal.KEY_PAGE_DOWN, 0u8)
+        assert app.contains("LOCAL ONLY")
+        assert app.contains("SECRET_INVOKEAI_PROMPT_TOKEN")
+
+        let _ = send_key(mut app, mut model, 'r', 0u8)
+        assert !app.contains("SECRET_INVOKEAI_PROMPT_TOKEN")
+    }
+}
+
+test "jpeg-exif-comfyui-unicode.jpg: untrusted Unicode/XSS prompt metadata renders safely under 'r' reveal" {
+    provide { std.sys.SystemFs } {
+        let pem = load_trust_pem_for_test()
+        let img = load_fixture_for_test("tests/fixtures/images/jpeg-exif-comfyui-unicode.jpg")
+        assert !img.is_empty()
+
+        let model = init_model("tests/fixtures/images/jpeg-exif-comfyui-unicode.jpg", img.view_of(), pem.view_of(), .None)
+        let app = tui.TestApp.new<TuiMsg>(80u16, 24u16)
+        let _ = render_inspector_frame(mut app.rt, model, app.now_ns)
+
+        let _ = send_key(mut app, mut model, '5', 0u8)
+        assert !app.contains("comfy_xss")
+        let _ = send_key(mut app, mut model, 'r', 0u8)
+        let _ = send_key(mut app, mut model, terminal.KEY_PAGE_DOWN, 0u8)
+        let _ = send_key(mut app, mut model, terminal.KEY_PAGE_DOWN, 0u8)
+        assert app.contains("comfy_xss")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+    }
+}
+
+test "Forensics 'd' deep toggle, Unicode block-char histogram canvas, Help modal '?', navigation, scroll & 'q' quit at 80x24 and 120x36" {
+    provide { std.sys.SystemFs } {
+        let pem = load_trust_pem_for_test()
+        let img = load_fixture_for_test("public/examples/signed-photo.jpg")
+        assert !img.is_empty()
+
+        let model = init_model("public/examples/signed-photo.jpg", img.view_of(), pem.view_of(), .None)
+        let app = tui.TestApp.new<TuiMsg>(120u16, 36u16)
+        let _ = render_inspector_frame(mut app.rt, model, app.now_ns)
+
+        // Tab cycling via Tab / Shift+Tab / Left / Right
+        let _ = send_key(mut app, mut model, terminal.KEY_TAB, 0u8)
+        assert model.active_tab == TAB_C2PA
+        let _ = send_key(mut app, mut model, terminal.KEY_RIGHT, 0u8)
+        assert model.active_tab == TAB_FORENSICS
+        let _ = send_key(mut app, mut model, terminal.KEY_TAB, terminal.MOD_SHIFT)
+        assert model.active_tab == TAB_C2PA
+        let _ = send_key(mut app, mut model, terminal.KEY_LEFT, 0u8)
+        assert model.active_tab == TAB_OVERVIEW
+
+        // Switch directly to Forensics ('3') and trigger Deep Forensics ('d')
+        let _ = send_key(mut app, mut model, '3', 0u8)
+        assert !model.deep.enabled
+        assert app.contains("OFF (press 'd' to compute)")
+
+        let _ = send_key(mut app, mut model, 'd', 0u8)
+        assert model.deep.computed
+        assert model.deep.enabled
+        assert model.deep.histogram is .Some(_)
+
+        // Verify direct `terminal.Grid` Unicode block-character histogram + deep metrics!
+        let deep_screen = app.text()
+        assert deep_screen.contains("Luma/RGB 256-Bin Histogram")
+        assert has_unicode_hist_block(deep_screen)
+        assert deep_screen.contains("0 Shadows")
+        assert deep_screen.contains("255 Highlights")
+        assert deep_screen.contains("p95_diff=")
+        assert deep_screen.contains("hotspot_fraction=")
+        assert deep_screen.contains("chroma_luma_ratio=")
+        assert deep_screen.contains("Copy-Move")
+        assert deep_screen.contains("Recapture")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+        // Toggle 'd' off and back on (instant cached toggle)
+        let _ = send_key(mut app, mut model, 'd', 0u8)
+        assert !model.deep.enabled
+        assert !app.contains("Luma/RGB 256-Bin Histogram")
+        let _ = send_key(mut app, mut model, 'd', 0u8)
+        assert model.deep.enabled
+        assert app.contains("Luma/RGB 256-Bin Histogram")
+
+        // Scroll with j / k (including clamping at 0) and PgDn to verify EXIF thumbnail (`orientation_adjusted`) & pHash
+        let _ = send_key(mut app, mut model, 'k', 0u8)
+        assert active_scroll_y(model) == 0u32
+        let _ = send_key(mut app, mut model, 'j', 0u8)
+        let _ = send_key(mut app, mut model, 'j', 0u8)
+        assert active_scroll_y(model) == 2u32
+        let _ = send_key(mut app, mut model, 'k', 0u8)
+        assert active_scroll_y(model) == 1u32
+        let _ = send_key(mut app, mut model, terminal.KEY_PAGE_DOWN, 0u8)
+        let _ = send_key(mut app, mut model, terminal.KEY_PAGE_DOWN, 0u8)
+        let _ = send_key(mut app, mut model, terminal.KEY_PAGE_DOWN, 0u8)
+        assert app.contains("orientation_adjusted=") || app.contains("PERCEPTUAL HASHES") || app.contains("JPEG DQT")
+        let _ = send_key(mut app, mut model, 'g', 0u8)
+        assert active_scroll_y(model) == 0u32
+
+        // Resize to 80x24 with Deep Forensics histogram still active: verify crisp responsive canvas & 0 audit defects
+        app.resize(80u16, 24u16)
+        let _ = render_inspector_frame(mut app.rt, model, app.now_ns)
+        let small_deep = app.text()
+        assert small_deep.contains("Luma/RGB 256-Bin Histogram")
+        assert has_unicode_hist_block(small_deep)
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+        // Open Help modal via '?' at 80x24 -> verify modal renders cleanly over canvas, then close via '?'
+        let _ = send_key(mut app, mut model, '?', 0u8)
+        assert model.show_help
+        assert app.contains("KEYBOARD SHORTCUTS")
+        assert app.contains("Press ? or Esc to close")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+        assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+        let _ = send_key(mut app, mut model, '?', 0u8)
+        assert !model.show_help
+        assert !app.contains("KEYBOARD SHORTCUTS")
+
+        // Open Help modal again with Shift+'?' and verify Esc closes modal without quitting
+        let _ = send_key(mut app, mut model, '?', terminal.MOD_SHIFT)
+        assert model.show_help
+        let esc_close = send_key(mut app, mut model, terminal.KEY_ESCAPE, 0u8)
+        assert esc_close == .Redraw
+        assert !model.show_help
+        assert !model.quit_requested
+
+        // Press 'q' for clean quit
+        let quit_act = send_key(mut app, mut model, 'q', 0u8)
+        assert quit_act == .Quit
+        assert model.quit_requested
+    }
+}
+
+test "Wire-level VT100 escape bytes decode through TestApp.feed_bytes into tab/scroll/help/quit transitions" {
+    let model = init_model("empty.jpg", b"", b"", .None)
+    let app = tui.TestApp.new<TuiMsg>(80u16, 24u16)
+    let _ = render_inspector_frame(mut app.rt, model, app.now_ns)
+
+    // Right arrow (\x1b[C), Shift+Tab (\x1b[Z), Down (\x1b[B), Help (?), Close (?), Quit (q)
+    let evs = app.feed_bytes(b"\x1b[C\x1b[C\x1b[Z\x1b[B??q")
+    let saw_quit = false
+    for ev in evs {
+        if map_event_to_msg(model, ev) is .Some(msg) {
+            let act = update_model(mut model, msg)
+            if act == .Quit {
+                saw_quit = true
+            }
+        }
+    }
+    assert model.active_tab == TAB_C2PA
+    assert active_scroll_y(model) == 1u32
+    assert !model.show_help
+    assert saw_quit
+    assert model.quit_requested
+}
+
+test "Empty/invalid bytes render graceful ValidationError frame without panicking" {
+    let model = init_model("empty.jpg", b"", b"", .None)
+    assert model.validation_error is .Some(_)
+
+    let app = tui.TestApp.new<TuiMsg>(80u16, 24u16)
+    let _ = render_inspector_frame(mut app.rt, model, app.now_ns)
     assert app.contains("SLOP CHECK")
-    assert app.contains("1:Overview")
-    assert app.contains("No background information found")
+    assert app.contains("VALIDATION ERROR")
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+
+    // Esc quits cleanly when help modal is closed
+    let act = send_key(mut app, mut model, terminal.KEY_ESCAPE, 0u8)
+    assert act == .Quit
+    assert model.quit_requested
 }
