@@ -1022,3 +1022,59 @@ pub fn render_level_sweep(bytes: [u8]) -> Option<LevelSweepResult> {
     let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
     render_level_sweep_from_image(img)
 }
+
+/// Stretches luminance across an arbitrary percentage window `[low_pct, high_pct]`
+/// (clamped to `0..=100`, mapped to `low = low_pct * 255 / 100`, `high = high_pct * 255 / 100`;
+/// if `high <= low`, widens minimally by 1 luminance unit) linearly into `[0..255]` and
+/// encodes a bounded PNG (<= 512 px).
+pub fn render_level_sweep_window_from_image(
+    img: view image.Image,
+    low_pct: u32,
+    high_pct: u32,
+) -> Option<Vec<u8>> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    let lo_p = if low_pct > 100u32 { 100u32 } else { low_pct }
+    let hi_p = if high_pct > 100u32 { 100u32 } else { high_pct }
+    let lo_f = (lo_p.to_f64() * 255.0) / 100.0
+    let hi_f = (hi_p.to_f64() * 255.0) / 100.0
+    if hi_f <= lo_f {
+        if lo_f >= 254.0 {
+            lo_f = 254.0
+            hi_f = 255.0
+        } else {
+            hi_f = lo_f + 1.0
+        }
+    }
+    let win_w = hi_f - lo_f
+    let pos = (lo_f + hi_f) * 0.5
+    render_level_sweep_slice_from_image(img, pos, win_w)
+}
+
+/// Decodes image bytes within safety bounds and renders an arbitrary `[low_pct, high_pct]`
+/// linear luminance stretch PNG (<= 512 px). Never mutates `bytes`.
+pub fn render_level_sweep_window_png(
+    bytes: [u8],
+    low_pct: u32,
+    high_pct: u32,
+) -> Option<Vec<u8>> {
+    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
+    render_level_sweep_window_from_image(img, low_pct, high_pct)
+}
+
+/// Validates raw RGBA8 bytes and renders an arbitrary `[low_pct, high_pct]` linear
+/// luminance stretch PNG (<= 512 px). Fails closed on out-of-bounds dimensions or length.
+pub fn render_level_sweep_window_rgba_png(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    low_pct: u32,
+    high_pct: u32,
+) -> Result<Vec<u8>, str> {
+    let img = validate_rgba_image(rgba, width, height)?
+    match render_level_sweep_window_from_image(img, low_pct, high_pct) {
+        .Some(png) => .Ok(move png)
+        .None => .Err("could not encode level sweep PNG from RGBA buffer")
+    }
+}

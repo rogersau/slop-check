@@ -407,3 +407,136 @@ test "maps: render_forensic_visual_bundle on real checked-in JPEG, PNG, and WebP
         assert is_valid_png_bytes(b_wp.luminance_gradient_png.view_of())
     }
 }
+
+test "level sweep arbitrary window, bit plane bytes, RGBA validation, RGBA bundle & RGBA scrub" {
+    // 1. Construct a 256x8 grayscale ramp (luma = x in 0..255) to verify exact linear stretch
+    let ramp_pix: Vec<u8> = Vec.with_capacity(256u64 * 8u64 * 4u64)
+    for _ in 0u64..8u64 {
+        for x in 0u64..256u64 {
+            let v = x.to_u8()
+            ramp_pix.push(v)
+            ramp_pix.push(v)
+            ramp_pix.push(v)
+            ramp_pix.push(255u8)
+        }
+    }
+    let ramp_img = image.Image { w: 256u32, h: 8u32, pixels: move ramp_pix }
+    let ramp_png = image.png_encode(ramp_img)?
+
+    // Window 20..60% maps [51.0..153.0] -> [0..255]
+    let .Some(sw_20_60) = render_level_sweep_window_png(ramp_png.view_of(), 20u32, 60u32) else {
+        assert false
+        return
+    }
+    assert is_valid_png_bytes(sw_20_60.view_of())
+    let dec_20_60 = image.decode(sw_20_60.view_of(), image.Caps { max_pixels: 1_000_000u64 })?
+    assert dec_20_60.w == 256u32 && dec_20_60.h == 8u32
+    assert dec_20_60.pixels[50u64 * 4u64] == 0u8
+    assert dec_20_60.pixels[102u64 * 4u64] >= 125u8 && dec_20_60.pixels[102u64 * 4u64] <= 130u8
+    assert dec_20_60.pixels[154u64 * 4u64] == 255u8
+
+    // Distinct windows within old Shadows band (0..15% vs 15..30%) must differ!
+    let .Some(sw_0_15) = render_level_sweep_window_png(ramp_png.view_of(), 0u32, 15u32) else {
+        assert false
+        return
+    }
+    let .Some(sw_15_30) = render_level_sweep_window_png(ramp_png.view_of(), 15u32, 30u32) else {
+        assert false
+        return
+    }
+    assert sw_0_15 != sw_15_30
+
+    // Degenerate high <= low edge cases (50..50, 80..20, 100..100, 120..200) must widen cleanly
+    let .Some(sw_eq) = render_level_sweep_window_png(ramp_png.view_of(), 50u32, 50u32) else {
+        assert false
+        return
+    }
+    let .Some(sw_inv) = render_level_sweep_window_png(ramp_png.view_of(), 80u32, 20u32) else {
+        assert false
+        return
+    }
+    let .Some(sw_top) = render_level_sweep_window_png(ramp_png.view_of(), 100u32, 100u32) else {
+        assert false
+        return
+    }
+    assert is_valid_png_bytes(sw_eq.view_of())
+    assert is_valid_png_bytes(sw_inv.view_of())
+    assert is_valid_png_bytes(sw_top.view_of())
+
+    // RGBA level sweep matches bytes level sweep
+    let .Ok(sw_rgba) = render_level_sweep_window_rgba_png(ramp_img.pixels.view_of(), 256u32, 8u32, 20u32, 60u32) else {
+        assert false
+        return
+    }
+    assert sw_rgba == sw_20_60
+
+    // 2. Bit plane from bytes: distinct R/G/B/Luma channels & fail-closed bit > 7
+    let asym = make_asymmetric_scene(64u32, 48u32)
+    let asym_png = image.png_encode(asym)?
+    let .Some(bp_y) = render_bit_plane_from_bytes(asym_png.view_of(), 0u8, .Luma) else { assert false; return }
+    let .Some(bp_r) = render_bit_plane_from_bytes(asym_png.view_of(), 0u8, .R) else { assert false; return }
+    let .Some(bp_g) = render_bit_plane_from_bytes(asym_png.view_of(), 0u8, .G) else { assert false; return }
+    let .Some(bp_b) = render_bit_plane_from_bytes(asym_png.view_of(), 0u8, .B) else { assert false; return }
+    assert is_valid_png_bytes(bp_y.png.view_of())
+    assert is_valid_png_bytes(bp_r.png.view_of())
+    assert is_valid_png_bytes(bp_g.png.view_of())
+    assert is_valid_png_bytes(bp_b.png.view_of())
+    assert bp_r.png != bp_g.png || bp_r.png != bp_b.png
+    assert render_bit_plane_from_bytes(asym_png.view_of(), 8u8, .Luma) is .None
+
+    // 3. Bounded RGBA validation (fail-closed on <2, >16384, >16MP, wrong byte length)
+    let tiny_ok: Vec<u8> = Vec.filled(16u64, 128u8)
+    assert validate_rgba_image(tiny_ok.view_of(), 2u32, 2u32) is .Ok(_)
+    assert validate_rgba_image(tiny_ok.view_of(), 1u32, 4u32) is .Err(_)
+    assert validate_rgba_image(tiny_ok.view_of(), 4u32, 1u32) is .Err(_)
+    assert validate_rgba_image(tiny_ok.view_of(), 16385u32, 2u32) is .Err(_)
+    assert validate_rgba_image(tiny_ok.view_of(), 2u32, 16385u32) is .Err(_)
+    assert validate_rgba_image(tiny_ok.view_of(), 4001u32, 4001u32) is .Err(_)
+    assert validate_rgba_image(tiny_ok.view_of()[0u64..15u64], 2u32, 2u32) is .Err(_)
+    let over_buf: Vec<u8> = Vec.filled(20u64, 128u8)
+    assert validate_rgba_image(over_buf.view_of(), 2u32, 2u32) is .Err(_)
+
+    // 4. Full forensic visual bundle from RGBA (2x2 boundary + 160x120 scene)
+    let .Ok(tiny_bundle) = render_forensic_visual_bundle_from_rgba(tiny_ok.view_of(), 2u32, 2u32, 90u32) else {
+        assert false
+        return
+    }
+    assert tiny_bundle.width == 2u32 && tiny_bundle.height == 2u32
+    assert tiny_bundle.bit_planes.len() == 8u64
+    assert !tiny_bundle.jpeg_ghost.is_jpeg
+
+    let scene = make_natural_scene(160u32, 120u32)
+    let .Ok(rgba_bundle) = render_forensic_visual_bundle_from_rgba(scene.pixels.view_of(), 160u32, 120u32, 85u32) else {
+        assert false
+        return
+    }
+    assert rgba_bundle.width == 160u32 && rgba_bundle.height == 120u32
+    assert rgba_bundle.ela is .Some(_)
+    if rgba_bundle.ela is .Some(ela_m) {
+        assert ela_m.quality_used == 85u32
+        assert is_valid_png_bytes(ela_m.png.view_of())
+    }
+    assert is_valid_png_bytes(rgba_bundle.noise.png.view_of())
+    assert is_valid_png_bytes(rgba_bundle.fft.png.view_of())
+    assert is_valid_png_bytes(rgba_bundle.sobel.png.view_of())
+    assert is_valid_png_bytes(rgba_bundle.luminance_gradient_png.view_of())
+    assert rgba_bundle.histogram.total_pixels == 160u64 * 120u64
+    assert rgba_bundle.bit_planes.len() == 8u64
+    assert is_valid_png_bytes(rgba_bundle.level_sweep.shadows_png.view_of())
+
+    // 5. RGBA scrub re-encode (PNG & JPEG) + clean verification + fail-closed invalid target/size
+    let clean_png = scrub_reencode_rgba(scene.pixels.view_of(), 160u32, 120u32, .Png, 92u32)
+    assert clean_png.result.ok && clean_png.result.verified_clean
+    assert is_valid_png_bytes(clean_png.bytes.view_of())
+    assert verify_scrubbed_bytes(clean_png.bytes.view_of(), false)
+
+    let clean_jpg = scrub_reencode_rgba(scene.pixels.view_of(), 160u32, 120u32, .Jpeg, 88u32)
+    assert clean_jpg.result.ok && clean_jpg.result.verified_clean
+    assert clean_jpg.bytes.len() > 100u64 && clean_jpg.bytes[0u64] == 0xFFu8 && clean_jpg.bytes[1u64] == 0xD8u8
+    assert verify_scrubbed_bytes(clean_jpg.bytes.view_of(), false)
+
+    let bad_fmt = scrub_reencode_rgba(scene.pixels.view_of(), 160u32, 120u32, .Avif, 90u32)
+    assert !bad_fmt.result.ok && bad_fmt.bytes.is_empty()
+    let bad_len = scrub_reencode_rgba(tiny_ok.view_of()[0u64..8u64], 2u32, 2u32, .Png, 90u32)
+    assert !bad_len.result.ok && bad_len.bytes.is_empty()
+}

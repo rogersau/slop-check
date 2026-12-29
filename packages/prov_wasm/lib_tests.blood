@@ -826,3 +826,165 @@ test "prov_wasm visual specs, plan, preprocess, and score exports" {
         }
     }
 }
+
+test "prov_wasm ABI v2 parity exports: arbitrary level sweep, bit plane channels, RGBA maps/scrub, verdict card with visual" {
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let signed = read_fixture("public/examples/signed-photo.jpg")
+                let pem = read_fixture("assets/trust/c2pa-trust-list.pem")
+
+                // 1. Arbitrary [low_pct, high_pct] Level Sweep produces distinct PNGs even inside same 0..33% band
+                let ls1_len = 0u32
+                let ls1_ptr = prov_wasm_level_sweep_png(signed.view_of(), 0u32, 15u32, mut ls1_len)
+                let ls1 = read_exported_bytes(ls1_ptr, ls1_len)
+                let ls2_len = 0u32
+                let ls2_ptr = prov_wasm_level_sweep_png(signed.view_of(), 15u32, 30u32, mut ls2_len)
+                let ls2 = read_exported_bytes(ls2_ptr, ls2_len)
+                let ls_eq_len = 0u32
+                let ls_eq_ptr = prov_wasm_level_sweep_png(signed.view_of(), 50u32, 50u32, mut ls_eq_len)
+                let ls_eq = read_exported_bytes(ls_eq_ptr, ls_eq_len)
+                assert ls1.len() > 100u64 && ls1[0u64] == 0x89u8 && ls1[1u64] == 0x50u8
+                assert ls2.len() > 100u64 && ls2[0u64] == 0x89u8 && ls2[1u64] == 0x50u8
+                assert ls_eq.len() > 100u64 && ls_eq[0u64] == 0x89u8 && ls_eq[1u64] == 0x50u8
+                assert ls1 != ls2
+
+                // 2. Bit Plane channel selector (0=Luma, 1=R, 2=G, 3=B) + fail-closed out-of-range
+                let bp0_len = 0u32
+                let bp0_ptr = prov_wasm_bit_plane_png(signed.view_of(), 0u32, 0u32, mut bp0_len)
+                let bp0 = read_exported_bytes(bp0_ptr, bp0_len)
+                let bp1_len = 0u32
+                let bp1_ptr = prov_wasm_bit_plane_png(signed.view_of(), 0u32, 1u32, mut bp1_len)
+                let bp1 = read_exported_bytes(bp1_ptr, bp1_len)
+                let bp2_len = 0u32
+                let bp2_ptr = prov_wasm_bit_plane_png(signed.view_of(), 7u32, 2u32, mut bp2_len)
+                let bp2 = read_exported_bytes(bp2_ptr, bp2_len)
+                let bp3_len = 0u32
+                let bp3_ptr = prov_wasm_bit_plane_png(signed.view_of(), 3u32, 3u32, mut bp3_len)
+                let bp3 = read_exported_bytes(bp3_ptr, bp3_len)
+                assert bp0.len() > 100u64 && bp0[0u64] == 0x89u8
+                assert bp1.len() > 100u64 && bp1[0u64] == 0x89u8
+                assert bp2.len() > 100u64 && bp2[0u64] == 0x89u8
+                assert bp3.len() > 100u64 && bp3[0u64] == 0x89u8
+                assert bp0 != bp1
+
+                let bad_bit_len = 99u32
+                let bad_bit_ptr = prov_wasm_bit_plane_png(signed.view_of(), 8u32, 0u32, mut bad_bit_len)
+                assert bad_bit_ptr.is_none() && bad_bit_len == 0u32
+                let bad_ch_len = 99u32
+                let bad_ch_ptr = prov_wasm_bit_plane_png(signed.view_of(), 0u32, 4u32, mut bad_ch_len)
+                assert bad_ch_ptr.is_none() && bad_ch_len == 0u32
+
+                // 3. Browser-decoded RGBA forensic maps & scrub re-encode (valid + fail-closed bounds)
+                let rw = 64u32
+                let rh = 48u32
+                let rgba: Vec<u8> = Vec.with_capacity(rw.to_u64() * rh.to_u64() * 4u64)
+                for y in 0u64..rh.to_u64() {
+                    for x in 0u64..rw.to_u64() {
+                        rgba.push(((x * 4u64) & 255u64).to_u8())
+                        rgba.push(((y * 5u64) & 255u64).to_u8())
+                        rgba.push((((x + y) * 3u64) & 255u64).to_u8())
+                        rgba.push(255u8)
+                    }
+                }
+                let rmap_len = 0u32
+                let rmap_ptr = prov_wasm_forensic_maps_rgba_json(
+                    rgba.view_of(),
+                    rw,
+                    rh,
+                    85u32,
+                    mut rmap_len,
+                )
+                let rmap_json = read_exported_str(rmap_ptr, rmap_len)
+                let parsed_maps = try {
+                    std.json.decode<ForensicMapsJson>(rmap_json)?
+                } catch {
+                    std.json.Bad { .. } => {
+                        assert false
+                        return
+                    }
+                }
+                assert parsed_maps.width == rw && parsed_maps.height == rh
+                assert parsed_maps.ela_quality == 85u32
+                assert parsed_maps.ela is .Some(_)
+                assert parsed_maps.bit_planes.len() == 8u64
+                assert parsed_maps.histogram.total_pixels == rw.to_u64() * rh.to_u64()
+                assert parsed_maps.noise.data_url.starts_with("data:image/png;base64,")
+                assert parsed_maps.fft.data_url.starts_with("data:image/png;base64,")
+                assert parsed_maps.sobel.data_url.starts_with("data:image/png;base64,")
+                assert parsed_maps.level_sweep.shadows_data_url.starts_with("data:image/png;base64,")
+                assert !parsed_maps.jpeg_ghost.is_jpeg
+                assert !parsed_maps.exif_thumbnail.present
+
+                // RGBA maps fail-closed checks
+                let bad_dim_len = 99u32
+                let bad_dim_ptr = prov_wasm_forensic_maps_rgba_json(rgba.view_of(), 1u32, rh, 90u32, mut bad_dim_len)
+                assert bad_dim_ptr.is_none() && bad_dim_len == 0u32
+                let bad_max_len = 99u32
+                let bad_max_ptr = prov_wasm_forensic_maps_rgba_json(rgba.view_of(), 16385u32, 2u32, 90u32, mut bad_max_len)
+                assert bad_max_ptr.is_none() && bad_max_len == 0u32
+                let bad_mp_len = 99u32
+                let bad_mp_ptr = prov_wasm_forensic_maps_rgba_json(rgba.view_of(), 4001u32, 4001u32, 90u32, mut bad_mp_len)
+                assert bad_mp_ptr.is_none() && bad_mp_len == 0u32
+                let bad_sz_len = 99u32
+                let bad_sz_ptr = prov_wasm_forensic_maps_rgba_json(rgba.view_of()[0u64..100u64], rw, rh, 90u32, mut bad_sz_len)
+                assert bad_sz_ptr.is_none() && bad_sz_len == 0u32
+
+                // RGBA scrub re-encode PNG (0) and JPEG (1) + fail-closed invalid target_fmt (2)
+                let spng_len = 0u32
+                let spng_ptr = prov_wasm_scrub_reencode_rgba(rgba.view_of(), rw, rh, 0u32, 92u32, mut spng_len)
+                let spng = read_exported_bytes(spng_ptr, spng_len)
+                assert spng.len() > 100u64 && spng[0u64] == 0x89u8
+                assert prov_forensics.verify_scrubbed_bytes(spng.view_of(), false)
+
+                let sjpg_len = 0u32
+                let sjpg_ptr = prov_wasm_scrub_reencode_rgba(rgba.view_of(), rw, rh, 1u32, 88u32, mut sjpg_len)
+                let sjpg = read_exported_bytes(sjpg_ptr, sjpg_len)
+                assert sjpg.len() > 100u64 && sjpg[0u64] == 0xFFu8 && sjpg[1u64] == 0xD8u8
+                assert prov_forensics.verify_scrubbed_bytes(sjpg.view_of(), false)
+
+                let sbad_len = 99u32
+                let sbad_ptr = prov_wasm_scrub_reencode_rgba(rgba.view_of(), rw, rh, 2u32, 90u32, mut sbad_len)
+                assert sbad_ptr.is_none() && sbad_len == 0u32
+
+                // 4. Verdict Card with optional Layer 4 Visual AI clue
+                let std_vc_len = 0u32
+                let std_vc_ptr = prov_wasm_verdict_card_svg(signed.view_of(), pem.view_of(), mut std_vc_len)
+                let std_vc = read_exported_str(std_vc_ptr, std_vc_len)
+
+                let empty_vc_len = 0u32
+                let empty_vc_ptr = prov_wasm_verdict_card_svg_with_visual(signed.view_of(), pem.view_of(), [], mut empty_vc_len)
+                let empty_vc = read_exported_str(empty_vc_ptr, empty_vc_len)
+                assert empty_vc == std_vc
+
+                let vis_payload = std.bytes.of_str("{\"verdict_label\":\"Strong visual AI pattern\",\"band_key\":\"strong_ai_clue\",\"score\":0.89,\"model_label\":\"ViT-384 v10\"}")
+                let vis_vc_len = 0u32
+                let vis_vc_ptr = prov_wasm_verdict_card_svg_with_visual(
+                    signed.view_of(),
+                    pem.view_of(),
+                    vis_payload.view_of(),
+                    mut vis_vc_len,
+                )
+                let vis_vc = read_exported_str(vis_vc_ptr, vis_vc_len)
+                assert vis_vc.starts_with("<svg ")
+                assert vis_vc.contains("Strong visual AI pattern")
+                assert vis_vc.contains("ViT-384 v10")
+                assert vis_vc.contains("0.89")
+                assert vis_vc.contains("SIGNER UNVERIFIED")
+                assert vis_vc.contains("not a probability, and never overrides C2PA")
+                assert vis_vc.contains(prov_types.NEGATIVE_CAVEAT)
+
+                // Malformed JSON and non-finite score fail closed
+                let bad_vis = std.bytes.of_str("{not json")
+                let bv_len = 99u32
+                let bv_ptr = prov_wasm_verdict_card_svg_with_visual(signed.view_of(), pem.view_of(), bad_vis.view_of(), mut bv_len)
+                assert bv_ptr.is_none() && bv_len == 0u32
+
+                let inf_vis = std.bytes.of_str("{\"verdict_label\":\"x\",\"band_key\":\"strong_ai_clue\",\"score\":1e999,\"model_label\":\"m\"}")
+                let iv_len = 99u32
+                let iv_ptr = prov_wasm_verdict_card_svg_with_visual(signed.view_of(), pem.view_of(), inf_vis.view_of(), mut iv_len)
+                assert iv_ptr.is_none() && iv_len == 0u32
+            }
+        }
+    }
+}

@@ -29,10 +29,13 @@ namespace prov_wasm
 //   prov_wasm_inspect_json(img_ptr, img_len, pem_ptr, pem_len, flags, out_len_ptr) -> i32 ptr
 //   prov_wasm_inspect_sensitive_json(img_ptr, img_len, out_len_ptr) -> i32 ptr
 //   prov_wasm_forensic_maps_json(img_ptr, img_len, ela_quality, out_len_ptr) -> i32 ptr
+//   prov_wasm_forensic_maps_rgba_json(rgba_ptr, rgba_len, width, height, ela_quality, out_len_ptr) -> i32 ptr
 //   prov_wasm_ela_png(img_ptr, img_len, quality, out_len_ptr) -> i32 ptr
 //   prov_wasm_level_sweep_png(img_ptr, img_len, low_pct, high_pct, out_len_ptr) -> i32 ptr
+//   prov_wasm_bit_plane_png(img_ptr, img_len, bit, channel, out_len_ptr) -> i32 ptr
 //   prov_wasm_compare_json(a_ptr, a_len, b_ptr, b_len, pem_ptr, pem_len, gain, out_len_ptr) -> i32 ptr
 //   prov_wasm_scrub_reencode(img_ptr, img_len, target_fmt, quality, out_len_ptr) -> i32 ptr
+//   prov_wasm_scrub_reencode_rgba(rgba_ptr, rgba_len, width, height, target_fmt, quality, out_len_ptr) -> i32 ptr
 //   prov_wasm_detect_screenshot_crop_json(img_ptr, img_len, out_len_ptr) -> i32 ptr
 //   prov_wasm_crop_rect_png(img_ptr, img_len, x, y, w, h, out_len_ptr) -> i32 ptr
 //   prov_wasm_detect_poster_quad_json(img_ptr, img_len, weights_ptr, weights_len, out_len_ptr) -> i32 ptr
@@ -43,6 +46,7 @@ namespace prov_wasm
 //   prov_wasm_batch_csv_from_json(items_ptr, items_len, out_len_ptr) -> i32 ptr
 //   prov_wasm_quick_inspect_json(img_ptr, img_len, pem_ptr, pem_len, out_len_ptr) -> i32 ptr
 //   prov_wasm_verdict_card_svg(img_ptr, img_len, pem_ptr, pem_len, out_len_ptr) -> i32 ptr
+//   prov_wasm_verdict_card_svg_with_visual(img_ptr, img_len, pem_ptr, pem_len, visual_json_ptr, visual_json_len, out_len_ptr) -> i32 ptr
 //   prov_wasm_scrub_lossless(img_ptr, img_len, keep_icc, out_len_ptr) -> i32 ptr
 //   prov_wasm_visual_specs_json(out_len_ptr) -> i32 ptr
 //   prov_wasm_visual_plan_json(img_ptr, img_len, mode, out_len_ptr) -> i32 ptr
@@ -503,6 +507,51 @@ pub fn inspect_to_verdict_card_svg_at(
     .Ok(prov_domain.render_verdict_card_svg(report))
 }
 
+/// Runs pure in-memory inspection and renders the 1200x630 Swiss Verdict Card SVG with an
+/// optional local Layer 4 Visual AI clue JSON `{ "verdict_label", "band_key", "score", "model_label" }`.
+/// When `visual_json` is empty or `"null"`, renders the exact standard verdict card.
+/// Rejects malformed JSON or non-finite scores fail-closed and never overrides C2PA.
+pub fn inspect_to_verdict_card_svg_with_visual(
+    img_bytes: [u8],
+    trust_pem_bytes: [u8],
+    visual_json: [u8],
+) -> Result<str, str> {
+    inspect_to_verdict_card_svg_with_visual_at(img_bytes, trust_pem_bytes, visual_json, 0u32)
+}
+
+pub fn inspect_to_verdict_card_svg_with_visual_at(
+    img_bytes: [u8],
+    trust_pem_bytes: [u8],
+    visual_json: [u8],
+    eval_epoch_secs: u32,
+) -> Result<str, str> {
+    let visual_opt: Option<prov_domain.VerdictCardVisualClue> = if visual_json.len() == 0u64 {
+        .None
+    } else {
+        let text = try {
+            std.text.from_utf8_slice(visual_json)?
+        } catch {
+            std.Malformed { .. } => return .Err("visual_json is not valid UTF-8")
+        }
+        let trimmed = text.trim()
+        if trimmed.is_empty() || trimmed == "null" {
+            .None
+        } else {
+            let parsed: prov_domain.VerdictCardVisualClue = try {
+                std.json.decode<prov_domain.VerdictCardVisualClue>(trimmed)?
+            } catch {
+                std.json.Bad { .. } => return .Err("visual_json must be valid JSON with verdict_label, band_key, score, model_label")
+            }
+            if !std.f64.is_finite(parsed.score) {
+                return .Err("visual_json score must be a finite number")
+            }
+            .Some(move parsed)
+        }
+    }
+    let report = inspect_to_report_at(img_bytes, trust_pem_bytes, PROV_WASM_FLAG_NONE, eval_epoch_secs)?
+    .Ok(prov_domain.render_verdict_card_svg_with_visual(report, visual_opt))
+}
+
 /// Losslessly strips metadata from JPEG/PNG/WebP bytes (honestly rejecting AVIF/invalid inputs).
 pub fn scrub_lossless_bytes(
     img_bytes: [u8],
@@ -806,27 +855,12 @@ priv fn exif_thumbnail_json(det: prov_forensics.ExifThumbnailDetailedReport) -> 
     }
 }
 
-/// Renders the full forensic visual bundle as JSON with base64-encoded PNGs (ELA,
-/// SRM noise, 2D FFT, Sobel edges, luminance gradient, RGB/YCbCr channels, bit planes
-/// 0..7, copy-move overlay PNG, JPEG ghost sweep, level sweep, EXIF thumbnail) plus
-/// the 256-bin channel histogram JSON.
-pub fn forensic_maps_to_json(img_bytes: [u8], ela_quality: u32) -> Result<str, str> {
-    let .Some(bundle) = prov_forensics.render_forensic_visual_bundle(img_bytes) else {
-        return .Err("could not decode image pixels within safety bounds to render forensic visual maps")
-    }
-    let q = clamp_ela_quality(ela_quality)
-    let ela_json: Option<ElaMapJson> = if q == prov_forensics.ELA_JPEG_QUALITY {
-        match bundle.ela {
-            .Some(m) => .Some(ela_map_json(m))
-            .None => .None
-        }
-    } else {
-        match prov_forensics.render_ela_map(img_bytes, q) {
-            .Some(m) => .Some(ela_map_json(m))
-            .None => .None
-        }
-    }
-
+priv fn encode_forensic_bundle_json(
+    move bundle: prov_forensics.ForensicVisualBundle,
+    ela_quality: u32,
+    move ela_json: Option<ElaMapJson>,
+    exif_detail: prov_forensics.ExifThumbnailDetailedReport,
+) -> str {
     let bit_planes: Vec<BitPlaneJson> = Vec.with_capacity(bundle.bit_planes.len())
     for bp in bundle.bit_planes {
         bit_planes.push(BitPlaneJson {
@@ -860,8 +894,8 @@ pub fn forensic_maps_to_json(img_bytes: [u8], ela_quality: u32) -> Result<str, s
             cluster_count: m.cluster_count
             largest_cluster_pairs: m.largest_cluster_pairs
             suspicious: m.suspicious
-            clusters: m.clusters
-            summary: m.summary
+            clusters: m.clusters.clone()
+            summary: m.summary.clone()
             overlay_png_base64: b64(m.overlay_png.view_of())
             overlay_data_url: png_data_url(m.overlay_png.view_of())
         }
@@ -916,11 +950,10 @@ pub fn forensic_maps_to_json(img_bytes: [u8], ela_quality: u32) -> Result<str, s
         highlights_data_url: png_data_url(sweep.highlights_png.view_of())
     }
 
-    let exif_detail = prov_forensics.analyze_exif_thumbnail_detailed(img_bytes)
     let out = ForensicMapsJson {
         width: bundle.width
         height: bundle.height
-        ela_quality: q
+        ela_quality
         ela: move ela_json
         noise: noise_map_json(bundle.noise)
         fft: fft_map_json(bundle.fft)
@@ -946,7 +979,58 @@ pub fn forensic_maps_to_json(img_bytes: [u8], ela_quality: u32) -> Result<str, s
         level_sweep: move level_sweep_json
         exif_thumbnail: exif_thumbnail_json(exif_detail)
     }
-    .Ok(std.json.encode(out))
+    std.json.encode(out)
+}
+
+/// Renders the full forensic visual bundle as JSON with base64-encoded PNGs (ELA,
+/// SRM noise, 2D FFT, Sobel edges, luminance gradient, RGB/YCbCr channels, bit planes
+/// 0..7, copy-move overlay PNG, JPEG ghost sweep, level sweep, EXIF thumbnail) plus
+/// the 256-bin channel histogram JSON.
+pub fn forensic_maps_to_json(img_bytes: [u8], ela_quality: u32) -> Result<str, str> {
+    let .Some(bundle) = prov_forensics.render_forensic_visual_bundle(img_bytes) else {
+        return .Err("could not decode image pixels within safety bounds to render forensic visual maps")
+    }
+    let q = clamp_ela_quality(ela_quality)
+    let ela_json: Option<ElaMapJson> = if q == prov_forensics.ELA_JPEG_QUALITY {
+        match bundle.ela {
+            .Some(m) => .Some(ela_map_json(m))
+            .None => .None
+        }
+    } else {
+        match prov_forensics.render_ela_map(img_bytes, q) {
+            .Some(m) => .Some(ela_map_json(m))
+            .None => .None
+        }
+    }
+    let exif_detail = prov_forensics.analyze_exif_thumbnail_detailed(img_bytes)
+    .Ok(encode_forensic_bundle_json(move bundle, q, move ela_json, exif_detail))
+}
+
+/// Renders the exact same `ForensicMapsJson` bundle from caller-supplied browser-decoded
+/// raw RGBA8 pixels (e.g. AVIF decoded via `createImageBitmap`), with strict bounded
+/// validation (`2..=16384` per side, `<= 16_000_000` pixels, `rgba.len() == width * height * 4`).
+pub fn forensic_maps_rgba_to_json(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    ela_quality: u32,
+) -> Result<str, str> {
+    let q = clamp_ela_quality(ela_quality)
+    let bundle = prov_forensics.render_forensic_visual_bundle_from_rgba(rgba, width, height, q)?
+    let ela_json: Option<ElaMapJson> = match bundle.ela {
+        .Some(m) => .Some(ela_map_json(m))
+        .None => .None
+    }
+    let empty_exif = prov_forensics.ExifThumbnailDetailedReport {
+        report: prov_types.ExifThumbnailReport {
+            present: false
+            verdict: .NotPresent
+            summary: "No embedded EXIF thumbnail is available from decoded RGBA pixels."
+        }
+        main_width: width
+        main_height: height
+    }
+    .Ok(encode_forensic_bundle_json(move bundle, q, move ela_json, empty_exif))
 }
 
 /// Renders a single live ELA PNG at `quality` (clamped 45..98; prov_forensics clamps
@@ -963,24 +1047,44 @@ pub fn ela_png_bytes(img_bytes: [u8], quality: u32) -> Result<Vec<u8>, str> {
     }
 }
 
-/// Renders a single level-sweep PNG. `prov_forensics.render_level_sweep` exposes three
-/// fixed luminance bands: Shadows centered at 42.5 (width 85, 0..85), Midtones centered
-/// at 127.5 (width 85, 85..170), and Highlights centered at 212.5 (width 85, 170..255),
-/// i.e. low_pct/high_pct ranges 0..33%, 33..67%, and 67..100%. This export accepts
-/// `low_pct`/`high_pct` as percentages 0..100 and selects the band containing their midpoint.
+/// Renders a single arbitrary `[low_pct, high_pct]` linear luminance stretch PNG
+/// (`low = clamp(low_pct, 0..100) * 255 / 100`, `high = clamp(high_pct, 0..100) * 255 / 100`,
+/// widened minimally by 1 if `high <= low`).
 pub fn level_sweep_png_bytes(img_bytes: [u8], low_pct: u32, high_pct: u32) -> Result<Vec<u8>, str> {
-    let .Some(sweep) = prov_forensics.render_level_sweep(img_bytes) else {
-        return .Err("could not decode image pixels within safety bounds for level sweep")
+    match prov_forensics.render_level_sweep_window_png(img_bytes, low_pct, high_pct) {
+        .Some(png) => if png.is_empty() {
+            .Err("could not encode level sweep PNG")
+        } else {
+            .Ok(move png)
+        }
+        .None => .Err("could not decode image pixels within safety bounds for level sweep")
     }
-    let lo = if low_pct > 100u32 { 100u32 } else { low_pct }
-    let hi = if high_pct > 100u32 { 100u32 } else { high_pct }
-    let mid = (lo + hi) / 2u32
-    if mid < 34u32 {
-        .Ok(sweep.shadows_png)
-    } else if mid < 67u32 {
-        .Ok(sweep.midtones_png)
+}
+
+/// Renders a single bit-plane PNG for `bit` in `0..7` and `channel` in `0=Luma, 1=R, 2=G, 3=B`.
+/// Fails closed on out-of-range bit or channel values.
+pub fn bit_plane_png_bytes(img_bytes: [u8], bit: u32, channel: u32) -> Result<Vec<u8>, str> {
+    if bit > 7u32 {
+        return .Err("bit plane index must be in 0..7")
+    }
+    let ch: prov_forensics.BitPlaneChannel = if channel == 0u32 {
+        .Luma
+    } else if channel == 1u32 {
+        .R
+    } else if channel == 2u32 {
+        .G
+    } else if channel == 3u32 {
+        .B
     } else {
-        .Ok(sweep.highlights_png)
+        return .Err("bit plane channel must be 0 (Luma), 1 (R), 2 (G), or 3 (B)")
+    }
+    match prov_forensics.render_bit_plane_from_bytes(img_bytes, bit.to_u8(), ch) {
+        .Some(bp) => if bp.png.is_empty() {
+            .Err("could not encode bit plane PNG")
+        } else {
+            .Ok(bp.png)
+        }
+        .None => .Err("could not decode image pixels within safety bounds for bit plane")
     }
 }
 
@@ -1084,6 +1188,33 @@ pub fn scrub_reencode_bytes(
         let msg = match out.result.error {
             .Some(e) => e
             .None => "metadata re-encode scrub failed"
+        }
+        return .Err(move msg)
+    }
+    .Ok(out.bytes)
+}
+
+/// Clean pixel re-encode scrubber from browser-decoded raw RGBA8 pixels (e.g. AVIF):
+/// `target_fmt` `0u32` = PNG, `1u32` = JPEG. Fails closed on invalid dimensions or length.
+pub fn scrub_reencode_rgba_bytes(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    target_fmt: u32,
+    quality: u32,
+) -> Result<Vec<u8>, str> {
+    let target = if target_fmt == 0u32 {
+        prov_types.ImageFormat.Png
+    } else if target_fmt == 1u32 {
+        prov_types.ImageFormat.Jpeg
+    } else {
+        return .Err("target_fmt must be 0 (PNG) or 1 (JPEG)")
+    }
+    let out = prov_forensics.scrub_reencode_rgba(rgba, width, height, target, quality)
+    if !out.result.ok || out.bytes.is_empty() {
+        let msg = match out.result.error {
+            .Some(e) => e
+            .None => "RGBA metadata re-encode scrub failed"
         }
         return .Err(move msg)
     }
@@ -2768,6 +2899,22 @@ pub fn prov_wasm_forensic_maps_json(
     }
 }
 
+@export("prov_wasm_forensic_maps_rgba_json")
+pub fn prov_wasm_forensic_maps_rgba_json(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    ela_quality: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(
+            forensic_maps_rgba_to_json(rgba, width, height, ela_quality),
+            mut out_len,
+        )
+    }
+}
+
 @export("prov_wasm_ela_png")
 pub fn prov_wasm_ela_png(
     img: [u8],
@@ -2788,6 +2935,18 @@ pub fn prov_wasm_level_sweep_png(
 ) -> Option<std.ffi.Ptr<u8>> {
     provide { WasmBufSys } {
         export_result_bytes(level_sweep_png_bytes(img, low_pct, high_pct), mut out_len)
+    }
+}
+
+@export("prov_wasm_bit_plane_png")
+pub fn prov_wasm_bit_plane_png(
+    img: [u8],
+    bit: u32,
+    channel: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_bytes(bit_plane_png_bytes(img, bit, channel), mut out_len)
     }
 }
 
@@ -2814,6 +2973,23 @@ pub fn prov_wasm_scrub_reencode(
 ) -> Option<std.ffi.Ptr<u8>> {
     provide { WasmBufSys } {
         export_result_bytes(scrub_reencode_bytes(img, target_fmt, quality), mut out_len)
+    }
+}
+
+@export("prov_wasm_scrub_reencode_rgba")
+pub fn prov_wasm_scrub_reencode_rgba(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    target_fmt: u32,
+    quality: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_bytes(
+            scrub_reencode_rgba_bytes(rgba, width, height, target_fmt, quality),
+            mut out_len,
+        )
     }
 }
 
@@ -2931,6 +3107,22 @@ pub fn prov_wasm_verdict_card_svg(
     provide { WasmBufSys } {
         let ep = WasmBufSys.clock_get()
         export_result_str(inspect_to_verdict_card_svg_at(img, pem, ep), mut out_len)
+    }
+}
+
+@export("prov_wasm_verdict_card_svg_with_visual")
+pub fn prov_wasm_verdict_card_svg_with_visual(
+    img: [u8],
+    pem: [u8],
+    visual_json: [u8],
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        let ep = WasmBufSys.clock_get()
+        export_result_str(
+            inspect_to_verdict_card_svg_with_visual_at(img, pem, visual_json, ep),
+            mut out_len,
+        )
     }
 }
 

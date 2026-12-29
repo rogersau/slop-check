@@ -16,6 +16,17 @@ pub struct VerdictCardLayerItem {
     pub note: str
 }
 
+/// Optional local Layer 4 Visual AI clue summary rendered into the L4 tile of the
+/// shareable Swiss Verdict Card. Never overrides Layer 1 C2PA cryptographic provenance,
+/// never claims a calibrated probability, and always preserves the mandatory caveat.
+@derive(std.Json, Show)
+pub struct VerdictCardVisualClue {
+    pub verdict_label: str = ""
+    pub band_key: str = ""
+    pub score: f64 = 0.0
+    pub model_label: str = ""
+}
+
 /// Privacy-safe structured view rendered into the 1200×630 Swiss "Provenance Facts" SVG card.
 /// Deliberately excludes raw image bytes, filenames, source URLs, GPS coordinates, and prompts.
 @derive(std.Json, Eq, Show)
@@ -284,6 +295,100 @@ pub fn build_verdict_card_data(report: prov_types.FullAnalysisReport) -> Verdict
     }
 }
 
+priv fn resolve_visual_clue_layer(clue: VerdictCardVisualClue) -> VerdictCardLayerItem {
+    let band = ascii_lower(clue.band_key.trim())
+    let (status, fallback_badge): (prov_types.FusionLayerStatus, str) = if band == "strong_ai_clue"
+        || band == "strong-ai-visual"
+        || band == "strong"
+    {
+        (.AiClue, "Strong visual AI clue")
+    } else if band == "moderate_ai_clue"
+        || band == "moderate-ai-visual"
+        || band == "moderate"
+    {
+        (.AiClue, "Moderate visual AI clue")
+    } else if band == "no_strong_signal"
+        || band == "no-strong-ai-visual"
+        || band == "clean"
+    {
+        (.Clean, "No strong AI signal")
+    } else {
+        (.Inconclusive, "Inconclusive")
+    }
+
+    let raw_badge = strip_percentages(redact_urls_and_schemes(sanitize_text(clue.verdict_label, 48u64)))
+    let badge = if raw_badge.is_empty() {
+        move fallback_badge
+    } else {
+        move raw_badge
+    }
+
+    let clean_model = strip_percentages(redact_urls_and_schemes(sanitize_text(clue.model_label, 36u64)))
+    let score_ok = std.f64.is_finite(clue.score)
+    let score_txt = if score_ok {
+        let clamped = if clue.score < 0.0 {
+            0.0
+        } else if clue.score > 1.0 {
+            1.0
+        } else {
+            clue.score
+        }
+        std.text.fmt_f64_fixed(clamped, 2u64)
+    } else {
+        ""
+    }
+
+    let note = if !clean_model.is_empty() && score_ok {
+        "$clean_model ($score_txt raw). Clue only; not probability, never overrides C2PA."
+    } else if !clean_model.is_empty() {
+        "$clean_model. Visual clue only; not probability, never overrides C2PA."
+    } else if score_ok {
+        "Raw score $score_txt. Visual clue only; not probability, never overrides C2PA."
+    } else {
+        "Visual clue only; not a calibrated probability and never overrides C2PA."
+    }
+
+    VerdictCardLayerItem {
+        id: .VisualModel
+        slot_code: "L4"
+        short_title: "Visual AI Scan"
+        trust_tag: "CLUE"
+        status
+        badge: move badge
+        note: move note
+    }
+}
+
+/// Pure privacy-safe data builder for the 1200×630 Swiss verdict card with an optional
+/// local Layer 4 Visual AI clue. Never overrides C2PA or top-level provenance tone/verdict;
+/// strictly sanitizes caller strings, strips percentages, and preserves mandatory caveats.
+pub fn build_verdict_card_data_with_visual(
+    report: prov_types.FullAnalysisReport,
+    visual_opt: Option<VerdictCardVisualClue>,
+) -> VerdictCardData {
+    let data = build_verdict_card_data(report)
+    let .Some(clue) = visual_opt else {
+        return move data
+    }
+    let visual_layer = resolve_visual_clue_layer(clue)
+    let updated_layers: Vec<VerdictCardLayerItem> = Vec.with_capacity(data.layers.len())
+    let replaced = false
+    for layer in data.layers {
+        if layer.id == .VisualModel {
+            updated_layers.push(visual_layer.clone())
+            replaced = true
+        } else {
+            updated_layers.push(layer.clone())
+        }
+    }
+    if !replaced {
+        updated_layers.push(move visual_layer)
+    }
+    data.layers = move updated_layers
+    data.caveat = "${prov_types.NEGATIVE_CAVEAT} Visual AI score is an uncalibrated clue, not a probability, and never overrides C2PA."
+    move data
+}
+
 // --- Deterministic SVG typography metrics & UTF-8-safe wrapping ---
 
 priv fn estimate_char_em(cp: u32, is_mono: bool) -> f64 {
@@ -421,7 +526,22 @@ priv fn push_svg_pill(
 }
 
 priv fn render_verdict_card_svg_impl(report: prov_types.FullAnalysisReport) -> str {
-    let data = build_verdict_card_data(report)
+    render_verdict_card_svg_from_data(build_verdict_card_data(report))
+}
+
+/// Renders the 1200×630 Swiss "Provenance Facts" shareable SVG verdict card with an
+/// optional local Layer 4 Visual AI clue. When `visual_opt` is `.None`, produces the
+/// exact standard verdict card. When `.Some(clue)`, populates the L4 tile with honest
+/// non-probability framing and appends the mandatory Visual AI caveat without ever
+/// overriding C2PA or top-level provenance verdicts.
+pub fn render_verdict_card_svg_with_visual(
+    report: prov_types.FullAnalysisReport,
+    visual_opt: Option<VerdictCardVisualClue>,
+) -> str {
+    render_verdict_card_svg_from_data(build_verdict_card_data_with_visual(report, visual_opt))
+}
+
+priv fn render_verdict_card_svg_from_data(data: VerdictCardData) -> str {
     let tone_style = verdict_tone_style(data.tone)
     let proof_style = ToneStyle {
         bar: "#1d44ff"
@@ -579,4 +699,95 @@ priv fn render_verdict_card_svg_impl(report: prov_types.FullAnalysisReport) -> s
     b.push_str("<text x=\"1144\" y=\"578\" text-anchor=\"end\" class=\"pf-mono\" font-size=\"11\" font-weight=\"600\" fill=\"#565a52\">$esc_ver</text>\n")
     b.push_str("</svg>\n")
     b.finish()
+}
+
+test "render_verdict_card_svg_with_visual: None matches standard card; Some populates L4 honestly without overriding C2PA" {
+    let cam_rep = assemble_report(AssembleReportInput {
+        scan_id: "vc-vis-cam"
+        scanned_at_utc: "2026-12-30T10:00:00Z"
+        sha256: "3883ded45e3230e120d4b0c1f94fc724271ca876b841ed03344f9feed819ed52"
+        image_info: .Some(prov_types.ImageInfo {
+            format: .Jpeg
+            mime: "image/jpeg"
+            width: 1024u32
+            height: 768u32
+            bytes: 120_000u64
+        })
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "vc-vis-cam"
+                checker_id: "local-c2pa"
+                location: .Local
+                status: .Completed
+                findings: [
+                    prov_types.Finding {
+                        kind: .C2pa
+                        technique: "c2pa"
+                        detection: .Detected
+                        validation: .Trusted
+                        scope: .Capture
+                        ai_related: false
+                        summary: "digitalCapture"
+                    }
+                ]
+            }
+        ]
+    })
+
+    // 1. None renders bit-for-bit identical SVG to standard render_verdict_card_svg
+    let std_svg = render_verdict_card_svg(cam_rep)
+    let none_svg = render_verdict_card_svg_with_visual(cam_rep, .None)
+    assert std_svg == none_svg
+
+    // 2. Strong visual AI clue MUST NOT override Verified Camera C2PA tone/badge/heading
+    let strong_clue = VerdictCardVisualClue {
+        verdict_label: "Strong visual AI pattern 98%"
+        band_key: "strong_ai_clue"
+        score: 0.91
+        model_label: "ViT-384 v10 <script>https://evil.test/x</script>"
+    }
+    let vis_data = build_verdict_card_data_with_visual(cam_rep, .Some(strong_clue.clone()))
+    assert vis_data.tone == .Verified
+    assert vis_data.badge_label == "VERIFIED CAMERA"
+    assert vis_data.layers.len() == 4u64
+    assert vis_data.layers[3u64].id == .VisualModel
+    assert vis_data.layers[3u64].status == .AiClue
+    assert !vis_data.layers[3u64].badge.contains("%")
+    assert !vis_data.layers[3u64].note.contains("https://")
+    assert vis_data.layers[3u64].note.contains("0.91")
+    assert vis_data.caveat.contains(prov_types.NEGATIVE_CAVEAT)
+    assert vis_data.caveat.contains("never overrides C2PA")
+
+    let vis_svg = render_verdict_card_svg_with_visual(cam_rep, .Some(strong_clue))
+    assert vis_svg.starts_with("<svg ")
+    assert vis_svg.ends_with("</svg>\n")
+    assert vis_svg.contains("fill=\"#137a45\"")
+    assert vis_svg.contains("VERIFIED CAMERA")
+    assert vis_svg.contains("Strong visual AI pattern")
+    assert !vis_svg.contains("98%")
+    assert !vis_svg.contains("<script>")
+    assert !vis_svg.contains("https://evil.test")
+    assert vis_svg.contains(prov_types.NEGATIVE_CAVEAT)
+    assert vis_svg.contains("not a probability, and never overrides C2PA")
+
+    // 3. Clean & inconclusive bands map cleanly without percentages
+    let clean_clue = VerdictCardVisualClue {
+        verdict_label: "No strong AI pattern"
+        band_key: "no_strong_signal"
+        score: 0.12
+        model_label: "ViT-384 v10"
+    }
+    let clean_data = build_verdict_card_data_with_visual(cam_rep, .Some(clean_clue))
+    assert clean_data.layers[3u64].status == .Clean
+    assert clean_data.layers[3u64].badge == "No strong AI pattern"
+
+    let inc_clue = VerdictCardVisualClue {
+        verdict_label: ""
+        band_key: "inconclusive"
+        score: 0.50
+        model_label: ""
+    }
+    let inc_data = build_verdict_card_data_with_visual(cam_rep, .Some(inc_clue))
+    assert inc_data.layers[3u64].status == .Inconclusive
+    assert inc_data.layers[3u64].badge == "Inconclusive"
 }

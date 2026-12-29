@@ -8,6 +8,37 @@ namespace prov_forensics
 // single-call `ForensicVisualBundle` for zero-JS Forensic Lab rendering.
 
 pub const VISUAL_MAP_MAX_EDGE: u32 = 512u32
+pub const RGBA_MIN_SIDE: u32 = 2u32
+pub const RGBA_MAX_SIDE: u32 = prov_types.MAX_SIDE
+pub const RGBA_MAX_PIXELS: u64 = prov_types.PREVIEW_PIXEL_LIMIT
+
+/// Validates caller-supplied raw RGBA8 dimensions and byte length against strict
+/// overflow-safe bounds (`width >= 2`, `height >= 2`, `width <= 16384`, `height <= 16384`,
+/// `width * height <= 16_000_000`, `rgba.len() == width * height * 4`) and copies
+/// into an owned `image.Image` without mutating caller memory.
+pub fn validate_rgba_image(rgba: [u8], width: u32, height: u32) -> Result<image.Image, str> {
+    if width < RGBA_MIN_SIDE || height < RGBA_MIN_SIDE {
+        return .Err("RGBA dimensions must be at least 2x2 pixels")
+    }
+    if width > RGBA_MAX_SIDE || height > RGBA_MAX_SIDE {
+        return .Err("RGBA dimensions exceed maximum side limit (16384 px)")
+    }
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let pixels = w64 * h64
+    if pixels > RGBA_MAX_PIXELS {
+        return .Err("RGBA pixel count exceeds maximum 16,000,000 pixel limit")
+    }
+    let expected_bytes = pixels * 4u64
+    if rgba.len() != expected_bytes {
+        return .Err("RGBA buffer length does not match width * height * 4")
+    }
+    let copy: Vec<u8> = Vec.with_capacity(expected_bytes)
+    for b in rgba {
+        copy.push(b)
+    }
+    .Ok(image.Image { w: width, h: height, pixels: move copy })
+}
 
 @derive(Copy)
 priv struct ColorStop {
@@ -1196,6 +1227,22 @@ pub fn render_bit_plane_png(
     })
 }
 
+/// Decodes image bytes within safety bounds and renders bit plane `bit` (`0..=7`)
+/// for the selected channel as a PNG (<= 512 px). Fails closed on `bit > 7`.
+pub fn render_bit_plane_from_bytes(
+    bytes: [u8],
+    bit: u8,
+    channel: BitPlaneChannel,
+) -> Option<BitPlaneMap> {
+    if bit > 7u8 {
+        return .None
+    }
+    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else {
+        return .None
+    }
+    render_bit_plane_png(img, bit, channel)
+}
+
 pub struct SobelEdgeMap {
     pub width: u32
     pub height: u32
@@ -1480,16 +1527,14 @@ pub struct ForensicVisualBundle {
     pub level_sweep: LevelSweepResult
 }
 
-/// Decodes image bytes once (bounded) and renders the full Forensic Lab visual PNG
-/// gallery (<= 512 px long edge) in one clean zero-JS server-side call.
-/// Never mutates original image bytes.
-pub fn render_forensic_visual_bundle(bytes: [u8]) -> Option<ForensicVisualBundle> {
-    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else {
-        return .None
-    }
+priv fn render_forensic_visual_bundle_from_image(
+    img: view image.Image,
+    ela_quality: u32,
+    move jpeg_ghost: JpegGhostSweepResult,
+) -> Option<ForensicVisualBundle> {
     let work = clone_or_downscale_image(img, VISUAL_MAP_MAX_EDGE)
 
-    let ela = render_ela_map_from_image(work, ELA_JPEG_QUALITY)
+    let ela = render_ela_map_from_image(work, ela_quality)
     let .Some(noise) = render_noise_map_from_image(work) else { return .None }
     let .Some(fft) = render_fft_map_from_image(work) else { return .None }
     let histogram = compute_channel_histogram_256(work)
@@ -1510,7 +1555,6 @@ pub fn render_forensic_visual_bundle(bytes: [u8]) -> Option<ForensicVisualBundle
     let .Some(sobel) = render_sobel_edges_png(work, .None) else { return .None }
     let .Some(grad_png) = render_luminance_gradient_png(work) else { return .None }
     let copy_move = detect_copy_move_detailed_from_image(work, .Medium)
-    let jpeg_ghost = compute_jpeg_ghost_sweep(bytes)
     let .Some(level_sweep) = render_level_sweep_from_image(work) else { return .None }
 
     .Some(ForensicVisualBundle {
@@ -1533,4 +1577,40 @@ pub fn render_forensic_visual_bundle(bytes: [u8]) -> Option<ForensicVisualBundle
         jpeg_ghost: move jpeg_ghost
         level_sweep: move level_sweep
     })
+}
+
+/// Decodes image bytes once (bounded) and renders the full Forensic Lab visual PNG
+/// gallery (<= 512 px long edge) in one clean zero-JS server-side call.
+/// Never mutates original image bytes.
+pub fn render_forensic_visual_bundle(bytes: [u8]) -> Option<ForensicVisualBundle> {
+    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else {
+        return .None
+    }
+    let jpeg_ghost = compute_jpeg_ghost_sweep(bytes)
+    render_forensic_visual_bundle_from_image(img, ELA_JPEG_QUALITY, move jpeg_ghost)
+}
+
+/// Renders the complete Forensic Lab visual PNG gallery (<= 512 px long edge) directly
+/// from caller-supplied validated RGBA8 bytes (e.g. browser-decoded AVIF pixels).
+/// Fails closed on out-of-bounds dimensions or mismatched buffer length.
+pub fn render_forensic_visual_bundle_from_rgba(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    ela_quality: u32,
+) -> Result<ForensicVisualBundle, str> {
+    let img = validate_rgba_image(rgba, width, height)?
+    let ghost = JpegGhostSweepResult {
+        is_jpeg: false
+        width: 0u32
+        height: 0u32
+        frames: []
+        most_uneven_quality: .None
+        heatmap_png: .None
+        summary: "JPEG Ghost sweep only applies to JPEG images — raw RGBA input is not a JPEG."
+    }
+    match render_forensic_visual_bundle_from_image(img, ela_quality, move ghost) {
+        .Some(bundle) => .Ok(move bundle)
+        .None => .Err("could not render forensic visual maps from RGBA buffer")
+    }
 }

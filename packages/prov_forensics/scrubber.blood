@@ -697,6 +697,16 @@ pub fn scrub_reencode(
     }
 
     let clamped_q = if quality < 50u32 { 50u32 } else if quality > 100u32 { 100u32 } else { quality }
+    encode_clean_image(img, target, clamped_q, bytes.len(), sha_before)
+}
+
+priv fn encode_clean_image(
+    img: view image.Image,
+    target: prov_types.ImageFormat,
+    clamped_q: u32,
+    original_bytes: u64,
+    sha_before: str,
+) -> prov_types.ScrubOutput {
     let encoded: Result<Vec<u8>, str> = match target {
         .Png => try {
             let out = image.png_encode(img)?
@@ -728,8 +738,8 @@ pub fn scrub_reencode(
             result: prov_types.ScrubResult {
                 ok: false
                 format: .Some(target)
-                original_bytes: bytes.len()
-                sha256_before: sha_before
+                original_bytes
+                sha256_before: sha_before.clone()
                 error: .Some(msg)
             }
         }
@@ -748,15 +758,55 @@ pub fn scrub_reencode(
                 result: prov_types.ScrubResult {
                     ok: true
                     format: .Some(target)
-                    original_bytes: bytes.len()
+                    original_bytes
                     scrubbed_bytes: clean_len
                     retained_icc: false
                     verified_clean: verified
-                    sha256_before: sha_before
+                    sha256_before: sha_before.clone()
                     sha256_after: sha_after
                     notes
                 }
             }
         }
     }
+}
+
+/// Re-encodes validated raw RGBA8 pixels (e.g. browser-decoded AVIF) into a clean,
+/// metadata-free PNG or JPEG container. Fails closed on invalid target format,
+/// out-of-bounds dimensions, or mismatched RGBA byte length.
+pub fn scrub_reencode_rgba(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    target: prov_types.ImageFormat,
+    quality: u32,
+) -> prov_types.ScrubOutput {
+    let sha_before = sha256_hex(rgba)
+    if target != .Png && target != .Jpeg {
+        return prov_types.ScrubOutput {
+            bytes: []
+            result: prov_types.ScrubResult {
+                ok: false
+                format: .Some(target)
+                original_bytes: rgba.len()
+                sha256_before: sha_before
+                error: .Some("Re-encode scrubber outputs clean PNG or JPEG copies; choose PNG or JPEG.")
+            }
+        }
+    }
+    let img = match validate_rgba_image(rgba, width, height) {
+        .Ok(v) => v
+        .Err(msg) => return prov_types.ScrubOutput {
+            bytes: []
+            result: prov_types.ScrubResult {
+                ok: false
+                format: .Some(target)
+                original_bytes: rgba.len()
+                sha256_before: sha_before
+                error: .Some(msg)
+            }
+        }
+    }
+    let clamped_q = if quality < 50u32 { 50u32 } else if quality > 100u32 { 100u32 } else { quality }
+    encode_clean_image(img, target, clamped_q, rgba.len(), sha_before)
 }
