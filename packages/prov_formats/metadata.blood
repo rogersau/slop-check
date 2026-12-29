@@ -417,11 +417,46 @@ priv fn remove_str_from_vec(mut xs: Vec<str>, target: str) {
     xs = kept
 }
 
+priv fn extract_png_itxt_xmp_payload(data: [u8]) -> Option<Vec<u8>> {
+    let .Some(kw_end) = find_byte_in(data, 0u8, 0u64, data.len) else { return .None }
+    if kw_end != 17u64 || !starts_with_bytes(data, 0u64, b"XML:com.adobe.xmp") {
+        return .None
+    }
+    let cursor = kw_end + 1u64
+    if cursor + 2u64 > data.len {
+        return .None
+    }
+    let comp_flag = data[cursor]
+    let comp_method = data[cursor + 1u64]
+    cursor += 2u64
+    let .Some(lang_end) = find_byte_in(data, 0u8, cursor, data.len) else { return .None }
+    cursor = lang_end + 1u64
+    let .Some(trans_end) = find_byte_in(data, 0u8, cursor, data.len) else { return .None }
+    cursor = trans_end + 1u64
+    if (comp_flag != 0u8 && comp_flag != 1u8) || comp_method != 0u8 {
+        return .None
+    }
+    let payload = data[cursor..data.len]
+    if comp_flag == 0u8 {
+        if payload.len > prov_types.MAX_METADATA_FIELD_BYTES {
+            return .None
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(payload)
+        return .Some(out.into_vec())
+    }
+    match bounded_inflate_zlib(payload, prov_types.MAX_METADATA_FIELD_BYTES) {
+        .Ok { data: inflated } => .Some(inflated)
+        .Exceeded | .Failed => .None
+    }
+}
+
 priv fn scan_xmp_flags_raw(packet: [u8]) -> (bool, bool) {
     if packet.len == 0u64 || packet.len > prov_types.MAX_METADATA_FIELD_BYTES {
         return (false, false)
     }
-    let lower = ascii_lower(decode_utf8_lossy(packet))
+    let stripped = strip_xml_comments(decode_utf8_lossy(packet))
+    let lower = ascii_lower(stripped)
     let has_gps = (lower.contains("gpslatitude") && lower.contains("gpslongitude")) || lower.contains("gpsposition")
     let has_pii = lower.contains("dc:creator") || lower.contains("xmprights:owner") ||
         lower.contains("iptc4xmpcore:creatorcontactinfo") || lower.contains("photoshop:authorsposition") ||
@@ -1582,8 +1617,12 @@ priv fn parse_avif_metadata(data: [u8], mut st: MetaParseState) {
                                 let .Some(ext_len) = read_uint_be(data, pos, length_size) else { break true }
                                 pos += length_size
                                 if e == 0u64 && ext_count == 1u64 && (cm == 0u8 || cm == 1u8) {
-                                    single_start = .Some(base_offset + ext_off)
-                                    single_len = .Some(ext_len)
+                                    if checked_add_u64(base_offset, ext_off) is .Some(combined) {
+                                        if combined <= data.len {
+                                            single_start = .Some(combined)
+                                            single_len = .Some(ext_len)
+                                        }
+                                    }
                                 }
                             } else {
                                 false
@@ -1620,10 +1659,11 @@ priv fn parse_avif_metadata(data: [u8], mut st: MetaParseState) {
         let max_end = data.len
         if loc.construction_method == 1u8 {
             let .Some(istart) = idat_start else { continue }
-            abs_off = istart + loc.offset
+            let .Some(resolved) = checked_add_u64(istart, loc.offset) else { continue }
+            abs_off = resolved
             max_end = idat_end
         }
-        if !can_read(data, abs_off, loc.length) || abs_off + loc.length > max_end {
+        if abs_off > max_end || loc.length > max_end - abs_off || !can_read(data, abs_off, loc.length) {
             continue
         }
         let slice = data[abs_off..abs_off + loc.length]
@@ -1631,7 +1671,7 @@ priv fn parse_avif_metadata(data: [u8], mut st: MetaParseState) {
             .Exif => {
                 if slice.len >= 12u64 {
                     if read_u32_be(slice, 0u64) is .Some(tiff_off) {
-                        if 4u64 + tiff_off < slice.len {
+                        if tiff_off < slice.len - 4u64 {
                             parse_tiff_metadata(mut st, .AvifExif, slice[4u64 + tiff_off..slice.len])
                         }
                     }
@@ -1699,6 +1739,21 @@ pub fn build_metadata_check_result(
     let limitations: Vec<str> = []
     for lim in summary.limitations {
         limitations.push(lim.clone())
+    }
+    if summary.truncated || !summary.limitations.is_empty() {
+        findings.push(prov_types.Finding {
+            kind: .Metadata
+            technique: "metadata-coverage"
+            detection: .Inconclusive
+            validation: .Incomplete
+            scope: .Unknown
+            ai_related: false
+            issuer: .None
+            model: .None
+            generated_at: .None
+            field_path: .None
+            summary: "Some embedded file details could not be read. Metadata coverage is incomplete."
+        })
     }
     prov_types.CheckResult {
         scan_id: scan_id.clone()

@@ -408,6 +408,36 @@ priv fn push_unique_str(mut list: Vec<str>, item: str) {
     list.push(item.clone())
 }
 
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn strip_xml_comments(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let pos: u64 = 0u64
+    while pos < text.len() {
+        let start = try { std.text.find_from(text, "<!--", pos)? } catch {
+            std.NotFound => {
+                out.push(text[pos..text.len()].clone())
+                break
+            }
+        }
+        if start > pos {
+            out.push(text[pos..start].clone())
+        }
+        let end_idx = try { std.text.find_from(text, "-->", start + 4u64)? } catch {
+            std.NotFound => {
+                break
+            }
+        }
+        pos = end_idx + 3u64
+    }
+    out
+}
+
 priv fn local_field_name_lower(field: str) -> str {
     let lower = ascii_lower(field)
     let last_colon = try { std.text.rfind(lower, ":")? } catch { std.NotFound => { return lower } }

@@ -206,35 +206,66 @@ priv fn strip_trailing_dots(host: str) -> str {
     host[0u64..end].clone()
 }
 
-priv fn is_ipv4_literal(host: str) -> bool {
-    let parts = host.split(".")
-    if parts.len() != 4u64 {
+priv fn is_hex_digit_byte(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8) || (b >= 0x41u8 && b <= 0x46u8) || (b >= 0x61u8 && b <= 0x66u8)
+}
+
+priv fn is_numeric_ip_label(label: str) -> bool {
+    if label.is_empty() {
         return false
     }
-    for part in parts {
-        if part.is_empty() || part.len() > 3u64 {
-            return false
-        }
-        let val: u64 = 0u64
-        for i in 0u64..part.len() {
-            let b = part.byte(i)
-            if !is_ascii_digit(b) {
-                return false
+    // Hex form: 0x... / 0X...
+    if label.len() >= 3u64 && label.byte(0u64) == 0x30u8 && (label.byte(1u64) == 0x78u8 || label.byte(1u64) == 0x58u8) {
+        return for i in 2u64..label.len() {
+            if !is_hex_digit_byte(label.byte(i)) {
+                break false
             }
-            val = val * 10u64 + (b - 0x30u8).to_u64()
-        }
-        if val > 255u64 {
-            return false
+        } else {
+            true
         }
     }
-    true
+    // Decimal or octal digits only
+    for i in 0u64..label.len() {
+        if !is_ascii_digit(label.byte(i)) {
+            return false
+        }
+    } else {
+        true
+    }
+}
+
+priv fn is_ipv4_or_numeric_host(host: str) -> bool {
+    if host.is_empty() {
+        return false
+    }
+    let parts = host.split(".")
+    if parts.is_empty() {
+        return false
+    }
+    // Reject if EVERY label is a decimal/octal/hex integer (catches 127.0.0.1, 127.1,
+    // 127.0.1, 0177.0.0.1, 0x7f.0.0.1, 2130706433, 0x7f000001).
+    let all_numeric = for part in parts {
+        if !is_numeric_ip_label(part) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_numeric {
+        return true
+    }
+    // Also reject any host whose final TLD label is purely numeric or 0x-hex
+    // (no valid public DNS TLD is numeric).
+    let last = parts[parts.len() - 1u64]
+    is_numeric_ip_label(last)
 }
 
 priv fn is_ip_literal(hostname: str) -> bool {
-    if hostname.starts_with("[") || hostname.contains(":") {
+    let host = strip_trailing_dots(ascii_lower(hostname))
+    if host.starts_with("[") || host.contains(":") {
         return true
     }
-    is_ipv4_literal(hostname)
+    is_ipv4_or_numeric_host(host)
 }
 
 priv fn is_private_or_local_host(hostname: str) -> bool {
@@ -473,24 +504,25 @@ pub fn validate_image_url(raw: str) -> Result<ValidatedUrl, UrlValidationError> 
             message: "That link uses a non-standard port, which isn't supported."
         })
     }
-    if is_ip_literal(parts.host) {
+    let clean_host = strip_trailing_dots(parts.host)
+    if is_ip_literal(clean_host) {
         return .Err(UrlValidationError {
             code: .IpLiteralNotAllowed
             message: "That link points to a numeric address, which isn't supported."
         })
     }
-    if is_private_or_local_host(parts.host) {
+    if is_private_or_local_host(clean_host) {
         return .Err(UrlValidationError {
             code: .PrivateOrLocalHost
             message: "That link points to a local or private address, which isn't supported."
         })
     }
 
-    let guidance = social_guidance_for_host(parts.host)
-    let normalized = "https://${parts.host}${parts.path}"
+    let guidance = social_guidance_for_host(clean_host)
+    let normalized = "https://${clean_host}${parts.path}"
     .Ok(ValidatedUrl {
         normalized: normalized
-        host: parts.host
+        host: clean_host
         path: parts.path
         guidance: guidance
     })

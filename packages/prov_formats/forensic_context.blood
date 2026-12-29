@@ -624,8 +624,12 @@ priv fn read_icc_profile_description(icc: [u8]) -> Option<str> {
             if rec_count >= 1u64 {
                 let str_len = read_u32_be(icc, tag_off + 20u64) ?? 0u64
                 let str_off = read_u32_be(icc, tag_off + 24u64) ?? 0u64
-                if str_len >= 2u64 && str_len <= 256u64 && can_read(icc, tag_off + str_off, str_len) {
-                    return clean_string(decode_utf16(icc[tag_off + str_off..tag_off + str_off + str_len], true), FORENSIC_MAX_FIELD_LEN)
+                if str_len >= 2u64 && str_len <= 256u64 {
+                    if checked_add_u64(tag_off, str_off) is .Some(abs_str_off) {
+                        if can_read(icc, abs_str_off, str_len) {
+                            return clean_string(decode_utf16(icc[abs_str_off..abs_str_off + str_len], true), FORENSIC_MAX_FIELD_LEN)
+                        }
+                    }
                 }
             }
         }
@@ -842,8 +846,12 @@ priv fn inspect_avif_forensic(data: [u8], mut d: ContainerForensicDetails) {
                                 let .Some(el) = read_uint_be(data, pos, length_size) else { break true }
                                 pos += length_size
                                 if e == 0u64 && ext_c == 1u64 && (cm == 0u8 || cm == 1u8) {
-                                    s_start = .Some(base_off + eo)
-                                    s_len = .Some(el)
+                                    if checked_add_u64(base_off, eo) is .Some(combined) {
+                                        if combined <= data.len {
+                                            s_start = .Some(combined)
+                                            s_len = .Some(el)
+                                        }
+                                    }
                                 }
                             } else {
                                 false
@@ -909,17 +917,18 @@ priv fn inspect_avif_forensic(data: [u8], mut d: ContainerForensicDetails) {
         let max_end = data.len
         if loc.construction_method == 1u8 {
             let .Some(istart) = idat_start else { continue }
-            abs_off = istart + loc.offset
+            let .Some(resolved) = checked_add_u64(istart, loc.offset) else { continue }
+            abs_off = resolved
             max_end = idat_end
         }
-        if !can_read(data, abs_off, loc.length) || abs_off + loc.length > max_end { continue }
+        if abs_off > max_end || loc.length > max_end - abs_off || !can_read(data, abs_off, loc.length) { continue }
         let slice = data[abs_off..abs_off + loc.length]
         match item.kind {
             .Exif => {
                 d.has_exif_segment = true
                 if slice.len >= 12u64 {
                     if read_u32_be(slice, 0u64) is .Some(toff) {
-                        if 4u64 + toff < slice.len {
+                        if toff < slice.len - 4u64 {
                             apply_tiff_scan(mut d, slice[4u64 + toff..slice.len])
                         } else if starts_with_bytes(slice, 0u64, b"Exif\x00\x00") {
                             apply_tiff_scan(mut d, slice[6u64..slice.len])
@@ -981,8 +990,8 @@ priv fn inspect_container_forensic_details(data: [u8]) -> ContainerForensicDetai
                         let kw = decode_utf8_lossy(payload[0u64..sep])
                         if kw == "XML:com.adobe.xmp" {
                             d.has_xmp_segment = true
-                            if sep + 5u64 <= payload.len && payload[sep + 1u64] == 0u8 {
-                                apply_xmp_flags(mut d, payload[sep + 5u64..payload.len])
+                            if extract_png_itxt_xmp_payload(payload) is .Some(xmp_bytes) {
+                                apply_xmp_flags(mut d, xmp_bytes)
                             }
                         } else {
                             d.has_png_text = true
@@ -1541,7 +1550,7 @@ pub fn inspect_forensic_context(
             label: "Matches a screen capture profile"
             summary: "This PNG carries ${joined} with no camera EXIF. Screenshots drop embedded Content Credentials and original camera details."
         })
-    } else if !c2pa_present && !has_camera && !has_meta_entries && !details.has_exif_segment && !details.has_xmp_segment &&
+    } else if !c2pa_present && !has_camera && !has_meta_entries && !details.has_exif_segment && !details.has_xmp_segment && !details.has_iptc_segment &&
               (info.format is .Jpeg | .Webp | .Avif) {
         let long_edge = if info.width >= info.height { info.width } else { info.height }
         let resized_note = if is_platform_long_edge(long_edge) {

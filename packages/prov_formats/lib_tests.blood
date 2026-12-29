@@ -651,3 +651,134 @@ test "exif pii redaction, jpeg double-compression heuristics, webp c2pa, avif ir
     let fp_gray = inspect_jpeg_fingerprint(jpg_u16)
     assert fp_gray is .Some(gfp) && (gfp.subsampling is .Grayscale)
 }
+
+test "regression: ssrf ip-literal bypasses, partial-coverage finding, avif iloc overflow, xmp comments/compressed/avif, iptc stripped-reencode" {
+    // 1. SSRF / IP-literal bypass vectors MUST all be rejected
+    assert validate_image_url("https://127.0.0.1./a.jpg") is .Err(e) && (e.code is .IpLiteralNotAllowed)
+    assert validate_image_url("https://169.254.169.254./latest/meta-data") is .Err(e) && (e.code is .IpLiteralNotAllowed)
+    assert validate_image_url("https://127.1/a.jpg") is .Err(e) && (e.code is .IpLiteralNotAllowed)
+    assert validate_image_url("https://127.0.1/a.jpg") is .Err(e) && (e.code is .IpLiteralNotAllowed)
+    assert validate_image_url("https://0177.0.0.1/a.jpg") is .Err(e) && (e.code is .IpLiteralNotAllowed)
+    assert validate_image_url("https://0x7f.0.0.1/a.jpg") is .Err(e) && (e.code is .IpLiteralNotAllowed)
+    assert validate_image_url("https://0x7f000001/a.jpg") is .Err(e) && (e.code is .IpLiteralNotAllowed)
+    assert validate_image_url("https://2130706433/a.jpg") is .Err(e) && (e.code is .IpLiteralNotAllowed)
+    assert validate_image_url("https://foo.123/a.jpg") is .Err(e) && (e.code is .IpLiteralNotAllowed)
+    // Valid public host with trailing dot still works and normalizes cleanly
+    let ok_dot = validate_image_url("https://images.example.com./photo.jpg")?
+    assert ok_dot.host == "images.example.com"
+
+    // 2. Partial-coverage Inconclusive/Incomplete finding on bomb & depth-cap
+    let big_raw = std.bytes.Bytes.zeroed(1_100_000u64)
+    let bomb_z = std.bytes.Bytes.new()
+    bomb_z.push_bytes(b"parameters\x00\x00")
+    bomb_z.push_bytes(std.compress.deflate.deflate_zlib(big_raw.view_of()))
+    let bomb_meta = parse_metadata(make_test_png(32u32, 32u32, [("zTXt", bomb_z.into_vec())]))
+    let bomb_chk = build_metadata_check_result("scan-bomb", bomb_meta, 1u64)
+    assert bomb_chk.findings.len() == 1u64
+    assert bomb_chk.findings[0u64].technique == "metadata-coverage"
+    assert (bomb_chk.findings[0u64].detection is .Inconclusive) && (bomb_chk.findings[0u64].validation is .Incomplete) && !bomb_chk.findings[0u64].ai_related
+
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">")
+    for _i in 0u64..135u64 { deep.push_str("<a>") }
+    for _i in 0u64..135u64 { deep.push_str("</a>") }
+    deep.push_str("</rdf:RDF>")
+    let deep_meta = parse_metadata(make_xmp_png(deep.into_str_lossy()))
+    let deep_chk = build_metadata_check_result("scan-deep", deep_meta, 1u64)
+    let has_cov = for f in deep_chk.findings {
+        if f.technique == "metadata-coverage" && (f.detection is .Inconclusive) && (f.validation is .Incomplete) {
+            break true
+        }
+    } else {
+        false
+    }
+    assert has_cov
+
+    // 3. Crafted AVIF iloc with u64::MAX base_offset + ext_off must not trap/overflow
+    let avif_ovf = std.bytes.Bytes.new()
+    avif_ovf.push_u32_be(20u32)
+    avif_ovf.push_bytes(b"ftypavif\x00\x00\x00\x00avif")
+    // iloc v0: offset_size=8, length_size=4, base_offset_size=8, 1 item, 1 extent with max u64 base + 100
+    let iloc_body = std.bytes.Bytes.new()
+    iloc_body.push_bytes(b"\x00\x00\x00\x00") // version=0, flags=0
+    iloc_body.push_byte(0x84u8) // offset_size=8, length_size=4
+    iloc_body.push_byte(0x80u8) // base_offset_size=8
+    iloc_body.push_u16_be(1u16) // item_count=1
+    iloc_body.push_u16_be(1u16) // item_id=1
+    iloc_body.push_u16_be(0u16) // data_ref_idx=0
+    iloc_body.push_u64_be(0xffff_ffff_ffff_ffffu64) // base_offset = u64::MAX
+    iloc_body.push_u16_be(1u16) // extent_count=1
+    iloc_body.push_u64_be(100u64) // ext_offset = 100 (overflows when added!)
+    iloc_body.push_u32_be(16u32) // ext_length = 16
+    let iloc_len = 8u32 + iloc_body.len().to_u32()
+
+    let infe_body = std.bytes.Bytes.new()
+    infe_body.push_bytes(b"\x02\x00\x00\x00") // v2
+    infe_body.push_u16_be(1u16) // item_id=1
+    infe_body.push_u16_be(0u16) // protection
+    infe_body.push_bytes(b"Exif")
+    let infe_len = 8u32 + infe_body.len().to_u32()
+    let iinf_len = 14u32 + infe_len
+
+    let meta_len = 12u32 + iinf_len + iloc_len
+    avif_ovf.push_u32_be(meta_len)
+    avif_ovf.push_bytes(b"meta\x00\x00\x00\x00")
+    avif_ovf.push_u32_be(iinf_len)
+    avif_ovf.push_bytes(b"iinf\x00\x00\x00\x00")
+    avif_ovf.push_u16_be(1u16)
+    avif_ovf.push_u32_be(infe_len)
+    avif_ovf.push_bytes(b"infe")
+    avif_ovf.push_bytes(infe_body.view_of())
+    avif_ovf.push_u32_be(iloc_len)
+    avif_ovf.push_bytes(b"iloc")
+    avif_ovf.push_bytes(iloc_body.view_of())
+
+    let avif_ovf_bytes = avif_ovf.into_vec()
+    let ovf_meta = parse_metadata(avif_ovf_bytes)
+    assert ovf_meta.entries.is_empty()
+    let ovf_info = prov_types.ImageInfo { format: .Avif, mime: "image/avif", width: 64u32, height: 64u32, bytes: avif_ovf_bytes.len() }
+    let ovf_fc = inspect_forensic_context(avif_ovf_bytes, ovf_info, ovf_meta, .None)
+    assert !ovf_fc.has_gps
+    assert detect_remote_c2pa_manifest_uri(avif_ovf_bytes).is_none()
+
+    // 4. Commented-out remote manifest & GPS ignored; element form & compressed PNG iTXt XMP & AVIF UUID XMP detected!
+    let commented_xmp = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><!-- dcterms:provenance=\"https://evil.invalid/fake.c2pa\" exif:GPSLatitude=\"10\" exif:GPSLongitude=\"20\" --><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\"/></rdf:RDF></x:xmpmeta>"
+    let png_commented = make_xmp_png(commented_xmp)
+    assert detect_remote_c2pa_manifest_uri(png_commented).is_none()
+    let commented_info = validate_image_bytes(png_commented)?
+    let commented_meta = parse_metadata(png_commented)
+    let commented_fc = inspect_forensic_context(png_commented, commented_info, commented_meta, .None)
+    assert !commented_fc.has_gps
+
+    // Compressed PNG iTXt XMP with language tag, element-form <dcterms:provenance>, and XMP GPS/PII flags
+    let comp_xmp_src = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><rdf:Description rdf:about=\"\"><dcterms:provenance>https://cdn.example.invalid/manifest.c2pa</dcterms:provenance><exif:GPSPosition>10, 20</exif:GPSPosition><dc:creator>Alice</dc:creator></rdf:Description></rdf:RDF></x:xmpmeta>"
+    let comp_itxt = std.bytes.Bytes.new()
+    comp_itxt.push_bytes(b"XML:com.adobe.xmp\x00\x01\x00en\x00xmp\x00")
+    comp_itxt.push_bytes(std.compress.deflate.deflate_zlib(comp_xmp_src))
+    let png_comp_xmp = make_test_png(32u32, 32u32, [("iTXt", comp_itxt.into_vec())])
+    assert detect_remote_c2pa_manifest_uri(png_comp_xmp) == .Some("https://cdn.example.invalid/manifest.c2pa")
+    let comp_info = validate_image_bytes(png_comp_xmp)?
+    let comp_meta = parse_metadata(png_comp_xmp)
+    let comp_fc = inspect_forensic_context(png_comp_xmp, comp_info, comp_meta, .None)
+    assert comp_fc.has_gps && comp_fc.has_pii
+
+    // AVIF UUID XMP remote manifest detection
+    let avif_xmp = std.bytes.Bytes.new()
+    avif_xmp.push_u32_be(20u32)
+    avif_xmp.push_bytes(b"ftypavif\x00\x00\x00\x00avif")
+    let xmp_uuid_xml = b"<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description c2pa:manifest=\"https://avif.example.invalid/m.c2pa\"/></rdf:RDF>"
+    avif_xmp.push_u32_be(24u32 + xmp_uuid_xml.len.to_u32())
+    avif_xmp.push_bytes(b"uuid")
+    avif_xmp.push_bytes(XMP_ISOBMFF_UUID)
+    avif_xmp.push_bytes(xmp_uuid_xml)
+    assert detect_remote_c2pa_manifest_uri(avif_xmp.view_of()) == .Some("https://avif.example.invalid/m.c2pa")
+
+    // 5. JPEG with IPTC segment (even with zero extracted metadata entries) must NOT trigger stripped-reencode
+    let iptc_only_seg = std.bytes.Bytes.new()
+    iptc_only_seg.push_bytes(b"Photoshop 3.0\x008BIM\x04\x04\x00\x00\x00\x00\x00\x00")
+    let l85 = build_standard_quant_table(.Luminance, 85u32, true)
+    let jpg_iptc = make_test_jpeg_with_dqt(1080u16, 720u16, false, 2u8, 2u8, 1u8, 1u8, l85, .None, [(0xedu8, iptc_only_seg.into_vec())])
+    let iptc_res = analyze_formats(jpg_iptc, .None)?
+    assert iptc_res.forensic_context.blocks.has_iptc
+    assert iptc_res.forensic_context.delivery_clues.is_empty()
+}

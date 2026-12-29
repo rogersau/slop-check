@@ -171,26 +171,35 @@ priv fn find_xmp_attr_value(text: str, attr_name: str) -> Option<str> {
     let at: u64 = 0u64
     while at < lower_text.len() {
         let pos = try { std.text.find_from(lower_text, lower_attr, at)? } catch { std.NotFound => { return .None } }
-        let cur = pos + lower_attr.len()
-        while cur < text.len() && (text.byte(cur) == 0x20u8 || text.byte(cur) == 0x09u8 || text.byte(cur) == 0x0au8 || text.byte(cur) == 0x0du8) {
-            cur += 1u64
+        // Require whitespace before attribute name (prevents matching element names or partial names)
+        let boundary_ok = if pos == 0u64 {
+            false
+        } else {
+            let prev = text.byte(pos - 1u64)
+            prev == 0x20u8 || prev == 0x09u8 || prev == 0x0au8 || prev == 0x0du8
         }
-        if cur < text.len() && text.byte(cur) == 0x3du8 {
-            cur += 1u64
+        if boundary_ok {
+            let cur = pos + lower_attr.len()
             while cur < text.len() && (text.byte(cur) == 0x20u8 || text.byte(cur) == 0x09u8 || text.byte(cur) == 0x0au8 || text.byte(cur) == 0x0du8) {
                 cur += 1u64
             }
-            if cur < text.len() && (text.byte(cur) == 0x22u8 || text.byte(cur) == 0x27u8) {
-                let quote = text.byte(cur)
-                let val_start = cur + 1u64
-                let val_end = val_start
-                while val_end < text.len() && text.byte(val_end) != quote {
-                    val_end += 1u64
+            if cur < text.len() && text.byte(cur) == 0x3du8 {
+                cur += 1u64
+                while cur < text.len() && (text.byte(cur) == 0x20u8 || text.byte(cur) == 0x09u8 || text.byte(cur) == 0x0au8 || text.byte(cur) == 0x0du8) {
+                    cur += 1u64
                 }
-                if val_end > val_start && val_end < text.len() {
-                    let candidate = text[val_start..val_end].trim()
-                    if !candidate.is_empty() {
-                        return .Some(candidate)
+                if cur < text.len() && (text.byte(cur) == 0x22u8 || text.byte(cur) == 0x27u8) {
+                    let quote = text.byte(cur)
+                    let val_start = cur + 1u64
+                    let val_end = val_start
+                    while val_end < text.len() && text.byte(val_end) != quote {
+                        val_end += 1u64
+                    }
+                    if val_end > val_start && val_end < text.len() {
+                        let candidate = text[val_start..val_end].trim()
+                        if !candidate.is_empty() {
+                            return .Some(candidate)
+                        }
                     }
                 }
             }
@@ -200,16 +209,232 @@ priv fn find_xmp_attr_value(text: str, attr_name: str) -> Option<str> {
     .None
 }
 
+priv fn find_xmp_element_value(text: str, elem_name: str) -> Option<str> {
+    let lower_text = ascii_lower(text)
+    let open_prefix = "<${ascii_lower(elem_name)}"
+    let close_tag = "</${ascii_lower(elem_name)}"
+    let at: u64 = 0u64
+    while at < lower_text.len() {
+        let pos = try { std.text.find_from(lower_text, open_prefix, at)? } catch { std.NotFound => { return .None } }
+        let after_name = pos + open_prefix.len()
+        if after_name >= text.len() {
+            return .None
+        }
+        let delim = text.byte(after_name)
+        let valid_delim = delim == 0x3eu8 || delim == 0x2fu8 || delim == 0x20u8 || delim == 0x09u8 || delim == 0x0au8 || delim == 0x0du8
+        if valid_delim {
+            let gt_idx = try { std.text.find_from(text, ">", after_name)? } catch { std.NotFound => { return .None } }
+            let tag_inner = text[after_name..gt_idx].clone()
+            // Check self-closing rdf:resource="..."
+            if gt_idx > after_name && text.byte(gt_idx - 1u64) == 0x2fu8 {
+                if find_xmp_attr_value(tag_inner, "rdf:resource") is .Some(uri) {
+                    return .Some(uri)
+                }
+            } else {
+                // Element body <elem>URI</elem>
+                let body_start = gt_idx + 1u64
+                if try { std.text.find_from(lower_text, close_tag, body_start)? } is .Ok(end_pos) {
+                    let body = text[body_start..end_pos].trim()
+                    if !body.is_empty() && !body.contains("<") {
+                        return .Some(body)
+                    }
+                }
+                // Or rdf:resource on opening tag
+                if find_xmp_attr_value(tag_inner, "rdf:resource") is .Some(uri) {
+                    return .Some(uri)
+                }
+            }
+        }
+        at = after_name
+    }
+    .None
+}
+
 priv fn scan_xmp_for_remote_manifest(packet: [u8]) -> Option<str> {
     if packet.len == 0u64 || packet.len > prov_types.MAX_METADATA_FIELD_BYTES {
         return .None
     }
-    let text = decode_utf8_lossy(packet)
+    let text = strip_xml_comments(decode_utf8_lossy(packet))
     if find_xmp_attr_value(text, "dcterms:provenance") is .Some(uri) {
+        return .Some(uri)
+    }
+    if find_xmp_element_value(text, "dcterms:provenance") is .Some(uri) {
         return .Some(uri)
     }
     if find_xmp_attr_value(text, "c2pa:manifest") is .Some(uri) {
         return .Some(uri)
+    }
+    if find_xmp_element_value(text, "c2pa:manifest") is .Some(uri) {
+        return .Some(uri)
+    }
+    .None
+}
+
+priv fn detect_avif_remote_manifest_uri(data: [u8]) -> Option<str> {
+    let xmp_item_ids: Vec<u64> = []
+    let item_locs: Vec<AvifItemLoc> = []
+    let idat_start: Option<u64> = .None
+    let idat_end: u64 = 0u64
+
+    let cursor: u64 = 0u64
+    let boxes: u64 = 0u64
+    while cursor < data.len && boxes < 512u64 {
+        let .Some(bx) = read_bmff_box_bounds(data, cursor, data.len) else { break }
+        boxes += 1u64
+        if bmff_is_type(bx, b"uuid") && bx.end - bx.data_start > 16u64 {
+            if starts_with_bytes(data, bx.data_start, XMP_ISOBMFF_UUID) {
+                if scan_xmp_for_remote_manifest(data[bx.data_start + 16u64..bx.end]) is .Some(uri) {
+                    return .Some(uri)
+                }
+            }
+        } else if bmff_is_type(bx, b"meta") && bx.data_start + 4u64 <= bx.end {
+            let inner = bx.data_start + 4u64
+            let inner_boxes: u64 = 0u64
+            while inner < bx.end && inner_boxes < 256u64 {
+                let .Some(child) = read_bmff_box_bounds(data, inner, bx.end) else { break }
+                inner_boxes += 1u64
+                if bmff_is_type(child, b"uuid") && child.end - child.data_start > 16u64 {
+                    if starts_with_bytes(data, child.data_start, XMP_ISOBMFF_UUID) {
+                        if scan_xmp_for_remote_manifest(data[child.data_start + 16u64..child.end]) is .Some(uri) {
+                            return .Some(uri)
+                        }
+                    }
+                } else if bmff_is_type(child, b"idat") {
+                    idat_start = .Some(child.data_start)
+                    idat_end = child.end
+                } else if bmff_is_type(child, b"iinf") && child.data_start + 6u64 <= child.end {
+                    let version = data[child.data_start]
+                    let count_off = child.data_start + 4u64
+                    let entry_count: u64 = if version == 0u8 {
+                        match read_u16_be(data, count_off) {
+                            .Some(c) => c.to_u64()
+                            .None => 0u64
+                        }
+                    } else {
+                        read_u32_be(data, count_off) ?? 0u64
+                    }
+                    let infe_cur = count_off + (if version == 0u8 { 2u64 } else { 4u64 })
+                    let max_e = if entry_count < 256u64 { entry_count } else { 256u64 }
+                    let i: u64 = 0u64
+                    while i < max_e && infe_cur < child.end {
+                        let .Some(infe) = read_bmff_box_bounds(data, infe_cur, child.end) else { break }
+                        infe_cur = infe.end
+                        i += 1u64
+                        if !bmff_is_type(infe, b"infe") || infe.data_start + 8u64 > infe.end { continue }
+                        let iv = data[infe.data_start]
+                        if iv != 2u8 && iv != 3u8 { continue }
+                        let id_sz: u64 = if iv == 2u8 { 2u64 } else { 4u64 }
+                        let .Some(item_id) = read_uint_be(data, infe.data_start + 4u64, id_sz) else { continue }
+                        let type_off = infe.data_start + 4u64 + id_sz + 2u64
+                        if type_off + 4u64 > infe.end { continue }
+                        if starts_with_bytes(data, type_off, b"mime") {
+                            if find_byte_in(data, 0u8, type_off + 4u64, infe.end) is .Some(name_end) {
+                                if name_end + 1u64 < infe.end {
+                                    let mime_end = find_byte_in(data, 0u8, name_end + 1u64, infe.end) ?? infe.end
+                                    let mime = ascii_lower(decode_utf8_lossy(data[name_end + 1u64..mime_end]))
+                                    if mime == "application/rdf+xml" {
+                                        xmp_item_ids.push(item_id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if bmff_is_type(child, b"iloc") && child.data_start + 8u64 <= child.end {
+                    let version = data[child.data_start]
+                    if version <= 2u8 {
+                        let sizes0 = data[child.data_start + 4u64]
+                        let sizes1 = data[child.data_start + 5u64]
+                        let offset_size = ((sizes0 >> 4u8) & 0x0fu8).to_u64()
+                        let length_size = (sizes0 & 0x0fu8).to_u64()
+                        let base_offset_size = ((sizes1 >> 4u8) & 0x0fu8).to_u64()
+                        let index_size = if version == 1u8 || version == 2u8 { (sizes1 & 0x0fu8).to_u64() } else { 0u64 }
+                        let count_off = child.data_start + 6u64
+                        let item_count: u64 = if version < 2u8 {
+                            match read_u16_be(data, count_off) {
+                                .Some(c) => c.to_u64()
+                                .None => 0u64
+                            }
+                        } else {
+                            read_u32_be(data, count_off) ?? 0u64
+                        }
+                        let pos = count_off + (if version < 2u8 { 2u64 } else { 4u64 })
+                        let max_items = if item_count < 256u64 { item_count } else { 256u64 }
+                        let i: u64 = 0u64
+                        while i < max_items && pos < child.end {
+                            i += 1u64
+                            let id_sz: u64 = if version < 2u8 { 2u64 } else { 4u64 }
+                            let .Some(item_id) = read_uint_be(data, pos, id_sz) else { break }
+                            pos += id_sz
+                            let cm: u8 = 0u8
+                            if version == 1u8 || version == 2u8 {
+                                if pos + 2u64 > child.end { break }
+                                cm = data[pos + 1u64] & 0x0fu8
+                                pos += 2u64
+                            }
+                            if pos + 2u64 > child.end { break }
+                            pos += 2u64
+                            let .Some(base_off) = read_uint_be(data, pos, base_offset_size) else { break }
+                            pos += base_offset_size
+                            let .Some(ext_c_32) = read_u16_be(data, pos) else { break }
+                            let ext_c = ext_c_32.to_u64()
+                            if ext_c > 64u64 { break }
+                            pos += 2u64
+                            let s_start: Option<u64> = .None
+                            let s_len: Option<u64> = .None
+                            let bad = for e in 0u64..ext_c {
+                                if index_size > 0u64 {
+                                    if pos + index_size > child.end { break true }
+                                    pos += index_size
+                                }
+                                let .Some(eo) = read_uint_be(data, pos, offset_size) else { break true }
+                                pos += offset_size
+                                let .Some(el) = read_uint_be(data, pos, length_size) else { break true }
+                                pos += length_size
+                                if e == 0u64 && ext_c == 1u64 && (cm == 0u8 || cm == 1u8) {
+                                    if checked_add_u64(base_off, eo) is .Some(combined) {
+                                        if combined <= data.len {
+                                            s_start = .Some(combined)
+                                            s_len = .Some(el)
+                                        }
+                                    }
+                                }
+                            } else {
+                                false
+                            }
+                            if bad { break }
+                            if s_start is .Some(ss) {
+                                if s_len is .Some(sl) {
+                                    if sl > 0u64 {
+                                        item_locs.push(AvifItemLoc { item_id, offset: ss, length: sl, construction_method: cm })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                inner = child.end
+            }
+        }
+        cursor = bx.end
+    }
+
+    for item_id in xmp_item_ids {
+        let .Some(loc) = find_avif_loc(item_locs, item_id) else { continue }
+        if loc.length > prov_types.MAX_METADATA_FIELD_BYTES { continue }
+        let abs_off = loc.offset
+        let max_end = data.len
+        if loc.construction_method == 1u8 {
+            let .Some(istart) = idat_start else { continue }
+            let .Some(resolved) = checked_add_u64(istart, loc.offset) else { continue }
+            abs_off = resolved
+            max_end = idat_end
+        }
+        if abs_off > max_end || loc.length > max_end - abs_off || !can_read(data, abs_off, loc.length) {
+            continue
+        }
+        if scan_xmp_for_remote_manifest(data[abs_off..abs_off + loc.length]) is .Some(uri) {
+            return .Some(uri)
+        }
     }
     .None
 }
@@ -224,11 +449,9 @@ pub fn detect_remote_c2pa_manifest_uri(bytes: [u8]) -> Option<str> {
             if length > bytes.len - offset - 12u64 { break }
             if starts_with_bytes(bytes, offset + 4u64, b"iTXt") {
                 let payload = bytes[offset + 8u64..offset + 8u64 + length]
-                if starts_with_bytes(payload, 0u64, b"XML:com.adobe.xmp\x00") {
-                    if payload.len > 22u64 && payload[18u64] == 0u8 {
-                        if scan_xmp_for_remote_manifest(payload[22u64..payload.len]) is .Some(uri) {
-                            return .Some(uri)
-                        }
+                if extract_png_itxt_xmp_payload(payload) is .Some(xmp_bytes) {
+                    if scan_xmp_for_remote_manifest(xmp_bytes) is .Some(uri) {
+                        return .Some(uri)
                     }
                 }
             } else if starts_with_bytes(bytes, offset + 4u64, b"IEND") {
@@ -263,7 +486,7 @@ pub fn detect_remote_c2pa_manifest_uri(bytes: [u8]) -> Option<str> {
         }
     } else if is_webp_signature(bytes) {
         let .Some(riff_size) = read_u32_le(bytes, 4u64) else { return .None }
-        let riff_end = if 8u64 + riff_size < bytes.len { 8u64 + riff_size } else { bytes.len }
+        let riff_end = if riff_size <= bytes.len - 8u64 { 8u64 + riff_size } else { bytes.len }
         let offset: u64 = 12u64
         let chunks: u64 = 0u64
         while offset + 8u64 <= riff_end && chunks < 4096u64 {
@@ -277,6 +500,8 @@ pub fn detect_remote_c2pa_manifest_uri(bytes: [u8]) -> Option<str> {
             }
             offset += 8u64 + clen + (clen % 2u64)
         }
+    } else if is_avif_signature(bytes) {
+        return detect_avif_remote_manifest_uri(bytes)
     }
     .None
 }
