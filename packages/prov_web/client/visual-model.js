@@ -218,6 +218,92 @@ async function storeCachedVerified(model, bytes) {
   }
 }
 
+let cachedModelsBaseUrl = undefined;
+
+async function resolveModelsBaseUrl() {
+  if (cachedModelsBaseUrl !== undefined) return cachedModelsBaseUrl;
+  const health = await fetchHealth();
+  const raw = health && typeof health.models_base_url === "string" ? health.models_base_url.trim() : "";
+  if (raw.startsWith("https://")) {
+    cachedModelsBaseUrl = raw.replace(/\/+$/, "");
+  } else {
+    cachedModelsBaseUrl = null;
+  }
+  return cachedModelsBaseUrl;
+}
+
+async function downloadSingleExternalModel(baseUrl, model, signal, onProgress) {
+  const url = `${baseUrl}/${model.onnxPath}`;
+  onProgress({
+    phase: "downloading",
+    percent: 0,
+    detail: `Downloading ${model.label} from CDN…`,
+  });
+  const res = await fetch(url, {
+    method: "GET",
+    mode: "cors",
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
+    cache: "force-cache",
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(`CDN model download failed (HTTP ${res.status}).`);
+  }
+  const expected = model.sizeBytes;
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let loaded = 0;
+    try {
+      while (true) {
+        if (signal.aborted) {
+          await reader.cancel().catch(() => undefined);
+          throw abortError();
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          loaded += value.byteLength;
+          if (loaded > expected) {
+            await reader.cancel().catch(() => undefined);
+            throw new Error(
+              `Downloaded model exceeded expected length (${expected} bytes). Refusing unverified weights.`,
+            );
+          }
+          chunks.push(value);
+          onProgress({
+            phase: "downloading",
+            percent: Math.min(98, Math.round((loaded / expected) * 98)),
+            detail: `Downloading from Hugging Face (${formatBytes(loaded)} / ${formatBytes(expected)})`,
+          });
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (loaded !== expected) {
+      throw new Error(
+        `Downloaded model length mismatch (${loaded} bytes, expected ${expected}). Refusing to run unverified weights.`,
+      );
+    }
+    const merged = new Uint8Array(loaded);
+    let off = 0;
+    for (const c of chunks) {
+      merged.set(c, off);
+      off += c.byteLength;
+    }
+    return merged;
+  }
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (buf.byteLength !== expected) {
+    throw new Error(
+      `Downloaded model length mismatch (${buf.byteLength} bytes, expected ${expected}). Refusing to run unverified weights.`,
+    );
+  }
+  return buf;
+}
+
 async function downloadVerifiedModel(model, signal, onProgress) {
   const cached = await readCachedVerified(model);
   if (cached) {
@@ -228,58 +314,75 @@ async function downloadVerifiedModel(model, signal, onProgress) {
     });
     return cached;
   }
-  const shards = [];
-  let loaded = 0;
-  for (let i = 0; i < model.shardCount; i += 1) {
+
+  // Prefer pinned external HTTPS CDN (e.g. Hugging Face Hub) when configured by the server,
+  // still enforcing exact byte length + WebCrypto SHA-256; fall back to same-origin `/models/*`.
+  let merged = null;
+  const cdnBase = await resolveModelsBaseUrl();
+  if (cdnBase) {
+    try {
+      merged = await downloadSingleExternalModel(cdnBase, model, signal, onProgress);
+    } catch (cdnErr) {
+      if (cdnErr && cdnErr.name === "AbortError") throw cdnErr;
+      merged = null;
+    }
+  }
+
+  if (!merged) {
+    const shards = [];
+    let loaded = 0;
+    for (let i = 0; i < model.shardCount; i += 1) {
+      if (signal.aborted) throw abortError();
+      const url = `/models/${model.slug}/${model.onnxPath}.part${i}`;
+      onProgress({
+        phase: "downloading",
+        percent: Math.round((loaded / model.sizeBytes) * 100),
+        detail: `Downloading shard ${i + 1}/${model.shardCount}…`,
+      });
+      const res = await fetch(url, {
+        method: "GET",
+        mode: "same-origin",
+        credentials: "same-origin",
+        cache: "force-cache",
+        signal,
+      });
+      if (!res.ok) {
+        const err = new Error(
+          `Model shard unavailable (${url}, HTTP ${res.status}). Stage verified shards under public/models/ or set PROV_MODELS_BASE_URL.`,
+        );
+        err.code = "model_unavailable";
+        throw err;
+      }
+      const part = new Uint8Array(await res.arrayBuffer());
+      if (part.byteLength === 0) {
+        const err = new Error(`Model shard ${i + 1}/${model.shardCount} was empty.`);
+        err.code = "model_unavailable";
+        throw err;
+      }
+      shards.push(part);
+      loaded += part.byteLength;
+      onProgress({
+        phase: "downloading",
+        percent: Math.min(99, Math.round((loaded / model.sizeBytes) * 100)),
+        detail: `Downloaded shard ${i + 1}/${model.shardCount} (${formatBytes(loaded)} / ${formatBytes(model.sizeBytes)})`,
+      });
+    }
     if (signal.aborted) throw abortError();
-    const url = `/models/${model.slug}/${model.onnxPath}.part${i}`;
-    onProgress({
-      phase: "downloading",
-      percent: Math.round((loaded / model.sizeBytes) * 100),
-      detail: `Downloading shard ${i + 1}/${model.shardCount}…`,
-    });
-    const res = await fetch(url, {
-      method: "GET",
-      mode: "same-origin",
-      credentials: "same-origin",
-      cache: "force-cache",
-      signal,
-    });
-    if (!res.ok) {
-      const err = new Error(
-        `Model shard unavailable (${url}, HTTP ${res.status}). Stage verified shards under public/models/ or use the server ONNX fallback.`,
+    const total = shards.reduce((sum, s) => sum + s.byteLength, 0);
+    if (total !== model.sizeBytes) {
+      throw new Error(
+        `Downloaded model length mismatch (${total} bytes, expected ${model.sizeBytes}). Refusing to run unverified weights.`,
       );
-      err.code = "model_unavailable";
-      throw err;
     }
-    const part = new Uint8Array(await res.arrayBuffer());
-    if (part.byteLength === 0) {
-      const err = new Error(`Model shard ${i + 1}/${model.shardCount} was empty.`);
-      err.code = "model_unavailable";
-      throw err;
+    merged = new Uint8Array(total);
+    let off = 0;
+    for (const s of shards) {
+      merged.set(s, off);
+      off += s.byteLength;
     }
-    shards.push(part);
-    loaded += part.byteLength;
-    onProgress({
-      phase: "downloading",
-      percent: Math.min(99, Math.round((loaded / model.sizeBytes) * 100)),
-      detail: `Downloaded shard ${i + 1}/${model.shardCount} (${formatBytes(loaded)} / ${formatBytes(model.sizeBytes)})`,
-    });
   }
-  if (signal.aborted) throw abortError();
-  const total = shards.reduce((sum, s) => sum + s.byteLength, 0);
-  if (total !== model.sizeBytes) {
-    throw new Error(
-      `Downloaded model length mismatch (${total} bytes, expected ${model.sizeBytes}). Refusing to run unverified weights.`,
-    );
-  }
+
   onProgress({ phase: "downloading", percent: 99, detail: "Verifying SHA-256…" });
-  const merged = new Uint8Array(total);
-  let off = 0;
-  for (const s of shards) {
-    merged.set(s, off);
-    off += s.byteLength;
-  }
   const hex = await sha256Hex(merged);
   if (hex !== model.sha256) {
     throw new Error(

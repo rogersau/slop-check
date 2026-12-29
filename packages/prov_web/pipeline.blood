@@ -87,6 +87,7 @@ pub struct WebState {
     pub public_dir: str = "public"
     pub wasm_path: Option<str> = .None
     pub models_dir: str = "public/models"
+    pub models_base_url: Option<str> = .None
     pub ort_dir: str = "assets/ort"
 }
 

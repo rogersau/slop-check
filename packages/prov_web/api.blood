@@ -122,6 +122,7 @@ pub struct HealthPayload {
     pub openssl_available: bool = false
     pub openssl_version: str = ""
     pub visual_models_staged: bool = false
+    pub models_base_url: Option<str> = .None
     pub ort_web_staged: bool = false
     pub onnx_native_available: bool = false
 }

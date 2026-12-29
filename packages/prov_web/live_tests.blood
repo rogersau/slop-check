@@ -405,4 +405,11 @@ test "prov_web CSP + visual endpoints: strict / zero-JS CSP, graceful unavailabl
             assert form_html.contains("never overrides C2PA") || form_html.contains("Never overrides C2PA")
         }
     }
+
+    // PROV_MODELS_BASE_URL validation accepts pinned HTTPS CDN URLs and rejects http/private/credentialed URLs.
+    assert parse_models_base_url_env("https://huggingface.co/Maybalco/slop-check-visual-models/resolve/b0b68df69502b0f7f409888003d677690a490388/") == .Some("https://huggingface.co/Maybalco/slop-check-visual-models/resolve/b0b68df69502b0f7f409888003d677690a490388")
+    assert parse_models_base_url_env("http://huggingface.co/foo").is_none()
+    assert parse_models_base_url_env("https://127.0.0.1/models").is_none()
+    assert parse_models_base_url_env("https://user:pass@huggingface.co/foo").is_none()
+    assert parse_models_base_url_env("   ").is_none()
 }

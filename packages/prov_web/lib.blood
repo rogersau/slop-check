@@ -833,6 +833,7 @@ pub layer ProvWebApp(move state: WebState): http.App needs {
                 openssl_available: prov_openssl.openssl_available()
                 openssl_version: prov_openssl.openssl_version_string()
                 visual_models_staged: visual_models_staged_in_dir(state.models_dir)
+                models_base_url: state.models_base_url.clone()
                 ort_web_staged: ort_web_staged_in_dir(state.ort_dir)
                 onnx_native_available: prov_onnx.onnx_available()
             })
@@ -931,6 +932,30 @@ pub layer ProvWebApp(move state: WebState): http.App needs {
 
 /// Applies process environment reverse-proxy (`PROV_ALLOWED_ORIGINS`, `PROV_TRUST_PROXY_HEADERS`)
 /// and fail-closed remote provider config onto an initialized `WebState`.
+/// Validates an optional external HTTPS base URL (e.g. a pinned Hugging Face resolve URL)
+/// for browser visual model downloads. Rejects non-HTTPS, credentials, IP literals, and private hosts.
+pub fn parse_models_base_url_env(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let res = if trimmed.ends_with("/") {
+        prov_formats.validate_image_url(trimmed[0u64..(trimmed.len() - 1u64)])
+    } else {
+        prov_formats.validate_image_url(trimmed)
+    }
+    match res {
+        .Ok(v) => {
+            if v.normalized.ends_with("/") {
+                .Some(v.normalized[0u64..(v.normalized.len() - 1u64)].clone())
+            } else {
+                .Some(v.normalized.clone())
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
 pub fn apply_env_to_web_state(mut state: WebState) needs { std.sys.Env } {
     let env_origins = parse_allowed_origins_env(std.sys.Env.var("PROV_ALLOWED_ORIGINS"))
     if !env_origins.is_empty() {
@@ -967,6 +992,9 @@ pub fn apply_env_to_web_state(mut state: WebState) needs { std.sys.Env } {
         if !p.is_empty() {
             state.models_dir = p.clone()
         }
+    }
+    if std.sys.Env.var("PROV_MODELS_BASE_URL") is .Some(base_raw) {
+        state.models_base_url = parse_models_base_url_env(base_raw)
     }
     if std.sys.Env.var("PROV_ORT_DIR") is .Some(ort_raw) {
         let p = ort_raw.trim()
