@@ -18,3 +18,13 @@ test "prov_web smoke: zero-js html page and fail-closed capabilities" {
     })
     assert lim.allow(0u64)
 }
+
+test "prov_web smoke: WebConfig defaults and bind addr parser" {
+    let cfg = WebConfig {}
+    assert cfg.port == 8080u16
+    assert cfg.max_body_bytes == prov_types.MAX_MULTIPART_BODY_BYTES
+    assert parse_bind_addr("localhost") == .Ok(http.LOOPBACK)
+    assert parse_bind_addr("127.0.0.1") == .Ok(http.LOOPBACK)
+    assert parse_bind_addr("0.0.0.0") == .Ok(http.ANY_ADDR)
+    assert parse_bind_addr("not-an-ip").is_err()
+}

@@ -1,5 +1,69 @@
 namespace prov_web
 
+/// Server configuration contract shared between `prov_web` and `prov_cli`.
+@derive(std.Json, Eq, Show)
+pub struct WebConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8080u16
+    pub trust_pem_path: str = "assets/trust/c2pa-trust-list.pem"
+    pub examples_dir: str = "public/examples"
+    pub max_body_bytes: u64 = prov_types.MAX_MULTIPART_BODY_BYTES
+}
+
+/// Parses an IPv4 bind host ("127.0.0.1", "localhost", "0.0.0.0", or dotted-quad IPv4)
+/// into the host-byte-order `u32` expected by `http.ServeOptions.addr`.
+pub fn parse_bind_addr(host: str) -> Result<u32, str> {
+    if host == "localhost" || host == "127.0.0.1" {
+        return .Ok(http.LOOPBACK)
+    }
+    if host == "0.0.0.0" {
+        return .Ok(http.ANY_ADDR)
+    }
+    try {
+        let ip = std.sys.Ipv4Addr.parse(host)?
+        .Ok(ip.bits())
+    } catch {
+        std.Malformed { .. } => .Err("unsupported bind host '$host' (expected IPv4 address or localhost)")
+    }
+}
+
+/// Starts the zero-JavaScript Blood HTTP server using `config`.
+/// `prov_cli` invokes this directly; `prov_web` replaces the handler body with the full app.
+pub fn serve_web(
+    config: WebConfig,
+) -> Result<(), str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Env,
+} {
+    let addr = match parse_bind_addr(config.host) {
+        .Ok(a) => a
+        .Err(msg) => return .Err(msg)
+    }
+    let _ = std.sys.Env.var("PROV_REMOTE_ENABLED")
+    let opts = http.ServeOptions {
+        addr: addr
+        config: http.Config { max_body: config.max_body_bytes }
+    }
+    try {
+        let _ = std.sys.Fs.exists(config.trust_pem_path)?
+        let _ = std.sys.Random.bytes(8u64)?
+        std.sys.Stdio.write_out("Listening on http://${config.host}:${config.port}/\n")?
+        provide { PlaceholderApp } {
+            http.serve_with(config.port, opts) { _now => http.TickAction.Continue }?
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err("io error ($kind) on $path")
+        std.os.Errno { code } => .Err("os random errno $code")
+        e => .Err("http route conflict: $e")
+    }
+}
+
 /// Placeholder zero-JS HTML5/CSS3 page renderer and HTTP router/capabilities shell.
 pub fn render_placeholder_page() -> html.Html {
     let title = "Image Provenance"
