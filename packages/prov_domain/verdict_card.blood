@@ -1,0 +1,582 @@
+namespace prov_domain
+
+/// Standard OpenGraph / shareable verdict card dimensions (1200 × 630).
+pub const VERDICT_CARD_WIDTH: u32 = 1200u32
+pub const VERDICT_CARD_HEIGHT: u32 = 630u32
+
+/// One layer tile on the 4-layer verdict card (strictly privacy-safe allowlist).
+@derive(std.Json, Eq, Show)
+pub struct VerdictCardLayerItem {
+    pub id: prov_types.FusionLayerId
+    pub slot_code: str
+    pub short_title: str
+    pub trust_tag: str
+    pub status: prov_types.FusionLayerStatus
+    pub badge: str
+    pub note: str
+}
+
+/// Privacy-safe structured view rendered into the 1200×630 Swiss "Provenance Facts" SVG card.
+/// Deliberately excludes raw image bytes, filenames, source URLs, GPS coordinates, and prompts.
+@derive(std.Json, Eq, Show)
+pub struct VerdictCardData {
+    pub tone: prov_types.VerdictTone
+    pub badge_label: str
+    pub heading: str
+    pub detail: str
+    pub fusion_line: str
+    pub utc_date: str
+    pub format_dims: Option<str> = .None
+    pub sha256_prefix: Option<str> = .None
+    pub layers: Vec<VerdictCardLayerItem> = []
+    pub caveat: str
+    pub privacy_line: str
+    pub app_version: str
+    pub schema_version: u32
+}
+
+priv struct ToneStyle {
+    bar: str
+    bg: str
+    fg: str
+    bd: str
+}
+
+priv fn verdict_tone_style(tone: prov_types.VerdictTone) -> ToneStyle {
+    match tone {
+        // Safety orange (Provenance Facts AI highlight)
+        .Ai => ToneStyle {
+            bar: "#ff4d00"
+            bg: "#fff1eb"
+            fg: "#b83600"
+            bd: "#ff4d00"
+        }
+        // Verified green
+        .Verified => ToneStyle {
+            bar: "#137a45"
+            bg: "#ebf9f1"
+            fg: "#0e6336"
+            bd: "#137a45"
+        }
+        // Caution amber (untrusted signer, unverified credentials, incomplete)
+        .Caution => ToneStyle {
+            bar: "#c27c00"
+            bg: "#fef7e6"
+            fg: "#8c5900"
+            bd: "#c27c00"
+        }
+        // Conflict crimson
+        .Conflict => ToneStyle {
+            bar: "#d92d20"
+            bg: "#fef0ee"
+            fg: "#b42318"
+            bd: "#d92d20"
+        }
+        // Proof blue (neutral / clean specimen accent)
+        .Neutral => ToneStyle {
+            bar: "#1d44ff"
+            bg: "#eef1ff"
+            fg: "#1d44ff"
+            bd: "#1d44ff"
+        }
+    }
+}
+
+priv fn layer_status_style(status: prov_types.FusionLayerStatus) -> ToneStyle {
+    match status {
+        .AiVerified | .AiClue => verdict_tone_style(.Ai)
+        .AuthenticSignal => verdict_tone_style(.Verified)
+        .Anomaly | .Error => verdict_tone_style(.Conflict)
+        .Inconclusive => verdict_tone_style(.Caution)
+        .Clean | .NotRun => ToneStyle {
+            bar: "#6c7067"
+            bg: "#eceee8"
+            fg: "#565a52"
+            bd: "#c2c6bc"
+        }
+    }
+}
+
+priv fn resolve_effective_tone(report: prov_types.FullAnalysisReport) -> prov_types.VerdictTone {
+    // Never elevate an untrusted-signer Credentials headline to Verified green.
+    if is_untrusted_signer_headline(report.headline) {
+        return .Caution
+    }
+    if report.headline.kind == .Review || report.signal_fusion.tier == .Conflicting {
+        return .Conflict
+    }
+    if report.headline.tone != .Neutral {
+        return report.headline.tone
+    }
+    match report.signal_fusion.tier {
+        .VerifiedAi | .StrongAiSignals => .Ai
+        .PossibleAiSignals => .Caution
+        .VerifiedCamera => .Verified
+        .Conflicting => .Conflict
+        .Incomplete => .Caution
+        .NoSignals => .Neutral
+    }
+}
+
+priv fn resolve_verdict_badge(
+    headline: prov_types.Headline,
+    fusion: prov_types.SignalFusion,
+    tone: prov_types.VerdictTone,
+) -> str {
+    if headline.kind == .Review || fusion.tier == .Conflicting {
+        return "CONFLICTING SIGNALS"
+    }
+    match headline.kind {
+        .AiProvenance => "VERIFIED AI PROVENANCE"
+        .AiRelated => if fusion.tier == .StrongAiSignals {
+            "STRONG AI CLUES"
+        } else {
+            "AI CLUE · UNVERIFIED"
+        }
+        .Credentials => if tone == .Verified {
+            if fusion.tier == .VerifiedCamera {
+                "VERIFIED CAMERA"
+            } else {
+                "VERIFIED RECORD"
+            }
+        } else {
+            "SIGNER UNVERIFIED"
+        }
+        .UnverifiedCredentials => "RECORD UNVERIFIED"
+        .Incomplete => "CHECKS INCOMPLETE"
+        .NoSignals => match fusion.tier {
+            .VerifiedAi => "VERIFIED AI PROVENANCE"
+            .StrongAiSignals => "STRONG AI CLUES"
+            .PossibleAiSignals => "POSSIBLE AI CLUE"
+            .VerifiedCamera => "VERIFIED CAMERA"
+            .Conflicting => "CONFLICTING SIGNALS"
+            .Incomplete => "CHECKS INCOMPLETE"
+            .NoSignals => "NO SIGNALS FOUND"
+        }
+        .Review => "CONFLICTING SIGNALS"
+    }
+}
+
+priv fn resolve_card_layer(
+    id: prov_types.FusionLayerId,
+    slot_code: str,
+    short_title: str,
+    trust_tag: str,
+    layers: Vec<prov_types.FusionLayerSummary>,
+) -> VerdictCardLayerItem {
+    for layer in layers {
+        if layer.id == id {
+            let raw_badge = strip_percentages(redact_urls_and_schemes(sanitize_text(layer.badge, 48u64)))
+            let raw_note = strip_percentages(redact_urls_and_schemes(sanitize_text(layer.summary, 140u64)))
+            return VerdictCardLayerItem {
+                id
+                slot_code: slot_code.clone()
+                short_title: short_title.clone()
+                trust_tag: trust_tag.clone()
+                status: layer.status
+                badge: if raw_badge.is_empty() { "Checked" } else { move raw_badge }
+                note: if raw_note.is_empty() { "Check completed." } else { move raw_note }
+            }
+        }
+    }
+    VerdictCardLayerItem {
+        id
+        slot_code: slot_code.clone()
+        short_title: short_title.clone()
+        trust_tag: trust_tag.clone()
+        status: .NotRun
+        badge: "Not run"
+        note: "Not checked on this scan."
+    }
+}
+
+/// Pure privacy-safe data builder for the 1200×630 Swiss verdict card.
+/// Allowlists only verdict/fusion summaries, numeric image format/dimensions,
+/// validated 12-hex SHA-256 prefix, UTC day, and mandatory caveat.
+pub fn build_verdict_card_data(report: prov_types.FullAnalysisReport) -> VerdictCardData {
+    let tone = resolve_effective_tone(report)
+    let badge_label = resolve_verdict_badge(report.headline, report.signal_fusion, tone)
+
+    let raw_heading = strip_percentages(redact_urls_and_schemes(sanitize_text(report.headline.title, 160u64)))
+    let heading = if raw_heading.is_empty() {
+        "No background information found"
+    } else {
+        move raw_heading
+    }
+
+    let raw_detail = strip_percentages(redact_urls_and_schemes(sanitize_text(report.headline.detail, 260u64)))
+    let raw_fusion_sub = strip_percentages(redact_urls_and_schemes(sanitize_text(report.signal_fusion.subtitle, 240u64)))
+    let detail = if !raw_detail.is_empty() {
+        move raw_detail
+    } else if !raw_fusion_sub.is_empty() {
+        move raw_fusion_sub
+    } else {
+        "Local provenance inspection summary."
+    }
+
+    let fusion_title = strip_percentages(redact_urls_and_schemes(sanitize_text(report.signal_fusion.title, 96u64)))
+    let fusion_strength = strip_percentages(redact_urls_and_schemes(sanitize_text(report.signal_fusion.strength_label, 64u64)))
+    let fusion_line = if !fusion_title.is_empty() && !fusion_strength.is_empty() {
+        "FUSION: $fusion_title · $fusion_strength"
+    } else if !fusion_title.is_empty() {
+        "FUSION: $fusion_title"
+    } else {
+        "FUSION: ${fusion_tier_str(report.signal_fusion.tier)}"
+    }
+
+    let utc_date = match extract_strict_utc_day(report.scanned_at_utc) {
+        .Some(day) => "$day UTC"
+        .None => "LOCAL SCAN"
+    }
+
+    let format_dims: Option<str> = match report.image_info {
+        .Some(info) => {
+            let fmt = std.text.ascii_upper_str(prov_types.ImageFormat.as_str(info.format))
+            if info.width > 0u32 && info.height > 0u32 {
+                if info.bytes > 0u64 {
+                    .Some("$fmt · ${info.width} × ${info.height} px · ${format_bytes(info.bytes)}")
+                } else {
+                    .Some("$fmt · ${info.width} × ${info.height} px")
+                }
+            } else {
+                .Some(move fmt)
+            }
+        }
+        .None => .None
+    }
+
+    // Strict allowlist: emit SHA-256 12-hex prefix ONLY when `report.sha256` is a valid 64-hex digest.
+    let sha256_prefix: Option<str> = if is_hex_sha256(report.sha256) {
+        let lower_sha = ascii_lower(report.sha256.trim())
+        let b = std.text.Builder.new()
+        b.push_str("SHA-256 ")
+        b.push_str_range(lower_sha, 0u64, 12u64)
+        b.push_str("…")
+        .Some(b.finish())
+    } else {
+        .None
+    }
+
+    let layers: Vec<VerdictCardLayerItem> = [
+        resolve_card_layer(.ProvenanceWatermarks, "L1", "Signature & Watermarks", "PROOF", report.signal_fusion.layers)
+        resolve_card_layer(.MetadataContainer, "L2", "File Info & Tags", "CLUE", report.signal_fusion.layers)
+        resolve_card_layer(.PixelForensics, "L3", "Pixel Check", "CLUE", report.signal_fusion.layers)
+        resolve_card_layer(.VisualModel, "L4", "Visual AI Scan", "CLUE", report.signal_fusion.layers)
+    ]
+
+    let ver = redact_urls_and_schemes(sanitize_text(report.app_version, 32u64))
+    let clean_ver = if ver.is_empty() { prov_types.APP_VERSION } else { move ver }
+
+    VerdictCardData {
+        tone
+        badge_label: move badge_label
+        heading: move heading
+        detail: move detail
+        fusion_line: move fusion_line
+        utc_date: move utc_date
+        format_dims: move format_dims
+        sha256_prefix: move sha256_prefix
+        layers: move layers
+        caveat: prov_types.NEGATIVE_CAVEAT
+        privacy_line: "PRIVACY-SAFE SUMMARY CARD · EXCLUDES PHOTO, FILENAME, SOURCE URL, GPS & PROMPTS."
+        app_version: move clean_ver
+        schema_version: report.schema_version
+    }
+}
+
+// --- Deterministic SVG typography metrics & UTF-8-safe wrapping ---
+
+priv fn estimate_char_em(cp: u32, is_mono: bool) -> f64 {
+    if is_mono {
+        return 0.62
+    }
+    if cp == 32u32 {
+        0.28
+    } else if cp == 105u32 || cp == 108u32 || cp == 73u32 || cp == 106u32 || cp == 46u32 || cp == 44u32 || cp == 58u32 || cp == 59u32 || cp == 33u32 || cp == 39u32 || cp == 124u32 {
+        0.31
+    } else if cp == 102u32 || cp == 114u32 || cp == 116u32 || cp == 45u32 || cp == 40u32 || cp == 41u32 || cp == 47u32 {
+        0.38
+    } else if cp == 77u32 || cp == 87u32 || cp == 109u32 || cp == 119u32 || cp == 64u32 || cp == 0x2014u32 {
+        0.84
+    } else if cp >= 65u32 && cp <= 90u32 {
+        0.69
+    } else if cp >= 48u32 && cp <= 57u32 {
+        0.58
+    } else if cp > 127u32 {
+        0.64
+    } else {
+        0.54
+    }
+}
+
+priv fn estimate_text_px(text: str, font_px: f64, is_mono: bool) -> f64 {
+    let ems = 0.0
+    for cp in text.chars() {
+        ems = ems + estimate_char_em(cp, is_mono)
+    }
+    ems * font_px
+}
+
+priv fn truncate_svg_text(text: str, max_px: f64, font_px: f64, is_mono: bool) -> str {
+    if estimate_text_px(text, font_px, is_mono) <= max_px {
+        return text.clone()
+    }
+    let ellipsis_px = estimate_text_px("…", font_px, is_mono)
+    let budget = if max_px > ellipsis_px { max_px - ellipsis_px } else { 0.0 }
+    let b = std.text.Builder.new()
+    let used = 0.0
+    for cp in text.chars() {
+        let w = estimate_char_em(cp, is_mono) * font_px
+        if used + w > budget {
+            break
+        }
+        let _ = b.push_scalar(cp)
+        used = used + w
+    }
+    let prefix = b.finish().trim()
+    "$prefix…"
+}
+
+priv fn wrap_svg_lines(
+    text: str,
+    max_px: f64,
+    font_px: f64,
+    max_lines: u64,
+    is_mono: bool,
+) -> Vec<str> {
+    if max_lines == 0u64 {
+        return []
+    }
+    if max_lines == 1u64 {
+        let trimmed = text.trim()
+        if trimmed.is_empty() {
+            return []
+        }
+        return [truncate_svg_text(trimmed, max_px, font_px, is_mono)]
+    }
+    let words = std.text.split_whitespace(text.trim())
+    if words.is_empty() {
+        return []
+    }
+    let lines: Vec<str> = []
+    let current = words[0].clone()
+    let i = 1u64
+    while i < words.len() {
+        let candidate = "$current ${words[i]}"
+        if estimate_text_px(candidate, font_px, is_mono) <= max_px {
+            current = move candidate
+        } else {
+            lines.push(truncate_svg_text(current, max_px, font_px, is_mono))
+            if lines.len() + 1u64 == max_lines {
+                let rest: Vec<str> = []
+                let k = i
+                while k < words.len() {
+                    rest.push(words[k].clone())
+                    k = k + 1u64
+                }
+                let tail = std.text.join(rest, " ")
+                lines.push(truncate_svg_text(tail, max_px, font_px, is_mono))
+                return lines
+            }
+            current = words[i].clone()
+        }
+        i = i + 1u64
+    }
+    lines.push(truncate_svg_text(current, max_px, font_px, is_mono))
+    lines
+}
+
+priv fn pill_width_u32(label: str, font_px: f64, pad_x: u32, is_mono: bool, max_w: u32) -> u32 {
+    let raw_w = estimate_text_px(label, font_px, is_mono) + (pad_x * 2u32).to_f64() + 4.0
+    let w_u32 = if raw_w < 36.0 { 36u32 } else { raw_w.to_u64().to_u32() }
+    if w_u32 > max_w { max_w } else { w_u32 }
+}
+
+priv fn push_svg_pill(
+    mut b: std.text.Builder,
+    x: u32,
+    y: u32,
+    h: u32,
+    pad_x: u32,
+    max_w: u32,
+    label: str,
+    font_px: f64,
+    is_mono: bool,
+    style: ToneStyle,
+) -> u32 {
+    let avail_text_px = if max_w > pad_x * 2u32 + 4u32 {
+        (max_w - pad_x * 2u32 - 4u32).to_f64()
+    } else {
+        24.0
+    }
+    let fitted = truncate_svg_text(label, avail_text_px, font_px, is_mono)
+    let w = pill_width_u32(fitted, font_px, pad_x, is_mono, max_w)
+    let tx = x + pad_x
+    let ty = y + (h / 2u32) + 4u32
+    let font_cls = if is_mono { "pf-mono" } else { "pf-sans" }
+    let esc_label = escape_xml_html(fitted)
+    b.push_str("<rect x=\"$x\" y=\"$y\" width=\"$w\" height=\"$h\" rx=\"3\" fill=\"${style.bg}\" stroke=\"${style.bd}\" stroke-width=\"1.5\"/>\n")
+    b.push_str("<text x=\"$tx\" y=\"$ty\" class=\"$font_cls\" font-size=\"${std.text.fmt_f64_fixed(font_px, 1u64)}\" font-weight=\"700\" fill=\"${style.fg}\">$esc_label</text>\n")
+    w
+}
+
+priv fn render_verdict_card_svg_impl(report: prov_types.FullAnalysisReport) -> str {
+    let data = build_verdict_card_data(report)
+    let tone_style = verdict_tone_style(data.tone)
+    let proof_style = ToneStyle {
+        bar: "#1d44ff"
+        bg: "#eef1ff"
+        fg: "#1d44ff"
+        bd: "#1d44ff"
+    }
+    let clue_style = ToneStyle {
+        bar: "#c27c00"
+        bg: "#fef7e6"
+        fg: "#8c5900"
+        bd: "#c27c00"
+    }
+
+    let esc_title = escape_xml_html(data.heading)
+    let esc_desc = escape_xml_html("${data.detail} ${data.caveat}")
+    let esc_utc = escape_xml_html(data.utc_date)
+
+    let b = std.text.Builder.new()
+    b.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"630\" viewBox=\"0 0 1200 630\" role=\"img\" aria-labelledby=\"vc-title vc-desc\">\n")
+    b.push_str("<title id=\"vc-title\">Slop Check · Provenance Facts — $esc_title</title>\n")
+    b.push_str("<desc id=\"vc-desc\">$esc_desc</desc>\n")
+    b.push_str("<defs>\n")
+    b.push_str("<pattern id=\"pf-dot-grid\" width=\"14\" height=\"14\" patternUnits=\"userSpaceOnUse\">\n")
+    b.push_str("<circle cx=\"1.5\" cy=\"1.5\" r=\"1\" fill=\"#0e0e0c\" fill-opacity=\"0.10\"/>\n")
+    b.push_str("</pattern>\n")
+    b.push_str("<style>\n")
+    b.push_str(".pf-sans{font-family:'Helvetica Neue',Helvetica,Arial,system-ui,sans-serif}\n")
+    b.push_str(".pf-mono{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace}\n")
+    b.push_str("</style>\n")
+    b.push_str("</defs>\n")
+
+    // Swiss dot-grid drafting board background
+    b.push_str("<rect x=\"0\" y=\"0\" width=\"1200\" height=\"630\" fill=\"#d6dad2\"/>\n")
+    b.push_str("<rect x=\"0\" y=\"0\" width=\"1200\" height=\"630\" fill=\"url(#pf-dot-grid)\"/>\n")
+
+    // Hard Swiss offset shadow + specimen card shell
+    b.push_str("<rect x=\"34\" y=\"30\" width=\"1144\" height=\"582\" rx=\"4\" fill=\"#0e0e0c\" fill-opacity=\"0.18\"/>\n")
+    b.push_str("<rect x=\"28\" y=\"24\" width=\"1144\" height=\"582\" rx=\"4\" fill=\"#ffffff\" stroke=\"#0e0e0c\" stroke-width=\"2.5\"/>\n")
+
+    // Stark black header band ("Slop Check · Provenance Facts")
+    b.push_str("<rect x=\"28\" y=\"24\" width=\"1144\" height=\"56\" fill=\"#0e0e0c\"/>\n")
+    b.push_str("<rect x=\"56\" y=\"42\" width=\"18\" height=\"18\" rx=\"2\" fill=\"#ff4d00\"/>\n")
+    b.push_str("<rect x=\"62\" y=\"48\" width=\"6\" height=\"6\" fill=\"#ffffff\"/>\n")
+    b.push_str("<text x=\"86\" y=\"57\" class=\"pf-sans\" font-size=\"18\" font-weight=\"800\" letter-spacing=\"0.8\" fill=\"#ffffff\">SLOP CHECK · PROVENANCE FACTS</text>\n")
+    b.push_str("<text x=\"988\" y=\"56\" text-anchor=\"end\" class=\"pf-mono\" font-size=\"11.5\" font-weight=\"600\" letter-spacing=\"0.6\" fill=\"#a6aba0\">LOCAL SPECIMEN LABEL</text>\n")
+    b.push_str("<rect x=\"1004\" y=\"38\" width=\"140\" height=\"26\" rx=\"3\" fill=\"#21241f\" stroke=\"#565a52\" stroke-width=\"1\"/>\n")
+    b.push_str("<text x=\"1074\" y=\"55\" text-anchor=\"middle\" class=\"pf-mono\" font-size=\"12\" font-weight=\"700\" fill=\"#f2f3ee\">$esc_utc</text>\n")
+
+    // Full-width tone accent bar (safety-orange / proof-blue / verified-green / caution-amber / conflict-crimson)
+    b.push_str("<rect x=\"28\" y=\"80\" width=\"1144\" height=\"8\" fill=\"${tone_style.bar}\"/>\n")
+
+    // Verdict stamp pill (left) + specimen format/dims & SHA-256 prefix (right)
+    let _ = push_svg_pill(mut b, 56u32, 102u32, 28u32, 12u32, 340u32, data.badge_label, 12.0, true, tone_style)
+
+    let meta_parts: Vec<str> = []
+    if data.format_dims is .Some(fd) {
+        meta_parts.push(fd.clone())
+    }
+    if data.sha256_prefix is .Some(sp) {
+        meta_parts.push(sp.clone())
+    }
+    if !meta_parts.is_empty() {
+        let meta_joined = truncate_svg_text(std.text.join(meta_parts, "  |  "), 710.0, 12.5, true)
+        let esc_meta = escape_xml_html(meta_joined)
+        b.push_str("<text x=\"1144\" y=\"120\" text-anchor=\"end\" class=\"pf-mono\" font-size=\"12.5\" font-weight=\"600\" fill=\"#565a52\">$esc_meta</text>\n")
+    }
+
+    // Wrapped verdict headline (up to 2 lines, bold Swiss display sans)
+    let heading_lines = wrap_svg_lines(data.heading, 1088.0, 31.0, 2u64, false)
+    let cursor_y = 166u32
+    for hline in heading_lines {
+        let esc_hl = escape_xml_html(hline)
+        b.push_str("<text x=\"56\" y=\"$cursor_y\" class=\"pf-sans\" font-size=\"31\" font-weight=\"800\" fill=\"#0e0e0c\">$esc_hl</text>\n")
+        cursor_y = cursor_y + 36u32
+    }
+
+    // Plain detail & 4-layer signal fusion summary (wrapped up to 2 lines)
+    let detail_y = if heading_lines.len() <= 1u64 { 200u32 } else { 226u32 }
+    let detail_lines = wrap_svg_lines(data.detail, 1088.0, 15.5, 2u64, false)
+    let dy = detail_y
+    for dline in detail_lines {
+        let esc_dl = escape_xml_html(dline)
+        b.push_str("<text x=\"56\" y=\"$dy\" class=\"pf-sans\" font-size=\"15.5\" font-weight=\"400\" fill=\"#565a52\">$esc_dl</text>\n")
+        dy = dy + 20u32
+    }
+
+    // Compact 4-layer fusion summary readout
+    let fusion_y = if dy + 8u32 < 270u32 { dy + 8u32 } else { 270u32 }
+    let fitted_fusion = truncate_svg_text(data.fusion_line, 1088.0, 12.5, true)
+    let esc_fusion = escape_xml_html(fitted_fusion)
+    b.push_str("<text x=\"56\" y=\"$fusion_y\" class=\"pf-mono\" font-size=\"12.5\" font-weight=\"700\" fill=\"#0e0e0c\">$esc_fusion</text>\n")
+
+    // Heavy Swiss specimen section rule + 4-layer grid header
+    b.push_str("<line x1=\"56\" y1=\"284\" x2=\"1144\" y2=\"284\" stroke=\"#0e0e0c\" stroke-width=\"2\"/>\n")
+    b.push_str("<text x=\"56\" y=\"304\" class=\"pf-mono\" font-size=\"11.5\" font-weight=\"700\" letter-spacing=\"0.8\" fill=\"#565a52\">4-LAYER SIGNAL FUSION · PROOF VS CLUE</text>\n")
+    b.push_str("<text x=\"1144\" y=\"304\" text-anchor=\"end\" class=\"pf-mono\" font-size=\"11\" font-weight=\"600\" fill=\"#6c7067\">NO PERCENTAGES · EXPLICIT COVERAGE</text>\n")
+
+    // 4 equal Swiss specimen layer cards (L1..L4)
+    let idx = 0u32
+    for layer in data.layers {
+        let bx = 56u32 + idx * 275u32
+        let by = 316u32
+        let bw = 261u32
+        let bh = 168u32
+        let lstyle = layer_status_style(layer.status)
+        let tag_style = if layer.trust_tag == "PROOF" { proof_style } else { clue_style }
+
+        b.push_str("<rect x=\"$bx\" y=\"$by\" width=\"$bw\" height=\"$bh\" rx=\"3\" fill=\"#f2f3ee\" stroke=\"${lstyle.bd}\" stroke-width=\"1.5\"/>\n")
+        b.push_str("<rect x=\"$bx\" y=\"$by\" width=\"$bw\" height=\"4\" fill=\"${lstyle.bar}\"/>\n")
+
+        let slot_x = bx + 12u32
+        let slot_y = by + 26u32
+        let esc_slot = escape_xml_html(layer.slot_code)
+        b.push_str("<text x=\"$slot_x\" y=\"$slot_y\" class=\"pf-mono\" font-size=\"11.5\" font-weight=\"700\" fill=\"#565a52\">$esc_slot</text>\n")
+
+        let tag_x = bx + 36u32
+        let tag_y = by + 12u32
+        let _ = push_svg_pill(mut b, tag_x, tag_y, 20u32, 8u32, 92u32, layer.trust_tag, 10.5, true, tag_style)
+
+        let title_x = bx + 12u32
+        let title_y = by + 54u32
+        let fitted_title = truncate_svg_text(layer.short_title, 237.0, 14.5, false)
+        let esc_ltitle = escape_xml_html(fitted_title)
+        b.push_str("<text x=\"$title_x\" y=\"$title_y\" class=\"pf-sans\" font-size=\"14.5\" font-weight=\"700\" fill=\"#0e0e0c\">$esc_ltitle</text>\n")
+
+        let badge_x = bx + 12u32
+        let badge_y = by + 66u32
+        let _ = push_svg_pill(mut b, badge_x, badge_y, 24u32, 9u32, 237u32, layer.badge, 11.5, true, lstyle)
+
+        let note_lines = wrap_svg_lines(layer.note, 237.0, 12.0, 3u64, false)
+        let ny = by + 110u32
+        for nline in note_lines {
+            let esc_nl = escape_xml_html(nline)
+            b.push_str("<text x=\"$title_x\" y=\"$ny\" class=\"pf-sans\" font-size=\"12\" font-weight=\"400\" fill=\"#565a52\">$esc_nl</text>\n")
+            ny = ny + 17u32
+        }
+
+        idx = idx + 1u32
+    }
+
+    // Footer rule + mandatory NEGATIVE_CAVEAT + privacy guarantee & schema version
+    b.push_str("<line x1=\"56\" y1=\"500\" x2=\"1144\" y2=\"500\" stroke=\"#0e0e0c\" stroke-width=\"1.5\"/>\n")
+    let caveat_lines = wrap_svg_lines(data.caveat, 1088.0, 13.0, 2u64, false)
+    let cy = 524u32
+    for cline in caveat_lines {
+        let esc_cl = escape_xml_html(cline)
+        b.push_str("<text x=\"56\" y=\"$cy\" class=\"pf-sans\" font-size=\"13\" font-weight=\"700\" fill=\"#0e0e0c\">$esc_cl</text>\n")
+        cy = cy + 18u32
+    }
+
+    let esc_priv = escape_xml_html(data.privacy_line)
+    let esc_ver = escape_xml_html("SCHEMA v${data.schema_version} · ${data.app_version}")
+    b.push_str("<text x=\"56\" y=\"578\" class=\"pf-mono\" font-size=\"11\" font-weight=\"600\" fill=\"#565a52\">$esc_priv</text>\n")
+    b.push_str("<text x=\"1144\" y=\"578\" text-anchor=\"end\" class=\"pf-mono\" font-size=\"11\" font-weight=\"600\" fill=\"#565a52\">$esc_ver</text>\n")
+    b.push_str("</svg>\n")
+    b.finish()
+}

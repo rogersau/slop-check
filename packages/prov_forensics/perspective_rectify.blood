@@ -1,0 +1,1934 @@
+namespace prov_forensics
+
+// Pure, dependency-free perspective rectification (8-DOF Hartley-normalized DLT
+// homography + bilinear/bicubic inverse warping), WOLA 2D FFT-notch & lowpass
+// halftone de-screening, planar illumination flattening, and inner-artwork crop.
+// Strictly read-only on caller buffers — never mutates original image bytes.
+
+pub const DEFAULT_MAX_RECTIFY_DIMENSION: u32 = 1280u32
+pub const MAX_SAFE_RECTIFY_DIMENSION: u32 = 4096u32
+pub const MAX_SAFE_DESCREEN_DIMENSION: u32 = 2048u32
+pub const MAX_SAFE_DESCREEN_PIXELS: u64 = 4_194_304u64
+
+priv const PR_MIN_PIVOT_EPS: f64 = 0.000000001
+priv const PR_MIN_DET_EPS: f64 = 0.000000000001
+priv const PR_MIN_EDGE_EPS: f64 = 0.000001
+priv const PR_MIN_TRIANGLE_RATIO: f64 = 0.015
+priv const PR_MAX_CORNER_COS_ABS: f64 = 0.985
+priv const PR_SQRT2: f64 = 1.4142135623730951
+
+@derive(std.Json, Copy, Show)
+pub struct Point2D {
+    pub x: f64
+    pub y: f64
+}
+
+/// Ordered 4-corner poster quadrilateral in screen coordinates `[TL, TR, BR, BL]`.
+@derive(std.Json, Copy, Show)
+pub struct PosterQuad {
+    pub tl: Point2D
+    pub tr: Point2D
+    pub br: Point2D
+    pub bl: Point2D
+}
+
+pub fn PosterQuad.full_frame() -> PosterQuad {
+    PosterQuad {
+        tl: Point2D { x: 0.0, y: 0.0 }
+        tr: Point2D { x: 1.0, y: 0.0 }
+        br: Point2D { x: 1.0, y: 1.0 }
+        bl: Point2D { x: 0.0, y: 1.0 }
+    }
+}
+
+pub fn PosterQuad.at(q: PosterQuad, idx: u64) -> Point2D {
+    match idx & 3u64 {
+        0u64 => q.tl
+        1u64 => q.tr
+        2u64 => q.br
+        _ => q.bl
+    }
+}
+
+@derive(Show)
+pub struct HomographyResult {
+    pub forward: [f64; 9]
+    pub inverse: [f64; 9]
+    pub min_pivot: f64
+}
+
+@derive(Show)
+pub struct QuadValidation {
+    pub valid: bool
+    pub area: f64 = 0.0
+    pub clockwise: bool = false
+    pub reason: str = ""
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum RectifyInterpolation {
+    Bilinear
+    Bicubic
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum RectifyCoordMode {
+    Auto
+    Normalized
+    Pixels
+}
+
+@derive(Copy)
+pub struct RectifyOptions {
+    pub output_width: Option<u32> = .None
+    pub output_height: Option<u32> = .None
+    pub max_dimension: Option<u32> = .None
+    pub coordinate_mode: RectifyCoordMode = .Auto
+    pub interpolation: RectifyInterpolation = .Bilinear
+    pub fill_out_of_bounds: bool = false
+}
+
+pub struct RectifyPosterResult {
+    pub image: image.Image
+    pub png: Vec<u8>
+    pub homography: HomographyResult
+    pub src_quad_px: PosterQuad
+    pub interpolation: RectifyInterpolation
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum DescreenMethod {
+    Auto
+    FftNotch
+    Lowpass
+}
+
+@derive(Copy)
+pub struct DescreenOptions {
+    pub method: DescreenMethod = .Auto
+    pub notch_depth: f64 = 0.92
+    pub notch_sigma_bins: f64 = 2.0
+    pub peak_threshold: f64 = 3.6
+    pub lowpass_sigma: f64 = 0.9
+    pub flatten_illumination: bool = true
+    pub illumination_strength: f64 = 0.55
+}
+
+pub struct DescreenHalftoneResult {
+    pub image: image.Image
+    pub png: Vec<u8>
+    pub method: DescreenMethod
+    pub applied_notches: u32
+    pub luma_notches: u32
+    pub chroma_notches: u32
+    pub peak_attenuation_db: f64
+    pub illumination_flattened: bool
+}
+
+@derive(std.Json, Show)
+pub struct PosterArtworkCropResult {
+    pub detected: bool
+    pub crop_rect: NormalizedCropRect
+    pub mapped_quad: Option<PosterQuad> = .None
+    pub removed_area_fraction: f64 = 0.0
+    pub trim_top: f64 = 0.0
+    pub trim_bottom: f64 = 0.0
+    pub trim_left: f64 = 0.0
+    pub trim_right: f64 = 0.0
+    pub reason: str = ""
+}
+
+pub struct RectifiedPosterOutput {
+    pub width: u32
+    pub height: u32
+    pub homography: HomographyResult
+    pub applied_notches: u32
+    pub illumination_flattened: bool
+    pub artwork_cropped: bool
+    pub artwork_crop_rect: NormalizedCropRect
+    pub rectified_png: Vec<u8>
+}
+
+priv fn is_finite_pt(p: Point2D) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y)
+}
+
+priv fn cross2d(a: Point2D, b: Point2D, c: Point2D) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+/// Orders 4 arbitrary corner points into canonical screen-space `[TL, TR, BR, BL]` clockwise order.
+pub fn order_quad_corners(p0: Point2D, p1: Point2D, p2: Point2D, p3: Point2D) -> PosterQuad {
+    let cx = 0.25 * (p0.x + p1.x + p2.x + p3.x)
+    let cy = 0.25 * (p0.y + p1.y + p2.y + p3.y)
+    let pts: [Point2D; 4] = [p0, p1, p2, p3]
+    let angs: [f64; 4] = [
+        std.f64.atan2(p0.y - cy, p0.x - cx),
+        std.f64.atan2(p1.y - cy, p1.x - cx),
+        std.f64.atan2(p2.y - cy, p2.x - cx),
+        std.f64.atan2(p3.y - cy, p3.x - cx),
+    ]
+    // Insertion sort 4 items by ascending atan2
+    for i in 1u64..4u64 {
+        let key_pt = pts[i]
+        let key_a = angs[i]
+        let j = i
+        while j > 0u64 && angs[j - 1u64] > key_a {
+            pts[j] = pts[j - 1u64]
+            angs[j] = angs[j - 1u64]
+            j = j - 1u64
+        }
+        pts[j] = key_pt
+        angs[j] = key_a
+    }
+
+    let tl_idx = 0u64
+    let min_sum = std.f64.INFINITY
+    for i in 0u64..4u64 {
+        let s = pts[i].x + pts[i].y
+        if s < min_sum {
+            min_sum = s
+            tl_idx = i
+        }
+    }
+    PosterQuad {
+        tl: pts[tl_idx & 3u64]
+        tr: pts[(tl_idx + 1u64) & 3u64]
+        br: pts[(tl_idx + 2u64) & 3u64]
+        bl: pts[(tl_idx + 3u64) & 3u64]
+    }
+}
+
+/// Validates that a 4-point quad has finite coordinates, non-zero edges, no collinear
+/// triples, and forms a strictly convex simple quadrilateral.
+pub fn validate_poster_quad(quad: PosterQuad) -> QuadValidation {
+    let p0 = quad.tl
+    let p1 = quad.tr
+    let p2 = quad.br
+    let p3 = quad.bl
+    if !is_finite_pt(p0) || !is_finite_pt(p1) || !is_finite_pt(p2) || !is_finite_pt(p3) {
+        return QuadValidation { valid: false, reason: "Quad corner contains non-finite coordinates." }
+    }
+    let e0 = std.f64.hypot(p1.x - p0.x, p1.y - p0.y)
+    let e1 = std.f64.hypot(p2.x - p1.x, p2.y - p1.y)
+    let e2 = std.f64.hypot(p3.x - p2.x, p3.y - p2.y)
+    let e3 = std.f64.hypot(p0.x - p3.x, p0.y - p3.y)
+    let perim = e0 + e1 + e2 + e3
+    if perim <= PR_MIN_EDGE_EPS * 4.0 {
+        return QuadValidation { valid: false, reason: "Quad perimeter is degenerate." }
+    }
+    let min_edge = std.f64.min(std.f64.min(e0, e1), std.f64.min(e2, e3))
+    if min_edge <= std.f64.max(PR_MIN_EDGE_EPS, perim * 0.0001) {
+        return QuadValidation { valid: false, reason: "Quad has a collapsed edge." }
+    }
+
+    let c0 = cross2d(p0, p1, p2)
+    let c1 = cross2d(p1, p2, p3)
+    let c2 = cross2d(p2, p3, p0)
+    let c3 = cross2d(p3, p0, p1)
+    let signed_area = 0.5 * (
+        (p0.x * p1.y - p1.x * p0.y)
+        + (p1.x * p2.y - p2.x * p1.y)
+        + (p2.x * p3.y - p3.x * p2.y)
+        + (p3.x * p0.y - p0.x * p3.y)
+    )
+    let area = std.f64.abs(signed_area)
+    let scale_sq = (perim * perim) / 16.0
+    if area <= std.f64.max(PR_MIN_DET_EPS, scale_sq * 0.0001) {
+        return QuadValidation { valid: false, reason: "Quad area is near zero." }
+    }
+
+    let all_pos = c0 > 0.0 && c1 > 0.0 && c2 > 0.0 && c3 > 0.0
+    let all_neg = c0 < 0.0 && c1 < 0.0 && c2 < 0.0 && c3 < 0.0
+    if !all_pos && !all_neg {
+        return QuadValidation { valid: false, reason: "Quad is non-convex or self-intersecting." }
+    }
+
+    let crosses: [f64; 4] = [c0, c1, c2, c3]
+    for i in 0u64..4u64 {
+        if 0.5 * std.f64.abs(crosses[i]) < area * PR_MIN_TRIANGLE_RATIO {
+            return QuadValidation { valid: false, reason: "Three quad corners are nearly collinear." }
+        }
+        let prev = quad.at((i + 3u64) & 3u64)
+        let curr = quad.at(i)
+        let next = quad.at((i + 1u64) & 3u64)
+        let v1x = prev.x - curr.x
+        let v1y = prev.y - curr.y
+        let v2x = next.x - curr.x
+        let v2y = next.y - curr.y
+        let denom = std.f64.hypot(v1x, v1y) * std.f64.hypot(v2x, v2y)
+        let cos_a = if denom > PR_MIN_DET_EPS { (v1x * v2x + v1y * v2y) / denom } else { 1.0 }
+        if !std.f64.is_finite(cos_a) || std.f64.abs(cos_a) > PR_MAX_CORNER_COS_ABS {
+            return QuadValidation { valid: false, reason: "Quad contains a degenerate corner angle." }
+        }
+    }
+
+    QuadValidation { valid: true, area, clockwise: all_pos, reason: "" }
+}
+
+// =========================================================================
+// 3x3 Projective Homography Math & 8-DOF Hartley-Normalized DLT Solver
+// =========================================================================
+
+priv fn mul_3x3(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    [
+        a[0u64] * b[0u64] + a[1u64] * b[3u64] + a[2u64] * b[6u64],
+        a[0u64] * b[1u64] + a[1u64] * b[4u64] + a[2u64] * b[7u64],
+        a[0u64] * b[2u64] + a[1u64] * b[5u64] + a[2u64] * b[8u64],
+        a[3u64] * b[0u64] + a[4u64] * b[3u64] + a[5u64] * b[6u64],
+        a[3u64] * b[1u64] + a[4u64] * b[4u64] + a[5u64] * b[7u64],
+        a[3u64] * b[2u64] + a[4u64] * b[5u64] + a[5u64] * b[8u64],
+        a[6u64] * b[0u64] + a[7u64] * b[3u64] + a[8u64] * b[6u64],
+        a[6u64] * b[1u64] + a[7u64] * b[4u64] + a[8u64] * b[7u64],
+        a[6u64] * b[2u64] + a[7u64] * b[5u64] + a[8u64] * b[8u64],
+    ]
+}
+
+priv fn normalize_homography(m: [f64; 9]) -> Option<[f64; 9]> {
+    for i in 0u64..9u64 {
+        if !std.f64.is_finite(m[i]) { return .None }
+    }
+    let sq = 0.0
+    for i in 0u64..9u64 { sq = sq + m[i] * m[i] }
+    let scale = if std.f64.abs(m[8u64]) > 0.0000000001 { m[8u64] } else { std.f64.sqrt(sq) }
+    if !std.f64.is_finite(scale) || std.f64.abs(scale) < PR_MIN_DET_EPS { return .None }
+    let inv = 1.0 / scale
+    .Some([
+        m[0u64] * inv, m[1u64] * inv, m[2u64] * inv,
+        m[3u64] * inv, m[4u64] * inv, m[5u64] * inv,
+        m[6u64] * inv, m[7u64] * inv, m[8u64] * inv,
+    ])
+}
+
+/// Inverts a 3x3 projective homography via exact adjugate / determinant.
+pub fn invert_homography(m: [f64; 9]) -> Option<[f64; 9]> {
+    let a = m[0u64]
+    let b = m[1u64]
+    let c = m[2u64]
+    let d = m[3u64]
+    let e = m[4u64]
+    let f = m[5u64]
+    let g = m[6u64]
+    let h = m[7u64]
+    let i = m[8u64]
+
+    let c00 = e * i - f * h
+    let c01 = -(d * i - f * g)
+    let c02 = d * h - e * g
+    let c10 = -(b * i - c * h)
+    let c11 = a * i - c * g
+    let c12 = -(a * h - b * g)
+    let c20 = b * f - c * e
+    let c21 = -(a * f - c * d)
+    let c22 = a * e - b * d
+
+    let det = a * c00 + b * c01 + c * c02
+    if !std.f64.is_finite(det) || std.f64.abs(det) < PR_MIN_DET_EPS { return .None }
+    let inv_det = 1.0 / det
+    normalize_homography([
+        c00 * inv_det, c10 * inv_det, c20 * inv_det,
+        c01 * inv_det, c11 * inv_det, c21 * inv_det,
+        c02 * inv_det, c12 * inv_det, c22 * inv_det,
+    ])
+}
+
+/// Applies a 3x3 projective homography to point `(x, y)`.
+pub fn apply_homography(m: [f64; 9], x: f64, y: f64) -> Option<Point2D> {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return .None }
+    let w = m[6u64] * x + m[7u64] * y + m[8u64]
+    if !std.f64.is_finite(w) || std.f64.abs(w) < PR_MIN_DET_EPS { return .None }
+    let px = (m[0u64] * x + m[1u64] * y + m[2u64]) / w
+    let py = (m[3u64] * x + m[4u64] * y + m[5u64]) / w
+    if !std.f64.is_finite(px) || !std.f64.is_finite(py) { return .None }
+    .Some(Point2D { x: px, y: py })
+}
+
+priv struct HartleyNorm {
+    pts: PosterQuad
+    transform: [f64; 9]
+    inverse: [f64; 9]
+    scale: f64
+}
+
+priv fn hartley_normalize(quad: PosterQuad) -> Option<HartleyNorm> {
+    let cx = 0.25 * (quad.tl.x + quad.tr.x + quad.br.x + quad.bl.x)
+    let cy = 0.25 * (quad.tl.y + quad.tr.y + quad.br.y + quad.bl.y)
+    let md = 0.25 * (
+        std.f64.hypot(quad.tl.x - cx, quad.tl.y - cy)
+        + std.f64.hypot(quad.tr.x - cx, quad.tr.y - cy)
+        + std.f64.hypot(quad.br.x - cx, quad.br.y - cy)
+        + std.f64.hypot(quad.bl.x - cx, quad.bl.y - cy)
+    )
+    if !std.f64.is_finite(md) || md < PR_MIN_EDGE_EPS { return .None }
+    let s = PR_SQRT2 / md
+    let inv_s = 1.0 / s
+    let pts = PosterQuad {
+        tl: Point2D { x: (quad.tl.x - cx) * s, y: (quad.tl.y - cy) * s }
+        tr: Point2D { x: (quad.tr.x - cx) * s, y: (quad.tr.y - cy) * s }
+        br: Point2D { x: (quad.br.x - cx) * s, y: (quad.br.y - cy) * s }
+        bl: Point2D { x: (quad.bl.x - cx) * s, y: (quad.bl.y - cy) * s }
+    }
+    .Some(HartleyNorm {
+        pts
+        transform: [s, 0.0, -s * cx, 0.0, s, -s * cy, 0.0, 0.0, 1.0]
+        inverse: [inv_s, 0.0, cx, 0.0, inv_s, cy, 0.0, 0.0, 1.0]
+        scale: md
+    })
+}
+
+priv fn solve_linear_8x8(mut aug: [f64; 72]) -> Option<([f64; 8], f64)> {
+    let n = 8u64
+    let cols = 9u64
+    let min_pivot = std.f64.INFINITY
+
+    for col in 0u64..n {
+        let piv_row = col
+        let piv_abs = std.f64.abs(aug[col * cols + col])
+        for r in (col + 1u64)..n {
+            let cand = std.f64.abs(aug[r * cols + col])
+            if cand > piv_abs {
+                piv_abs = cand
+                piv_row = r
+            }
+        }
+        if !std.f64.is_finite(piv_abs) || piv_abs < PR_MIN_PIVOT_EPS { return .None }
+        if piv_abs < min_pivot { min_pivot = piv_abs }
+
+        if piv_row != col {
+            for c in col..cols {
+                let tmp = aug[col * cols + c]
+                aug[col * cols + c] = aug[piv_row * cols + c]
+                aug[piv_row * cols + c] = tmp
+            }
+        }
+
+        let piv_val = aug[col * cols + col]
+        for r in (col + 1u64)..n {
+            let factor = aug[r * cols + col] / piv_val
+            if factor == 0.0 { continue }
+            aug[r * cols + col] = 0.0
+            for c in (col + 1u64)..cols {
+                aug[r * cols + c] = aug[r * cols + c] - factor * aug[col * cols + c]
+            }
+        }
+    }
+
+    let sol: [f64; 8] = [0.0; 8]
+    let r = n
+    while r > 0u64 {
+        r = r - 1u64
+        let rhs = aug[r * cols + n]
+        for c in (r + 1u64)..n {
+            rhs = rhs - aug[r * cols + c] * sol[c]
+        }
+        let diag = aug[r * cols + r]
+        if !std.f64.is_finite(diag) || std.f64.abs(diag) < PR_MIN_PIVOT_EPS { return .None }
+        let val = rhs / diag
+        if !std.f64.is_finite(val) { return .None }
+        sol[r] = val
+    }
+    .Some((sol, min_pivot))
+}
+
+priv fn same_sign_projective_denoms(m: [f64; 9], quad: PosterQuad) -> bool {
+    let ref_sign = 0i32
+    for i in 0u64..4u64 {
+        let p = quad.at(i)
+        let w = m[6u64] * p.x + m[7u64] * p.y + m[8u64]
+        if !std.f64.is_finite(w) || std.f64.abs(w) < 0.00000001 { return false }
+        let s = if w > 0.0 { 1i32 } else { -1i32 }
+        if ref_sign == 0i32 { ref_sign = s } else if s != ref_sign { return false }
+    }
+    true
+}
+
+/// Computes an 8-DOF projective homography mapping `src_quad` -> `dst_quad` using
+/// Hartley-normalized DLT and partial-pivoting Gaussian elimination.
+pub fn compute_homography_between_quads(
+    src_quad: PosterQuad,
+    dst_quad: PosterQuad,
+) -> Option<HomographyResult> {
+    let sc = validate_poster_quad(src_quad)
+    let dc = validate_poster_quad(dst_quad)
+    if !sc.valid || !dc.valid || sc.clockwise != dc.clockwise { return .None }
+
+    let .Some(sn) = hartley_normalize(src_quad) else { return .None }
+    let .Some(dn) = hartley_normalize(dst_quad) else { return .None }
+
+    let aug: [f64; 72] = [0.0; 72]
+    for i in 0u64..4u64 {
+        let sp = sn.pts.at(i)
+        let dp = dn.pts.at(i)
+        let r0 = (i * 2u64) * 9u64
+        aug[r0] = sp.x
+        aug[r0 + 1u64] = sp.y
+        aug[r0 + 2u64] = 1.0
+        aug[r0 + 6u64] = -dp.x * sp.x
+        aug[r0 + 7u64] = -dp.x * sp.y
+        aug[r0 + 8u64] = dp.x
+
+        let r1 = (i * 2u64 + 1u64) * 9u64
+        aug[r1 + 3u64] = sp.x
+        aug[r1 + 4u64] = sp.y
+        aug[r1 + 5u64] = 1.0
+        aug[r1 + 6u64] = -dp.y * sp.x
+        aug[r1 + 7u64] = -dp.y * sp.y
+        aug[r1 + 8u64] = dp.y
+    }
+
+    let .Some((h, min_piv)) = solve_linear_8x8(mut aug) else { return .None }
+    let h_norm: [f64; 9] = [h[0u64], h[1u64], h[2u64], h[3u64], h[4u64], h[5u64], h[6u64], h[7u64], 1.0]
+    let .Some(fwd) = normalize_homography(mul_3x3(dn.inverse, mul_3x3(h_norm, sn.transform))) else { return .None }
+    let .Some(inv) = invert_homography(fwd) else { return .None }
+
+    if !same_sign_projective_denoms(fwd, src_quad) || !same_sign_projective_denoms(inv, dst_quad) {
+        return .None
+    }
+
+    let dst_tol = std.f64.max(0.001, dn.scale * 0.0001)
+    let src_tol = std.f64.max(0.001, sn.scale * 0.0001)
+    for i in 0u64..4u64 {
+        let sp = src_quad.at(i)
+        let dp = dst_quad.at(i)
+        let .Some(mp) = apply_homography(fwd, sp.x, sp.y) else { return .None }
+        if std.f64.hypot(mp.x - dp.x, mp.y - dp.y) > dst_tol { return .None }
+        let .Some(bp) = apply_homography(inv, dp.x, dp.y) else { return .None }
+        if std.f64.hypot(bp.x - sp.x, bp.y - sp.y) > src_tol { return .None }
+    }
+
+    .Some(HomographyResult {
+        forward: fwd
+        inverse: inv
+        min_pivot: round_metric(min_piv, 6u32)
+    })
+}
+
+/// Computes an 8-DOF projective homography mapping `src_quad` onto a `dst_w x dst_h` rectangle.
+pub fn compute_homography(src_quad: PosterQuad, dst_w: u32, dst_h: u32) -> Option<HomographyResult> {
+    if dst_w < 2u32 || dst_h < 2u32 { return .None }
+    let dst_quad = PosterQuad {
+        tl: Point2D { x: 0.0, y: 0.0 }
+        tr: Point2D { x: (dst_w - 1u32).to_f64(), y: 0.0 }
+        br: Point2D { x: (dst_w - 1u32).to_f64(), y: (dst_h - 1u32).to_f64() }
+        bl: Point2D { x: 0.0, y: (dst_h - 1u32).to_f64() }
+    }
+    compute_homography_between_quads(src_quad, dst_quad)
+}
+
+// =========================================================================
+// Perspective Inverse Warping (Bilinear & Keys Bicubic)
+// =========================================================================
+
+priv fn resolve_quad_pixels(quad: PosterQuad, src_w: u32, src_h: u32, mode: RectifyCoordMode) -> PosterQuad {
+    let use_norm = match mode {
+        .Normalized => true
+        .Pixels => false
+        .Auto => {
+            if src_w > 2u32 && src_h > 2u32 {
+                let ok = for i in 0u64..4u64 {
+                    let p = quad.at(i)
+                    if p.x < -0.05 || p.x > 1.05 || p.y < -0.05 || p.y > 1.05 { break false }
+                } else {
+                    true
+                }
+                ok
+            } else {
+                false
+            }
+        }
+    }
+    if !use_norm { return quad }
+    let mx = std.num.max<u32>(1u32, src_w - 1u32).to_f64()
+    let my = std.num.max<u32>(1u32, src_h - 1u32).to_f64()
+    PosterQuad {
+        tl: Point2D { x: quad.tl.x * mx, y: quad.tl.y * my }
+        tr: Point2D { x: quad.tr.x * mx, y: quad.tr.y * my }
+        br: Point2D { x: quad.br.x * mx, y: quad.br.y * my }
+        bl: Point2D { x: quad.bl.x * mx, y: quad.bl.y * my }
+    }
+}
+
+priv fn estimate_rectify_dims(qpx: PosterQuad, opts: RectifyOptions) -> Option<(u32, u32)> {
+    let exp_max: Option<u32> = match opts.max_dimension {
+        .Some(m) if m >= 2u32 => .Some(std.num.min<u32>(m, MAX_SAFE_RECTIFY_DIMENSION))
+        _ => .None
+    }
+    match (opts.output_width, opts.output_height) {
+        (.Some(ow), .Some(oh)) => {
+            if ow < 2u32 || oh < 2u32 || ow > MAX_SAFE_RECTIFY_DIMENSION || oh > MAX_SAFE_RECTIFY_DIMENSION {
+                return .None
+            }
+            return .Some((ow, oh))
+        }
+        _ => {}
+    }
+
+    let top_w = std.f64.hypot(qpx.tr.x - qpx.tl.x, qpx.tr.y - qpx.tl.y)
+    let bot_w = std.f64.hypot(qpx.br.x - qpx.bl.x, qpx.br.y - qpx.bl.y)
+    let lft_h = std.f64.hypot(qpx.bl.x - qpx.tl.x, qpx.bl.y - qpx.tl.y)
+    let rgt_h = std.f64.hypot(qpx.br.x - qpx.tr.x, qpx.br.y - qpx.tr.y)
+    let raw_w = std.f64.max(top_w, bot_w)
+    let raw_h = std.f64.max(lft_h, rgt_h)
+    if !std.f64.is_finite(raw_w) || !std.f64.is_finite(raw_h) { return .None }
+    let est_w_f = std.f64.max(2.0, std.f64.round(raw_w) + 1.0)
+    let est_h_f = std.f64.max(2.0, std.f64.round(raw_h) + 1.0)
+
+    let has_single = opts.output_width is .Some(_) || opts.output_height is .Some(_)
+    if opts.output_width is .Some(ow) {
+        if ow < 2u32 || ow > MAX_SAFE_RECTIFY_DIMENSION { return .None }
+        est_h_f = std.f64.max(2.0, std.f64.round((est_h_f / est_w_f) * ow.to_f64()))
+        est_w_f = ow.to_f64()
+    } else if opts.output_height is .Some(oh) {
+        if oh < 2u32 || oh > MAX_SAFE_RECTIFY_DIMENSION { return .None }
+        est_w_f = std.f64.max(2.0, std.f64.round((est_w_f / est_h_f) * oh.to_f64()))
+        est_h_f = oh.to_f64()
+    }
+
+    let cap = match exp_max {
+        .Some(c) => c
+        .None => if has_single { MAX_SAFE_RECTIFY_DIMENSION } else { DEFAULT_MAX_RECTIFY_DIMENSION }
+    }
+    let cap_f = cap.to_f64()
+    let longest = std.f64.max(est_w_f, est_h_f)
+    if !std.f64.is_finite(longest) { return .None }
+    if longest > cap_f {
+        let sc = cap_f / longest
+        est_w_f = std.f64.max(2.0, std.f64.round(est_w_f * sc))
+        est_h_f = std.f64.max(2.0, std.f64.round(est_h_f * sc))
+    }
+    let est_w = clamp_f64(est_w_f, 2.0, cap_f).to_u32()
+    let est_h = clamp_f64(est_h_f, 2.0, cap_f).to_u32()
+    .Some((est_w, est_h))
+}
+
+priv fn cubic_weight(t: f64) -> f64 {
+    let x = std.f64.abs(t)
+    if x < 1.0 { return (1.5 * x - 2.5) * x * x + 1.0 }
+    if x < 2.0 { return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0 }
+    0.0
+}
+
+/// Perspective-unwarps `quad` from `img` into a front-facing RGBA8 image + PNG bytes
+/// using bilinear or bicubic inverse warping. Never mutates `img`.
+pub fn rectify_poster_region(
+    img: view image.Image,
+    quad: PosterQuad,
+    opts: RectifyOptions,
+) -> Option<RectifyPosterResult> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    let src_quad_px = resolve_quad_pixels(quad, img.w, img.h, opts.coordinate_mode)
+    let qcheck = validate_poster_quad(src_quad_px)
+    if !qcheck.valid || !qcheck.clockwise { return .None }
+
+    let .Some((dst_w, dst_h)) = estimate_rectify_dims(src_quad_px, opts) else { return .None }
+    let .Some(homography) = compute_homography(src_quad_px, dst_w, dst_h) else { return .None }
+
+    let sw = img.w.to_u64()
+    let sh = img.h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let src = img.pixels.view_of()
+    let dst: Vec<u8> = Vec.with_capacity(dw * dh * 4u64)
+
+    let inv = homography.inverse
+    let h0 = inv[0u64]
+    let h1 = inv[1u64]
+    let h2 = inv[2u64]
+    let h3 = inv[3u64]
+    let h4 = inv[4u64]
+    let h5 = inv[5u64]
+    let h6 = inv[6u64]
+    let h7 = inv[7u64]
+    let h8 = inv[8u64]
+    let max_sx = (sw - 1u64).to_f64()
+    let max_sy = (sh - 1u64).to_f64()
+    let max_sx_i = (sw - 1u64).to_i64()
+    let max_sy_i = (sh - 1u64).to_i64()
+
+    for v in 0u64..dh {
+        let vf = v.to_f64()
+        let nx = h1 * vf + h2
+        let ny = h4 * vf + h5
+        let nw = h7 * vf + h8
+        for _ in 0u64..dw {
+            if std.f64.abs(nw) < PR_MIN_DET_EPS {
+                dst.push(0u8)
+                dst.push(0u8)
+                dst.push(0u8)
+                dst.push(255u8)
+                nx = nx + h0
+                ny = ny + h3
+                nw = nw + h6
+                continue
+            }
+            let raw_x = nx / nw
+            let raw_y = ny / nw
+            nx = nx + h0
+            ny = ny + h3
+            nw = nw + h6
+
+            if opts.fill_out_of_bounds && (raw_x < 0.0 || raw_x > max_sx || raw_y < 0.0 || raw_y > max_sy) {
+                dst.push(0u8)
+                dst.push(0u8)
+                dst.push(0u8)
+                dst.push(255u8)
+                continue
+            }
+            let sx = clamp_f64(raw_x, 0.0, max_sx)
+            let sy = clamp_f64(raw_y, 0.0, max_sy)
+
+            if opts.interpolation == .Bilinear {
+                let x0 = std.f64.floor(sx).to_u64()
+                let y0 = std.f64.floor(sy).to_u64()
+                let x1 = if x0 + 1u64 < sw { x0 + 1u64 } else { sw - 1u64 }
+                let y1 = if y0 + 1u64 < sh { y0 + 1u64 } else { sh - 1u64 }
+                let fx = sx - x0.to_f64()
+                let fy = sy - y0.to_f64()
+                let w00 = (1.0 - fx) * (1.0 - fy)
+                let w10 = fx * (1.0 - fy)
+                let w01 = (1.0 - fx) * fy
+                let w11 = fx * fy
+                let p00 = (y0 * sw + x0) * 4u64
+                let p10 = (y0 * sw + x1) * 4u64
+                let p01 = (y1 * sw + x0) * 4u64
+                let p11 = (y1 * sw + x1) * 4u64
+                for c in 0u64..4u64 {
+                    let val = src[p00 + c].to_f64() * w00
+                        + src[p10 + c].to_f64() * w10
+                        + src[p01 + c].to_f64() * w01
+                        + src[p11 + c].to_f64() * w11
+                    dst.push(clamp_byte_f64(val))
+                }
+            } else {
+                let ix = std.f64.floor(sx).to_i64()
+                let iy = std.f64.floor(sy).to_i64()
+                let fx = sx - ix.to_f64()
+                let fy = sy - iy.to_f64()
+                let wx: [f64; 4] = [cubic_weight(fx + 1.0), cubic_weight(fx), cubic_weight(1.0 - fx), cubic_weight(2.0 - fx)]
+                let wy: [f64; 4] = [cubic_weight(fy + 1.0), cubic_weight(fy), cubic_weight(1.0 - fy), cubic_weight(2.0 - fy)]
+                let ra = 0.0
+                let ga = 0.0
+                let ba = 0.0
+                let aa = 0.0
+                for ky in 0u64..4u64 {
+                    let cy = std.num.clamp<i64>(iy + ky.to_i64() - 1i64, 0i64, max_sy_i).to_u64()
+                    let wyv = wy[ky]
+                    let roff = cy * sw
+                    for kx in 0u64..4u64 {
+                        let cx = std.num.clamp<i64>(ix + kx.to_i64() - 1i64, 0i64, max_sx_i).to_u64()
+                        let wt = wyv * wx[kx]
+                        let p = (roff + cx) * 4u64
+                        ra = ra + src[p].to_f64() * wt
+                        ga = ga + src[p + 1u64].to_f64() * wt
+                        ba = ba + src[p + 2u64].to_f64() * wt
+                        aa = aa + src[p + 3u64].to_f64() * wt
+                    }
+                }
+                dst.push(clamp_byte_f64(ra))
+                dst.push(clamp_byte_f64(ga))
+                dst.push(clamp_byte_f64(ba))
+                dst.push(clamp_byte_f64(aa))
+            }
+        }
+    }
+
+    let rect_img = image.Image { w: dst_w, h: dst_h, pixels: move dst }
+    let .Some(png) = encode_png_exact(rect_img) else { return .None }
+    .Some(RectifyPosterResult {
+        image: move rect_img
+        png: move png
+        homography
+        src_quad_px
+        interpolation: opts.interpolation
+    })
+}
+
+pub fn rectify_poster_bytes(
+    bytes: [u8],
+    quad: PosterQuad,
+    opts: RectifyOptions,
+) -> Option<RectifyPosterResult> {
+    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
+    rectify_poster_region(img, quad, opts)
+}
+
+// =========================================================================
+// Reusable Power-of-2 Radix-2 FFT Plan (Forward & Inverse)
+// =========================================================================
+
+priv struct FftPlan {
+    n: u64
+    bit_rev: Vec<u64>
+    cos_fwd: Vec<f64>
+    sin_fwd: Vec<f64>
+    cos_inv: Vec<f64>
+    sin_inv: Vec<f64>
+}
+
+priv fn make_fft_plan(n: u64) -> FftPlan {
+    let bits = std.f64.round(std.f64.log2(n.to_f64())).to_u32()
+    let bit_rev: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        bit_rev.push(bit_reverse(i, bits))
+    }
+    let half = n >> 1u64
+    let cos_fwd: Vec<f64> = Vec.with_capacity(half)
+    let sin_fwd: Vec<f64> = Vec.with_capacity(half)
+    let cos_inv: Vec<f64> = Vec.with_capacity(half)
+    let sin_inv: Vec<f64> = Vec.with_capacity(half)
+    for k in 0u64..half {
+        let ang = (2.0 * std.f64.PI * k.to_f64()) / n.to_f64()
+        let c = std.f64.cos(ang)
+        let s = std.f64.sin(ang)
+        cos_fwd.push(c)
+        sin_fwd.push(-s)
+        cos_inv.push(c)
+        sin_inv.push(s)
+    }
+    FftPlan { n, bit_rev, cos_fwd, sin_fwd, cos_inv, sin_inv }
+}
+
+priv fn fft1d_with_plan(
+    mut re: Vec<f64>,
+    mut im: Vec<f64>,
+    base: u64,
+    plan: view FftPlan,
+    inverse: bool,
+) {
+    let n = plan.n
+    if inverse {
+        fft1d_pow2(mut re, mut im, base, n, plan.bit_rev.view_of(), plan.cos_inv.view_of(), plan.sin_inv.view_of())
+        let inv_n = 1.0 / n.to_f64()
+        for i in 0u64..n {
+            let idx = base + i
+            re[idx] = re[idx] * inv_n
+            im[idx] = im[idx] * inv_n
+        }
+    } else {
+        fft1d_pow2(mut re, mut im, base, n, plan.bit_rev.view_of(), plan.cos_fwd.view_of(), plan.sin_fwd.view_of())
+    }
+}
+
+priv fn fft2d_with_plan(
+    mut re: Vec<f64>,
+    mut im: Vec<f64>,
+    plan: view FftPlan,
+    inverse: bool,
+    mut sc_re: Vec<f64>,
+    mut sc_im: Vec<f64>,
+) {
+    let n = plan.n
+    for row in 0u64..n {
+        fft1d_with_plan(mut re, mut im, row * n, plan, inverse)
+    }
+    for y in 0u64..n {
+        let roff = y * n
+        for x in 0u64..n {
+            let dst = x * n + y
+            sc_re[dst] = re[roff + x]
+            sc_im[dst] = im[roff + x]
+        }
+    }
+    for col in 0u64..n {
+        fft1d_with_plan(mut sc_re, mut sc_im, col * n, plan, inverse)
+    }
+    for x in 0u64..n {
+        let coff = x * n
+        for y in 0u64..n {
+            let dst = y * n + x
+            re[dst] = sc_re[coff + y]
+            im[dst] = sc_im[coff + y]
+        }
+    }
+}
+
+// =========================================================================
+// Halftone De-Screening (WOLA 2D FFT Notch + Lowpass + Planar Illumination)
+// =========================================================================
+
+priv fn reflect_index(i: i64, size: u64) -> u64 {
+    if size <= 1u64 { return 0u64 }
+    let s = size.to_i64()
+    let idx = i
+    let guard = 0u32
+    while (idx < 0i64 || idx >= s) && guard < 16u32 {
+        guard = guard + 1u32
+        if idx < 0i64 { idx = -idx }
+        if idx >= s { idx = 2i64 * s - 2i64 - idx }
+    }
+    std.num.clamp<i64>(idx, 0i64, s - 1i64).to_u64()
+}
+
+priv fn make_wola_hann(n: u64) -> Vec<f64> {
+    let win: Vec<f64> = Vec.with_capacity(n)
+    let nf = n.to_f64()
+    for k in 0u64..n {
+        win.push(0.5 * (1.0 - std.f64.cos((2.0 * std.f64.PI * (k.to_f64() + 0.5)) / nf)))
+    }
+    win
+}
+
+priv fn is_near_jpeg8_harmonic(coord: i64, n: u64) -> bool {
+    let nf = n.to_f64()
+    let scaled = (coord.to_f64() / nf) * 8.0
+    let nearest = std.f64.round(scaled)
+    if std.f64.abs(nearest) < 0.5 { return false }
+    let tol = ((if n >= 256u64 { 2.0 } else { 1.5 }) * 8.0) / nf
+    std.f64.abs(scaled - nearest) <= tol
+}
+
+@derive(Copy)
+priv struct TileNotchPeak {
+    u: u64
+    v: u64
+    snr: f64
+}
+
+@derive(Copy)
+priv struct ConsensusPeakEntry {
+    u: u64
+    v: u64
+    count: u64
+    max_snr: f64
+}
+
+priv struct WolaNotchOut {
+    plane: Vec<f64>
+    notches_applied: u32
+    pre_power: f64
+    post_power: f64
+}
+
+priv fn sort_tile_peaks_desc(mut peaks: Vec<TileNotchPeak>) {
+    let n = peaks.len()
+    for i in 1u64..n {
+        let key = peaks[i]
+        let j = i
+        while j > 0u64 && peaks[j - 1u64].snr < key.snr {
+            peaks[j] = peaks[j - 1u64]
+            j = j - 1u64
+        }
+        peaks[j] = key
+    }
+}
+
+priv fn apply_per_tile_wola_notch(
+    src_plane: [f64],
+    w: u64,
+    h: u64,
+    tile_n: u64,
+    notch_depth: f64,
+    notch_sigma: f64,
+    snr_thresh: f64,
+) -> WolaNotchOut {
+    let npix = w * h
+    let total = tile_n * tile_n
+    let half = tile_n >> 1u64
+    let mask = tile_n - 1u64
+    let stride = tile_n >> 1u64
+    let start_off = -((stride >> 1u64).to_i64())
+    let plan = make_fft_plan(tile_n)
+    let win = make_wola_hann(tile_n)
+
+    let re: Vec<f64> = Vec.filled(total, 0.0)
+    let im: Vec<f64> = Vec.filled(total, 0.0)
+    let sc_re: Vec<f64> = Vec.filled(total, 0.0)
+    let sc_im: Vec<f64> = Vec.filled(total, 0.0)
+    let log_mag: Vec<f64> = Vec.filled(total, 0.0)
+    let gain: Vec<f64> = Vec.filled(total, 1.0)
+    let tile_raw: Vec<f64> = Vec.filled(total, 0.0)
+
+    let acc: Vec<f64> = Vec.filled(npix, 0.0)
+    let w_acc: Vec<f64> = Vec.filled(npix, 0.0)
+
+    let min_rad = std.f64.max(5.0, std.f64.round(tile_n.to_f64() * 0.109))
+    let max_rad = std.f64.round(tile_n.to_f64() * 0.461)
+    let axial_tol = if tile_n >= 256u64 { 3i64 } else { 2i64 }
+    let ring_step = if tile_n >= 256u64 { 4i64 } else { 3i64 }
+    let ray_step = if tile_n >= 256u64 { 5.0 } else { 4.0 }
+    let min_amp = 0.75 * (total.to_f64() / 8.0)
+    let min_log_mag = std.f64.log1p(min_amp)
+    let inv2s2 = 1.0 / (2.0 * notch_sigma * notch_sigma)
+    let notch_rad = std.f64.ceil(notch_sigma * 3.0).to_i64()
+    let max_peaks = 16u64
+
+    let total_notches = 0u32
+    let pre_power = 0.0
+    let post_power = 0.0
+
+    let interior_tx: Vec<i64> = []
+    let interior_ty: Vec<i64> = []
+    let boundary_tx: Vec<i64> = []
+    let boundary_ty: Vec<i64> = []
+    let ty = start_off
+    while ty < h.to_i64() {
+        let tx = start_off
+        while tx < w.to_i64() {
+            if tx >= 0i64 && ty >= 0i64 && tx + tile_n.to_i64() <= w.to_i64() && ty + tile_n.to_i64() <= h.to_i64() {
+                interior_tx.push(tx)
+                interior_ty.push(ty)
+            } else {
+                boundary_tx.push(tx)
+                boundary_ty.push(ty)
+            }
+            tx = tx + stride.to_i64()
+        }
+        ty = ty + stride.to_i64()
+    }
+
+    let interior_map: Map<u64, ConsensusPeakEntry> = Map.new()
+
+    // Phase 0: interior tiles, Phase 1: boundary tiles with consensus interior fallback
+    let fallback_peaks: Vec<TileNotchPeak> = []
+    for phase in 0u32..2u32 {
+        if phase == 1u32 {
+            let min_cons = if interior_tx.len() >= 3u64 { 2u64 } else { 1u64 }
+            let cons: Vec<ConsensusPeakEntry> = []
+            for k in interior_map.keys_view() {
+                if interior_map.lookup(k) is .Some(ent) {
+                    if ent.count >= min_cons { cons.push(ent) }
+                }
+            }
+            for i in 1u64..cons.len() {
+                let key = cons[i]
+                let key_sc = key.count.to_f64() * key.max_snr
+                let j = i
+                while j > 0u64 && (cons[j - 1u64].count.to_f64() * cons[j - 1u64].max_snr) < key_sc {
+                    cons[j] = cons[j - 1u64]
+                    j = j - 1u64
+                }
+                cons[j] = key
+            }
+            let lim = std.num.min<u64>(cons.len(), max_peaks)
+            for i in 0u64..lim {
+                fallback_peaks.push(TileNotchPeak { u: cons[i].u, v: cons[i].v, snr: cons[i].max_snr })
+            }
+        }
+
+        let n_tiles = if phase == 0u32 { interior_tx.len() } else { boundary_tx.len() }
+        for ti in 0u64..n_tiles {
+            let cur_tx = if phase == 0u32 { interior_tx[ti] } else { boundary_tx[ti] }
+            let cur_ty = if phase == 0u32 { interior_ty[ti] } else { boundary_ty[ti] }
+
+            let tmean = 0.0
+            for y in 0u64..tile_n {
+                let srow = reflect_index(cur_ty + y.to_i64(), h) * w
+                let drow = y * tile_n
+                for x in 0u64..tile_n {
+                    let val = src_plane[srow + reflect_index(cur_tx + x.to_i64(), w)]
+                    tile_raw[drow + x] = val
+                    tmean = tmean + val
+                }
+            }
+            tmean = tmean / total.to_f64()
+
+            for y in 0u64..tile_n {
+                let wy = win[y]
+                let roff = y * tile_n
+                for x in 0u64..tile_n {
+                    re[roff + x] = (tile_raw[roff + x] - tmean) * wy * win[x]
+                    im[roff + x] = 0.0
+                }
+            }
+
+            fft2d_with_plan(mut re, mut im, plan, false, mut sc_re, mut sc_im)
+            for i in 0u64..total {
+                log_mag[i] = std.f64.log1p(std.f64.sqrt(re[i] * re[i] + im[i] * im[i]))
+            }
+
+            let peaks: Vec<TileNotchPeak> = []
+            for v in 0u64..tile_n {
+                let sv = if v <= half { v.to_i64() } else { v.to_i64() - tile_n.to_i64() }
+                if sv < 0i64 { continue }
+                if sv <= axial_tol && sv >= -axial_tol { continue }
+                let vrow = v * tile_n
+                for u in 0u64..tile_n {
+                    let su = if u <= half { u.to_i64() } else { u.to_i64() - tile_n.to_i64() }
+                    if sv == 0i64 && su <= 0i64 { continue }
+                    if su <= axial_tol && su >= -axial_tol { continue }
+                    let r = std.f64.hypot(su.to_f64(), sv.to_f64())
+                    if r < min_rad || r > max_rad { continue }
+                    let val = log_mag[vrow + u]
+                    if val < min_log_mag { continue }
+                    if is_near_jpeg8_harmonic(su, tile_n) && is_near_jpeg8_harmonic(sv, tile_n) { continue }
+
+                    let is_max = true
+                    for dv_u in 0u64..3u64 {
+                        if !is_max { break }
+                        let dv = dv_u.to_i64() - 1i64
+                        let vv = (((v.to_i64() + dv + tile_n.to_i64()).to_u64()) & mask) * tile_n
+                        for du_u in 0u64..3u64 {
+                            let du = du_u.to_i64() - 1i64
+                            if dv == 0i64 && du == 0i64 { continue }
+                            let uu = ((u.to_i64() + du + tile_n.to_i64()).to_u64()) & mask
+                            if log_mag[vv + uu] > val {
+                                is_max = false
+                                break
+                            }
+                        }
+                    }
+                    if !is_max { continue }
+
+                    let sum: f64 = 0.0
+                    let sum_sq: f64 = 0.0
+                    let cnt: f64 = 0.0
+                    let vtop = (((v.to_i64() - ring_step + tile_n.to_i64()).to_u64()) & mask) * tile_n
+                    let vbot = (((v.to_i64() + ring_step + tile_n.to_i64()).to_u64()) & mask) * tile_n
+                    let ulft = ((u.to_i64() - ring_step + tile_n.to_i64()).to_u64()) & mask
+                    let urgt = ((u.to_i64() + ring_step + tile_n.to_i64()).to_u64()) & mask
+                    let d = -ring_step
+                    while d <= ring_step {
+                        let ud = ((u.to_i64() + d + tile_n.to_i64()).to_u64()) & mask
+                        let vdrow = (((v.to_i64() + d + tile_n.to_i64()).to_u64()) & mask) * tile_n
+                        let m0 = log_mag[vtop + ud]
+                        let m1 = log_mag[vbot + ud]
+                        let m2 = log_mag[vdrow + ulft]
+                        let m3 = log_mag[vdrow + urgt]
+                        sum = sum + m0 + m1 + m2 + m3
+                        sum_sq = sum_sq + m0 * m0 + m1 * m1 + m2 * m2 + m3 * m3
+                        cnt = cnt + 4.0
+                        d = d + 2i64
+                    }
+                    let mean = sum / cnt
+                    let std_v = std.f64.sqrt(std.f64.max(0.0, sum_sq / cnt - mean * mean))
+                    let eff_std = std.f64.max(std_v, 0.25)
+                    let snr = (val - mean) / eff_std
+                    if snr < snr_thresh { continue }
+
+                    let ux = su.to_f64() / r
+                    let uy = sv.to_f64() / r
+                    let in_v = ((std.f64.round(v.to_f64() - uy * ray_step).to_i64() + tile_n.to_i64()).to_u64()) & mask
+                    let in_u = ((std.f64.round(u.to_f64() - ux * ray_step).to_i64() + tile_n.to_i64()).to_u64()) & mask
+                    let out_v = ((std.f64.round(v.to_f64() + uy * ray_step).to_i64() + tile_n.to_i64()).to_u64()) & mask
+                    let out_u = ((std.f64.round(u.to_f64() + ux * ray_step).to_i64() + tile_n.to_i64()).to_u64()) & mask
+                    let ridge_thr = mean + 2.0 * eff_std
+                    if log_mag[in_v * tile_n + in_u] > ridge_thr && log_mag[out_v * tile_n + out_u] > ridge_thr {
+                        continue
+                    }
+                    peaks.push(TileNotchPeak { u, v, snr })
+                }
+            }
+
+            sort_tile_peaks_desc(mut peaks)
+            let top_len = std.num.min<u64>(peaks.len(), max_peaks)
+            let top_peaks: Vec<TileNotchPeak> = Vec.with_capacity(top_len)
+            for i in 0u64..top_len { top_peaks.push(peaks[i]) }
+
+            if phase == 0u32 {
+                for pk in top_peaks {
+                    let key = pk.v * tile_n + pk.u
+                    match interior_map.lookup(key) {
+                        .Some(prev) => {
+                            interior_map.insert(key, ConsensusPeakEntry {
+                                u: pk.u
+                                v: pk.v
+                                count: prev.count + 1u64
+                                max_snr: std.f64.max(prev.max_snr, pk.snr)
+                            })
+                        }
+                        .None => {
+                            interior_map.insert(key, ConsensusPeakEntry { u: pk.u, v: pk.v, count: 1u64, max_snr: pk.snr })
+                        }
+                    }
+                }
+            } else if !fallback_peaks.is_empty() {
+                for fb in fallback_peaks {
+                    if top_peaks.len() >= max_peaks { break }
+                    let dup = for p in top_peaks {
+                        let du_a = if p.u >= fb.u { p.u - fb.u } else { fb.u - p.u }
+                        let du = std.num.min<u64>(du_a, tile_n - du_a)
+                        let dv_a = if p.v >= fb.v { p.v - fb.v } else { fb.v - p.v }
+                        let dv = std.num.min<u64>(dv_a, tile_n - dv_a)
+                        if du * du + dv * dv <= 9u64 { break true }
+                    } else {
+                        false
+                    }
+                    if !dup { top_peaks.push(fb) }
+                }
+            }
+
+            if !top_peaks.is_empty() {
+                total_notches = total_notches + top_peaks.len().to_u32()
+                for i in 0u64..total { gain[i] = 1.0 }
+                for pk in top_peaks {
+                    let pu0 = pk.u
+                    let pv0 = pk.v
+                    let pu1 = (tile_n - pk.u) & mask
+                    let pv1 = (tile_n - pk.v) & mask
+                    let pts_u: [u64; 2] = [pu0, pu1]
+                    let pts_v: [u64; 2] = [pv0, pv1]
+                    for pi in 0u64..2u64 {
+                        let pu = pts_u[pi]
+                        let pv = pts_v[pi]
+                        let dv = -notch_rad
+                        while dv <= notch_rad {
+                            let vv = (((pv.to_i64() + dv + tile_n.to_i64()).to_u64()) & mask) * tile_n
+                            let du = -notch_rad
+                            while du <= notch_rad {
+                                let uu = ((pu.to_i64() + du + tile_n.to_i64()).to_u64()) & mask
+                                let g = 1.0 - notch_depth * std.f64.exp(-((du * du + dv * dv).to_f64()) * inv2s2)
+                                let gidx = vv + uu
+                                if g < gain[gidx] { gain[gidx] = g }
+                                du = du + 1i64
+                            }
+                            dv = dv + 1i64
+                        }
+                    }
+                    let pk_i = pk.v * tile_n + pk.u
+                    let pk_pwr = re[pk_i] * re[pk_i] + im[pk_i] * im[pk_i]
+                    let pk_g = gain[pk_i]
+                    pre_power = pre_power + pk_pwr
+                    post_power = post_power + pk_pwr * pk_g * pk_g
+                }
+                for i in 0u64..total {
+                    if gain[i] < 1.0 {
+                        re[i] = re[i] * gain[i]
+                        im[i] = im[i] * gain[i]
+                    }
+                }
+                fft2d_with_plan(mut re, mut im, plan, true, mut sc_re, mut sc_im)
+                for y in 0u64..tile_n {
+                    let oy = cur_ty + y.to_i64()
+                    if oy < 0i64 || oy >= h.to_i64() { continue }
+                    let wy = win[y]
+                    let drow = oy.to_u64() * w
+                    let srow = y * tile_n
+                    for x in 0u64..tile_n {
+                        let ox = cur_tx + x.to_i64()
+                        if ox < 0i64 || ox >= w.to_i64() { continue }
+                        let wt = wy * win[x]
+                        let wt2 = wt * wt
+                        let di = drow + ox.to_u64()
+                        acc[di] = acc[di] + re[srow + x] * wt + tmean * wt2
+                        w_acc[di] = w_acc[di] + wt2
+                    }
+                }
+            } else {
+                for y in 0u64..tile_n {
+                    let oy = cur_ty + y.to_i64()
+                    if oy < 0i64 || oy >= h.to_i64() { continue }
+                    let wy = win[y]
+                    let drow = oy.to_u64() * w
+                    let srow = y * tile_n
+                    for x in 0u64..tile_n {
+                        let ox = cur_tx + x.to_i64()
+                        if ox < 0i64 || ox >= w.to_i64() { continue }
+                        let wt = wy * win[x]
+                        let wt2 = wt * wt
+                        let di = drow + ox.to_u64()
+                        acc[di] = acc[di] + tile_raw[srow + x] * wt2
+                        w_acc[di] = w_acc[di] + wt2
+                    }
+                }
+            }
+        }
+    }
+
+    if total_notches == 0u32 {
+        let cp: Vec<f64> = Vec.with_capacity(npix)
+        for i in 0u64..npix { cp.push(src_plane[i]) }
+        return WolaNotchOut { plane: move cp, notches_applied: 0u32, pre_power: 0.0, post_power: 0.0 }
+    }
+
+    let out: Vec<f64> = Vec.with_capacity(npix)
+    for i in 0u64..npix {
+        let wt = w_acc[i]
+        out.push(if wt > 0.000000001 { acc[i] / wt } else { src_plane[i] })
+    }
+    WolaNotchOut { plane: move out, notches_applied: total_notches, pre_power, post_power }
+}
+
+priv fn separable_gaussian_plane(plane: [f64], w: u64, h: u64, sigma: f64) -> Vec<f64> {
+    let npix = w * h
+    if sigma <= 0.15 {
+        let cp: Vec<f64> = Vec.with_capacity(npix)
+        for i in 0u64..npix { cp.push(plane[i]) }
+        return cp
+    }
+    let rad = std.num.min<u64>(8u64, std.num.max<u64>(1u64, std.f64.ceil(sigma * 2.5).to_u64()))
+    let rad_i = rad.to_i64()
+    let klen = rad * 2u64 + 1u64
+    let kernel: Vec<f64> = Vec.with_capacity(klen)
+    let sum = 0.0
+    for ki in 0u64..klen {
+        let kf = (ki.to_i64() - rad_i).to_f64()
+        let wt = std.f64.exp(-(kf * kf) / (2.0 * sigma * sigma))
+        kernel.push(wt)
+        sum = sum + wt
+    }
+    for ki in 0u64..klen { kernel[ki] = kernel[ki] / sum }
+
+    let horiz: Vec<f64> = Vec.with_capacity(npix)
+    for y in 0u64..h {
+        let roff = y * w
+        for x in 0u64..w {
+            let acc = 0.0
+            for ki in 0u64..klen {
+                let k = ki.to_i64() - rad_i
+                acc = acc + plane[roff + reflect_index(x.to_i64() + k, w)] * kernel[ki]
+            }
+            horiz.push(acc)
+        }
+    }
+    let out: Vec<f64> = Vec.with_capacity(npix)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let acc = 0.0
+            for ki in 0u64..klen {
+                let k = ki.to_i64() - rad_i
+                acc = acc + horiz[reflect_index(y.to_i64() + k, h) * w + x] * kernel[ki]
+            }
+            out.push(acc)
+        }
+    }
+    out
+}
+
+priv fn flatten_planar_illumination(mut luma: Vec<f64>, w: u64, h: u64, strength: f64) -> bool {
+    if w < 32u64 || h < 32u64 || strength <= 0.0 { return false }
+    let gcols = std.num.min<u64>(12u64, std.num.max<u64>(4u64, w / 16u64))
+    let grows = std.num.min<u64>(12u64, std.num.max<u64>(4u64, h / 16u64))
+    let sum1: f64 = 0.0
+    let sum_u2: f64 = 0.0
+    let sum_v2: f64 = 0.0
+    let sum_l: f64 = 0.0
+    let sum_ul: f64 = 0.0
+    let sum_vl: f64 = 0.0
+
+    for gy in 0u64..grows {
+        let y0 = (gy * h) / grows
+        let y1 = ((gy + 1u64) * h) / grows
+        let sy = std.num.max<u64>(1u64, (y1 - y0) / 8u64)
+        for gx in 0u64..gcols {
+            let x0 = (gx * w) / gcols
+            let x1 = ((gx + 1u64) * w) / gcols
+            let sx = std.num.max<u64>(1u64, (x1 - x0) / 8u64)
+            let vals: Vec<f64> = []
+            let y = y0
+            while y < y1 {
+                let roff = y * w
+                let x = x0
+                while x < x1 {
+                    vals.push(luma[roff + x])
+                    x = x + sx
+                }
+                y = y + sy
+            }
+            if vals.is_empty() { continue }
+            sort_f64_vec(mut vals)
+            let qidx = std.num.min<u64>(vals.len() - 1u64, std.f64.floor(vals.len().to_f64() * 0.65).to_u64())
+            let lum = vals[qidx]
+            let u = ((gx.to_f64() + 0.5) / gcols.to_f64()) * 2.0 - 1.0
+            let v = ((gy.to_f64() + 0.5) / grows.to_f64()) * 2.0 - 1.0
+            sum1 = sum1 + 1.0
+            sum_u2 = sum_u2 + u * u
+            sum_v2 = sum_v2 + v * v
+            sum_l = sum_l + lum
+            sum_ul = sum_ul + u * lum
+            sum_vl = sum_vl + v * lum
+        }
+    }
+
+    if sum1 < 9.0 { return false }
+    let c0 = sum_l / sum1
+    if c0 < 20.0 { return false }
+    let cx = if sum_u2 > 0.000001 { sum_ul / sum_u2 } else { 0.0 }
+    let cy = if sum_v2 > 0.000001 { sum_vl / sum_v2 } else { 0.0 }
+    if 2.0 * std.f64.hypot(cx, cy) < 8.0 { return false }
+
+    let inv_w = if w > 1u64 { 2.0 / (w - 1u64).to_f64() } else { 0.0 }
+    let inv_h = if h > 1u64 { 2.0 / (h - 1u64).to_f64() } else { 0.0 }
+    let cl_str = clamp_f64(strength, 0.0, 1.0)
+    for y in 0u64..h {
+        let v = y.to_f64() * inv_h - 1.0
+        let roff = y * w
+        for x in 0u64..w {
+            let u = x.to_f64() * inv_w - 1.0
+            let local_plane = std.f64.max(18.0, c0 + cx * u + cy * v)
+            let g = clamp_f64(1.0 + ((c0 / local_plane) - 1.0) * cl_str, 0.8, 1.25)
+            luma[roff + x] = clamp_f64(luma[roff + x] * g, 0.0, 255.0)
+        }
+    }
+    true
+}
+
+/// Applies selective WOLA 2D FFT-notch or separable Gaussian lowpass halftone de-screening
+/// plus optional planar illumination flattening. Never mutates `img`.
+pub fn descreen_halftone(
+    img: view image.Image,
+    opts: DescreenOptions,
+) -> Option<DescreenHalftoneResult> {
+    let wu = img.w.to_u64()
+    let hu = img.h.to_u64()
+    let npix = wu * hu
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < npix * 4u64 { return .None }
+    if img.w > MAX_SAFE_DESCREEN_DIMENSION || img.h > MAX_SAFE_DESCREEN_DIMENSION || npix > MAX_SAFE_DESCREEN_PIXELS {
+        return .None
+    }
+
+    let notch_depth = clamp_f64(opts.notch_depth, 0.1, 0.98)
+    let notch_sigma = clamp_f64(opts.notch_sigma_bins, 0.8, 6.0)
+    let snr_thr = clamp_f64(opts.peak_threshold, 2.5, 15.0)
+    let lp_sigma = clamp_f64(opts.lowpass_sigma, 0.25, 3.0)
+    let illum_str = clamp_f64(opts.illumination_strength, 0.0, 1.0)
+
+    let src = img.pixels.view_of()
+    let luma: Vec<f64> = Vec.with_capacity(npix)
+    let cb: Vec<f64> = Vec.with_capacity(npix)
+    let cr: Vec<f64> = Vec.with_capacity(npix)
+    for i in 0u64..npix {
+        let p = i * 4u64
+        let r = src[p].to_f64()
+        let g = src[p + 1u64].to_f64()
+        let b = src[p + 2u64].to_f64()
+        luma.push(0.299 * r + 0.587 * g + 0.114 * b)
+        cb.push(-0.168736 * r - 0.331264 * g + 0.5 * b)
+        cr.push(0.5 * r - 0.418688 * g - 0.081312 * b)
+    }
+
+    let luma_notches = 0u32
+    let chroma_notches = 0u32
+    let peak_att_db = 0.0
+    let min_side = std.num.min<u64>(wu, hu)
+    let tile_n: u64 = if min_side >= 384u64 { 256u64 } else if min_side >= 128u64 { 128u64 } else if min_side >= 64u64 { 64u64 } else { 0u64 }
+
+    if opts.method == .Lowpass || tile_n == 0u64 {
+        luma = separable_gaussian_plane(luma.view_of(), wu, hu, lp_sigma)
+        cb = separable_gaussian_plane(cb.view_of(), wu, hu, lp_sigma * 1.25)
+        cr = separable_gaussian_plane(cr.view_of(), wu, hu, lp_sigma * 1.25)
+    } else {
+        let y_res = apply_per_tile_wola_notch(luma.view_of(), wu, hu, tile_n, notch_depth, notch_sigma, snr_thr)
+        let cb_res = apply_per_tile_wola_notch(cb.view_of(), wu, hu, tile_n, notch_depth, notch_sigma, snr_thr)
+        let cr_res = apply_per_tile_wola_notch(cr.view_of(), wu, hu, tile_n, notch_depth, notch_sigma, snr_thr)
+        luma = move y_res.plane
+        cb = move cb_res.plane
+        cr = move cr_res.plane
+        luma_notches = y_res.notches_applied
+        chroma_notches = cb_res.notches_applied + cr_res.notches_applied
+
+        if opts.method == .Auto && (luma_notches > 0u32 || chroma_notches > 0u32) {
+            cb = separable_gaussian_plane(cb.view_of(), wu, hu, 0.65)
+            cr = separable_gaussian_plane(cr.view_of(), wu, hu, 0.65)
+        }
+        let pre_p = y_res.pre_power + cb_res.pre_power + cr_res.pre_power
+        let post_p = y_res.post_power + cb_res.post_power + cr_res.post_power
+        if pre_p > 0.0 {
+            peak_att_db = std.f64.max(0.0, 10.0 * std.f64.log10(pre_p / std.f64.max(post_p, 0.000000000001)))
+        }
+    }
+
+    let illum_flat = if opts.flatten_illumination {
+        flatten_planar_illumination(mut luma, wu, hu, illum_str)
+    } else {
+        false
+    }
+
+    let out_pix: Vec<u8> = Vec.with_capacity(npix * 4u64)
+    let modified = opts.method == .Lowpass || tile_n == 0u64 || luma_notches > 0u32 || chroma_notches > 0u32 || illum_flat
+    if !modified {
+        for i in 0u64..(npix * 4u64) { out_pix.push(src[i]) }
+    } else {
+        for i in 0u64..npix {
+            let yv = luma[i]
+            let cbv = cb[i]
+            let crv = cr[i]
+            out_pix.push(clamp_byte_f64(yv + 1.402 * crv))
+            out_pix.push(clamp_byte_f64(yv - 0.344136 * cbv - 0.714136 * crv))
+            out_pix.push(clamp_byte_f64(yv + 1.772 * cbv))
+            out_pix.push(src[i * 4u64 + 3u64])
+        }
+    }
+
+    let out_img = image.Image { w: img.w, h: img.h, pixels: move out_pix }
+    let .Some(png) = encode_png_exact(out_img) else { return .None }
+    .Some(DescreenHalftoneResult {
+        image: move out_img
+        png: move png
+        method: opts.method
+        applied_notches: luma_notches + chroma_notches
+        luma_notches
+        chroma_notches
+        peak_attenuation_db: round_metric(peak_att_db, 2u32)
+        illumination_flattened: illum_flat
+    })
+}
+
+// =========================================================================
+// Inner-Artwork Poster Border & Typography Banner Stripper
+// =========================================================================
+
+/// Projects a normalized `[0, 1]` sub-rectangle inside a rectified poster back onto
+/// the original photo's normalized `[0, 1]` coordinates via the homography of `source_quad`.
+pub fn project_rect_into_quad(
+    source_quad: PosterQuad,
+    inner_rect: NormalizedCropRect,
+) -> Option<PosterQuad> {
+    let .Some(h) = compute_homography_between_quads(PosterQuad.full_frame(), source_quad) else {
+        return .None
+    }
+    let x0 = clamp_f64(inner_rect.x, 0.0, 1.0)
+    let y0 = clamp_f64(inner_rect.y, 0.0, 1.0)
+    let x1 = clamp_f64(inner_rect.x + inner_rect.width, 0.0, 1.0)
+    let y1 = clamp_f64(inner_rect.y + inner_rect.height, 0.0, 1.0)
+    if x1 - x0 < 0.1 || y1 - y0 < 0.1 { return .None }
+
+    let .Some(tl) = apply_homography(h.forward, x0, y0) else { return .None }
+    let .Some(tr) = apply_homography(h.forward, x1, y0) else { return .None }
+    let .Some(br) = apply_homography(h.forward, x1, y1) else { return .None }
+    let .Some(bl) = apply_homography(h.forward, x0, y1) else { return .None }
+
+    let mapped = PosterQuad {
+        tl: Point2D { x: round_metric(clamp_f64(tl.x, 0.0, 1.0), 4u32), y: round_metric(clamp_f64(tl.y, 0.0, 1.0), 4u32) }
+        tr: Point2D { x: round_metric(clamp_f64(tr.x, 0.0, 1.0), 4u32), y: round_metric(clamp_f64(tr.y, 0.0, 1.0), 4u32) }
+        br: Point2D { x: round_metric(clamp_f64(br.x, 0.0, 1.0), 4u32), y: round_metric(clamp_f64(br.y, 0.0, 1.0), 4u32) }
+        bl: Point2D { x: round_metric(clamp_f64(bl.x, 0.0, 1.0), 4u32), y: round_metric(clamp_f64(bl.y, 0.0, 1.0), 4u32) }
+    }
+    let check = validate_poster_quad(mapped)
+    if !check.valid || !check.clockwise { return .None }
+    .Some(mapped)
+}
+
+@derive(Copy)
+priv struct SliceStats {
+    smooth_frac: f64
+    is_uniform_border: bool
+    is_typography_banner: bool
+}
+
+priv fn analyze_poster_slice(
+    data: [u8],
+    w: u64,
+    is_row: bool,
+    index: u64,
+    span_start: u64,
+    span_end: u64,
+    has_ref: bool,
+    ref_r: i32,
+    ref_g: i32,
+    ref_b: i32,
+) -> SliceStats {
+    if span_end <= span_start {
+        return SliceStats { smooth_frac: 0.0, is_uniform_border: false, is_typography_banner: false }
+    }
+    let length = span_end - span_start
+    let step = std.num.max<u64>(1u64, length / 160u64)
+    let samples: Vec<u64> = []
+    let s = span_start
+    while s < span_end {
+        samples.push(s)
+        s = s + step
+    }
+    let n = samples.len()
+    if n < 8u64 {
+        return SliceStats { smooth_frac: 0.0, is_uniform_border: false, is_typography_banner: false }
+    }
+
+    let bins: Map<u64, UiBinEntry> = Map.new()
+    let is_smooth: Vec<u8> = Vec.filled(n, 0u8)
+    let smooth_cnt: u64 = 0u64
+    let grad_sum = 0.0
+
+    for i in 0u64..n {
+        let sc = samples[i]
+        let p = if is_row { (index * w + sc) * 4u64 } else { (sc * w + index) * 4u64 }
+        let r = data[p].to_i32()
+        let g = data[p + 1u64].to_i32()
+        let b = data[p + 2u64].to_i32()
+        let sp = if i > 0u64 { samples[i - 1u64] } else { sc }
+        let sn = if i + 1u64 < n { samples[i + 1u64] } else { sc }
+        let pp = if is_row { (index * w + sp) * 4u64 } else { (sp * w + index) * 4u64 }
+        let pn = if is_row { (index * w + sn) * 4u64 } else { (sn * w + index) * 4u64 }
+        let d1 = sc_max_rgb_diff(r, g, b, data[pp].to_i32(), data[pp + 1u64].to_i32(), data[pp + 2u64].to_i32())
+        let d2 = sc_max_rgb_diff(r, g, b, data[pn].to_i32(), data[pn + 1u64].to_i32(), data[pn + 2u64].to_i32())
+        let ld = if d1 >= d2 { d1 } else { d2 }
+        grad_sum = grad_sum + ld.to_f64()
+
+        if ld <= 7i32 {
+            is_smooth[i] = 1u8
+            smooth_cnt = smooth_cnt + 1u64
+            let key = ((r.to_u64() >> 4u64) << 8u64) | ((g.to_u64() >> 4u64) << 4u64) | (b.to_u64() >> 4u64)
+            match bins.lookup(key) {
+                .Some(prev) => bins.insert(key, UiBinEntry {
+                    key
+                    count: prev.count + 1u64
+                    sum_r: prev.sum_r + r.to_u64()
+                    sum_g: prev.sum_g + g.to_u64()
+                    sum_b: prev.sum_b + b.to_u64()
+                })
+                .None => bins.insert(key, UiBinEntry {
+                    key
+                    count: 1u64
+                    sum_r: r.to_u64()
+                    sum_g: g.to_u64()
+                    sum_b: b.to_u64()
+                })
+            }
+        }
+    }
+
+    let bg_r = ref_r
+    let bg_g = ref_g
+    let bg_b = ref_b
+    let has_bg = has_ref
+    let best_cnt = 0u64
+    let best_r = 0u64
+    let best_g = 0u64
+    let best_b = 0u64
+    for k in bins.keys_view() {
+        if bins.lookup(k) is .Some(e) {
+            if e.count > best_cnt {
+                best_cnt = e.count
+                best_r = e.sum_r
+                best_g = e.sum_g
+                best_b = e.sum_b
+            }
+        }
+    }
+    if best_cnt > 0u64 && best_cnt.to_f64() >= n.to_f64() * 0.25 {
+        let mr = std.f64.round(best_r.to_f64() / best_cnt.to_f64()).to_i32()
+        let mg = std.f64.round(best_g.to_f64() / best_cnt.to_f64()).to_i32()
+        let mb = std.f64.round(best_b.to_f64() / best_cnt.to_f64()).to_i32()
+        if !has_ref || sc_max_rgb_diff(mr, mg, mb, ref_r, ref_g, ref_b) > 26i32 {
+            bg_r = mr
+            bg_g = mg
+            bg_b = mb
+            has_bg = true
+        }
+    }
+
+    let is_bg: Vec<u8> = Vec.filled(n, 0u8)
+    let bg_cnt: u64 = 0u64
+    for i in 0u64..n {
+        let sc = samples[i]
+        let p = if is_row { (index * w + sc) * 4u64 } else { (sc * w + index) * 4u64 }
+        let r = data[p].to_i32()
+        let g = data[p + 1u64].to_i32()
+        let b = data[p + 2u64].to_i32()
+        let m_ref = has_ref && sc_max_rgb_diff(r, g, b, ref_r, ref_g, ref_b) <= 24i32
+        let m_loc = has_bg && sc_max_rgb_diff(r, g, b, bg_r, bg_g, bg_b) <= 28i32
+        if m_ref || m_loc {
+            bg_cnt = bg_cnt + 1u64
+            is_bg[i] = 1u8
+        }
+    }
+
+    let min_run = std.num.max<u64>(5u64, std.f64.round(n.to_f64() * 0.12).to_u64())
+    let run_start: i64 = -1i64
+    for i in 0u64..=n {
+        let sm = i < n && is_smooth[i] == 1u8
+        if sm {
+            if run_start < 0i64 { run_start = i.to_i64() }
+        } else if run_start >= 0i64 {
+            let rs = run_start.to_u64()
+            if i - rs >= min_run {
+                for k in rs..i { is_bg[k] = 1u8 }
+            }
+            run_start = -1i64
+        }
+    }
+
+    let first_non: i64 = -1i64
+    let last_non: i64 = -1i64
+    let trans: u64 = 0u64
+    for i in 0u64..n {
+        if i > 0u64 && is_bg[i] != is_bg[i - 1u64] { trans = trans + 1u64 }
+        if is_bg[i] == 0u8 {
+            let has_nb = (i > 0u64 && is_bg[i - 1u64] == 0u8) || (i + 1u64 < n && is_bg[i + 1u64] == 0u8)
+            if has_nb {
+                if first_non < 0i64 { first_non = i.to_i64() }
+                last_non = i.to_i64()
+            }
+        }
+    }
+
+    let span_frac = 0.0
+    let int_fill = 0.0
+    if first_non >= 0i64 && last_non >= first_non {
+        let fn_u = first_non.to_u64()
+        let ln_u = last_non.to_u64()
+        let slen = ln_u - fn_u + 1u64
+        span_frac = slen.to_f64() / n.to_f64()
+        let non_in: u64 = 0u64
+        for i in fn_u..=ln_u {
+            if is_bg[i] == 0u8 { non_in = non_in + 1u64 }
+        }
+        int_fill = non_in.to_f64() / slen.to_f64()
+    }
+
+    let sm_f = smooth_cnt.to_f64() / n.to_f64()
+    let bg_f = bg_cnt.to_f64() / n.to_f64()
+    let mean_g = grad_sum / n.to_f64()
+    let is_border = (bg_f >= 0.86 && sm_f >= 0.72) || (sm_f >= 0.92 && mean_g <= 4.5)
+    let is_banner = is_border
+        || (sm_f >= 0.56 && int_fill < 0.48 && (bg_f >= 0.45 || sm_f >= 0.70) && (trans >= 2u64 || span_frac < 0.55))
+
+    SliceStats { smooth_frac: sm_f, is_uniform_border: is_border, is_typography_banner: is_banner }
+}
+
+priv fn estimate_edge_median_color(data: [u8], w: u64, h: u64, side: u32) -> (i32, i32, i32) {
+    let rs: Vec<f64> = []
+    let gs: Vec<f64> = []
+    let bs: Vec<f64> = []
+    let strip = std.num.max<u64>(2u64, std.f64.round(std.num.min<u64>(w, h).to_f64() * 0.015).to_u64())
+
+    if side == 0u32 || side == 1u32 {
+        let y0 = if side == 0u32 { 0u64 } else if h > strip { h - strip } else { 0u64 }
+        let y1 = if side == 0u32 { std.num.min<u64>(h, strip) } else { h }
+        let sx = std.num.max<u64>(1u64, w / 64u64)
+        for y in y0..y1 {
+            let x = 0u64
+            while x < w {
+                let p = (y * w + x) * 4u64
+                rs.push(data[p].to_f64())
+                gs.push(data[p + 1u64].to_f64())
+                bs.push(data[p + 2u64].to_f64())
+                x = x + sx
+            }
+        }
+    } else {
+        let x0 = if side == 2u32 { 0u64 } else if w > strip { w - strip } else { 0u64 }
+        let x1 = if side == 2u32 { std.num.min<u64>(w, strip) } else { w }
+        let sy = std.num.max<u64>(1u64, h / 64u64)
+        let y = 0u64
+        while y < h {
+            for x in x0..x1 {
+                let p = (y * w + x) * 4u64
+                rs.push(data[p].to_f64())
+                gs.push(data[p + 1u64].to_f64())
+                bs.push(data[p + 2u64].to_f64())
+            }
+            y = y + sy
+        }
+    }
+
+    if rs.is_empty() { return (240i32, 240i32, 240i32) }
+    sort_f64_vec(mut rs)
+    sort_f64_vec(mut gs)
+    sort_f64_vec(mut bs)
+    let mid = rs.len() >> 1u64
+    (rs[mid].to_i32(), gs[mid].to_i32(), bs[mid].to_i32())
+}
+
+priv fn walk_poster_banner(
+    data: [u8],
+    w: u64,
+    start: u64,
+    forward: bool,
+    limit: u64,
+    is_row: bool,
+    span_start: u64,
+    span_end: u64,
+    ref_r: i32,
+    ref_g: i32,
+    ref_b: i32,
+    max_bridge: u64,
+) -> u64 {
+    let cur = start
+    let last_valid = start
+    let bridge: u64 = 0u64
+    while if forward { cur < limit } else { cur > limit } {
+        let idx = if forward { cur } else { cur - 1u64 }
+        let st = analyze_poster_slice(data, w, is_row, idx, span_start, span_end, true, ref_r, ref_g, ref_b)
+        if st.is_typography_banner {
+            bridge = 0u64
+            last_valid = if forward { cur + 1u64 } else { cur - 1u64 }
+        } else {
+            bridge = bridge + 1u64
+            if bridge > max_bridge { break }
+        }
+        cur = if forward { cur + 1u64 } else { cur - 1u64 }
+    }
+    last_valid
+}
+
+/// Inspects a front-facing rectified poster to strip outer paper/frame borders and
+/// typography banners, isolating the inner artwork region. Never mutates `rectified`.
+pub fn detect_poster_artwork_crop(
+    rectified: view image.Image,
+    source_quad: Option<PosterQuad>,
+) -> PosterArtworkCropResult {
+    let full = NormalizedCropRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+    if rectified.w < 96u32 || rectified.h < 96u32 || rectified.pixels.len() < rectified.w.to_u64() * rectified.h.to_u64() * 4u64 {
+        return PosterArtworkCropResult {
+            detected: false
+            crop_rect: full
+            mapped_quad: source_quad
+            reason: "Rectified poster is too small for automatic inner-artwork border trimming."
+        }
+    }
+
+    let wu = rectified.w.to_u64()
+    let hu = rectified.h.to_u64()
+    let data = rectified.pixels.view_of()
+
+    let (tr, tg, tb) = estimate_edge_median_color(data, wu, hu, 0u32)
+    let (br, bg, bb) = estimate_edge_median_color(data, wu, hu, 1u32)
+    let (lr, lg, lb) = estimate_edge_median_color(data, wu, hu, 2u32)
+    let (rr, rg, rb) = estimate_edge_median_color(data, wu, hu, 3u32)
+
+    let max_by = std.f64.floor(hu.to_f64() * 0.24).to_u64()
+    let max_bx = std.f64.floor(wu.to_f64() * 0.24).to_u64()
+
+    let y0 = 0u64
+    while y0 < max_by {
+        if analyze_poster_slice(data, wu, true, y0, 0u64, wu, true, tr, tg, tb).is_uniform_border {
+            y0 = y0 + 1u64
+        } else { break }
+    }
+    let y1 = hu
+    while hu - y1 < max_by && y1 > y0 + 64u64 {
+        if analyze_poster_slice(data, wu, true, y1 - 1u64, 0u64, wu, true, br, bg, bb).is_uniform_border {
+            y1 = y1 - 1u64
+        } else { break }
+    }
+    let x0 = 0u64
+    while x0 < max_bx {
+        if analyze_poster_slice(data, wu, false, x0, y0, y1, true, lr, lg, lb).is_uniform_border {
+            x0 = x0 + 1u64
+        } else { break }
+    }
+    let x1 = wu
+    while wu - x1 < max_bx && x1 > x0 + 64u64 {
+        if analyze_poster_slice(data, wu, false, x1 - 1u64, y0, y1, true, rr, rg, rb).is_uniform_border {
+            x1 = x1 - 1u64
+        } else { break }
+    }
+
+    let max_ban_y = std.f64.floor(hu.to_f64() * 0.36).to_u64()
+    let max_ban_x = std.f64.floor(wu.to_f64() * 0.36).to_u64()
+    let br_y = std.num.max<u64>(2u64, std.f64.round(hu.to_f64() * 0.015).to_u64())
+    let br_x = std.num.max<u64>(2u64, std.f64.round(wu.to_f64() * 0.015).to_u64())
+
+    let top_end = walk_poster_banner(data, wu, y0, true, max_ban_y, true, x0, x1, tr, tg, tb, br_y)
+    let bot_lim = std.num.max<u64>(top_end + std.f64.round(hu.to_f64() * 0.42).to_u64(), if hu > max_ban_y { hu - max_ban_y } else { 0u64 })
+    let bot_end = walk_poster_banner(data, wu, y1, false, bot_lim, true, x0, x1, br, bg, bb, br_y)
+    if top_end >= y0 && (top_end - y0).to_f64() / hu.to_f64() >= 0.04 { y0 = top_end }
+    if y1 >= bot_end && (y1 - bot_end).to_f64() / hu.to_f64() >= 0.04 { y1 = bot_end }
+
+    let lft_end = walk_poster_banner(data, wu, x0, true, max_ban_x, false, y0, y1, lr, lg, lb, br_x)
+    let rgt_lim = std.num.max<u64>(lft_end + std.f64.round(wu.to_f64() * 0.45).to_u64(), if wu > max_ban_x { wu - max_ban_x } else { 0u64 })
+    let rgt_end = walk_poster_banner(data, wu, x1, false, rgt_lim, false, y0, y1, rr, rg, rb, br_x)
+    if lft_end >= x0 && (lft_end - x0).to_f64() / wu.to_f64() >= 0.05 { x0 = lft_end }
+    if x1 >= rgt_end && (x1 - rgt_end).to_f64() / wu.to_f64() >= 0.05 { x1 = rgt_end }
+
+    let cw = if x1 > x0 { x1 - x0 } else { 0u64 }
+    let ch = if y1 > y0 { y1 - y0 } else { 0u64 }
+    let wf = cw.to_f64() / wu.to_f64()
+    let hf = ch.to_f64() / hu.to_f64()
+    let area_f = wf * hf
+    let rem_f = clamp_f64(1.0 - area_f, 0.0, 1.0)
+
+    if cw < 96u64 || ch < 96u64 || wf < 0.45 || hf < 0.42 || area_f < 0.28 {
+        return PosterArtworkCropResult {
+            detected: false
+            crop_rect: full
+            mapped_quad: source_quad
+            reason: "Remaining inner region would be too small; keeping full rectified poster."
+        }
+    }
+    if rem_f < 0.10 {
+        return PosterArtworkCropResult {
+            detected: false
+            crop_rect: full
+            mapped_quad: source_quad
+            reason: "Poster artwork already fills nearly the entire sheet; no inner trim needed."
+        }
+    }
+
+    // Verify remaining inner artwork is denser than trimmed borders
+    let in_sm_sum: f64 = 0.0
+    let in_cnt: f64 = 0.0
+    let py_step = std.num.max<u64>(1u64, ch / 16u64)
+    let py = y0 + py_step
+    while py + py_step < y1 {
+        in_sm_sum = in_sm_sum + analyze_poster_slice(data, wu, true, py, x0, x1, false, 0i32, 0i32, 0i32).smooth_frac
+        in_cnt = in_cnt + 1.0
+        py = py + py_step
+    }
+    let inner_sm = if in_cnt > 0.0 { in_sm_sum / in_cnt } else { 1.0 }
+    if inner_sm > 0.88 {
+        return PosterArtworkCropResult {
+            detected: false
+            crop_rect: full
+            mapped_quad: source_quad
+            reason: "Poster interior is mostly flat graphics; keeping full rectified sheet."
+        }
+    }
+
+    let rect = NormalizedCropRect {
+        x: round_metric(x0.to_f64() / wu.to_f64(), 4u32)
+        y: round_metric(y0.to_f64() / hu.to_f64(), 4u32)
+        width: round_metric(wf, 4u32)
+        height: round_metric(hf, 4u32)
+    }
+    let mapped: Option<PosterQuad> = match source_quad {
+        .Some(sq) => project_rect_into_quad(sq, rect)
+        .None => .None
+    }
+    let pct = std.f64.round(rem_f * 100.0).to_u32()
+    PosterArtworkCropResult {
+        detected: true
+        crop_rect: rect
+        mapped_quad: mapped
+        removed_area_fraction: round_metric(rem_f, 4u32)
+        trim_top: round_metric(y0.to_f64() / hu.to_f64(), 4u32)
+        trim_bottom: round_metric((hu - y1).to_f64() / hu.to_f64(), 4u32)
+        trim_left: round_metric(x0.to_f64() / wu.to_f64(), 4u32)
+        trim_right: round_metric((wu - x1).to_f64() / wu.to_f64(), 4u32)
+        reason: "Trimmed ${pct}% outer poster borders/typography to isolate the artwork."
+    }
+}
+
+@derive(Copy)
+pub struct RectifyPipelineOptions {
+    pub descreen: bool = true
+    pub crop_artwork: bool = true
+}
+
+/// End-to-end poster rectification pipeline: 4-point DLT homography unwarp, optional
+/// FFT-notch halftone de-screening, and optional inner artwork border crop -> rectified PNG.
+pub fn rectify_and_descreen_poster(
+    bytes: [u8],
+    quad: PosterQuad,
+    opts: RectifyPipelineOptions,
+) -> Option<RectifiedPosterOutput> {
+    let .Some(rect) = rectify_poster_bytes(bytes, quad, RectifyOptions {}) else { return .None }
+    let work_img = move rect.image
+    let notches = 0u32
+    let illum_flat = false
+
+    if opts.descreen {
+        if descreen_halftone(work_img, DescreenOptions {}) is .Some(ds) {
+            work_img = move ds.image
+            notches = ds.applied_notches
+            illum_flat = ds.illumination_flattened
+        }
+    }
+
+    let cropped = false
+    let crop_rect = NormalizedCropRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+    if opts.crop_artwork {
+        let art = detect_poster_artwork_crop(work_img, .Some(quad))
+        if art.detected {
+            if crop_image_rect(work_img, art.crop_rect) is .Some(ci) {
+                work_img = move ci
+                cropped = true
+                crop_rect = art.crop_rect
+            }
+        }
+    }
+
+    let .Some(png) = encode_png_exact(work_img) else { return .None }
+    .Some(RectifiedPosterOutput {
+        width: work_img.w
+        height: work_img.h
+        homography: move rect.homography
+        applied_notches: notches
+        illumination_flattened: illum_flat
+        artwork_cropped: cropped
+        artwork_crop_rect: crop_rect
+        rectified_png: move png
+    })
+}

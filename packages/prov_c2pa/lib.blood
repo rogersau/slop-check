@@ -35,11 +35,39 @@ pub fn analyze_c2pa(image_bytes: [u8], trust_pem_bytes: [u8]) -> prov_types.C2pa
     analyze_c2pa_with_snapshot(image_bytes, trust_pem_bytes, prov_types.C2paTrustSnapshot {})
 }
 
+/// Analyzes exact received image bytes at an explicit UTC Unix epoch timestamp (seconds).
+/// When a cryptographically verified RFC 3161 `sigTst`/`sigTst2` timestamp is present, certificate
+/// validity windows are evaluated at the verified timestamp instead of `eval_epoch_secs`.
+pub fn analyze_c2pa_at_time(
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    eval_epoch_secs: i64
+) -> prov_types.C2paReport {
+    analyze_c2pa_with_snapshot_at_time(
+        image_bytes,
+        trust_pem_bytes,
+        prov_types.C2paTrustSnapshot {},
+        eval_epoch_secs
+    )
+}
+
 /// Analyzes exact received image bytes with an explicit trust-snapshot descriptor.
 pub fn analyze_c2pa_with_snapshot(
     image_bytes: [u8],
     trust_pem_bytes: [u8],
     trust_snapshot: prov_types.C2paTrustSnapshot
+) -> prov_types.C2paReport {
+    let eval_epoch_secs = eval_epoch_from_snapshot(trust_snapshot)
+    analyze_c2pa_with_snapshot_at_time(image_bytes, trust_pem_bytes, trust_snapshot, eval_epoch_secs)
+}
+
+/// Analyzes exact received image bytes with both an explicit trust-snapshot descriptor and
+/// an explicit UTC Unix epoch evaluation timestamp (seconds).
+pub fn analyze_c2pa_with_snapshot_at_time(
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    trust_snapshot: prov_types.C2paTrustSnapshot,
+    eval_epoch_secs: i64
 ) -> prov_types.C2paReport {
     let container = extract_container_c2pa(image_bytes)
 
@@ -134,7 +162,14 @@ pub fn analyze_c2pa_with_snapshot(
 
     let active = parsed_manifests[active_pos]
     let active_label = active.label.clone()
-    let ing_res = resolve_ingredients(active_label, active.ingredient_refs, parsed_manifests)
+    let ing_res = resolve_ingredients(
+        active_label,
+        active.ingredient_refs,
+        parsed_manifests,
+        container.jumbf_bytes,
+        trust_pem_bytes,
+        eval_epoch_secs
+    )
 
     let codes = prov_types.C2paValidationCodes {}
     let limitations: Vec<str> = []
@@ -173,7 +208,7 @@ pub fn analyze_c2pa_with_snapshot(
         push_unique_str(mut codes.success, "assertion.hashedURI.match")
     }
 
-    // Asset hard-binding verification codes (`c2pa.hash.data` / `c2pa.hash.bmff.v2`)
+    // Asset hard-binding verification codes (`c2pa.hash.data` / `c2pa.hash.bmff*` / honest unsupported)
     if active.multiple_hard_bindings {
         codes.failure.push("assertion.multipleHardBindings")
     } else if active.has_data_hash {
@@ -192,13 +227,22 @@ pub fn analyze_c2pa_with_snapshot(
         } else {
             codes.failure.push("assertion.bmffHash.mismatch")
         }
+    } else if active.has_unsupported_hard_binding {
+        let hb_lbl = active.unsupported_hard_binding_label.clone() ?? "c2pa.hash.boxes"
+        if hb_lbl == "c2pa.hash.boxes" {
+            codes.informational.push("assertion.boxesHash.unsupported")
+            limitations.push("This manifest uses c2pa.hash.boxes hard-binding, which is not supported by this pure-Blood local verifier.")
+        } else {
+            codes.informational.push("assertion.collectionHash.unsupported")
+            limitations.push("This manifest uses c2pa.hash.collection.data hard-binding, which is not supported by this pure-Blood local verifier.")
+        }
     } else {
         codes.failure.push("claim.hardBindings.missing")
     }
 
-    // COSE_Sign1 & X.509 trust-chain verification
+    // COSE_Sign1, RFC 3161 sigTst, & X.509 trust-chain verification
     let signature_info: Option<prov_types.C2paSignatureInfo> = .None
-    let saw_unsupported_crypto = false
+    let saw_unsupported_crypto = ing_res.saw_unsupported_crypto
 
     let external_sig_ref = if active.claim is .Some(c) {
         if c.signature_ref is .Some(sr) {
@@ -218,10 +262,25 @@ pub fn analyze_c2pa_with_snapshot(
     } else {
         let sig_slice = container.jumbf_bytes[active.sig_cbor_start..active.sig_cbor_end]
         let claim_slice = container.jumbf_bytes[active.claim_cbor_start..active.claim_cbor_end]
-        let vres = verify_cose_and_chain(sig_slice, claim_slice, trust_pem_bytes)
+        let vres = verify_cose_and_chain_at(sig_slice, claim_slice, trust_pem_bytes, eval_epoch_secs)
         signature_info = vres.signature_info
         if vres.unsupported_detail is .Some(ud) {
             limitations.push(ud)
+        }
+        match vres.tst_outcome {
+            .Validated { gen_time_iso: _, gen_time_epoch: _ } => {
+                codes.success.push("timeStamp.validated")
+            }
+            .NotPresent => {}
+            .Mismatch { detail } => {
+                push_unique_str(mut codes.failure, "timeStamp.mismatch")
+                limitations.push(detail)
+            }
+            .Unsupported { detail } => {
+                saw_unsupported_crypto = true
+                codes.informational.push("timeStamp.algorithm.unknown")
+                limitations.push(detail)
+            }
         }
         match vres.sig_outcome {
             .Valid => {
@@ -233,11 +292,20 @@ pub fn analyze_c2pa_with_snapshot(
                     .ValidUntrusted => {
                         codes.failure.push("signingCredential.untrusted")
                     }
+                    .Expired => {
+                        push_unique_str(mut codes.failure, "signingCredential.expired")
+                        if vres.detail is .Some(d) {
+                            limitations.push(d)
+                        }
+                    }
                     .InvalidCertOrChain => {
-                        codes.failure.push("signingCredential.invalid")
+                        push_unique_str(mut codes.failure, "signingCredential.invalid")
+                        if vres.detail is .Some(d) {
+                            limitations.push(d)
+                        }
                     }
                     .NoCertChain => {
-                        codes.failure.push("signingCredential.invalid")
+                        push_unique_str(mut codes.failure, "signingCredential.invalid")
                     }
                     .UnsupportedAnchorOrCurve => {
                         saw_unsupported_crypto = true
@@ -253,13 +321,13 @@ pub fn analyze_c2pa_with_snapshot(
                 codes.failure.push("claimSignature.missing")
             }
             .CertProfileInvalid => {
-                codes.failure.push("signingCredential.invalid")
+                push_unique_str(mut codes.failure, "signingCredential.invalid")
                 if vres.detail is .Some(d) {
                     limitations.push(d)
                 }
             }
             .MissingCertChain => {
-                codes.failure.push("signingCredential.invalid")
+                push_unique_str(mut codes.failure, "signingCredential.invalid")
                 if vres.detail is .Some(d) {
                     limitations.push(d)
                 }
@@ -271,6 +339,16 @@ pub fn analyze_c2pa_with_snapshot(
                 codes.failure.push("claimSignature.mismatch")
             }
         }
+    }
+
+    for fc in ing_res.failure_codes {
+        push_unique_str(mut codes.failure, fc)
+    }
+    for ic in ing_res.informational_codes {
+        push_unique_str(mut codes.informational, ic)
+    }
+    for ilim in ing_res.limitations {
+        push_unique_str(mut limitations, ilim)
     }
 
     if active.has_contradictory_actions {
@@ -329,7 +407,35 @@ pub fn check_c2pa_with_snapshot(
     trust_pem_bytes: [u8],
     trust_snapshot: prov_types.C2paTrustSnapshot
 ) -> (prov_types.C2paReport, prov_types.CheckResult) {
-    let report = analyze_c2pa_with_snapshot(image_bytes, trust_pem_bytes, trust_snapshot)
+    let eval_epoch_secs = eval_epoch_from_snapshot(trust_snapshot)
+    check_c2pa_with_snapshot_at_time(scan_id, image_bytes, trust_pem_bytes, trust_snapshot, eval_epoch_secs)
+}
+
+/// Runs C2PA analysis at an explicit UTC Unix epoch timestamp and returns `(C2paReport, CheckResult)`.
+pub fn check_c2pa_at_time(
+    scan_id: str,
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    eval_epoch_secs: i64
+) -> (prov_types.C2paReport, prov_types.CheckResult) {
+    check_c2pa_with_snapshot_at_time(
+        scan_id,
+        image_bytes,
+        trust_pem_bytes,
+        prov_types.C2paTrustSnapshot {},
+        eval_epoch_secs
+    )
+}
+
+/// Runs C2PA analysis with explicit trust-snapshot and UTC Unix epoch timestamp.
+pub fn check_c2pa_with_snapshot_at_time(
+    scan_id: str,
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    trust_snapshot: prov_types.C2paTrustSnapshot,
+    eval_epoch_secs: i64
+) -> (prov_types.C2paReport, prov_types.CheckResult) {
+    let report = analyze_c2pa_with_snapshot_at_time(image_bytes, trust_pem_bytes, trust_snapshot, eval_epoch_secs)
     let reason_code: Option<str> = if !report.manifest_present && report.remote_manifest_referenced {
         .Some("remote_manifest_blocked")
     } else if !report.manifest_present && report.trust_status == .Incomplete {
@@ -606,13 +712,14 @@ priv fn build_findings(
     }
 
     for item in ingredient_findings {
+        let item_val = combine_credential_validation(validation, item.validation)
         findings.push(prov_types.Finding {
             kind: .C2pa
             technique: "c2pa.ingredients"
             detection: .Detected
-            validation
+            validation: item_val
             scope: .Ingredient
-            ai_related: true
+            ai_related: item.ai_related
             issuer: issuer.clone()
             field_path: .Some(item.field_path.clone())
             summary: item.summary.clone()

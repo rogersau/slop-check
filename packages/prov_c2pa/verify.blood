@@ -51,8 +51,13 @@ const OID_CURVE_P384: [u8; 5] = [0x2bu8, 0x81u8, 0x04u8, 0x00u8, 0x22u8]
 const OID_CURVE_P521: [u8; 5] = [0x2bu8, 0x81u8, 0x04u8, 0x00u8, 0x23u8]
 
 // X.509 extension OIDs
-const OID_EXT_BASIC_CONSTRAINTS: [u8; 3] = [0x55u8, 0x1du8, 0x13u8]
+const OID_EXT_SUBJECT_KEY_ID: [u8; 3] = [0x55u8, 0x1du8, 0x0eu8]
 const OID_EXT_KEY_USAGE: [u8; 3] = [0x55u8, 0x1du8, 0x0fu8]
+const OID_EXT_SUBJECT_ALT_NAME: [u8; 3] = [0x55u8, 0x1du8, 0x11u8]
+const OID_EXT_BASIC_CONSTRAINTS: [u8; 3] = [0x55u8, 0x1du8, 0x13u8]
+const OID_EXT_NAME_CONSTRAINTS: [u8; 3] = [0x55u8, 0x1du8, 0x1eu8]
+const OID_EXT_CERT_POLICIES: [u8; 3] = [0x55u8, 0x1du8, 0x20u8]
+const OID_EXT_AUTHORITY_KEY_ID: [u8; 3] = [0x55u8, 0x1du8, 0x23u8]
 const OID_EXT_EKU: [u8; 3] = [0x55u8, 0x1du8, 0x25u8]
 
 // C2PA Extended Key Usage OIDs
@@ -61,9 +66,17 @@ const OID_EKU_TIMESTAMPING: [u8; 8] = [0x2bu8, 0x06u8, 0x01u8, 0x05u8, 0x05u8, 0
 const OID_EKU_DOC_SIGNING: [u8; 8] = [0x2bu8, 0x06u8, 0x01u8, 0x05u8, 0x05u8, 0x07u8, 0x03u8, 0x24u8]
 const OID_EKU_ANY: [u8; 4] = [0x55u8, 0x1du8, 0x25u8, 0x00u8]
 
-// CMS / RFC 3161 OIDs for optional signing timestamp extraction
+// CMS / RFC 3161 OIDs for cryptographic signing timestamp verification
 const OID_PKCS7_SIGNED_DATA: [u8; 9] = [0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x07u8, 0x02u8]
+const OID_ATTR_CONTENT_TYPE: [u8; 9] = [0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x09u8, 0x03u8]
+const OID_ATTR_MESSAGE_DIGEST: [u8; 9] = [0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x09u8, 0x04u8]
 const OID_SMIME_CT_TSTINFO: [u8; 11] = [0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x09u8, 0x10u8, 0x01u8, 0x04u8]
+
+// Default offline certificate-validity evaluation timestamp: 2026-09-15T00:00:00Z
+// (matches `prov_types.TRUST_SNAPSHOT_DATE` when no verified RFC 3161 sigTst or explicit timestamp is given).
+const DEFAULT_EVAL_EPOCH_SECS: i64 = 1_789_430_400
+const MAX_TSA_TOKENS: u64 = 8
+const MAX_TSA_CERTS: u64 = 16
 
 @derive(Copy, Eq, Show)
 priv enum CoseAlg {
@@ -95,14 +108,23 @@ priv enum SigVerifyOutcome {
 priv enum ChainVerifyOutcome {
     Trusted
     ValidUntrusted
+    Expired
     InvalidCertOrChain
     UnsupportedAnchorOrCurve
     NoCertChain
 }
 
+priv enum TimestampVerifyOutcome {
+    NotPresent
+    Validated { gen_time_iso: str, gen_time_epoch: i64 }
+    Mismatch { detail: str }
+    Unsupported { detail: str }
+}
+
 priv struct CoseVerifyResult {
     sig_outcome: SigVerifyOutcome
     chain_outcome: ChainVerifyOutcome
+    tst_outcome: TimestampVerifyOutcome = .NotPresent
     signature_info: Option<prov_types.C2paSignatureInfo> = .None
     detail: Option<str> = .None
     unsupported_detail: Option<str> = .None
@@ -126,17 +148,22 @@ priv struct ParsedX509Cert {
     tbs_span: std.bytes.Span
     sig_alg: CertSigAlgKind
     sig_span: std.bytes.Span
+    serial_der_span: std.bytes.Span
     issuer_der_span: std.bytes.Span
     subject_der_span: std.bytes.Span
     spki_der_span: std.bytes.Span
+    ski_span: Option<std.bytes.Span> = .None
     issuer_cn: Option<str> = .None
     issuer_o: Option<str> = .None
     subject_cn: Option<str> = .None
     subject_o: Option<str> = .None
     pub_key: CertPubKeyKind
     is_ca: bool = false
+    path_len_constraint: Option<u64> = .None
+    has_unrecognized_critical_ext: bool = false
     has_key_usage: bool = false
     ku_digital_signature: bool = false
+    ku_non_repudiation: bool = false
     ku_key_cert_sign: bool = false
     has_eku: bool = false
     has_c2pa_signing_eku: bool = false
@@ -199,6 +226,47 @@ priv fn parse_c2pa_x509(der: [u8]) -> Option<ParsedX509Cert> {
     }
 }
 
+priv fn is_recognized_critical_ext_oid(oid: [u8]) -> bool {
+    std.bytes.eq(oid, OID_EXT_KEY_USAGE)
+        || std.bytes.eq(oid, OID_EXT_BASIC_CONSTRAINTS)
+        || std.bytes.eq(oid, OID_EXT_EKU)
+        || std.bytes.eq(oid, OID_EXT_SUBJECT_KEY_ID)
+        || std.bytes.eq(oid, OID_EXT_AUTHORITY_KEY_ID)
+        || std.bytes.eq(oid, OID_EXT_CERT_POLICIES)
+        || std.bytes.eq(oid, OID_EXT_NAME_CONSTRAINTS)
+        || std.bytes.eq(oid, OID_EXT_SUBJECT_ALT_NAME)
+}
+
+priv fn eval_epoch_from_snapshot(snapshot: prov_types.C2paTrustSnapshot) -> i64 {
+    let raw = snapshot.retrieved_at
+    if raw.is_empty() {
+        return DEFAULT_EVAL_EPOCH_SECS
+    }
+    let ts_opt: Option<std.time.Timestamp> = try { .Some(std.time.parse_rfc3339(raw)?) } catch {
+        std.Malformed { .. } => .None
+    }
+    if ts_opt is .Some(ts) {
+        return ts.ns / 1_000_000_000
+    }
+    let date_opt: Option<std.time.Date> = try { .Some(std.time.parse_date(raw)?) } catch {
+        std.Malformed { .. } => .None
+    }
+    if date_opt is .Some(d) {
+        return std.time.days_from_civil(d) * 86400
+    }
+    DEFAULT_EVAL_EPOCH_SECS
+}
+
+priv fn cert_valid_at(cert: OwnedCert, eval_epoch_secs: i64) -> bool {
+    eval_epoch_secs >= cert.parsed.not_before && eval_epoch_secs <= cert.parsed.not_after
+}
+
+priv fn cert_is_self_issued(cert: OwnedCert) -> bool {
+    let subj = span_slice(cert.der, cert.parsed.subject_der_span)
+    let iss = span_slice(cert.der, cert.parsed.issuer_der_span)
+    std.bytes.eq(subj, iss)
+}
+
 priv fn parse_c2pa_x509_inner(der: [u8]) -> ParsedX509Cert fails { tls.BadDer } {
     let top = tls.DerReader.new(der)
     let cert_seq = top.expect(der, DER_TAG_SEQ)?
@@ -222,7 +290,7 @@ priv fn parse_c2pa_x509_inner(der: [u8]) -> ParsedX509Cert fails { tls.BadDer } 
         let _ver = tr.next(der)?
     }
     // serialNumber INTEGER (tolerate negative/long anchor serials as raw DER item)
-    let _serial = tr.expect(der, DER_TAG_INT)?
+    let serial_item = tr.expect(der, DER_TAG_INT)?
     // signature AlgorithmIdentifier inside TBS (must match outer signatureAlgorithm per RFC 5280 §4.1.1.2)
     let tbs_sig_alg = tr.expect(der, DER_TAG_SEQ)?
     if !std.bytes.eq(span_slice(der, tbs_sig_alg.whole), span_slice(der, outer_sig_alg_item.whole)) {
@@ -233,7 +301,7 @@ priv fn parse_c2pa_x509_inner(der: [u8]) -> ParsedX509Cert fails { tls.BadDer } 
     let issuer_item = tr.expect(der, DER_TAG_SEQ)?
     let (issuer_cn, issuer_o) = parse_x509_name_attrs(der, tr, issuer_item)?
 
-    // validity Validity { notBefore, notAfter }
+    // validity Validity { notBefore, notAfter } — strict RFC 5280 §4.1.2.5 UTCTime / GeneralizedTime
     let validity_item = tr.expect(der, DER_TAG_SEQ)?
     let vr = tr.enter(validity_item)?
     let nb_item = vr.next(der)?
@@ -254,8 +322,12 @@ priv fn parse_c2pa_x509_inner(der: [u8]) -> ParsedX509Cert fails { tls.BadDer } 
     let pub_key = parse_spki(der, tr, spki_item)?
 
     let is_ca = false
+    let path_len_constraint: Option<u64> = .None
+    let has_unrecognized_critical_ext = false
+    let ski_span: Option<std.bytes.Span> = .None
     let has_key_usage = false
     let ku_digital_signature = false
+    let ku_non_repudiation = false
     let ku_key_cert_sign = false
     let has_eku = false
     let has_c2pa_signing_eku = false
@@ -280,13 +352,18 @@ priv fn parse_c2pa_x509_inner(der: [u8]) -> ParsedX509Cert fails { tls.BadDer } 
                 let oid_item = xr.expect(der, DER_TAG_OID)?
                 let oid_span = tls.der_oid(der, oid_item)?
                 let oid_bytes = span_slice(der, oid_span)
-                // Optional critical BOOLEAN
+                // Optional critical BOOLEAN (RFC 5280 §4.2, §6.1.3)
+                let is_critical = false
                 if xr.peek(der) is .Some(ctag) && ctag == DER_TAG_BOOL {
                     let citem = xr.next(der)?
-                    let _crit = tls.der_bool(der, citem)?
+                    is_critical = tls.der_bool(der, citem)?
                 }
                 let val_item = xr.expect(der, DER_TAG_OCTET_STRING)?
                 xr.finish()?
+
+                if is_critical && !is_recognized_critical_ext_oid(oid_bytes) {
+                    has_unrecognized_critical_ext = true
+                }
 
                 if std.bytes.eq(oid_bytes, OID_EXT_BASIC_CONSTRAINTS) {
                     let bcr = xr.over(val_item.body)?
@@ -296,6 +373,16 @@ priv fn parse_c2pa_x509_inner(der: [u8]) -> ParsedX509Cert fails { tls.BadDer } 
                     if bci.peek(der) is .Some(btag) && btag == DER_TAG_BOOL {
                         let ca_item = bci.next(der)?
                         is_ca = tls.der_bool(der, ca_item)?
+                    }
+                    if bci.peek(der) is .Some(ptag) && ptag == DER_TAG_INT {
+                        let pl_item = bci.next(der)?
+                        let pl = tls.der_u64(der, pl_item)?
+                        path_len_constraint = .Some(pl)
+                    }
+                    bci.finish()?
+                    // RFC 5280 §4.2.1.9: pathLenConstraint is invalid unless cA is TRUE
+                    if !is_ca && path_len_constraint is .Some(_) {
+                        fail tls.BadDer { at: bc_seq.whole.off.to_u64() }
                     }
                 } else if std.bytes.eq(oid_bytes, OID_EXT_EKU) {
                     has_eku = true
@@ -316,7 +403,8 @@ priv fn parse_c2pa_x509_inner(der: [u8]) -> ParsedX509Cert fails { tls.BadDer } 
                         }
                     }
                 } else if std.bytes.eq(oid_bytes, OID_EXT_KEY_USAGE) {
-                    // RFC 5280 §4.2.1.3 KeyUsage BIT STRING: bit 0 (0x80) = digitalSignature, bit 5 (0x04) = keyCertSign
+                    // RFC 5280 §4.2.1.3 KeyUsage BIT STRING:
+                    // bit 0 (0x80) = digitalSignature, bit 1 (0x40) = nonRepudiation, bit 5 (0x04) = keyCertSign
                     has_key_usage = true
                     let kur = xr.over(val_item.body)?
                     let ku_bits_item = kur.expect(der, DER_TAG_BIT_STRING)?
@@ -328,7 +416,13 @@ priv fn parse_c2pa_x509_inner(der: [u8]) -> ParsedX509Cert fails { tls.BadDer } 
                     }
                     let b0 = ku_slice[0]
                     ku_digital_signature = (b0 & 0x80u8) != 0u8
+                    ku_non_repudiation = (b0 & 0x40u8) != 0u8
                     ku_key_cert_sign = (b0 & 0x04u8) != 0u8
+                } else if std.bytes.eq(oid_bytes, OID_EXT_SUBJECT_KEY_ID) {
+                    let skir = xr.over(val_item.body)?
+                    let ski_oct = skir.expect(der, DER_TAG_OCTET_STRING)?
+                    skir.finish()?
+                    ski_span = .Some(ski_oct.body)
                 }
             }
         } else {
@@ -340,17 +434,22 @@ priv fn parse_c2pa_x509_inner(der: [u8]) -> ParsedX509Cert fails { tls.BadDer } 
         tbs_span: tbs_item.whole
         sig_alg: outer_sig_alg
         sig_span: sig_bits.bytes
+        serial_der_span: serial_item.whole
         issuer_der_span: issuer_item.whole
         subject_der_span: subject_item.whole
         spki_der_span: spki_item.whole
+        ski_span
         issuer_cn
         issuer_o
         subject_cn
         subject_o
         pub_key
         is_ca
+        path_len_constraint
+        has_unrecognized_critical_ext
         has_key_usage
         ku_digital_signature
+        ku_non_repudiation
         ku_key_cert_sign
         has_eku
         has_c2pa_signing_eku
@@ -758,6 +857,15 @@ priv fn verify_cose_and_chain(
     claim_cbor: [u8],
     trust_pem_bytes: [u8]
 ) -> CoseVerifyResult {
+    verify_cose_and_chain_at(sig_cbor, claim_cbor, trust_pem_bytes, DEFAULT_EVAL_EPOCH_SECS)
+}
+
+priv fn verify_cose_and_chain_at(
+    sig_cbor: [u8],
+    claim_cbor: [u8],
+    trust_pem_bytes: [u8],
+    eval_epoch_secs: i64
+) -> CoseVerifyResult {
     let doc_opt: Option<cbor.Doc> = try { .Some(cbor.Doc.parse_with(sig_cbor, cbor_safe_opts())?) } catch {
         cbor.Error { at: _, fault: _ } => .None
     }
@@ -894,20 +1002,12 @@ priv fn verify_cose_and_chain(
         }
     }
 
-    // Extract optional RFC 3161 signing timestamp from unprotected sigTst / sigTst2
-    let signing_time: Option<str> = if doc.kind(unprot_id) == .Map {
-        extract_sigtst_time(doc, unprot_id, sig_cbor)
-    } else {
-        .None
-    }
-
     if raw_certs.is_empty() {
         return CoseVerifyResult {
             sig_outcome: .MissingCertChain
             chain_outcome: .NoCertChain
             signature_info: .Some(prov_types.C2paSignatureInfo {
                 alg: .Some(cose_alg_name(cose_alg))
-                time: signing_time
             })
             detail: .Some("COSE_Sign1 header does not contain an x5chain certificate chain.")
         }
@@ -924,7 +1024,6 @@ priv fn verify_cose_and_chain(
                 chain_outcome: .InvalidCertOrChain
                 signature_info: .Some(prov_types.C2paSignatureInfo {
                     alg: .Some(cose_alg_name(cose_alg))
-                    time: signing_time
                 })
                 detail: .Some("Failed to parse X.509 certificate in COSE x5chain.")
             }
@@ -940,11 +1039,20 @@ priv fn verify_cose_and_chain(
     let sig_info = prov_types.C2paSignatureInfo {
         issuer: issuer_org
         common_name: leaf.parsed.subject_cn.clone()
-        time: signing_time
+        time: .None
         alg: .Some(cose_alg_name(cose_alg))
     }
 
-    // Check C2PA leaf certificate profile constraints (non-CA, digitalSignature KeyUsage if present, C2PA EKU if present)
+    // Check C2PA leaf certificate profile constraints:
+    // non-CA, no unrecognized critical X.509 extensions, digitalSignature KeyUsage if present, C2PA EKU if present.
+    if leaf.parsed.has_unrecognized_critical_ext {
+        return CoseVerifyResult {
+            sig_outcome: .CertProfileInvalid
+            chain_outcome: .InvalidCertOrChain
+            signature_info: .Some(sig_info)
+            detail: .Some("Leaf signing certificate carries an unrecognized critical X.509 extension.")
+        }
+    }
     if leaf.parsed.is_ca {
         return CoseVerifyResult {
             sig_outcome: .CertProfileInvalid
@@ -995,14 +1103,35 @@ priv fn verify_cose_and_chain(
         }
     }
 
-    // Verify X.509 certificate chain signatures up to supplied PEM trust anchors
+    // Cryptographically verify optional RFC 3161 signing timestamp (sigTst / sigTst2).
+    // Only a cryptographically verified timestamp sets `signature_info.time` and overrides
+    // the certificate validity evaluation timestamp per C2PA spec.
+    let tst_outcome: TimestampVerifyOutcome = if doc.kind(unprot_id) == .Map {
+        verify_sigtst(doc, unprot_id, sig_cbor, prot_raw, claim_cbor, sig_raw)
+    } else {
+        .NotPresent
+    }
+    let effective_eval_time = match tst_outcome {
+        .Validated { gen_time_iso, gen_time_epoch } => {
+            sig_info.time = .Some(gen_time_iso.clone())
+            gen_time_epoch
+        }
+        .NotPresent => eval_epoch_secs
+        .Mismatch { detail: _ } => eval_epoch_secs
+        .Unsupported { detail: _ } => eval_epoch_secs
+    }
+
+    // Verify X.509 certificate chain signatures, validity windows, critical extensions,
+    // and BasicConstraints pathLenConstraint up to supplied PEM trust anchors.
     let anchors = parse_pem_certificates(trust_pem_bytes)
-    let (chain_outcome, chain_unsupported) = verify_x509_chain(chain, anchors)
+    let (chain_outcome, chain_detail, chain_unsupported) = verify_x509_chain(chain, anchors, effective_eval_time)
 
     CoseVerifyResult {
         sig_outcome: .Valid
         chain_outcome
+        tst_outcome
         signature_info: .Some(sig_info)
+        detail: chain_detail
         unsupported_detail: chain_unsupported
     }
 }
@@ -1094,29 +1223,120 @@ priv fn verify_cose_sig(
     }
 }
 
-priv fn verify_x509_chain(chain: [OwnedCert], anchors: [OwnedCert]) -> (ChainVerifyOutcome, Option<str>) {
-    if chain.is_empty() {
-        return (.NoCertChain, .None)
+priv fn count_non_self_issued_intermediates(chain: [OwnedCert], end_exclusive: u64) -> u64 {
+    let count: u64 = 0
+    let j: u64 = 1
+    while j < end_exclusive && j < chain.len() {
+        if !cert_is_self_issued(chain[j]) {
+            count += 1
+        }
+        j += 1
     }
+    count
+}
+
+priv fn ca_satisfies_path_len(ca: OwnedCert, intermediates_below: u64) -> bool {
+    if ca.parsed.path_len_constraint is .Some(max_len) {
+        intermediates_below <= max_len
+    } else {
+        true
+    }
+}
+
+priv fn verify_x509_chain(
+    chain: [OwnedCert],
+    anchors: [OwnedCert],
+    eval_epoch_secs: i64
+) -> (ChainVerifyOutcome, Option<str>, Option<str>) {
+    if chain.is_empty() {
+        return (.NoCertChain, .None, .None)
+    }
+    // Check leaf certificate validity window & critical extensions first.
+    if chain[0].parsed.has_unrecognized_critical_ext {
+        return (.InvalidCertOrChain, .Some("Leaf signing certificate carries an unrecognized critical X.509 extension."), .None)
+    }
+    if !cert_valid_at(chain[0], eval_epoch_secs) {
+        return (.Expired, .Some("Leaf signing certificate is expired or not yet valid at the evaluation timestamp."), .None)
+    }
+
     let saw_unsupported_anchor = false
+    let saw_expired_anchor = false
+    let saw_invalid_anchor_constraint = false
+    let invalid_anchor_detail: Option<str> = .None
 
     for i in 0..chain.len() {
         let cur = chain[i]
 
-        // Check if current cert (intermediate or embedded root, i > 0) directly matches a trust anchor
         if i > 0 {
+            if cur.parsed.has_unrecognized_critical_ext {
+                return (.InvalidCertOrChain, .Some("Intermediate CA certificate carries an unrecognized critical X.509 extension."), .None)
+            }
+            if !cur.parsed.is_ca {
+                return (.InvalidCertOrChain, .Some("Intermediate certificate in x5chain is missing BasicConstraints CA=TRUE."), .None)
+            }
+            if cur.parsed.has_key_usage && !cur.parsed.ku_key_cert_sign {
+                return (.InvalidCertOrChain, .Some("Intermediate CA certificate KeyUsage does not include keyCertSign."), .None)
+            }
+            let inter_below = count_non_self_issued_intermediates(chain, i)
+            if !ca_satisfies_path_len(cur, inter_below) {
+                return (.InvalidCertOrChain, .Some("Certificate chain exceeds intermediate CA BasicConstraints pathLenConstraint."), .None)
+            }
+            if !cert_valid_at(cur, eval_epoch_secs) {
+                return (.Expired, .Some("Intermediate CA certificate is expired or not yet valid at the evaluation timestamp."), .None)
+            }
+
+            // Check if current cert directly matches a trust anchor
             for a in anchors {
                 if cert_matches_anchor(cur, a) {
-                    return (.Trusted, .None)
+                    if a.parsed.has_unrecognized_critical_ext {
+                        saw_invalid_anchor_constraint = true
+                        invalid_anchor_detail = .Some("Matching trust anchor carries an unrecognized critical X.509 extension.")
+                        continue
+                    }
+                    if !a.parsed.is_ca || (a.parsed.has_key_usage && !a.parsed.ku_key_cert_sign) {
+                        saw_invalid_anchor_constraint = true
+                        invalid_anchor_detail = .Some("Matching trust anchor lacks CA/keyCertSign constraints.")
+                        continue
+                    }
+                    if !ca_satisfies_path_len(a, inter_below) {
+                        saw_invalid_anchor_constraint = true
+                        invalid_anchor_detail = .Some("Certificate chain exceeds trust anchor BasicConstraints pathLenConstraint.")
+                        continue
+                    }
+                    if !cert_valid_at(a, eval_epoch_secs) {
+                        saw_expired_anchor = true
+                        continue
+                    }
+                    return (.Trusted, .None, .None)
                 }
             }
         }
 
         // Check if any supplied trust anchor directly signs `cur`
+        let inter_below_anchor = count_non_self_issued_intermediates(chain, i + 1)
         for a in anchors {
             let (ok, unsup) = verify_cert_issued_by(cur, a)
             if ok {
-                return (.Trusted, .None)
+                if a.parsed.has_unrecognized_critical_ext {
+                    saw_invalid_anchor_constraint = true
+                    invalid_anchor_detail = .Some("Issuing trust anchor carries an unrecognized critical X.509 extension.")
+                    continue
+                }
+                if !a.parsed.is_ca || (a.parsed.has_key_usage && !a.parsed.ku_key_cert_sign) {
+                    saw_invalid_anchor_constraint = true
+                    invalid_anchor_detail = .Some("Issuing trust anchor lacks CA/keyCertSign constraints.")
+                    continue
+                }
+                if !ca_satisfies_path_len(a, inter_below_anchor) {
+                    saw_invalid_anchor_constraint = true
+                    invalid_anchor_detail = .Some("Certificate chain exceeds trust anchor BasicConstraints pathLenConstraint.")
+                    continue
+                }
+                if !cert_valid_at(a, eval_epoch_secs) {
+                    saw_expired_anchor = true
+                    continue
+                }
+                return (.Trusted, .None, .None)
             }
             if unsup {
                 saw_unsupported_anchor = true
@@ -1126,27 +1346,39 @@ priv fn verify_x509_chain(chain: [OwnedCert], anchors: [OwnedCert]) -> (ChainVer
         // Otherwise verify link to next certificate in the embedded x5chain
         if i + 1 < chain.len() {
             let issuer = chain[i + 1]
+            if issuer.parsed.has_unrecognized_critical_ext {
+                return (.InvalidCertOrChain, .Some("Issuer certificate carries an unrecognized critical X.509 extension."), .None)
+            }
             if !issuer.parsed.is_ca {
-                return (.InvalidCertOrChain, .None)
+                return (.InvalidCertOrChain, .Some("Issuer certificate in x5chain is missing BasicConstraints CA=TRUE."), .None)
             }
             if issuer.parsed.has_key_usage && !issuer.parsed.ku_key_cert_sign {
-                return (.InvalidCertOrChain, .None)
+                return (.InvalidCertOrChain, .Some("Issuer certificate KeyUsage does not include keyCertSign."), .None)
+            }
+            let inter_below_issuer = count_non_self_issued_intermediates(chain, i + 1)
+            if !ca_satisfies_path_len(issuer, inter_below_issuer) {
+                return (.InvalidCertOrChain, .Some("Certificate chain exceeds issuer BasicConstraints pathLenConstraint."), .None)
             }
             let (ok, unsup) = verify_cert_issued_by(cur, issuer)
             if !ok {
                 if unsup {
-                    return (.UnsupportedAnchorOrCurve, .Some("Certificate chain uses an algorithm/curve (e.g., P-521) not supported by pure-Blood pkg/tls."))
+                    return (.UnsupportedAnchorOrCurve, .None, .Some("Certificate chain uses an algorithm/curve (e.g., P-521) not supported by pure-Blood pkg/tls."))
                 }
-                return (.InvalidCertOrChain, .None)
+                return (.InvalidCertOrChain, .Some("Certificate chain signature verification failed."), .None)
             }
         }
     }
 
-    // All internal chain links verified cleanly, but no supplied trust anchor matched.
-    if saw_unsupported_anchor {
-        return (.UnsupportedAnchorOrCurve, .Some("Matching trust anchor uses an unsupported curve (e.g., ECDSA P-521)."))
+    if saw_invalid_anchor_constraint {
+        return (.InvalidCertOrChain, invalid_anchor_detail, .None)
     }
-    (.ValidUntrusted, .None)
+    if saw_expired_anchor {
+        return (.Expired, .Some("Trust anchor certificate is expired or not yet valid at the evaluation timestamp."), .None)
+    }
+    if saw_unsupported_anchor {
+        return (.UnsupportedAnchorOrCurve, .None, .Some("Matching trust anchor uses an unsupported curve (e.g., ECDSA P-521)."))
+    }
+    (.ValidUntrusted, .None, .None)
 }
 
 priv fn collect_x5chain(doc: cbor.Doc, node: cbor.NodeId, src: [u8], mut out: Vec<Vec<u8>>) {
@@ -1172,72 +1404,407 @@ priv fn collect_x5chain(doc: cbor.Doc, node: cbor.NodeId, src: [u8], mut out: Ve
     }
 }
 
-priv fn extract_sigtst_time(doc: cbor.Doc, unprot_id: cbor.NodeId, src: [u8]) -> Option<str> {
-    let tst_map: Option<cbor.NodeId> = if doc.get_text(unprot_id, src, "sigTst") is .Some(t1) {
-        .Some(t1)
+priv fn verify_sigtst(
+    doc: cbor.Doc,
+    unprot_id: cbor.NodeId,
+    src: [u8],
+    prot_raw: [u8],
+    claim_cbor: [u8],
+    sig_raw: [u8]
+) -> TimestampVerifyOutcome {
+    let v1_opt = doc.get_text(unprot_id, src, "sigTst")
+    let v2_opt = doc.get_text(unprot_id, src, "sigTst2")
+    if v1_opt is .None && v2_opt is .None {
+        return .NotPresent
+    }
+
+    let best: TimestampVerifyOutcome = .NotPresent
+    if v1_opt is .Some(t1) {
+        let r1 = verify_sigtst_container(doc, t1, src, false, prot_raw, claim_cbor, sig_raw)
+        match r1 {
+            .Mismatch { detail } => return .Mismatch { detail }
+            .Validated { gen_time_iso, gen_time_epoch } => {
+                best = .Validated { gen_time_iso, gen_time_epoch }
+            }
+            .Unsupported { detail } => {
+                best = .Unsupported { detail }
+            }
+            .NotPresent => {}
+        }
+    }
+    if v2_opt is .Some(t2) {
+        let r2 = verify_sigtst_container(doc, t2, src, true, prot_raw, claim_cbor, sig_raw)
+        match r2 {
+            .Mismatch { detail } => return .Mismatch { detail }
+            .Validated { gen_time_iso, gen_time_epoch } => {
+                best = .Validated { gen_time_iso, gen_time_epoch }
+            }
+            .Unsupported { detail } => {
+                if !(best is .Validated { gen_time_iso: _, gen_time_epoch: _ }) {
+                    best = .Unsupported { detail }
+                }
+            }
+            .NotPresent => {}
+        }
+    }
+    best
+}
+
+priv fn verify_sigtst_container(
+    doc: cbor.Doc,
+    tm: cbor.NodeId,
+    src: [u8],
+    is_v2: bool,
+    prot_raw: [u8],
+    claim_cbor: [u8],
+    sig_raw: [u8]
+) -> TimestampVerifyOutcome {
+    if doc.kind(tm) == .Bytes {
+        let .Some(inner_bytes) = doc.as_bytes(tm, src) else {
+            return .Mismatch { detail: "Malformed sigTst/sigTst2 CBOR byte string." }
+        }
+        let idoc_opt: Option<cbor.Doc> = try { .Some(cbor.Doc.parse_with(inner_bytes, cbor_safe_opts())?) } catch {
+            cbor.Error { at: _, fault: _ } => .None
+        }
+        let .Some(idoc) = idoc_opt else {
+            return .Mismatch { detail: "sigTst2 byte string does not contain valid CBOR tstContainer." }
+        }
+        if idoc.kind(idoc.root()) == .Bytes {
+            return .Mismatch { detail: "Unexpected nested byte string in sigTst2." }
+        }
+        return verify_sigtst_container(idoc, idoc.root(), inner_bytes, is_v2, prot_raw, claim_cbor, sig_raw)
+    }
+
+    let tokens_arr_opt: Option<cbor.NodeId> = if doc.kind(tm) == .Map {
+        doc.get_text(tm, src, "tstTokens")
+    } else if doc.kind(tm) == .Array {
+        .Some(tm)
     } else {
-        doc.get_text(unprot_id, src, "sigTst2")
+        .None
     }
-    let .Some(tm) = tst_map else { return .None }
-    if doc.kind(tm) != .Map {
-        return .None
+    let .Some(tokens_arr) = tokens_arr_opt else {
+        return .Mismatch { detail: "Malformed sigTst/sigTst2 container in COSE unprotected header." }
     }
-    let .Some(tokens_arr) = doc.get_text(tm, src, "tstTokens") else { return .None }
     if doc.kind(tokens_arr) != .Array {
-        return .None
+        return .Mismatch { detail: "sigTst/sigTst2 tstTokens is not a CBOR array." }
     }
+
     let it = doc.array_iter(tokens_arr)
-    let .Some(first) = it.next(doc) else { return .None }
-    if doc.kind(first) != .Map {
-        return .None
+    let count: u64 = 0
+    let validated_iso: Option<str> = .None
+    let validated_epoch: i64 = 0
+    let saw_unsupported: Option<str> = .None
+
+    while it.next(doc) is .Some(elem) {
+        if count >= MAX_TSA_TOKENS {
+            return .Mismatch { detail: "sigTst/sigTst2 exceeded maximum timestamp token limit." }
+        }
+        count += 1
+        let der_opt: Option<[u8]> = if doc.kind(elem) == .Map {
+            if doc.get_text(elem, src, "val") is .Some(vid) {
+                doc.as_bytes(vid, src)
+            } else {
+                .None
+            }
+        } else if doc.kind(elem) == .Bytes {
+            doc.as_bytes(elem, src)
+        } else {
+            .None
+        }
+        let .Some(der) = der_opt else {
+            return .Mismatch { detail: "Malformed tstToken entry in sigTst/sigTst2." }
+        }
+        let tok_res = verify_rfc3161_token(der, is_v2, prot_raw, claim_cbor, sig_raw)
+        match tok_res {
+            .Mismatch { detail } => return .Mismatch { detail }
+            .Validated { gen_time_iso, gen_time_epoch } => {
+                if validated_iso is .None {
+                    validated_iso = .Some(gen_time_iso)
+                    validated_epoch = gen_time_epoch
+                }
+            }
+            .Unsupported { detail } => {
+                if saw_unsupported is .None {
+                    saw_unsupported = .Some(detail)
+                }
+            }
+            .NotPresent => return .Mismatch { detail: "Empty RFC 3161 timestamp token." }
+        }
     }
-    let .Some(val_id) = doc.get_text(first, src, "val") else { return .None }
-    let .Some(der) = doc.as_bytes(val_id, src) else { return .None }
-    parse_tst_gentime_iso(der)
+
+    if count == 0 {
+        return .Mismatch { detail: "sigTst/sigTst2 tstTokens array is empty." }
+    }
+    if validated_iso is .Some(iso) {
+        return .Validated { gen_time_iso: iso, gen_time_epoch: validated_epoch }
+    }
+    if saw_unsupported is .Some(ud) {
+        return .Unsupported { detail: ud }
+    }
+    .Mismatch { detail: "No valid RFC 3161 timestamp token verified." }
 }
 
-priv fn parse_tst_gentime_iso(der: [u8]) -> Option<str> {
+priv fn verify_rfc3161_token(
+    der: [u8],
+    is_v2: bool,
+    prot_raw: [u8],
+    claim_cbor: [u8],
+    sig_raw: [u8]
+) -> TimestampVerifyOutcome {
     if der.is_empty() || der.len() > 65_536 {
-        return .None
+        return .Mismatch { detail: "RFC 3161 timestamp token is empty or exceeds size limit." }
     }
-    try { parse_tst_gentime_inner(der)? } catch {
-        tls.BadDer { at: _ } => .None
+    try { verify_rfc3161_token_inner(der, is_v2, prot_raw, claim_cbor, sig_raw)? } catch {
+        tls.BadDer { at: _ } => .Mismatch { detail: "Malformed ASN.1 DER in RFC 3161 TimeStampToken." }
     }
 }
 
-priv fn parse_tst_gentime_inner(der: [u8]) -> Option<str> fails { tls.BadDer } {
+priv fn hash_with_tls_alg(alg: tls.HashAlg, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(alg.len())
+    match alg {
+        .Sha256 => {
+            let d = std.crypto.sha256(data)
+            out.push_bytes(d)
+        }
+        .Sha384 => {
+            let d = std.crypto.sha384(data)
+            out.push_bytes(d)
+        }
+        .Sha512 => {
+            let d = std.crypto.sha512(data)
+            out.push_bytes(d)
+        }
+    }
+    out.into_vec()
+}
+
+priv fn imprint_matches_cose(
+    alg: tls.HashAlg,
+    expected_imprint: [u8],
+    is_v2: bool,
+    prot_raw: [u8],
+    claim_cbor: [u8],
+    sig_raw: [u8]
+) -> bool {
+    if expected_imprint.len() != alg.len() {
+        return false
+    }
+    // Check direct hash over raw COSE signature bytes (sig_raw)
+    let h_sig_raw = hash_with_tls_alg(alg, sig_raw)
+    if std.crypto.ct_eq(h_sig_raw, expected_imprint) {
+        return true
+    }
+    if is_v2 {
+        // C2PA 2.x sigTst2: hash of CBOR-encoded COSE signature byte string or Countersign_structure over sig_raw
+        let enc_sig = cbor.Encoder.new()
+        enc_sig.bytes(sig_raw)
+        let cbor_sig = enc_sig.finish()
+        let h_cbor_sig = hash_with_tls_alg(alg, cbor_sig)
+        if std.crypto.ct_eq(h_cbor_sig, expected_imprint) {
+            return true
+        }
+        let enc_cs2 = cbor.Encoder.new()
+        enc_cs2.array(4)
+        enc_cs2.text("CounterSignature")
+        enc_cs2.bytes(prot_raw)
+        enc_cs2.bytes(b"")
+        enc_cs2.bytes(sig_raw)
+        let cs2_bytes = enc_cs2.finish()
+        let h_cs2 = hash_with_tls_alg(alg, cs2_bytes)
+        if std.crypto.ct_eq(h_cs2, expected_imprint) {
+            return true
+        }
+    } else {
+        // C2PA 1.x sigTst: hash of COSE Countersign_structure
+        // ["CounterSignature", protected_bstr, b"", claim_cbor]
+        let enc_cs = cbor.Encoder.new()
+        enc_cs.array(4)
+        enc_cs.text("CounterSignature")
+        enc_cs.bytes(prot_raw)
+        enc_cs.bytes(b"")
+        enc_cs.bytes(claim_cbor)
+        let cs_bytes = enc_cs.finish()
+        let h_cs = hash_with_tls_alg(alg, cs_bytes)
+        if std.crypto.ct_eq(h_cs, expected_imprint) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_cms_sig_alg(
+    der: [u8],
+    parent: tls.DerReader,
+    alg_seq: tls.DerItem,
+    digest_alg: tls.HashAlg
+) -> CertSigAlgKind fails { tls.BadDer } {
+    let ar = parent.enter(alg_seq)?
+    let oid_item = ar.expect(der, DER_TAG_OID)?
+    let oid = span_slice(der, tls.der_oid(der, oid_item)?)
+
+    if std.bytes.eq(oid, OID_RSA_ENCRYPTION) {
+        return .Supported { alg: tls.SigAlg.RsaPkcs1 { hash: digest_alg } }
+    }
+    if std.bytes.eq(oid, OID_RSA_SHA256) {
+        if digest_alg != .Sha256 { return .Unsupported }
+        return .Supported { alg: tls.SigAlg.RsaPkcs1 { hash: .Sha256 } }
+    }
+    if std.bytes.eq(oid, OID_RSA_SHA384) {
+        if digest_alg != .Sha384 { return .Unsupported }
+        return .Supported { alg: tls.SigAlg.RsaPkcs1 { hash: .Sha384 } }
+    }
+    if std.bytes.eq(oid, OID_RSA_SHA512) {
+        if digest_alg != .Sha512 { return .Unsupported }
+        return .Supported { alg: tls.SigAlg.RsaPkcs1 { hash: .Sha512 } }
+    }
+    if std.bytes.eq(oid, OID_RSASSA_PSS) {
+        if !ar.done() {
+            let pitem = ar.next(der)?
+            if pitem.tag == DER_TAG_NULL {
+                return .Supported { alg: tls.SigAlg.RsaPss { hash: digest_alg } }
+            }
+            if parse_rsassa_pss_params(der, ar, pitem)? is .Some(h) {
+                if h != digest_alg { return .Unsupported }
+                return .Supported { alg: tls.SigAlg.RsaPss { hash: h } }
+            }
+            return .Unsupported
+        }
+        return .Supported { alg: tls.SigAlg.RsaPss { hash: digest_alg } }
+    }
+    if std.bytes.eq(oid, OID_EC_PUBLIC_KEY) {
+        if digest_alg == .Sha512 { return .EcdsaSha512P521 }
+        return .Supported { alg: tls.SigAlg.Ecdsa { hash: digest_alg } }
+    }
+    if std.bytes.eq(oid, OID_ECDSA_SHA256) {
+        if digest_alg != .Sha256 { return .Unsupported }
+        return .Supported { alg: tls.SigAlg.Ecdsa { hash: .Sha256 } }
+    }
+    if std.bytes.eq(oid, OID_ECDSA_SHA384) {
+        if digest_alg != .Sha384 { return .Unsupported }
+        return .Supported { alg: tls.SigAlg.Ecdsa { hash: .Sha384 } }
+    }
+    if std.bytes.eq(oid, OID_ECDSA_SHA512) {
+        return .EcdsaSha512P521
+    }
+    if std.bytes.eq(oid, OID_ED25519) {
+        return .Supported { alg: tls.SigAlg.Ed25519 }
+    }
+    .Unsupported
+}
+
+priv fn verify_tsa_internal_chain(
+    leaf_idx: u64,
+    tsa_certs: [OwnedCert],
+    gen_time_epoch: i64
+) -> (bool, bool) {
+    // Returns (ok, saw_unsupported_alg)
+    let cur_idx = leaf_idx
+    let depth: u64 = 0
+    let visited: Vec<u64> = [leaf_idx]
+    let non_self_issued_below: u64 = 0
+
+    while depth < MAX_CERT_CHAIN_LEN {
+        depth += 1
+        let cur = tsa_certs[cur_idx]
+        if cert_is_self_issued(cur) {
+            return (true, false)
+        }
+        let cur_issuer = span_slice(cur.der, cur.parsed.issuer_der_span)
+        let parent_idx_opt: Option<u64> = .None
+        for ci in 0..tsa_certs.len() {
+            if ci == cur_idx { continue }
+            let cand_subj = span_slice(tsa_certs[ci].der, tsa_certs[ci].parsed.subject_der_span)
+            if std.bytes.eq(cur_issuer, cand_subj) {
+                parent_idx_opt = .Some(ci)
+                break
+            }
+        }
+        let .Some(pidx) = parent_idx_opt else {
+            // Reached top of embedded TSA certificates (root may be out-of-band)
+            return (true, false)
+        }
+        // Guard against cycles
+        let seen = for v in visited {
+            if v == pidx { break true }
+        } else {
+            false
+        }
+        if seen {
+            return (false, false)
+        }
+        visited.push(pidx)
+
+        let parent = tsa_certs[pidx]
+        if parent.parsed.has_unrecognized_critical_ext {
+            return (false, false)
+        }
+        if !parent.parsed.is_ca || (parent.parsed.has_key_usage && !parent.parsed.ku_key_cert_sign) {
+            return (false, false)
+        }
+        if !ca_satisfies_path_len(parent, non_self_issued_below) {
+            return (false, false)
+        }
+        if !cert_valid_at(parent, gen_time_epoch) {
+            return (false, false)
+        }
+        let (ok, unsup) = verify_cert_issued_by(cur, parent)
+        if !ok {
+            return (false, unsup)
+        }
+        if !cert_is_self_issued(parent) {
+            non_self_issued_below += 1
+        }
+        cur_idx = pidx
+    }
+    (true, false)
+}
+
+priv fn verify_rfc3161_token_inner(
+    der: [u8],
+    is_v2: bool,
+    prot_raw: [u8],
+    claim_cbor: [u8],
+    sig_raw: [u8]
+) -> TimestampVerifyOutcome fails { tls.BadDer } {
     let top = tls.DerReader.new(der)
     let outer = top.expect(der, DER_TAG_SEQ)?
+    top.finish()?
     let r = top.enter(outer)?
     let first = r.next(der)?
 
-    // Handle either RFC 3161 TimeStampResp (SEQUENCE { status SEQUENCE, timeStampToken ContentInfo })
+    // Handle either RFC 3161 TimeStampResp (SEQUENCE { status PKIStatusInfo, timeStampToken ContentInfo })
     // or bare CMS ContentInfo (SEQUENCE { contentType OID(pkcs7-signedData), content [0] SignedData })
     let ci_reader: tls.DerReader = if first.tag == DER_TAG_SEQ {
-        // TimeStampResp: skip status, enter timeStampToken
+        // Check PKIStatusInfo.status is 0 (granted) or 1 (grantedWithMods)
+        let str_r = r.enter(first)?
+        let st_item = str_r.expect(der, DER_TAG_INT)?
+        let st_val = tls.der_u64(der, st_item)?
+        if st_val != 0 && st_val != 1 {
+            return .Mismatch { detail: "RFC 3161 TimeStampResp PKIStatus is not granted." }
+        }
         let tok_seq = r.expect(der, DER_TAG_SEQ)?
         let tr = r.enter(tok_seq)?
         let oid_item = tr.expect(der, DER_TAG_OID)?
         let oid = span_slice(der, tls.der_oid(der, oid_item)?)
         if !std.bytes.eq(oid, OID_PKCS7_SIGNED_DATA) {
-            return .None
+            return .Mismatch { detail: "RFC 3161 TimeStampToken contentType is not pkcs7-signedData." }
         }
         tr
     } else if first.tag == DER_TAG_OID {
         let oid = span_slice(der, tls.der_oid(der, first)?)
         if !std.bytes.eq(oid, OID_PKCS7_SIGNED_DATA) {
-            return .None
+            return .Mismatch { detail: "CMS ContentInfo contentType is not pkcs7-signedData." }
         }
         r
     } else {
-        return .None
+        return .Mismatch { detail: "Unexpected DER structure in RFC 3161 timestamp token." }
     }
 
     let content_ctx = ci_reader.expect(der, tls.der_context(0u8, true))?
     let cr = ci_reader.enter(content_ctx)?
     let sd_seq = cr.expect(der, DER_TAG_SEQ)?
     let sdr = cr.enter(sd_seq)?
-    // version INTEGER, digestAlgorithms SET, encapContentInfo SEQUENCE
+    // SignedData ::= SEQUENCE { version, digestAlgorithms, encapContentInfo, [0] certificates OPTIONAL, [1] crls OPTIONAL, signerInfos }
     let _ver = sdr.expect(der, DER_TAG_INT)?
     let _algs = sdr.expect(der, DER_TAG_SET)?
     let eci_seq = sdr.expect(der, DER_TAG_SEQ)?
@@ -1245,39 +1812,337 @@ priv fn parse_tst_gentime_inner(der: [u8]) -> Option<str> fails { tls.BadDer } {
     let eci_oid_item = ecir.expect(der, DER_TAG_OID)?
     let eci_oid = span_slice(der, tls.der_oid(der, eci_oid_item)?)
     if !std.bytes.eq(eci_oid, OID_SMIME_CT_TSTINFO) {
-        return .None
+        return .Mismatch { detail: "CMS encapContentInfo is not id-ct-TSTInfo." }
     }
     let eci_ctx = ecir.expect(der, tls.der_context(0u8, true))?
     let eci_inner = ecir.enter(eci_ctx)?
     let tst_oct = eci_inner.expect(der, DER_TAG_OCTET_STRING)?
+    eci_inner.finish()?
+    ecir.finish()?
+
+    let tst_info_der = span_slice(der, tst_oct.body)
     let tstr = eci_inner.over(tst_oct.body)?
     let tst_seq = tstr.expect(der, DER_TAG_SEQ)?
+    tstr.finish()?
     let tr2 = tstr.enter(tst_seq)?
-    // TSTInfo ::= SEQUENCE { version, policy, messageImprint, serialNumber, genTime GeneralizedTime, ... }
-    let _tver = tr2.expect(der, DER_TAG_INT)?
+
+    // TSTInfo ::= SEQUENCE { version (1), policy, messageImprint, serialNumber, genTime, ... }
+    let tver_item = tr2.expect(der, DER_TAG_INT)?
+    if tls.der_u64(der, tver_item)? != 1 {
+        return .Mismatch { detail: "Unsupported TSTInfo version (expected 1)." }
+    }
     let _policy = tr2.expect(der, DER_TAG_OID)?
-    let _imprint = tr2.expect(der, DER_TAG_SEQ)?
+
+    // Parse MessageImprint ::= SEQUENCE { hashAlgorithm AlgorithmIdentifier, hashedMessage OCTET STRING }
+    let imprint_seq = tr2.expect(der, DER_TAG_SEQ)?
+    let ir = tr2.enter(imprint_seq)?
+    let imp_alg_seq = ir.expect(der, DER_TAG_SEQ)?
+    let imp_alg_r = ir.enter(imp_alg_seq)?
+    let imp_oid_item = imp_alg_r.expect(der, DER_TAG_OID)?
+    let imp_alg_opt = parse_hash_oid(span_slice(der, tls.der_oid(der, imp_oid_item)?))
+    let .Some(imp_alg) = imp_alg_opt else {
+        return .Mismatch { detail: "Unsupported or weak hash algorithm in TSTInfo messageImprint." }
+    }
+    let imp_msg_oct = ir.expect(der, DER_TAG_OCTET_STRING)?
+    ir.finish()?
+    let expected_imprint = span_slice(der, imp_msg_oct.body)
+
     let _tser = tr2.expect(der, DER_TAG_INT)?
     let gt_item = tr2.expect(der, DER_TAG_GEN_TIME)?
-    let raw_gt = span_slice(der, gt_item.body)
-    format_gentime_iso(raw_gt)
+    let gt_parsed_opt = parse_gentime_epoch_and_iso(span_slice(der, gt_item.body))
+    let .Some((gen_time_epoch, gen_time_iso)) = gt_parsed_opt else {
+        return .Mismatch { detail: "Malformed GeneralizedTime in TSTInfo genTime." }
+    }
+
+    // 1. Verify TSTInfo.messageImprint cryptographically binds this COSE signature / claim!
+    if !imprint_matches_cose(imp_alg, expected_imprint, is_v2, prot_raw, claim_cbor, sig_raw) {
+        return .Mismatch { detail: "RFC 3161 TSTInfo messageImprint does not match COSE signature." }
+    }
+
+    // 2. Parse optional SignedData.certificates [0] IMPLICIT CertificateSet
+    let tsa_certs: Vec<OwnedCert> = []
+    if sdr.peek(der) is .Some(ctag) && ctag == tls.der_context(0u8, true) {
+        let certs_ctx = sdr.next(der)?
+        let cert_r = sdr.enter(certs_ctx)?
+        while !cert_r.done() && tsa_certs.len() < MAX_TSA_CERTS {
+            let citem = cert_r.next(der)?
+            if citem.tag == DER_TAG_SEQ {
+                let raw_slice = span_slice(der, citem.whole)
+                let cbuf = std.bytes.Bytes.with_capacity(raw_slice.len())
+                cbuf.push_bytes(raw_slice)
+                let cvec = cbuf.into_vec()
+                if parse_c2pa_x509(cvec) is .Some(cparsed) {
+                    tsa_certs.push(OwnedCert { der: move cvec, parsed: move cparsed })
+                }
+            }
+        }
+    }
+    // Skip optional SignedData.crls [1] IMPLICIT RevocationInfoChoices
+    if sdr.peek(der) is .Some(crl_tag) && crl_tag == tls.der_context(1u8, true) {
+        let _crls = sdr.next(der)?
+    }
+
+    // 3. Parse SignedData.signerInfos SET OF SignerInfo and cryptographically verify SignerInfo!
+    let si_set = sdr.expect(der, DER_TAG_SET)?
+    let sis_r = sdr.enter(si_set)?
+    if sis_r.done() {
+        return .Mismatch { detail: "CMS SignedData contains no SignerInfo entries." }
+    }
+
+    let saw_unsupported_alg = false
+    while !sis_r.done() {
+        let si_seq = sis_r.expect(der, DER_TAG_SEQ)?
+        let sir = sis_r.enter(si_seq)?
+        let _si_ver = tls.der_u64(der, sir.expect(der, DER_TAG_INT)?)?
+
+        // SignerIdentifier: IssuerAndSerialNumber (SEQUENCE) or SubjectKeyIdentifier ([0] IMPLICIT OCTET STRING)
+        let sid_item = sir.next(der)?
+        let sid_is_iasn = false
+        let sid_issuer_span = std.bytes.Span { off: 0u32, len: 0u32 }
+        let sid_serial_span = std.bytes.Span { off: 0u32, len: 0u32 }
+        let sid_ski_span = std.bytes.Span { off: 0u32, len: 0u32 }
+        if sid_item.tag == DER_TAG_SEQ {
+            sid_is_iasn = true
+            let iasr = sir.enter(sid_item)?
+            let iss_seq = iasr.expect(der, DER_TAG_SEQ)?
+            let ser_int = iasr.expect(der, DER_TAG_INT)?
+            iasr.finish()?
+            sid_issuer_span = iss_seq.whole
+            sid_serial_span = ser_int.whole
+        } else if sid_item.tag == tls.der_context(0u8, false) {
+            sid_ski_span = sid_item.body
+        } else {
+            return .Mismatch { detail: "Unsupported CMS SignerIdentifier encoding in TimeStampToken." }
+        }
+
+        // digestAlgorithm AlgorithmIdentifier
+        let dig_seq = sir.expect(der, DER_TAG_SEQ)?
+        let dig_r = sir.enter(dig_seq)?
+        let dig_oid_item = dig_r.expect(der, DER_TAG_OID)?
+        let dig_alg_opt = parse_hash_oid(span_slice(der, tls.der_oid(der, dig_oid_item)?))
+        let .Some(dig_alg) = dig_alg_opt else {
+            return .Mismatch { detail: "Unsupported digestAlgorithm in CMS SignerInfo." }
+        }
+
+        // Optional signedAttrs [0] IMPLICIT SignedAttributes
+        let has_signed_attrs = false
+        let signed_attrs_retagged: Vec<u8> = []
+        if sir.peek(der) is .Some(satag) && satag == tls.der_context(0u8, true) {
+            has_signed_attrs = true
+            let sa_item = sir.next(der)?
+            let sa_r = sir.enter(sa_item)?
+            let saw_content_type = false
+            let saw_message_digest = false
+            let expected_md = hash_with_tls_alg(dig_alg, tst_info_der)
+
+            while !sa_r.done() {
+                let attr_seq = sa_r.expect(der, DER_TAG_SEQ)?
+                let ar = sa_r.enter(attr_seq)?
+                let aoid_item = ar.expect(der, DER_TAG_OID)?
+                let aoid = span_slice(der, tls.der_oid(der, aoid_item)?)
+                let aval_set = ar.expect(der, DER_TAG_SET)?
+                ar.finish()?
+                let vr = ar.enter(aval_set)?
+                if std.bytes.eq(aoid, OID_ATTR_CONTENT_TYPE) {
+                    if saw_content_type {
+                        return .Mismatch { detail: "Duplicate contentType attribute in CMS signedAttrs." }
+                    }
+                    let ct_oid_item = vr.expect(der, DER_TAG_OID)?
+                    vr.finish()?
+                    let ct_oid = span_slice(der, tls.der_oid(der, ct_oid_item)?)
+                    if !std.bytes.eq(ct_oid, OID_SMIME_CT_TSTINFO) {
+                        return .Mismatch { detail: "CMS signedAttrs contentType does not match id-ct-TSTInfo." }
+                    }
+                    saw_content_type = true
+                } else if std.bytes.eq(aoid, OID_ATTR_MESSAGE_DIGEST) {
+                    if saw_message_digest {
+                        return .Mismatch { detail: "Duplicate messageDigest attribute in CMS signedAttrs." }
+                    }
+                    let md_oct = vr.expect(der, DER_TAG_OCTET_STRING)?
+                    vr.finish()?
+                    let md_bytes = span_slice(der, md_oct.body)
+                    if !std.crypto.ct_eq(md_bytes, expected_md) {
+                        return .Mismatch { detail: "CMS signedAttrs messageDigest does not match TSTInfo DER." }
+                    }
+                    saw_message_digest = true
+                }
+            }
+            if !saw_content_type || !saw_message_digest {
+                return .Mismatch { detail: "CMS signedAttrs missing required contentType or messageDigest." }
+            }
+            // RFC 5652 §5.4: re-tag implicit [0] (0xa0) to explicit SET OF (0x31) for signature verification
+            let raw_sa = span_slice(der, sa_item.whole)
+            if raw_sa.len() < 2 {
+                return .Mismatch { detail: "Malformed CMS signedAttrs." }
+            }
+            let buf = std.bytes.Bytes.with_capacity(raw_sa.len())
+            buf.push_byte(DER_TAG_SET)
+            buf.push_bytes(raw_sa[1..])
+            signed_attrs_retagged = buf.into_vec()
+        }
+
+        // signatureAlgorithm AlgorithmIdentifier
+        let sig_alg_seq = sir.expect(der, DER_TAG_SEQ)?
+        let cms_sig_alg_kind = parse_cms_sig_alg(der, sir, sig_alg_seq, dig_alg)?
+
+        // signature OCTET STRING
+        let sig_oct = sir.expect(der, DER_TAG_OCTET_STRING)?
+        let cms_sig_bytes = span_slice(der, sig_oct.body)
+        if cms_sig_bytes.is_empty() {
+            return .Mismatch { detail: "Empty CMS SignerInfo signature." }
+        }
+        // Optional unsignedAttrs [1]
+        if sir.peek(der) is .Some(uatag) && uatag == tls.der_context(1u8, true) {
+            let _ua = sir.next(der)?
+        }
+        sir.finish()?
+
+        // Match TSA signer certificate in SignedData.certificates
+        let matched_idx_opt: Option<u64> = .None
+        for ci in 0..tsa_certs.len() {
+            let cert = tsa_certs[ci]
+            if sid_is_iasn {
+                let c_iss = span_slice(cert.der, cert.parsed.issuer_der_span)
+                let c_ser = span_slice(cert.der, cert.parsed.serial_der_span)
+                if std.bytes.eq(c_iss, span_slice(der, sid_issuer_span))
+                    && std.bytes.eq(c_ser, span_slice(der, sid_serial_span))
+                {
+                    matched_idx_opt = .Some(ci)
+                    break
+                }
+            } else if cert.parsed.ski_span is .Some(c_ski) {
+                if std.bytes.eq(span_slice(cert.der, c_ski), span_slice(der, sid_ski_span)) {
+                    matched_idx_opt = .Some(ci)
+                    break
+                }
+            }
+        }
+        let .Some(tsa_idx) = matched_idx_opt else {
+            return .Mismatch { detail: "TSA signing certificate matching CMS SignerIdentifier not found." }
+        }
+        let tsa_cert = tsa_certs[tsa_idx]
+
+        // Enforce RFC 3161 §2.3 TSA leaf certificate profile & validity at genTime
+        if tsa_cert.parsed.has_unrecognized_critical_ext {
+            return .Mismatch { detail: "TSA signing certificate carries an unrecognized critical X.509 extension." }
+        }
+        if tsa_cert.parsed.is_ca {
+            return .Mismatch { detail: "TSA signing certificate has BasicConstraints CA=TRUE." }
+        }
+        if !tsa_cert.parsed.has_timestamp_eku {
+            return .Mismatch { detail: "TSA signing certificate lacks required OID_EKU_TIMESTAMPING." }
+        }
+        if tsa_cert.parsed.has_key_usage && !tsa_cert.parsed.ku_digital_signature && !tsa_cert.parsed.ku_non_repudiation {
+            return .Mismatch { detail: "TSA signing certificate KeyUsage does not allow signing." }
+        }
+        if !cert_valid_at(tsa_cert, gen_time_epoch) {
+            return .Mismatch { detail: "TSA signing certificate was not valid at TSTInfo genTime." }
+        }
+
+        let tsa_pub_key = match tsa_cert.parsed.pub_key {
+            .Supported { key } => key
+            .UnsupportedP521 => {
+                saw_unsupported_alg = true
+                continue
+            }
+            .UnsupportedOther => {
+                saw_unsupported_alg = true
+                continue
+            }
+        }
+        let cms_sig_alg = match cms_sig_alg_kind {
+            .Supported { alg } => alg
+            .EcdsaSha512P521 => {
+                saw_unsupported_alg = true
+                continue
+            }
+            .Unsupported => {
+                saw_unsupported_alg = true
+                continue
+            }
+        }
+
+        let verify_input: [u8] = if has_signed_attrs {
+            signed_attrs_retagged
+        } else {
+            tst_info_der
+        }
+        let cms_ok = try { verify_sig_bool(cms_sig_alg, tsa_pub_key, tsa_cert.der, verify_input, cms_sig_bytes)? } catch {
+            tls.BadSignature {} => false
+        }
+        if !cms_ok {
+            return .Mismatch { detail: "CMS SignerInfo cryptographic signature verification failed." }
+        }
+
+        let (tsa_chain_ok, tsa_chain_unsup) = verify_tsa_internal_chain(tsa_idx, tsa_certs, gen_time_epoch)
+        if !tsa_chain_ok {
+            if tsa_chain_unsup {
+                saw_unsupported_alg = true
+                continue
+            }
+            return .Mismatch { detail: "Embedded TSA certificate chain verification failed." }
+        }
+
+        return .Validated { gen_time_iso, gen_time_epoch }
+    }
+
+    if saw_unsupported_alg {
+        return .Unsupported { detail: "RFC 3161 TimeStampToken uses an unsupported cryptographic algorithm/curve." }
+    }
+    .Mismatch { detail: "RFC 3161 TimeStampToken SignerInfo verification failed." }
 }
 
-priv fn format_gentime_iso(raw: [u8]) -> Option<str> {
-    // GeneralizedTime: YYYYMMDDHHMMSSZ (15 bytes) or with fractional seconds before Z
+priv fn parse_ascii_2digits(raw: [u8], at: u64) -> Option<u64> {
+    if at + 2 > raw.len() { return .None }
+    let a = raw[at]
+    let b = raw[at + 1]
+    if a < '0' || a > '9' || b < '0' || b > '9' {
+        return .None
+    }
+    .Some(((a - '0').to_u64()) * 10 + (b - '0').to_u64())
+}
+
+priv fn parse_gentime_epoch_and_iso(raw: [u8]) -> Option<(i64, str)> {
+    // GeneralizedTime: YYYYMMDDHHMMSSZ (15 bytes) or YYYYMMDDHHMMSS.<digits>Z
     if raw.len() < 15 || raw[raw.len() - 1] != 'Z' {
         return .None
     }
-    for i in 0..14 {
-        if raw[i] < '0' || raw[i] > '9' {
+    if raw.len() > 15 {
+        if raw[14] != '.' || raw.len() == 16 {
             return .None
         }
+        for fi in 15..(raw.len() - 1) {
+            if raw[fi] < '0' || raw[fi] > '9' {
+                return .None
+            }
+        }
     }
-    let y = std.text.from_utf8_lossy(raw[0..4])
-    let mo = std.text.from_utf8_lossy(raw[4..6])
-    let d = std.text.from_utf8_lossy(raw[6..8])
-    let h = std.text.from_utf8_lossy(raw[8..10])
-    let mi = std.text.from_utf8_lossy(raw[10..12])
-    let s = std.text.from_utf8_lossy(raw[12..14])
-    .Some("$y-$mo-${d}T$h:$mi:${s}Z")
+    let .Some(cc) = parse_ascii_2digits(raw, 0) else { return .None }
+    let .Some(yy) = parse_ascii_2digits(raw, 2) else { return .None }
+    let .Some(mo) = parse_ascii_2digits(raw, 4) else { return .None }
+    let .Some(dy) = parse_ascii_2digits(raw, 6) else { return .None }
+    let .Some(hr) = parse_ascii_2digits(raw, 8) else { return .None }
+    let .Some(mi) = parse_ascii_2digits(raw, 10) else { return .None }
+    let .Some(sc) = parse_ascii_2digits(raw, 12) else { return .None }
+    if mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr >= 24 || mi >= 60 || sc >= 60 {
+        return .None
+    }
+    let year = (cc * 100 + yy).to_i32()
+    let date_opt: Option<std.time.Date> = try {
+        .Some(std.time.date(year, std.time.Month(mo.to_u8()), std.time.Day(dy.to_u8()))?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(d) = date_opt else { return .None }
+    let epoch = std.time.days_from_civil(d) * 86400
+        + hr.to_i64() * 3600
+        + mi.to_i64() * 60
+        + sc.to_i64()
+    let y_s = std.text.from_utf8_lossy(raw[0..4])
+    let mo_s = std.text.from_utf8_lossy(raw[4..6])
+    let d_s = std.text.from_utf8_lossy(raw[6..8])
+    let h_s = std.text.from_utf8_lossy(raw[8..10])
+    let mi_s = std.text.from_utf8_lossy(raw[10..12])
+    let s_s = std.text.from_utf8_lossy(raw[12..14])
+    .Some((epoch, "$y_s-$mo_s-${d_s}T$h_s:$mi_s:${s_s}Z"))
 }

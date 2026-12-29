@@ -1454,6 +1454,72 @@ priv fn build_safe_inventory(
     b.items
 }
 
+/// Classifies a `SafeMetadataEntry` into its redaction kind (`"gps"`, `"prompt"`,
+/// `"pii"`, or `"sensitive"`) matching `master:forensicContext.ts` `redactionKind`,
+/// or returns `.None` when the entry is not redacted.
+pub fn classify_safe_entry_redaction(label: str, value: str) -> Option<str> {
+    if value != REDACTED_VALUE {
+        return .None
+    }
+    let lower = ascii_lower(label.trim())
+
+    // 1. Extra PNG text chunks: "PNG text chunk (<keyword>)"
+    if lower.starts_with("png text chunk (") && lower.ends_with(")") && lower.len() > 17u64 {
+        let kw = lower[16u64..lower.len() - 1u64].clone()
+        if is_prompt_field(kw) {
+            return .Some("prompt")
+        }
+        return .Some("sensitive")
+    }
+
+    // 2. GPS coordinates / location
+    if lower == "gps coordinates" ||
+       lower == "xmp gps location" ||
+       lower == "exif:gpsinfo" ||
+       lower == "xmp:gpscoordinates" {
+        return .Some("gps")
+    }
+
+    // 3. AI prompt / workflow / generation parameters
+    if lower == "ai generation parameters" ||
+       lower == "ai workflow graph" ||
+       lower == "ai prompt / graph" ||
+       lower == "novelai generation parameters" ||
+       lower == "midjourney job description" ||
+       lower == "exif ai generation parameters" ||
+       is_prompt_field(lower) {
+        return .Some("prompt")
+    }
+
+    // 4. Personally identifying EXIF / XMP fields (PII)
+    if lower == "artist / author" ||
+       lower == "host computer / device" ||
+       lower == "copyright notice" ||
+       lower == "windows comment" ||
+       lower == "windows author" ||
+       lower == "image unique id" ||
+       lower == "camera owner name" ||
+       lower == "camera serial number" ||
+       lower == "lens serial number" ||
+       lower == "xmp author / owner details" ||
+       lower == "exif:artist" ||
+       lower == "exif:hostcomputer" ||
+       lower == "exif:copyright" ||
+       lower == "exif:xpcomment" ||
+       lower == "exif:xpauthor" ||
+       lower == "exif:imageuniqueid" ||
+       lower == "exif:cameraownername" ||
+       lower == "exif:bodyserialnumber" ||
+       lower == "exif:lensserialnumber" ||
+       lower == "xmp:creatorpii" {
+        return .Some("pii")
+    }
+
+    // 5. All other redacted sensitive fields (EXIF ImageDescription/UserComment,
+    //    DateTime, embedded comment/description, JPEG COM, etc.)
+    .Some("sensitive")
+}
+
 pub fn extract_safe_metadata_inventory(
     bytes: [u8],
     info: prov_types.ImageInfo,

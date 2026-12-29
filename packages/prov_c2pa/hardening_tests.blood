@@ -1,0 +1,1484 @@
+namespace prov_c2pa
+
+// Adversarial & regression test suite for C2PA cryptographic hardening:
+// 1. X.509 UTCTime / GeneralizedTime parsing & validity window enforcement across entire chain
+// 2. Cryptographic RFC 3161 sigTst / sigTst2 verification (messageImprint, CMS SignerInfo, TSA EKU)
+// 3. Embedded ancestor / ingredient manifest cryptographic verification
+// 4. Strict RFC 5280 chain enforcement (pathLenConstraint, unrecognized critical extensions)
+// 5. BMFF v1 vs v2 offset handling, nested /meta/... & /moov/... xpaths, and honest c2pa.hash.boxes / collection.data
+
+// --- Pure-Blood DER / X.509 / CMS / COSE / JUMBF test builders (real Ed25519 signatures) ---
+
+priv fn test_der_tlv(tag: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 6)
+    out.push_byte(tag)
+    if body.len() < 128 {
+        out.push_byte(body.len().to_u8())
+    } else if body.len() < 256 {
+        out.push_byte(0x81u8)
+        out.push_byte(body.len().to_u8())
+    } else {
+        out.push_byte(0x82u8)
+        out.push_u16_be(body.len().to_u16())
+    }
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn test_der_concat(parts: [Vec<u8>]) -> Vec<u8> {
+    let total: u64 = 0
+    for p in parts {
+        total += p.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for p in parts {
+        out.push_bytes(p)
+    }
+    out.into_vec()
+}
+
+priv fn test_der_seq(parts: [Vec<u8>]) -> Vec<u8> {
+    let body = test_der_concat(parts)
+    test_der_tlv(DER_TAG_SEQ, body)
+}
+
+priv fn test_der_set(parts: [Vec<u8>]) -> Vec<u8> {
+    let body = test_der_concat(parts)
+    test_der_tlv(DER_TAG_SET, body)
+}
+
+priv fn test_der_ctx(n: u8, constructed: bool, body: [u8]) -> Vec<u8> {
+    let tag: u8 = 0x80u8 | (if constructed { 0x20u8 } else { 0u8 }) | n
+    test_der_tlv(tag, body)
+}
+
+priv fn test_der_oid(oid: [u8]) -> Vec<u8> {
+    test_der_tlv(DER_TAG_OID, oid)
+}
+
+priv fn test_der_oct(data: [u8]) -> Vec<u8> {
+    test_der_tlv(DER_TAG_OCTET_STRING, data)
+}
+
+priv fn test_der_bool(v: bool) -> Vec<u8> {
+    let b: [u8; 1] = [if v { 0xffu8 } else { 0x00u8 }]
+    test_der_tlv(DER_TAG_BOOL, b)
+}
+
+priv fn test_der_int_u64(v: u64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    if v == 0 {
+        buf.push_byte(0u8)
+    } else {
+        let tmp: [u8; 8] = [
+            ((v >> 56) & 0xff).to_u8(),
+            ((v >> 48) & 0xff).to_u8(),
+            ((v >> 40) & 0xff).to_u8(),
+            ((v >> 32) & 0xff).to_u8(),
+            ((v >> 24) & 0xff).to_u8(),
+            ((v >> 16) & 0xff).to_u8(),
+            ((v >> 8) & 0xff).to_u8(),
+            (v & 0xff).to_u8()
+        ]
+        let start: u64 = 0
+        while start < 7 && tmp[start] == 0u8 {
+            start += 1
+        }
+        if tmp[start] >= 0x80u8 {
+            buf.push_byte(0u8)
+        }
+        buf.push_bytes(tmp[start..])
+    }
+    test_der_tlv(DER_TAG_INT, buf.view_of())
+}
+
+priv fn test_der_bitstring(bits: [u8], unused: u8) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(bits.len() + 1)
+    buf.push_byte(unused)
+    buf.push_bytes(bits)
+    test_der_tlv(DER_TAG_BIT_STRING, buf.view_of())
+}
+
+priv fn test_der_utf8(s: str) -> Vec<u8> {
+    let bytes: [u8] = s
+    test_der_tlv(DER_TAG_UTF8_STRING, bytes)
+}
+
+priv fn test_der_utctime(s: str) -> Vec<u8> {
+    let bytes: [u8] = s
+    test_der_tlv(DER_TAG_UTC_TIME, bytes)
+}
+
+priv fn test_der_gentime(s: str) -> Vec<u8> {
+    let bytes: [u8] = s
+    test_der_tlv(DER_TAG_GEN_TIME, bytes)
+}
+
+priv fn test_der_name(cn: str, org: str) -> Vec<u8> {
+    let rdn_o = test_der_set([test_der_seq([test_der_oid(OID_O), test_der_utf8(org)])])
+    let rdn_cn = test_der_set([test_der_seq([test_der_oid(OID_CN), test_der_utf8(cn)])])
+    test_der_seq([move rdn_o, move rdn_cn])
+}
+
+priv fn test_der_ed25519_alg() -> Vec<u8> {
+    test_der_seq([test_der_oid(OID_ED25519)])
+}
+
+priv fn test_der_sha256_alg() -> Vec<u8> {
+    let null_item = test_der_tlv(DER_TAG_NULL, b"")
+    test_der_seq([test_der_oid(OID_SHA256), move null_item])
+}
+
+priv fn test_der_ext(oid: [u8], critical: bool, value_der: [u8]) -> Vec<u8> {
+    let parts: Vec<Vec<u8>> = [test_der_oid(oid)]
+    if critical {
+        parts.push(test_der_bool(true))
+    }
+    parts.push(test_der_oct(value_der))
+    test_der_seq(parts)
+}
+
+priv fn test_ext_basic_constraints(is_ca: bool, path_len: Option<u64>) -> Vec<u8> {
+    let parts: Vec<Vec<u8>> = []
+    if is_ca {
+        parts.push(test_der_bool(true))
+    }
+    if path_len is .Some(pl) {
+        parts.push(test_der_int_u64(pl))
+    }
+    let val = test_der_seq(parts)
+    test_der_ext(OID_EXT_BASIC_CONSTRAINTS, true, val)
+}
+
+priv fn test_ext_key_usage(byte0: u8, unused: u8) -> Vec<u8> {
+    let b: [u8; 1] = [byte0]
+    let val = test_der_bitstring(b, unused)
+    test_der_ext(OID_EXT_KEY_USAGE, true, val)
+}
+
+priv fn test_ext_eku(eku_oid: [u8], critical: bool) -> Vec<u8> {
+    let val = test_der_seq([test_der_oid(eku_oid)])
+    test_der_ext(OID_EXT_EKU, critical, val)
+}
+
+priv fn test_seed(tag: u8) -> [u8; 32] {
+    let s: [u8; 32] = [tag; 32]
+    s[0] = tag ^ 0xa5u8
+    s[31] = tag ^ 0x5au8
+    s
+}
+
+priv fn test_mint_ed25519_cert(
+    serial: u64,
+    issuer_cn: str,
+    issuer_o: str,
+    subject_cn: str,
+    subject_o: str,
+    not_before_der: Vec<u8>,
+    not_after_der: Vec<u8>,
+    subject_seed: [u8; 32],
+    issuer_seed: [u8; 32],
+    extensions: Vec<Vec<u8>>
+) -> Vec<u8> {
+    let pub_bytes = std.crypto.ed25519_public(subject_seed)
+    let ver = test_der_ctx(0u8, true, test_der_int_u64(2u64))
+    let ser = test_der_int_u64(serial)
+    let alg = test_der_ed25519_alg()
+    let issuer = test_der_name(issuer_cn, issuer_o)
+    let validity = test_der_seq([not_before_der.clone(), not_after_der.clone()])
+    let subject = test_der_name(subject_cn, subject_o)
+    let spki = test_der_seq([test_der_ed25519_alg(), test_der_bitstring(pub_bytes, 0u8)])
+
+    let tbs_parts: Vec<Vec<u8>> = [
+        move ver,
+        move ser,
+        move alg,
+        move issuer,
+        move validity,
+        move subject,
+        move spki
+    ]
+    if !extensions.is_empty() {
+        let ext_seq = test_der_seq(extensions)
+        tbs_parts.push(test_der_ctx(3u8, true, ext_seq))
+    }
+    let tbs = test_der_seq(tbs_parts)
+    let sig = std.crypto.ed25519_sign_bytes(issuer_seed, tbs)
+    test_der_seq([move tbs, test_der_ed25519_alg(), test_der_bitstring(sig, 0u8)])
+}
+
+priv fn test_pem_from_ders(ders: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for der in ders {
+        out.push_str("-----BEGIN CERTIFICATE-----\n")
+        out.push_str(std.enc.base64_str(der, .Standard))
+        out.push_str("\n-----END CERTIFICATE-----\n")
+    }
+    out.into_vec()
+}
+
+priv fn test_build_ed25519_tst(
+    imprint_sha256: [u8],
+    gen_time_str: str,
+    tsa_cert_der: [u8],
+    tsa_seed: [u8; 32],
+    tsa_issuer_cn: str,
+    tsa_issuer_o: str,
+    tsa_serial: u64,
+    use_signed_attrs: bool,
+    wrap_in_resp: bool
+) -> Vec<u8> {
+    // TSTInfo ::= SEQUENCE { version(1), policy, messageImprint, serialNumber, genTime }
+    let policy_oid: [u8; 6] = [0x2au8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x01u8]
+    let imprint = test_der_seq([test_der_sha256_alg(), test_der_oct(imprint_sha256)])
+    let tst_info = test_der_seq([
+        test_der_int_u64(1u64),
+        test_der_oid(policy_oid),
+        move imprint,
+        test_der_int_u64(777u64),
+        test_der_gentime(gen_time_str)
+    ])
+
+    let eci = test_der_seq([
+        test_der_oid(OID_SMIME_CT_TSTINFO),
+        test_der_ctx(0u8, true, test_der_oct(tst_info))
+    ])
+
+    let sid = test_der_seq([
+        test_der_name(tsa_issuer_cn, tsa_issuer_o),
+        test_der_int_u64(tsa_serial)
+    ])
+
+    let si_parts: Vec<Vec<u8>> = [
+        test_der_int_u64(1u64),
+        move sid,
+        test_der_sha256_alg()
+    ]
+
+    let cms_sig: [u8; 64] = if use_signed_attrs {
+        let tst_md = std.crypto.sha256(tst_info)
+        let attr_ct = test_der_seq([
+            test_der_oid(OID_ATTR_CONTENT_TYPE),
+            test_der_set([test_der_oid(OID_SMIME_CT_TSTINFO)])
+        ])
+        let attr_md = test_der_seq([
+            test_der_oid(OID_ATTR_MESSAGE_DIGEST),
+            test_der_set([test_der_oct(tst_md)])
+        ])
+        let attrs_body = test_der_concat([move attr_ct, move attr_md])
+        let retagged_set = test_der_tlv(DER_TAG_SET, attrs_body)
+        let sig_val = std.crypto.ed25519_sign_bytes(tsa_seed, retagged_set)
+        si_parts.push(test_der_ctx(0u8, true, attrs_body))
+        sig_val
+    } else {
+        std.crypto.ed25519_sign_bytes(tsa_seed, tst_info)
+    }
+
+    si_parts.push(test_der_ed25519_alg())
+    si_parts.push(test_der_oct(cms_sig))
+    let signer_info = test_der_seq(si_parts)
+
+    let signed_data = test_der_seq([
+        test_der_int_u64(3u64),
+        test_der_set([test_der_sha256_alg()]),
+        move eci,
+        test_der_ctx(0u8, true, tsa_cert_der),
+        test_der_set([move signer_info])
+    ])
+
+    let content_info = test_der_seq([
+        test_der_oid(OID_PKCS7_SIGNED_DATA),
+        test_der_ctx(0u8, true, signed_data)
+    ])
+
+    if wrap_in_resp {
+        let status = test_der_seq([test_der_int_u64(0u64)])
+        test_der_seq([move status, move content_info])
+    } else {
+        content_info
+    }
+}
+
+priv fn test_build_ed25519_cose(
+    claim_cbor: [u8],
+    chain_ders: [Vec<u8>],
+    leaf_seed: [u8; 32],
+    tst_key: Option<str>,
+    tst_der: Option<Vec<u8>>,
+    wrap_sigtst2_bstr: bool
+) -> Vec<u8> {
+    // Protected header: { 1: -8 (Ed25519), 33: [chain...] }
+    let penc = cbor.Encoder.new()
+    penc.map(2)
+    penc.u64(1u64)
+    penc.i64(-8)
+    penc.u64(33u64)
+    penc.array(chain_ders.len())
+    for c in chain_ders {
+        penc.bytes(c)
+    }
+    let prot_raw = penc.finish()
+
+    // Sig_structure = ["Signature1", prot_raw, b"", claim_cbor]
+    let ss_enc = cbor.Encoder.new()
+    ss_enc.array(4)
+    ss_enc.text("Signature1")
+    ss_enc.bytes(prot_raw)
+    ss_enc.bytes(b"")
+    ss_enc.bytes(claim_cbor)
+    let sig_struct = ss_enc.finish()
+    let sig_raw = std.crypto.ed25519_sign_bytes(leaf_seed, sig_struct)
+
+    let senc = cbor.Encoder.new()
+    senc.tag(18u64)
+    senc.array(4)
+    senc.bytes(prot_raw)
+    if tst_key is .Some(tk) && tst_der is .Some(tder) {
+        senc.map(1)
+        senc.text(tk)
+        if wrap_sigtst2_bstr {
+            let cont_enc = cbor.Encoder.new()
+            cont_enc.map(1)
+            cont_enc.text("tstTokens")
+            cont_enc.array(1)
+            cont_enc.map(1)
+            cont_enc.text("val")
+            cont_enc.bytes(tder)
+            senc.bytes(cont_enc.finish())
+        } else {
+            senc.map(1)
+            senc.text("tstTokens")
+            senc.array(1)
+            senc.map(1)
+            senc.text("val")
+            senc.bytes(tder)
+        }
+    } else {
+        senc.map(0)
+    }
+    senc.null()
+    senc.bytes(sig_raw)
+    senc.finish()
+}
+
+priv fn test_make_jumb_box(uuid: [u8; 16], label: str, children: [Vec<u8>]) -> Vec<u8> {
+    let jumd_body = std.bytes.Bytes.new()
+    jumd_body.push_bytes(uuid)
+    jumd_body.push_byte(0x03u8)
+    jumd_body.push_str(label)
+    jumd_body.push_byte(0u8)
+
+    let jumd_len = 8 + jumd_body.len()
+    let children_len: u64 = 0
+    for ch in children {
+        children_len += ch.len()
+    }
+    let total = 8 + jumd_len + children_len
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_be(total.to_u32())
+    out.push_bytes(b"jumb")
+    out.push_u32_be(jumd_len.to_u32())
+    out.push_bytes(b"jumd")
+    out.push_bytes(jumd_body.view_of())
+    for ch in children {
+        out.push_bytes(ch)
+    }
+    out.into_vec()
+}
+
+priv fn test_make_content_box(btype: [u8; 4], payload: [u8]) -> Vec<u8> {
+    let total = 8 + payload.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_be(total.to_u32())
+    out.push_bytes(btype)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn test_build_signed_manifest_jumb(
+    manifest_label: str,
+    assertion_boxes: [Vec<u8>],
+    assertion_labels: [str],
+    chain_ders: [Vec<u8>],
+    leaf_seed: [u8; 32]
+) -> Vec<u8> {
+    // Build claim v1 CBOR referencing every assertion box by SHA-256 of its superbox body (bytes[8..])
+    let cenc = cbor.Encoder.new()
+    cenc.map(5)
+    cenc.text("dc:title")
+    cenc.text("Hardening Test Asset")
+    cenc.text("alg")
+    cenc.text("sha256")
+    cenc.text("claim_generator")
+    cenc.text("BloodC2paHardeningTest/1.0")
+    cenc.text("signature")
+    cenc.text("self#jumbf=c2pa.signature")
+    cenc.text("assertions")
+    cenc.array(assertion_boxes.len())
+    for i in 0..assertion_boxes.len() {
+        let abox = assertion_boxes[i]
+        let lbl = assertion_labels[i]
+        let body_hash = std.crypto.sha256(abox[8..])
+        cenc.map(2)
+        cenc.text("url")
+        cenc.text("self#jumbf=c2pa.assertions/$lbl")
+        cenc.text("hash")
+        cenc.bytes(body_hash)
+    }
+    let claim_cbor = cenc.finish()
+
+    let sig_cbor = test_build_ed25519_cose(claim_cbor, chain_ders, leaf_seed, .None, .None, false)
+
+    let astore = test_make_jumb_box(UUID_C2PA_ASSERTIONS, "c2pa.assertions", assertion_boxes)
+    let claim_jumb = test_make_jumb_box(UUID_C2PA_CLAIM_V1, "c2pa.claim", [test_make_content_box(b"cbor", claim_cbor)])
+    let sig_jumb = test_make_jumb_box(UUID_C2PA_SIGNATURE, "c2pa.signature", [test_make_content_box(b"cbor", sig_cbor)])
+    test_make_jumb_box(UUID_C2PA_MANIFEST, manifest_label, [move astore, move claim_jumb, move sig_jumb])
+}
+
+priv fn test_wrap_jumbf_in_png(jumbf: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(PNG_SIG)
+    // Minimal 13-byte IHDR chunk (length=13, type="IHDR", body=13 bytes, crc=4 bytes = 25 bytes; total prefix = 33)
+    out.push_u32_be(13u32)
+    out.push_bytes(b"IHDR")
+    out.push_u32_be(1u32)
+    out.push_u32_be(1u32)
+    out.push_byte(8u8)
+    out.push_byte(2u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_be(0u32)
+    // caBX chunk starting at offset 33, total length = 12 + jumbf.len()
+    out.push_u32_be(jumbf.len().to_u32())
+    out.push_bytes(b"caBX")
+    out.push_bytes(jumbf)
+    out.push_u32_be(0u32)
+    // Dummy IDAT + IEND chunks (hashed by c2pa.hash.data)
+    out.push_u32_be(4u32)
+    out.push_bytes(b"IDAT")
+    out.push_bytes(b"DATA")
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_bytes(b"IEND")
+    out.push_u32_be(0u32)
+    out.into_vec()
+}
+
+priv fn test_build_signed_png_with_hard_binding(
+    extra_assertions: [Vec<u8>],
+    extra_labels: [str],
+    ancestor_manifests: [Vec<u8>],
+    chain_ders: [Vec<u8>],
+    leaf_seed: [u8; 32],
+    hard_binding_label: str
+) -> Vec<u8> {
+    // Prefix before caBX = 33 bytes (PNG_SIG + IHDR).
+    // Suffix after caBX = 28 bytes (IDAT[16] + IEND[12]).
+    // Because c2pa.hash.data excludes the entire caBX chunk, its digest depends ONLY on prefix + suffix!
+    let dummy_png = test_wrap_jumbf_in_png(b"")
+    let prefix = dummy_png[0..33]
+    let suffix = dummy_png[45..]
+
+    // Build placeholder hard-binding first so we know exact caBX length (for c2pa.hash.data exclusion length)
+    let hb_cbor: Vec<u8> = if hard_binding_label == "c2pa.hash.data" {
+        let h = std.crypto.Sha256.new()
+        h.update(prefix)
+        h.update(suffix)
+        let img_digest = h.finish()
+
+        // First pass with dummy u32 exclusion length (always 4-byte CBOR u32 = 0x1a + 4 bytes by using >= 65536? No, iterate to fixpoint!)
+        let excl_len: u64 = 4096
+        let final_cbor: Vec<u8> = []
+        for _iter in 0..4 {
+            let henc = cbor.Encoder.new()
+            henc.map(3)
+            henc.text("alg")
+            henc.text("sha256")
+            henc.text("exclusions")
+            henc.array(1)
+            henc.map(2)
+            henc.text("start")
+            henc.u64(33u64)
+            henc.text("length")
+            henc.u64(excl_len)
+            henc.text("hash")
+            henc.bytes(img_digest)
+            let cand_cbor = henc.finish()
+            let all_boxes: Vec<Vec<u8>> = []
+            let all_lbls: Vec<str> = []
+            for i in 0..extra_assertions.len() {
+                all_boxes.push(extra_assertions[i].clone())
+                all_lbls.push(extra_labels[i].clone())
+            }
+            all_boxes.push(make_cbor_assertion_jumb("c2pa.hash.data", cand_cbor))
+            all_lbls.push("c2pa.hash.data")
+            let mbox = test_build_signed_manifest_jumb("urn:uuid:active-hardening", all_boxes, all_lbls, chain_ders, leaf_seed)
+            let store_children: Vec<Vec<u8>> = []
+            for am in ancestor_manifests {
+                store_children.push(am.clone())
+            }
+            store_children.push(move mbox)
+            let store = test_make_jumb_box(UUID_C2PA_STORE, "c2pa", store_children)
+            let actual_cabx_len = 12 + store.len()
+            if actual_cabx_len == excl_len {
+                final_cbor = cand_cbor
+                break
+            }
+            excl_len = actual_cabx_len
+            final_cbor = cand_cbor
+        }
+        final_cbor
+    } else {
+        // c2pa.hash.boxes or c2pa.hash.collection.data
+        let benc = cbor.Encoder.new()
+        benc.map(1)
+        benc.text("boxes")
+        benc.array(0)
+        benc.finish()
+    }
+
+    let all_boxes: Vec<Vec<u8>> = []
+    let all_lbls: Vec<str> = []
+    for i in 0..extra_assertions.len() {
+        all_boxes.push(extra_assertions[i].clone())
+        all_lbls.push(extra_labels[i].clone())
+    }
+    all_boxes.push(make_cbor_assertion_jumb(hard_binding_label, hb_cbor))
+    all_lbls.push(hard_binding_label.clone())
+
+    let active_mbox = test_build_signed_manifest_jumb("urn:uuid:active-hardening", all_boxes, all_lbls, chain_ders, leaf_seed)
+    let store_children: Vec<Vec<u8>> = []
+    for am in ancestor_manifests {
+        store_children.push(am.clone())
+    }
+    store_children.push(move active_mbox)
+    let store = test_make_jumb_box(UUID_C2PA_STORE, "c2pa", store_children)
+    test_wrap_jumbf_in_png(store)
+}
+
+// --- Tests ---
+
+test "X.509 time parsing: UTCTime (1950-1999 & 2000-2049), GeneralizedTime, and TSTInfo fractional genTime" {
+    let seed = test_seed(1u8)
+    // UTCTime 991231235959Z -> 1999-12-31T23:59:59Z (946684799)
+    // UTCTime 260915000000Z -> 2026-09-15T00:00:00Z (1789430400)
+    let cert_utc = test_mint_ed25519_cert(
+        1u64,
+        "Time CA",
+        "TestOrg",
+        "Time Leaf",
+        "TestOrg",
+        test_der_utctime("991231235959Z"),
+        test_der_utctime("260915000000Z"),
+        seed,
+        seed,
+        [test_ext_basic_constraints(false, .None)]
+    )
+    let .Some(p_utc) = parse_c2pa_x509(cert_utc) else { assert false; return }
+    assert p_utc.not_before == 946_684_799
+    assert p_utc.not_after == 1_789_430_400
+
+    // GeneralizedTime 20550911090913Z -> 2055-09-11T09:09:13Z (2704266553)
+    let cert_gen = test_mint_ed25519_cert(
+        2u64,
+        "Time CA",
+        "TestOrg",
+        "Time Leaf",
+        "TestOrg",
+        test_der_utctime("250101000000Z"),
+        test_der_gentime("20550911090913Z"),
+        seed,
+        seed,
+        [test_ext_basic_constraints(false, .None)]
+    )
+    let .Some(p_gen) = parse_c2pa_x509(cert_gen) else { assert false; return }
+    assert p_gen.not_before == 1_735_689_600
+    assert p_gen.not_after == 2_704_266_553
+
+    // RFC 3161 TSTInfo GeneralizedTime (exact + fractional seconds + rejection of malformed)
+    let .Some((ep1, iso1)) = parse_gentime_epoch_and_iso(b"20230124144856Z") else { assert false; return }
+    assert ep1 == 1_674_571_736
+    assert iso1 == "2023-01-24T14:48:56Z"
+
+    let .Some((ep2, iso2)) = parse_gentime_epoch_and_iso(b"20230124144856.250Z") else { assert false; return }
+    assert ep2 == 1_674_571_736
+    assert iso2 == "2023-01-24T14:48:56Z"
+
+    assert parse_gentime_epoch_and_iso(b"20230230144856Z") is .None
+    assert parse_gentime_epoch_and_iso(b"20230124144856") is .None
+    assert parse_gentime_epoch_and_iso(b"20230124144856.Z") is .None
+}
+
+test "cert validity windows: expired, not-yet-valid, intermediate/anchor expiry, and verified sigTst override" {
+    provide { std.sys.SystemFs } {
+        let ai_img = read_fixture_bytes("tests/fixtures/images/ai-claim-test-root.png")?
+        let signed_jpg = read_fixture_bytes("public/examples/signed-photo.jpg")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+        let prod_pem = read_fixture_bytes("assets/trust/c2pa-trust-list.pem")?
+
+        // 1. Expired leaf cert (ai-claim-test-root.png expires 2030-08-26; evaluate at 2031-01-01)
+        let rep_exp = analyze_c2pa_at_time(ai_img, test_pem, 1_924_992_000)
+        assert rep_exp.trust_status == .Invalid
+        assert contains_str(rep_exp.validation_codes.success, "claimSignature.validated")
+        assert contains_str(rep_exp.validation_codes.failure, "signingCredential.expired")
+
+        // Expired leaf MUST still fail as Invalid even against untrusted prod roots (never ValidUntrusted!)
+        let rep_exp_prod = analyze_c2pa_at_time(ai_img, prod_pem, 1_924_992_000)
+        assert rep_exp_prod.trust_status == .Invalid
+        assert contains_str(rep_exp_prod.validation_codes.failure, "signingCredential.expired")
+
+        // 2. Not-yet-valid leaf cert (notBefore = 2022-06-10; evaluate at 2022-01-01)
+        let rep_future = analyze_c2pa_at_time(ai_img, test_pem, 1_640_995_200)
+        assert rep_future.trust_status == .Invalid
+        assert contains_str(rep_future.validation_codes.success, "claimSignature.validated")
+        assert contains_str(rep_future.validation_codes.failure, "signingCredential.expired")
+
+        // 3. Verified RFC 3161 sigTst (2023-01-24T14:48:56Z) overrides eval_epoch_secs = 2035-01-01!
+        let rep_ts_valid = analyze_c2pa_at_time(signed_jpg, test_pem, 2_051_222_400)
+        assert rep_ts_valid.trust_status == .Trusted
+        assert contains_str(rep_ts_valid.validation_codes.success, "timeStamp.validated")
+        assert contains_str(rep_ts_valid.validation_codes.success, "signingCredential.trusted")
+        assert rep_ts_valid.validation_codes.failure.is_empty()
+
+        // 4. Synthetic Ed25519 chain: valid leaf (2024..2030) + EXPIRED intermediate CA (2022..2025)
+        let root_seed = test_seed(10u8)
+        let inter_seed = test_seed(11u8)
+        let leaf_seed = test_seed(12u8)
+        let root_cert = test_mint_ed25519_cert(
+            1u64, "Exp Test Root", "TestCA", "Exp Test Root", "TestCA",
+            test_der_utctime("220101000000Z"), test_der_utctime("350101000000Z"),
+            root_seed, root_seed,
+            [test_ext_basic_constraints(true, .None), test_ext_key_usage(0x04u8, 2u8)]
+        )
+        let exp_inter = test_mint_ed25519_cert(
+            2u64, "Exp Test Root", "TestCA", "Expired Inter", "TestCA",
+            test_der_utctime("220101000000Z"), test_der_utctime("250101000000Z"),
+            inter_seed, root_seed,
+            [test_ext_basic_constraints(true, .None), test_ext_key_usage(0x04u8, 2u8)]
+        )
+        let valid_leaf = test_mint_ed25519_cert(
+            3u64, "Expired Inter", "TestCA", "Valid Leaf", "TestSigner",
+            test_der_utctime("240101000000Z"), test_der_utctime("300101000000Z"),
+            leaf_seed, inter_seed,
+            [
+                test_ext_basic_constraints(false, .None),
+                test_ext_key_usage(0x80u8, 7u8),
+                test_ext_eku(OID_EKU_EMAIL_PROTECTION, false)
+            ]
+        )
+        let cose_inter_exp = test_build_ed25519_cose(b"claim", [valid_leaf.clone(), exp_inter], leaf_seed, .None, .None, false)
+        let root_pem = test_pem_from_ders([root_cert])
+        let v_inter_exp = verify_cose_and_chain_at(cose_inter_exp, b"claim", root_pem, DEFAULT_EVAL_EPOCH_SECS)
+        assert v_inter_exp.sig_outcome == .Valid
+        assert v_inter_exp.chain_outcome == .Expired
+
+        // 5. Synthetic Ed25519 chain: valid leaf + EXPIRED trust anchor (2022..2025)
+        let exp_root = test_mint_ed25519_cert(
+            4u64, "Expired Root", "TestCA", "Expired Root", "TestCA",
+            test_der_utctime("220101000000Z"), test_der_utctime("250101000000Z"),
+            root_seed, root_seed,
+            [test_ext_basic_constraints(true, .None), test_ext_key_usage(0x04u8, 2u8)]
+        )
+        let leaf_under_exp_root = test_mint_ed25519_cert(
+            5u64, "Expired Root", "TestCA", "Valid Leaf 2", "TestSigner",
+            test_der_utctime("240101000000Z"), test_der_utctime("300101000000Z"),
+            leaf_seed, root_seed,
+            [
+                test_ext_basic_constraints(false, .None),
+                test_ext_key_usage(0x80u8, 7u8),
+                test_ext_eku(OID_EKU_EMAIL_PROTECTION, false)
+            ]
+        )
+        let cose_root_exp = test_build_ed25519_cose(b"claim", [leaf_under_exp_root], leaf_seed, .None, .None, false)
+        let exp_root_pem = test_pem_from_ders([exp_root])
+        let v_root_exp = verify_cose_and_chain_at(cose_root_exp, b"claim", exp_root_pem, DEFAULT_EVAL_EPOCH_SECS)
+        assert v_root_exp.sig_outcome == .Valid
+        assert v_root_exp.chain_outcome == .Expired
+    }
+}
+
+test "RFC 3161 sigTst tamper detection on signed-photo.jpg: messageImprint, genTime, and SignerInfo signature" {
+    provide { std.sys.SystemFs } {
+        let orig = read_fixture_bytes("public/examples/signed-photo.jpg")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+
+        // 1. Tamper 1 byte inside TSTInfo.messageImprint (d0 8b 4b f6 a8 8f ac df)
+        let imprint_prefix: [u8; 8] = [0xd0u8, 0x8bu8, 0x4bu8, 0xf6u8, 0xa8u8, 0x8fu8, 0xacu8, 0xdfu8]
+        let .Some(imp_pos) = find_bytes_from(orig, imprint_prefix, 0) else { assert false; return }
+        let bad_imprint = orig.clone()
+        bad_imprint[imp_pos] = bad_imprint[imp_pos] ^ 0x01u8
+        let r_bad_imp = analyze_c2pa(bad_imprint, test_pem)
+        assert r_bad_imp.trust_status == .Invalid
+        assert contains_str(r_bad_imp.validation_codes.failure, "timeStamp.mismatch")
+        assert !contains_str(r_bad_imp.validation_codes.success, "timeStamp.validated")
+        if r_bad_imp.signature is .Some(si) {
+            assert si.time is .None
+        }
+
+        // 2. Tamper TSTInfo.genTime ("20230124144856Z" -> "20240124144856Z", breaking CMS messageDigest!)
+        let .Some(gt_pos) = find_bytes_from(orig, b"20230124144856Z", 0) else { assert false; return }
+        let bad_gt = orig.clone()
+        bad_gt[gt_pos + 3] = '4'
+        let r_bad_gt = analyze_c2pa(bad_gt, test_pem)
+        assert r_bad_gt.trust_status == .Invalid
+        assert contains_str(r_bad_gt.validation_codes.failure, "timeStamp.mismatch")
+        assert !contains_str(r_bad_gt.validation_codes.success, "timeStamp.validated")
+        if r_bad_gt.signature is .Some(si2) {
+            assert si2.time is .None
+        }
+
+        // 3. Tamper CMS SignerInfo signature (known final bytes of the DigiCert SignerInfo signature: ef 75 11 a2 f8 73 8d)
+        let sig_tail: [u8; 7] = [0xefu8, 0x75u8, 0x11u8, 0xa2u8, 0xf8u8, 0x73u8, 0x8du8]
+        let .Some(tail_pos) = find_bytes_from(orig, sig_tail, 0) else { assert false; return }
+        let bad_cms_sig = orig.clone()
+        bad_cms_sig[tail_pos] = bad_cms_sig[tail_pos] ^ 0xffu8
+        let r_bad_cms = analyze_c2pa(bad_cms_sig, test_pem)
+        assert r_bad_cms.trust_status == .Invalid
+        assert contains_str(r_bad_cms.validation_codes.failure, "timeStamp.mismatch")
+        assert !contains_str(r_bad_cms.validation_codes.success, "timeStamp.validated")
+        if r_bad_cms.signature is .Some(si3) {
+            assert si3.time is .None
+        }
+    }
+}
+
+test "RFC 3161 sigTst2 verification: signedAttrs, direct TSTInfo, missing TSA EKU, and forged messageImprint" {
+    let root_seed = test_seed(20u8)
+    let leaf_seed = test_seed(21u8)
+    let tsa_seed = test_seed(22u8)
+
+    let root_cert = test_mint_ed25519_cert(
+        1u64, "TST2 Root", "TestCA", "TST2 Root", "TestCA",
+        test_der_utctime("220101000000Z"), test_der_utctime("350101000000Z"),
+        root_seed, root_seed,
+        [test_ext_basic_constraints(true, .None), test_ext_key_usage(0x04u8, 2u8)]
+    )
+    // Leaf valid 2024..2027 (so evaluating at 2032 requires a verified sigTst2!)
+    let leaf_cert = test_mint_ed25519_cert(
+        2u64, "TST2 Root", "TestCA", "TST2 Leaf", "TestSigner",
+        test_der_utctime("240101000000Z"), test_der_utctime("270101000000Z"),
+        leaf_seed, root_seed,
+        [
+            test_ext_basic_constraints(false, .None),
+            test_ext_key_usage(0x80u8, 7u8),
+            test_ext_eku(OID_EKU_EMAIL_PROTECTION, false)
+        ]
+    )
+    let tsa_cert_good = test_mint_ed25519_cert(
+        100u64, "TSA Issuer", "TestTSA", "Good TSA", "TestTSA",
+        test_der_utctime("220101000000Z"), test_der_utctime("350101000000Z"),
+        tsa_seed, tsa_seed,
+        [
+            test_ext_basic_constraints(false, .None),
+            test_ext_key_usage(0x80u8, 7u8),
+            test_ext_eku(OID_EKU_TIMESTAMPING, true)
+        ]
+    )
+    // TSA cert MISSING OID_EKU_TIMESTAMPING (only emailProtection!)
+    let tsa_cert_no_eku = test_mint_ed25519_cert(
+        101u64, "TSA Issuer", "TestTSA", "Bad TSA", "TestTSA",
+        test_der_utctime("220101000000Z"), test_der_utctime("350101000000Z"),
+        tsa_seed, tsa_seed,
+        [
+            test_ext_basic_constraints(false, .None),
+            test_ext_key_usage(0x80u8, 7u8),
+            test_ext_eku(OID_EKU_EMAIL_PROTECTION, false)
+        ]
+    )
+
+    let claim = b"c2pa-claim-payload-sigtst2"
+    let chain: Vec<Vec<u8>> = [leaf_cert.clone()]
+    // Precompute exact COSE signature bytes (deterministic Ed25519!)
+    let base_cose = test_build_ed25519_cose(claim, chain, leaf_seed, .None, .None, false)
+    let bdoc = cbor.Doc.parse_with(base_cose, cbor_safe_opts())?
+    let .Some(barr) = bdoc.tag_child(bdoc.root()) else { assert false; return }
+    let bit = bdoc.array_iter(barr)
+    let _ = bit.next(bdoc)
+    let _ = bit.next(bdoc)
+    let _ = bit.next(bdoc)
+    let .Some(bsig_id) = bit.next(bdoc) else { assert false; return }
+    let .Some(sig_raw) = bdoc.as_bytes(bsig_id, base_cose) else { assert false; return }
+    let sig_digest = std.crypto.sha256(sig_raw)
+    let root_pem = test_pem_from_ders([root_cert])
+
+    // 1. Valid sigTst2 (bstr .cbor tstContainer) with signedAttrs -> Validated & overrides 2032 eval time!
+    let tst_ok = test_build_ed25519_tst(
+        sig_digest, "20250615120000Z", tsa_cert_good, tsa_seed, "TSA Issuer", "TestTSA", 100u64, true, true
+    )
+    let cose_ok = test_build_ed25519_cose(claim, chain, leaf_seed, .Some("sigTst2"), .Some(tst_ok), true)
+    let v_ok = verify_cose_and_chain_at(cose_ok, claim, root_pem, 1_956_528_000)
+    assert v_ok.sig_outcome == .Valid
+    assert v_ok.chain_outcome == .Trusted
+    assert v_ok.tst_outcome is .Validated { gen_time_iso: _, gen_time_epoch: _ }
+    if v_ok.signature_info is .Some(si) {
+        assert si.time == .Some("2025-06-15T12:00:00Z")
+    }
+
+    // 2. Valid bare ContentInfo sigTst2 WITHOUT signedAttrs (direct signature over TSTInfo DER)
+    let tst_direct = test_build_ed25519_tst(
+        sig_digest, "20250615120000Z", tsa_cert_good, tsa_seed, "TSA Issuer", "TestTSA", 100u64, false, false
+    )
+    let cose_direct = test_build_ed25519_cose(claim, chain, leaf_seed, .Some("sigTst2"), .Some(tst_direct), false)
+    let v_direct = verify_cose_and_chain_at(cose_direct, claim, root_pem, 1_956_528_000)
+    assert v_direct.sig_outcome == .Valid
+    assert v_direct.chain_outcome == .Trusted
+    assert v_direct.tst_outcome is .Validated { gen_time_iso: _, gen_time_epoch: _ }
+
+    // 3. TSA cert lacking OID_EKU_TIMESTAMPING -> Mismatch!
+    let tst_no_eku = test_build_ed25519_tst(
+        sig_digest, "20250615120000Z", tsa_cert_no_eku, tsa_seed, "TSA Issuer", "TestTSA", 101u64, true, true
+    )
+    let cose_no_eku = test_build_ed25519_cose(claim, chain, leaf_seed, .Some("sigTst2"), .Some(tst_no_eku), true)
+    let v_no_eku = verify_cose_and_chain_at(cose_no_eku, claim, root_pem, DEFAULT_EVAL_EPOCH_SECS)
+    assert v_no_eku.tst_outcome is .Mismatch { detail: _ }
+    if v_no_eku.signature_info is .Some(si) {
+        assert si.time is .None
+    }
+
+    // 4. Legitimately signed TSA token over WRONG messageImprint -> Mismatch!
+    let wrong_digest = std.crypto.sha256(b"some-other-image-signature")
+    let tst_wrong_imp = test_build_ed25519_tst(
+        wrong_digest, "20250615120000Z", tsa_cert_good, tsa_seed, "TSA Issuer", "TestTSA", 100u64, true, true
+    )
+    let cose_wrong_imp = test_build_ed25519_cose(claim, chain, leaf_seed, .Some("sigTst2"), .Some(tst_wrong_imp), true)
+    let v_wrong_imp = verify_cose_and_chain_at(cose_wrong_imp, claim, root_pem, DEFAULT_EVAL_EPOCH_SECS)
+    assert v_wrong_imp.tst_outcome is .Mismatch { detail: _ }
+
+    // 5. TSA cert expired at genTime -> Mismatch!
+    let tsa_cert_expired = test_mint_ed25519_cert(
+        102u64, "TSA Issuer", "TestTSA", "Expired TSA", "TestTSA",
+        test_der_utctime("220101000000Z"), test_der_utctime("240101000000Z"),
+        tsa_seed, tsa_seed,
+        [
+            test_ext_basic_constraints(false, .None),
+            test_ext_key_usage(0x80u8, 7u8),
+            test_ext_eku(OID_EKU_TIMESTAMPING, true)
+        ]
+    )
+    let tst_exp_tsa = test_build_ed25519_tst(
+        sig_digest, "20250615120000Z", tsa_cert_expired, tsa_seed, "TSA Issuer", "TestTSA", 102u64, true, true
+    )
+    let cose_exp_tsa = test_build_ed25519_cose(claim, chain, leaf_seed, .Some("sigTst2"), .Some(tst_exp_tsa), true)
+    let v_exp_tsa = verify_cose_and_chain_at(cose_exp_tsa, claim, root_pem, DEFAULT_EVAL_EPOCH_SECS)
+    assert v_exp_tsa.tst_outcome is .Mismatch { detail: _ }
+}
+
+test "RFC 5280 X.509 enforcement: unrecognized critical extension rejected, non-critical accepted" {
+    let root_seed = test_seed(30u8)
+    let inter_seed = test_seed(31u8)
+    let leaf_seed = test_seed(32u8)
+    let unknown_oid: [u8; 6] = [0x2au8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8]
+
+    let root_cert = test_mint_ed25519_cert(
+        1u64, "Crit Root", "TestCA", "Crit Root", "TestCA",
+        test_der_utctime("220101000000Z"), test_der_utctime("350101000000Z"),
+        root_seed, root_seed,
+        [test_ext_basic_constraints(true, .None), test_ext_key_usage(0x04u8, 2u8)]
+    )
+    let root_pem = test_pem_from_ders([root_cert])
+
+    // 1. Leaf with unrecognized CRITICAL extension -> CertProfileInvalid -> signingCredential.invalid
+    let bad_leaf = test_mint_ed25519_cert(
+        2u64, "Crit Root", "TestCA", "Bad Crit Leaf", "TestSigner",
+        test_der_utctime("240101000000Z"), test_der_utctime("320101000000Z"),
+        leaf_seed, root_seed,
+        [
+            test_ext_basic_constraints(false, .None),
+            test_ext_key_usage(0x80u8, 7u8),
+            test_ext_eku(OID_EKU_EMAIL_PROTECTION, false),
+            test_der_ext(unknown_oid, true, test_der_oct(b"custom"))
+        ]
+    )
+    let png_bad_leaf = test_build_signed_png_with_hard_binding([], [], [], [bad_leaf], leaf_seed, "c2pa.hash.data")
+    let r_bad_leaf = analyze_c2pa(png_bad_leaf, root_pem)
+    assert r_bad_leaf.trust_status == .Invalid
+    assert contains_str(r_bad_leaf.validation_codes.failure, "signingCredential.invalid")
+
+    // 2. Intermediate CA with unrecognized CRITICAL extension -> InvalidCertOrChain -> signingCredential.invalid
+    let bad_inter = test_mint_ed25519_cert(
+        3u64, "Crit Root", "TestCA", "Bad Crit Inter", "TestCA",
+        test_der_utctime("240101000000Z"), test_der_utctime("320101000000Z"),
+        inter_seed, root_seed,
+        [
+            test_ext_basic_constraints(true, .None),
+            test_ext_key_usage(0x04u8, 2u8),
+            test_der_ext(unknown_oid, true, test_der_oct(b"custom"))
+        ]
+    )
+    let ok_leaf_under_bad_inter = test_mint_ed25519_cert(
+        4u64, "Bad Crit Inter", "TestCA", "Good Leaf", "TestSigner",
+        test_der_utctime("240101000000Z"), test_der_utctime("320101000000Z"),
+        leaf_seed, inter_seed,
+        [
+            test_ext_basic_constraints(false, .None),
+            test_ext_key_usage(0x80u8, 7u8),
+            test_ext_eku(OID_EKU_EMAIL_PROTECTION, false)
+        ]
+    )
+    let png_bad_inter = test_build_signed_png_with_hard_binding(
+        [], [], [], [ok_leaf_under_bad_inter, bad_inter], leaf_seed, "c2pa.hash.data"
+    )
+    let r_bad_inter = analyze_c2pa(png_bad_inter, root_pem)
+    assert r_bad_inter.trust_status == .Invalid
+    assert contains_str(r_bad_inter.validation_codes.failure, "signingCredential.invalid")
+
+    // 3. Same unknown OID marked NON-CRITICAL (critical=FALSE) -> Trusted!
+    let ok_leaf_noncrit = test_mint_ed25519_cert(
+        5u64, "Crit Root", "TestCA", "NonCrit Leaf", "TestSigner",
+        test_der_utctime("240101000000Z"), test_der_utctime("320101000000Z"),
+        leaf_seed, root_seed,
+        [
+            test_ext_basic_constraints(false, .None),
+            test_ext_key_usage(0x80u8, 7u8),
+            test_ext_eku(OID_EKU_EMAIL_PROTECTION, false),
+            test_der_ext(unknown_oid, false, test_der_oct(b"custom"))
+        ]
+    )
+    let png_ok_noncrit = test_build_signed_png_with_hard_binding([], [], [], [ok_leaf_noncrit], leaf_seed, "c2pa.hash.data")
+    let r_ok_noncrit = analyze_c2pa(png_ok_noncrit, root_pem)
+    assert r_ok_noncrit.trust_status == .Trusted
+    assert contains_str(r_ok_noncrit.validation_codes.success, "signingCredential.trusted")
+}
+
+test "RFC 5280 X.509 enforcement: BasicConstraints pathLenConstraint enforced across intermediates and anchors" {
+    let root_seed = test_seed(40u8)
+    let inter2_seed = test_seed(41u8)
+    let inter1_seed = test_seed(42u8)
+    let leaf_seed = test_seed(43u8)
+
+    let root_unbounded = test_mint_ed25519_cert(
+        1u64, "PL Root", "TestCA", "PL Root", "TestCA",
+        test_der_utctime("220101000000Z"), test_der_utctime("350101000000Z"),
+        root_seed, root_seed,
+        [test_ext_basic_constraints(true, .None), test_ext_key_usage(0x04u8, 2u8)]
+    )
+    // inter2 with pathLenConstraint = 0 -> CANNOT sign inter1 which signs leaf!
+    let inter2_pl0 = test_mint_ed25519_cert(
+        2u64, "PL Root", "TestCA", "PL Inter2", "TestCA",
+        test_der_utctime("220101000000Z"), test_der_utctime("350101000000Z"),
+        inter2_seed, root_seed,
+        [test_ext_basic_constraints(true, .Some(0u64)), test_ext_key_usage(0x04u8, 2u8)]
+    )
+    // inter2 with pathLenConstraint = 1 -> CAN sign inter1 which signs leaf!
+    let inter2_pl1 = test_mint_ed25519_cert(
+        3u64, "PL Root", "TestCA", "PL Inter2", "TestCA",
+        test_der_utctime("220101000000Z"), test_der_utctime("350101000000Z"),
+        inter2_seed, root_seed,
+        [test_ext_basic_constraints(true, .Some(1u64)), test_ext_key_usage(0x04u8, 2u8)]
+    )
+    let inter1 = test_mint_ed25519_cert(
+        4u64, "PL Inter2", "TestCA", "PL Inter1", "TestCA",
+        test_der_utctime("220101000000Z"), test_der_utctime("350101000000Z"),
+        inter1_seed, inter2_seed,
+        [test_ext_basic_constraints(true, .Some(0u64)), test_ext_key_usage(0x04u8, 2u8)]
+    )
+    let leaf = test_mint_ed25519_cert(
+        5u64, "PL Inter1", "TestCA", "PL Leaf", "TestSigner",
+        test_der_utctime("240101000000Z"), test_der_utctime("320101000000Z"),
+        leaf_seed, inter1_seed,
+        [
+            test_ext_basic_constraints(false, .None),
+            test_ext_key_usage(0x80u8, 7u8),
+            test_ext_eku(OID_EKU_EMAIL_PROTECTION, false)
+        ]
+    )
+
+    let root_pem = test_pem_from_ders([root_unbounded])
+
+    // 1. inter2 pathLen=0 violated by inter1 -> Invalid + signingCredential.invalid
+    let png_pl_exceed = test_build_signed_png_with_hard_binding(
+        [], [], [], [leaf.clone(), inter1.clone(), inter2_pl0], leaf_seed, "c2pa.hash.data"
+    )
+    let r_exceed = analyze_c2pa(png_pl_exceed, root_pem)
+    assert r_exceed.trust_status == .Invalid
+    assert contains_str(r_exceed.validation_codes.failure, "signingCredential.invalid")
+
+    // 2. inter2 pathLen=1 satisfied -> Trusted!
+    let png_pl_ok = test_build_signed_png_with_hard_binding(
+        [], [], [], [leaf.clone(), inter1.clone(), inter2_pl1], leaf_seed, "c2pa.hash.data"
+    )
+    let r_ok = analyze_c2pa(png_pl_ok, root_pem)
+    assert r_ok.trust_status == .Trusted
+    assert contains_str(r_ok.validation_codes.success, "signingCredential.trusted")
+
+    // 3. Trust anchor with pathLen=0 violated by 1 intermediate below it -> Invalid + signingCredential.invalid
+    let root_pl0 = test_mint_ed25519_cert(
+        6u64, "PL Root0", "TestCA", "PL Root0", "TestCA",
+        test_der_utctime("220101000000Z"), test_der_utctime("350101000000Z"),
+        root_seed, root_seed,
+        [test_ext_basic_constraints(true, .Some(0u64)), test_ext_key_usage(0x04u8, 2u8)]
+    )
+    let inter_under_r0 = test_mint_ed25519_cert(
+        7u64, "PL Root0", "TestCA", "Inter R0", "TestCA",
+        test_der_utctime("220101000000Z"), test_der_utctime("350101000000Z"),
+        inter1_seed, root_seed,
+        [test_ext_basic_constraints(true, .Some(0u64)), test_ext_key_usage(0x04u8, 2u8)]
+    )
+    let leaf_under_ir0 = test_mint_ed25519_cert(
+        8u64, "Inter R0", "TestCA", "Leaf IR0", "TestSigner",
+        test_der_utctime("240101000000Z"), test_der_utctime("320101000000Z"),
+        leaf_seed, inter1_seed,
+        [
+            test_ext_basic_constraints(false, .None),
+            test_ext_key_usage(0x80u8, 7u8),
+            test_ext_eku(OID_EKU_EMAIL_PROTECTION, false)
+        ]
+    )
+    let root_pl0_pem = test_pem_from_ders([root_pl0])
+    let png_anchor_pl = test_build_signed_png_with_hard_binding(
+        [], [], [], [leaf_under_ir0, inter_under_r0], leaf_seed, "c2pa.hash.data"
+    )
+    let r_anchor_pl = analyze_c2pa(png_anchor_pl, root_pl0_pem)
+    assert r_anchor_pl.trust_status == .Invalid
+    assert contains_str(r_anchor_pl.validation_codes.failure, "signingCredential.invalid")
+
+    // 4. Trust anchor with pathLen=0 directly signing leaf (0 intermediates below) -> Trusted!
+    let direct_leaf = test_mint_ed25519_cert(
+        9u64, "PL Root0", "TestCA", "Direct Leaf", "TestSigner",
+        test_der_utctime("240101000000Z"), test_der_utctime("320101000000Z"),
+        leaf_seed, root_seed,
+        [
+            test_ext_basic_constraints(false, .None),
+            test_ext_key_usage(0x80u8, 7u8),
+            test_ext_eku(OID_EKU_EMAIL_PROTECTION, false)
+        ]
+    )
+    let png_direct = test_build_signed_png_with_hard_binding([], [], [], [direct_leaf], leaf_seed, "c2pa.hash.data")
+    let r_direct = analyze_c2pa(png_direct, root_pl0_pem)
+    assert r_direct.trust_status == .Trusted
+}
+
+test "embedded ancestor manifest verification: valid trusted vs untrusted vs forged sig vs forged assertion vs expired" {
+    provide { std.sys.SystemFs } {
+        let ai_png = read_fixture_bytes("tests/fixtures/images/ai-claim-test-root.png")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+
+        // Extract the real signed manifest box from ai-claim-test-root.png
+        let ext_ai = extract_container_c2pa(ai_png)
+        let parsed_ai = parse_jumbf_boxes(ext_ai.jumbf_bytes)
+        let .Some(sidx) = find_c2pa_store_box(parsed_ai.boxes) else { assert false; return }
+        let anc_box = parsed_ai.boxes[sidx].children[1]
+        let anc_raw_vec = std.bytes.Bytes.with_capacity(anc_box.raw_end - anc_box.raw_start)
+        anc_raw_vec.push_bytes(ext_ai.jumbf_bytes[anc_box.raw_start..anc_box.raw_end])
+        let valid_anc_raw = anc_raw_vec.into_vec()
+        let anc_label = "urn:uuid:a70fff2c-3ddd-4af4-9b37-c2daf6e9a2ea"
+
+        // Build Ed25519 root & leaf (valid 2022..2040) for the active manifest
+        let root_seed = test_seed(50u8)
+        let leaf_seed = test_seed(51u8)
+        let active_root = test_mint_ed25519_cert(
+            1u64, "Active Root", "ActiveCA", "Active Root", "ActiveCA",
+            test_der_utctime("220101000000Z"), test_der_utctime("400101000000Z"),
+            root_seed, root_seed,
+            [test_ext_basic_constraints(true, .None), test_ext_key_usage(0x04u8, 2u8)]
+        )
+        let active_leaf = test_mint_ed25519_cert(
+            2u64, "Active Root", "ActiveCA", "Active Signer", "ActiveOrg",
+            test_der_utctime("220101000000Z"), test_der_utctime("400101000000Z"),
+            leaf_seed, root_seed,
+            [
+                test_ext_basic_constraints(false, .None),
+                test_ext_key_usage(0x80u8, 7u8),
+                test_ext_eku(OID_EKU_EMAIL_PROTECTION, false)
+            ]
+        )
+
+        // Ingredient assertion pointing to embedded ancestor manifest
+        let ienc = cbor.Encoder.new()
+        ienc.map(3)
+        ienc.text("dc:title")
+        ienc.text("ai-source.png")
+        ienc.text("relationship")
+        ienc.text("parentOf")
+        ienc.text("c2pa_manifest")
+        ienc.map(1)
+        ienc.text("url")
+        ienc.text("self#jumbf=/c2pa/$anc_label")
+        let ing_box = make_cbor_assertion_jumb("c2pa.ingredient", ienc.finish())
+
+        // Combined trust PEM: active_root + test-roots.pem
+        let active_only_pem = test_pem_from_ders([active_root])
+        let both_pem_buf = std.bytes.Bytes.with_capacity(active_only_pem.len() + test_pem.len())
+        both_pem_buf.push_bytes(active_only_pem)
+        both_pem_buf.push_bytes(test_pem)
+        let both_pem = both_pem_buf.into_vec()
+
+        // 1. Valid ancestor manifest + both roots trusted -> Trusted + Trusted AI ingredient finding
+        let png_valid_anc = test_build_signed_png_with_hard_binding(
+            [ing_box.clone()],
+            ["c2pa.ingredient"],
+            [valid_anc_raw.clone()],
+            [active_leaf.clone()],
+            leaf_seed,
+            "c2pa.hash.data"
+        )
+        let r_both = analyze_c2pa(png_valid_anc, both_pem)
+        assert r_both.trust_status == .Trusted
+        assert r_both.validation_codes.failure.is_empty()
+        assert r_both.ingredients.len() == 1
+        assert r_both.ingredients[0].ai_related
+        let saw_trusted_ing = false
+        for f in r_both.findings {
+            if f.scope == .Ingredient && f.ai_related && f.validation == .Trusted {
+                saw_trusted_ing = true
+            }
+        }
+        assert saw_trusted_ing
+
+        // 2. Valid ancestor manifest, ONLY active root trusted (ancestor untrusted) -> ingredient finding is ValidUntrusted!
+        let r_anc_untrusted = analyze_c2pa(png_valid_anc, active_only_pem)
+        assert r_anc_untrusted.trust_status == .Trusted
+        let saw_untrusted_ing = false
+        for f in r_anc_untrusted.findings {
+            if f.scope == .Ingredient && f.ai_related {
+                assert f.validation == .ValidUntrusted
+                saw_untrusted_ing = true
+            }
+        }
+        assert saw_untrusted_ing
+
+        // 3. Forged ancestor COSE signature (flip 1 byte near end of ancestor's signature box) -> REJECTED (.Invalid)!
+        let forged_sig_anc = valid_anc_raw.clone()
+        let sig_tamper_pos = forged_sig_anc.len() - 12
+        forged_sig_anc[sig_tamper_pos] = forged_sig_anc[sig_tamper_pos] ^ 0xffu8
+        let png_forged_sig_anc = test_build_signed_png_with_hard_binding(
+            [ing_box.clone()],
+            ["c2pa.ingredient"],
+            [forged_sig_anc],
+            [active_leaf.clone()],
+            leaf_seed,
+            "c2pa.hash.data"
+        )
+        let r_forged_sig = analyze_c2pa(png_forged_sig_anc, both_pem)
+        assert r_forged_sig.trust_status == .Invalid
+        assert contains_str(r_forged_sig.validation_codes.failure, "ingredient.manifest.invalid")
+        assert contains_str(r_forged_sig.validation_codes.failure, "claimSignature.mismatch")
+        assert !r_forged_sig.ingredients[0].ai_related
+        let saw_invalid_ing_sig = false
+        for f in r_forged_sig.findings {
+            if f.scope == .Ingredient {
+                assert f.validation == .Invalid
+                saw_invalid_ing_sig = true
+            }
+        }
+        assert saw_invalid_ing_sig
+
+        // 4. Forged/corrupted ancestor assertion bytes (breaks ancestor assertion hash!) -> REJECTED (.Invalid)!
+        let forged_assert_anc = valid_anc_raw.clone()
+        let .Some(hit) = find_bytes_from(forged_assert_anc, b"trainedAlgorithmicMedia", 0) else { assert false; return }
+        forged_assert_anc[hit] = 'X'
+        let png_forged_assert_anc = test_build_signed_png_with_hard_binding(
+            [ing_box],
+            ["c2pa.ingredient"],
+            [forged_assert_anc],
+            [active_leaf],
+            leaf_seed,
+            "c2pa.hash.data"
+        )
+        let r_forged_assert = analyze_c2pa(png_forged_assert_anc, both_pem)
+        assert r_forged_assert.trust_status == .Invalid
+        assert contains_str(r_forged_assert.validation_codes.failure, "ingredient.manifest.invalid")
+        assert contains_str(r_forged_assert.validation_codes.failure, "assertion.hashedURI.mismatch")
+        assert !r_forged_assert.ingredients[0].ai_related
+        let saw_invalid_ing_assert = false
+        for f in r_forged_assert.findings {
+            if f.scope == .Ingredient {
+                assert f.validation == .Invalid
+                saw_invalid_ing_assert = true
+            }
+        }
+        assert saw_invalid_ing_assert
+
+        // 5. Expired ancestor cert (ancestor expires 2030-08-26; active Ed25519 cert valid through 2040; eval at 2031)
+        let r_anc_exp = analyze_c2pa_at_time(png_valid_anc, both_pem, 1_924_992_000)
+        assert r_anc_exp.trust_status == .Invalid
+        assert contains_str(r_anc_exp.validation_codes.failure, "signingCredential.expired")
+        assert contains_str(r_anc_exp.validation_codes.failure, "ingredient.manifest.invalid")
+    }
+}
+
+priv fn test_make_bmff_nested_cbor(digest: [u8]) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    enc.map(3)
+    enc.text("alg")
+    enc.text("sha256")
+    enc.text("exclusions")
+    enc.array(3)
+    enc.map(1)
+    enc.text("xpath")
+    enc.text("/uuid")
+    enc.map(1)
+    enc.text("xpath")
+    enc.text("/meta/iloc")
+    enc.map(1)
+    enc.text("xpath")
+    enc.text("/moov/trak")
+    enc.text("hash")
+    enc.bytes(digest)
+    enc.finish()
+}
+
+test "BMFF v1 vs v2 offset handling and nested /meta/iloc & /moov/trak xpaths" {
+    // Build synthetic ISOBMFF file:
+    //   0..16:   /ftyp (16 bytes)
+    //   16..40:  /uuid (24 bytes, excluded JUMBF placeholder)
+    //   40..108: /meta (68 bytes = 8B hdr + 4B FullBox + /meta/hdlr[16] + /meta/iloc[20] + /meta/iinf[20])
+    //   108..148:/moov (40 bytes = 8B hdr + /moov/mvhd[16] + /moov/trak[16])
+    //   148..164:/mdat (16 bytes)
+    let hdlr = std.bytes.Bytes.new()
+    hdlr.push_u32_be(16u32)
+    hdlr.push_bytes(b"hdlr")
+    hdlr.push_bytes(b"pict0000")
+
+    let iloc = std.bytes.Bytes.new()
+    iloc.push_u32_be(20u32)
+    iloc.push_bytes(b"iloc")
+    iloc.push_bytes(b"ILOC_EXCL_12")
+
+    let iinf = std.bytes.Bytes.new()
+    iinf.push_u32_be(20u32)
+    iinf.push_bytes(b"iinf")
+    iinf.push_bytes(b"IINF_KEEP_12")
+
+    let meta = std.bytes.Bytes.new()
+    meta.push_u32_be(68u32)
+    meta.push_bytes(b"meta")
+    meta.push_u32_be(0u32) // 4-byte FullBox version+flags
+    meta.push_bytes(hdlr.view_of())
+    meta.push_bytes(iloc.view_of())
+    meta.push_bytes(iinf.view_of())
+    assert meta.len() == 68
+
+    let mvhd = std.bytes.Bytes.new()
+    mvhd.push_u32_be(16u32)
+    mvhd.push_bytes(b"mvhd")
+    mvhd.push_bytes(b"MVHDKEEP")
+
+    let trak = std.bytes.Bytes.new()
+    trak.push_u32_be(16u32)
+    trak.push_bytes(b"trak")
+    trak.push_bytes(b"TRAKEXCL")
+
+    let moov = std.bytes.Bytes.new()
+    moov.push_u32_be(40u32)
+    moov.push_bytes(b"moov")
+    moov.push_bytes(mvhd.view_of())
+    moov.push_bytes(trak.view_of())
+    assert moov.len() == 40
+
+    let bmff = std.bytes.Bytes.new()
+    bmff.push_u32_be(16u32)
+    bmff.push_bytes(b"ftyp")
+    bmff.push_bytes(b"avif")
+    bmff.push_u32_be(0u32)
+    bmff.push_u32_be(24u32)
+    bmff.push_bytes(b"uuid")
+    bmff.push_bytes(UUID_BMFF_JUMBF)
+    bmff.push_bytes(meta.view_of())
+    bmff.push_bytes(moov.view_of())
+    bmff.push_u32_be(16u32)
+    bmff.push_bytes(b"mdat")
+    bmff.push_bytes(b"PIXELS01")
+    let bmff_vec = bmff.into_vec()
+    assert bmff_vec.len() == 164
+
+    // Exact slices:
+    //   ftyp: 0..16
+    //   uuid: 16..40 (excluded)
+    //   meta prefix (hdr+fullbox+hdlr): 40..68
+    //   meta/iloc: 68..88 (excluded!)
+    //   meta/iinf: 88..108
+    //   moov prefix (hdr+mvhd): 108..132
+    //   moov/trak: 132..148 (excluded!)
+    //   mdat: 148..164
+
+    // 1. BMFF v1 digest (NO 8-byte box offsets!)
+    let v1_in = std.bytes.Bytes.new()
+    v1_in.push_bytes(bmff_vec[0..16])
+    v1_in.push_bytes(bmff_vec[40..68])
+    v1_in.push_bytes(bmff_vec[88..108])
+    v1_in.push_bytes(bmff_vec[108..132])
+    v1_in.push_bytes(bmff_vec[148..164])
+    let v1_digest = std.crypto.sha256(v1_in.view_of())
+
+    // 2. BMFF v2 digest (WITH 8-byte BE file offsets per non-excluded root box!)
+    let v2_in = std.bytes.Bytes.new()
+    v2_in.push_u64_be(0u64)
+    v2_in.push_bytes(bmff_vec[0..16])
+    v2_in.push_u64_be(40u64)
+    v2_in.push_bytes(bmff_vec[40..68])
+    v2_in.push_bytes(bmff_vec[88..108])
+    v2_in.push_u64_be(108u64)
+    v2_in.push_bytes(bmff_vec[108..132])
+    v2_in.push_u64_be(148u64)
+    v2_in.push_bytes(bmff_vec[148..164])
+    let v2_digest = std.crypto.sha256(v2_in.view_of())
+
+    let cbor_v1 = test_make_bmff_nested_cbor(v1_digest)
+    let cbor_v2 = test_make_bmff_nested_cbor(v2_digest)
+    let uuid_excl: Vec<ByteRange> = [ByteRange { start: 16, length: 24 }]
+
+    // v1 succeeds without offsets AND rejects v2-offset hash!
+    let (v1_ok, v1_mal, _) = verify_bmff_hash_cbor_versioned(cbor_v1, "sha256", bmff_vec, uuid_excl, false)
+    assert v1_ok && !v1_mal
+    let (v1_wrong_ok, v1_wrong_mal, _) = verify_bmff_hash_cbor_versioned(cbor_v2, "sha256", bmff_vec, uuid_excl, false)
+    assert !v1_wrong_ok && !v1_wrong_mal
+
+    // v2 succeeds with offsets AND rejects v1-no-offset hash!
+    let (v2_ok, v2_mal, _) = verify_bmff_hash_cbor_versioned(cbor_v2, "sha256", bmff_vec, uuid_excl, true)
+    assert v2_ok && !v2_mal
+    let (v2_wrong_ok, v2_wrong_mal, _) = verify_bmff_hash_cbor_versioned(cbor_v1, "sha256", bmff_vec, uuid_excl, true)
+    assert !v2_wrong_ok && !v2_wrong_mal
+
+    // Mutating excluded nested boxes (/meta/iloc and /moov/trak) MUST still pass!
+    let mut_excluded = bmff_vec.clone()
+    mut_excluded[76] = mut_excluded[76] ^ 0xffu8 // inside /meta/iloc
+    mut_excluded[142] = mut_excluded[142] ^ 0xffu8 // inside /moov/trak
+    let (ex_v1_ok, ex_v1_mal, _) = verify_bmff_hash_cbor_versioned(cbor_v1, "sha256", mut_excluded, uuid_excl, false)
+    assert ex_v1_ok && !ex_v1_mal
+    let (ex_v2_ok, ex_v2_mal, _) = verify_bmff_hash_cbor_versioned(cbor_v2, "sha256", mut_excluded, uuid_excl, true)
+    assert ex_v2_ok && !ex_v2_mal
+
+    // Mutating non-excluded nested /meta/iinf MUST fail integrity!
+    let mut_iinf = bmff_vec.clone()
+    mut_iinf[100] = mut_iinf[100] ^ 0xffu8
+    let (bad_iinf_v1, bad_iinf_mal1, _) = verify_bmff_hash_cbor_versioned(cbor_v1, "sha256", mut_iinf, uuid_excl, false)
+    assert !bad_iinf_v1 && !bad_iinf_mal1
+    let (bad_iinf_v2, bad_iinf_mal2, _) = verify_bmff_hash_cbor_versioned(cbor_v2, "sha256", mut_iinf, uuid_excl, true)
+    assert !bad_iinf_v2 && !bad_iinf_mal2
+
+    // Full end-to-end analyze_c2pa on synthetic AVIF using `c2pa.hash.bmff` (v1, NO offsets) with nested /meta/iloc!
+    let root_seed = test_seed(60u8)
+    let leaf_seed = test_seed(61u8)
+    let root_cert = test_mint_ed25519_cert(
+        1u64, "BMFF Root", "TestCA", "BMFF Root", "TestCA",
+        test_der_utctime("220101000000Z"), test_der_utctime("350101000000Z"),
+        root_seed, root_seed,
+        [test_ext_basic_constraints(true, .None), test_ext_key_usage(0x04u8, 2u8)]
+    )
+    let leaf_cert = test_mint_ed25519_cert(
+        2u64, "BMFF Root", "TestCA", "BMFF Signer", "TestSigner",
+        test_der_utctime("240101000000Z"), test_der_utctime("320101000000Z"),
+        leaf_seed, root_seed,
+        [
+            test_ext_basic_constraints(false, .None),
+            test_ext_key_usage(0x80u8, 7u8),
+            test_ext_eku(OID_EKU_EMAIL_PROTECTION, false)
+        ]
+    )
+    let root_pem = test_pem_from_ders([root_cert])
+
+    // Build AVIF: ftyp(16) + uuid(JUMBF) + meta(68) + moov(40) + mdat(16).
+    // Note for BMFF v1 (no offsets), excluding /uuid, /meta/iloc, /moov/trak hashes the exact same v1_in bytes!
+    let bmff_v1_box = make_cbor_assertion_jumb("c2pa.hash.bmff", cbor_v1)
+    let mbox_v1 = test_build_signed_manifest_jumb(
+        "urn:uuid:bmff-v1", [bmff_v1_box], ["c2pa.hash.bmff"], [leaf_cert.clone()], leaf_seed
+    )
+    let store_v1 = test_make_jumb_box(UUID_C2PA_STORE, "c2pa", [move mbox_v1])
+    let avif_v1 = std.bytes.Bytes.new()
+    avif_v1.push_bytes(bmff_vec[0..16]) // ftyp
+    let uuid_len = 8 + 16 + 4 + 9 + store_v1.len()
+    avif_v1.push_u32_be(uuid_len.to_u32())
+    avif_v1.push_bytes(b"uuid")
+    avif_v1.push_bytes(UUID_BMFF_JUMBF)
+    avif_v1.push_u32_be(0u32)
+    avif_v1.push_bytes(b"manifest\x00")
+    avif_v1.push_bytes(store_v1)
+    avif_v1.push_bytes(bmff_vec[40..]) // meta + moov + mdat
+    let r_avif_v1 = analyze_c2pa(avif_v1.view_of(), root_pem)
+    assert r_avif_v1.manifest_present
+    assert r_avif_v1.trust_status == .Trusted
+    assert contains_str(r_avif_v1.validation_codes.success, "assertion.bmffHash.match")
+    assert contains_str(r_avif_v1.validation_codes.success, "signingCredential.trusted")
+
+    // Full end-to-end analyze_c2pa on synthetic AVIF using `c2pa.hash.bmff.v2` (WITH 8-byte root offsets)
+    // and nested /meta/iloc & /moov/trak exclusions!
+    // Place uuid at end of file (offset 140) so ftyp(0), meta(16), moov(84), mdat(124) have fixed offsets!
+    let v2_e2e_in = std.bytes.Bytes.new()
+    v2_e2e_in.push_u64_be(0u64)
+    v2_e2e_in.push_bytes(bmff_vec[0..16]) // ftyp at 0
+    v2_e2e_in.push_u64_be(16u64)
+    v2_e2e_in.push_bytes(bmff_vec[40..68]) // meta hdr+hdlr at 16..44
+    v2_e2e_in.push_bytes(bmff_vec[88..108]) // meta/iinf at 64..84 (skipping /meta/iloc at 44..64)
+    v2_e2e_in.push_u64_be(84u64)
+    v2_e2e_in.push_bytes(bmff_vec[108..132]) // moov hdr+mvhd at 84..108 (skipping /moov/trak at 108..124)
+    v2_e2e_in.push_u64_be(124u64)
+    v2_e2e_in.push_bytes(bmff_vec[148..164]) // mdat at 124..140
+    let v2_e2e_digest = std.crypto.sha256(v2_e2e_in.view_of())
+    let bmff_v2_box = make_cbor_assertion_jumb("c2pa.hash.bmff.v2", test_make_bmff_nested_cbor(v2_e2e_digest))
+    let mbox_v2 = test_build_signed_manifest_jumb(
+        "urn:uuid:bmff-v2", [bmff_v2_box], ["c2pa.hash.bmff.v2"], [leaf_cert], leaf_seed
+    )
+    let store_v2 = test_make_jumb_box(UUID_C2PA_STORE, "c2pa", [move mbox_v2])
+    let avif_v2 = std.bytes.Bytes.new()
+    avif_v2.push_bytes(bmff_vec[0..16]) // ftyp (0..16)
+    avif_v2.push_bytes(bmff_vec[40..]) // meta(16..84) + moov(84..124) + mdat(124..140)
+    let uuid_v2_len = 8 + 16 + 4 + 9 + store_v2.len()
+    avif_v2.push_u32_be(uuid_v2_len.to_u32())
+    avif_v2.push_bytes(b"uuid")
+    avif_v2.push_bytes(UUID_BMFF_JUMBF)
+    avif_v2.push_u32_be(0u32)
+    avif_v2.push_bytes(b"manifest\x00")
+    avif_v2.push_bytes(store_v2)
+    let avif_v2_vec = avif_v2.into_vec()
+    let r_avif_v2 = analyze_c2pa(avif_v2_vec, root_pem)
+    assert r_avif_v2.manifest_present
+    assert r_avif_v2.trust_status == .Trusted
+    assert contains_str(r_avif_v2.validation_codes.success, "assertion.bmffHash.match")
+
+    // Tamper 1 byte inside /meta/iinf (offset 72) in avif_v2 -> Invalid + assertion.bmffHash.mismatch!
+    let avif_v2_bad = avif_v2_vec.clone()
+    avif_v2_bad[72] = avif_v2_bad[72] ^ 0xffu8
+    let r_avif_v2_bad = analyze_c2pa(avif_v2_bad, root_pem)
+    assert r_avif_v2_bad.trust_status == .Invalid
+    assert contains_str(r_avif_v2_bad.validation_codes.failure, "assertion.bmffHash.mismatch")
+}
+
+test "c2pa.hash.boxes and c2pa.hash.collection.data report honest Incomplete without claim.hardBindings.missing" {
+    let root_seed = test_seed(70u8)
+    let leaf_seed = test_seed(71u8)
+    let root_cert = test_mint_ed25519_cert(
+        1u64, "Boxes Root", "TestCA", "Boxes Root", "TestCA",
+        test_der_utctime("220101000000Z"), test_der_utctime("350101000000Z"),
+        root_seed, root_seed,
+        [test_ext_basic_constraints(true, .None), test_ext_key_usage(0x04u8, 2u8)]
+    )
+    let leaf_cert = test_mint_ed25519_cert(
+        2u64, "Boxes Root", "TestCA", "Boxes Signer", "TestSigner",
+        test_der_utctime("240101000000Z"), test_der_utctime("320101000000Z"),
+        leaf_seed, root_seed,
+        [
+            test_ext_basic_constraints(false, .None),
+            test_ext_key_usage(0x80u8, 7u8),
+            test_ext_eku(OID_EKU_EMAIL_PROTECTION, false)
+        ]
+    )
+    let root_pem = test_pem_from_ders([root_cert])
+
+    // 1. c2pa.hash.boxes -> Incomplete + assertion.boxesHash.unsupported (NOT claim.hardBindings.missing!)
+    let png_boxes = test_build_signed_png_with_hard_binding(
+        [], [], [], [leaf_cert.clone()], leaf_seed, "c2pa.hash.boxes"
+    )
+    let r_boxes = analyze_c2pa(png_boxes, root_pem)
+    assert r_boxes.manifest_present
+    assert r_boxes.trust_status == .Incomplete
+    assert contains_str(r_boxes.validation_codes.success, "claimSignature.validated")
+    assert contains_str(r_boxes.validation_codes.success, "signingCredential.trusted")
+    assert contains_str(r_boxes.validation_codes.informational, "assertion.boxesHash.unsupported")
+    assert !contains_str(r_boxes.validation_codes.failure, "claim.hardBindings.missing")
+    assert r_boxes.validation_codes.failure.is_empty()
+    assert any_str_contains(r_boxes.limitations, "c2pa.hash.boxes")
+
+    // 2. c2pa.hash.collection.data -> Incomplete + assertion.collectionHash.unsupported
+    let png_coll = test_build_signed_png_with_hard_binding(
+        [], [], [], [leaf_cert], leaf_seed, "c2pa.hash.collection.data"
+    )
+    let r_coll = analyze_c2pa(png_coll, root_pem)
+    assert r_coll.manifest_present
+    assert r_coll.trust_status == .Incomplete
+    assert contains_str(r_coll.validation_codes.informational, "assertion.collectionHash.unsupported")
+    assert !contains_str(r_coll.validation_codes.failure, "claim.hardBindings.missing")
+    assert r_coll.validation_codes.failure.is_empty()
+    assert any_str_contains(r_coll.limitations, "c2pa.hash.collection.data")
+}

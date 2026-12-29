@@ -1,0 +1,658 @@
+namespace prov_forensics
+
+// Builds a structurally valid synthetic `PQNT` v1 weight binary with exact 31-tensor
+// architecture of `poster-quad-v1.bin` and deterministic zero weights + presence bias.
+priv fn build_synthetic_pqnt_v1(presence_bias: f32) -> Vec<u8> {
+    let specs: [(u16, u16, u8, u8, u8, u8); 31] = [
+        (24u16, 3u16, 3u8, 3u8, 2u8, 1u8),
+        (24u16, 24u16, 3u8, 3u8, 2u8, 24u8),
+        (32u16, 24u16, 1u8, 1u8, 1u8, 1u8),
+        (32u16, 32u16, 3u8, 3u8, 1u8, 32u8),
+        (32u16, 32u16, 1u8, 1u8, 1u8, 1u8),
+        (32u16, 32u16, 3u8, 3u8, 2u8, 32u8),
+        (56u16, 32u16, 1u8, 1u8, 1u8, 1u8),
+        (56u16, 56u16, 3u8, 3u8, 1u8, 56u8),
+        (56u16, 56u16, 1u8, 1u8, 1u8, 1u8),
+        (56u16, 56u16, 3u8, 3u8, 2u8, 56u8),
+        (88u16, 56u16, 1u8, 1u8, 1u8, 1u8),
+        (88u16, 88u16, 3u8, 3u8, 1u8, 88u8),
+        (88u16, 88u16, 1u8, 1u8, 1u8, 1u8),
+        (88u16, 88u16, 3u8, 3u8, 1u8, 88u8),
+        (88u16, 88u16, 1u8, 1u8, 1u8, 1u8),
+        (88u16, 88u16, 3u8, 3u8, 2u8, 88u8),
+        (128u16, 88u16, 1u8, 1u8, 1u8, 1u8),
+        (128u16, 128u16, 3u8, 3u8, 1u8, 128u8),
+        (128u16, 128u16, 1u8, 1u8, 1u8, 1u8),
+        (64u16, 256u16, 1u8, 1u8, 1u8, 1u8),
+        (1u16, 64u16, 1u8, 1u8, 1u8, 1u8),
+        (64u16, 216u16, 1u8, 1u8, 1u8, 1u8),
+        (64u16, 64u16, 3u8, 3u8, 1u8, 64u8),
+        (64u16, 64u16, 1u8, 1u8, 1u8, 1u8),
+        (40u16, 120u16, 1u8, 1u8, 1u8, 1u8),
+        (40u16, 40u16, 3u8, 3u8, 1u8, 40u8),
+        (40u16, 40u16, 1u8, 1u8, 1u8, 1u8),
+        (32u16, 72u16, 1u8, 1u8, 1u8, 1u8),
+        (32u16, 32u16, 3u8, 3u8, 1u8, 32u8),
+        (32u16, 32u16, 1u8, 1u8, 1u8, 1u8),
+        (5u16, 32u16, 1u8, 1u8, 1u8, 1u8),
+    ]
+
+    let out = std.bytes.Bytes.with_capacity(POSTER_QUAD_NET_BYTES)
+    out.push_str("PQNT")
+    out.push_u16_le(1u16)
+    out.push_u16_le(31u16)
+
+    let scale_f: f32 = 0.001
+    let scale_bits = std.f32.to_bits(scale_f)
+    let zero_f: f32 = 0.0
+    let zero_bits = std.f32.to_bits(zero_f)
+    let pres_bits = std.f32.to_bits(presence_bias)
+
+    for idx in 0u64..31u64 {
+        let (o, ic, kh, kw, s, g) = specs[idx]
+        out.push_u16_le(o)
+        out.push_u16_le(ic)
+        out.push_byte(kh)
+        out.push_byte(kw)
+        out.push_byte(s)
+        out.push_byte(g)
+        for _ in 0u16..o { out.push_u32_le(scale_bits) }
+        for _ in 0u16..o {
+            out.push_u32_le(if idx == 20u64 { pres_bits } else { zero_bits })
+        }
+        let w_cnt = o.to_u64() * (ic.to_u64() / g.to_u64()) * kh.to_u64() * kw.to_u64()
+        for _ in 0u64..w_cnt { out.push_byte(0u8) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "recapture detailed: multi-patch CMYK rosette, screen pixel grid, clean scene & Hough poster quad" {
+    // 1. Multi-patch synthetic CMYK halftone print (320x320 -> 5 patches of 128x128)
+    // Cyan @ 15 deg, Magenta @ 75 deg, Black @ 45 deg + lifted black ink floor & gentle room-light ramp
+    let w = 320u64
+    let h = 320u64
+    let cmyk_pix: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let freq = 0.19
+    let a15 = (15.0 * std.f64.PI) / 180.0
+    let a45 = (45.0 * std.f64.PI) / 180.0
+    let a75 = (75.0 * std.f64.PI) / 180.0
+    let tau = 2.0 * std.f64.PI
+
+    for y in 0u64..h {
+        let yf = y.to_f64()
+        for x in 0u64..w {
+            let xf = x.to_f64()
+            let ramp = 18.0 * (xf / w.to_f64() - 0.5) + 12.0 * (yf / h.to_f64() - 0.5)
+            let base = 128.0 + 48.0 * std.f64.sin(xf * 0.03) * std.f64.cos(yf * 0.03) + ramp
+            let k_dot = 26.0 * std.f64.cos(tau * freq * (xf * std.f64.cos(a45) + yf * std.f64.sin(a45)))
+            let cb_dot = 24.0 * std.f64.cos(tau * freq * (xf * std.f64.cos(a15) + yf * std.f64.sin(a15)))
+            let cr_dot = 24.0 * std.f64.cos(tau * freq * (xf * std.f64.cos(a75) + yf * std.f64.sin(a75)))
+            let yv = clamp_f64(base + k_dot, 22.0, 232.0)
+            let r = clamp_byte_f64(yv + 1.402 * cr_dot)
+            let g = clamp_byte_f64(yv - 0.344136 * cb_dot - 0.714136 * cr_dot)
+            let b = clamp_byte_f64(yv + 1.772 * cb_dot)
+            cmyk_pix.push(r)
+            cmyk_pix.push(g)
+            cmyk_pix.push(b)
+            cmyk_pix.push(255u8)
+        }
+    }
+    let cmyk_img = image.Image { w: 320u32, h: 320u32, pixels: move cmyk_pix }
+    let rec_cmyk = analyze_recapture_detailed(cmyk_img, .None)
+    assert rec_cmyk.active_patches == 5u32
+    assert rec_cmyk.patches.len() == 5u64
+    assert rec_cmyk.halftone.max_distinct_angles >= 3u32
+    assert rec_cmyk.halftone.patches_with_rosette >= 3u32
+    assert rec_cmyk.halftone.chroma_luma_angle_offset_deg >= 12.0
+    assert rec_cmyk.halftone.frequency_consistency >= 0.8
+    assert rec_cmyk.tonal_illumination.planar_gradient_span >= 8.0
+    assert rec_cmyk.likelihood_tier == "likely-print-recapture"
+    assert rec_cmyk.surface_classification == "likely-print"
+
+    // 2. Axis-aligned LCD screen subpixel grid (non-JPEG period = 5 px, high blue HF)
+    let scr_pix: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    for y in 0u64..h {
+        let yf = y.to_f64()
+        let gy = 26.0 * std.f64.cos(tau * yf / 5.0)
+        for x in 0u64..w {
+            let xf = x.to_f64()
+            let gx = 28.0 * std.f64.cos(tau * xf / 5.0)
+            let base = 128.0 + 45.0 * std.f64.sin(xf * 0.02 + yf * 0.02)
+            scr_pix.push(clamp_byte_f64(base + gx + gy))
+            scr_pix.push(clamp_byte_f64(base + 0.7 * gx + 0.7 * gy))
+            scr_pix.push(clamp_byte_f64(base + 1.4 * gx + 1.4 * gy))
+            scr_pix.push(255u8)
+        }
+    }
+    let scr_img = image.Image { w: 320u32, h: 320u32, pixels: move scr_pix }
+    let rec_scr = analyze_recapture_detailed(scr_img, .None)
+    assert rec_scr.screen_vs_print.axial_grid_peak_ratio >= 8.0
+    assert rec_scr.surface_classification == "likely-screen"
+
+    // 3. Clean natural image -> none
+    let clean = make_natural_scene(256u32, 256u32)
+    let rec_clean = analyze_recapture_detailed(clean, .None)
+    assert rec_clean.likelihood_tier == "none"
+
+    // 4. Edge/Hough `detect_poster_quad` on bright tilted framed poster over dark wall
+    let pw = 240u32
+    let ph = 180u32
+    let true_q = PosterQuad {
+        tl: Point2D { x: 0.20, y: 0.16 }
+        tr: Point2D { x: 0.80, y: 0.20 }
+        br: Point2D { x: 0.84, y: 0.84 }
+        bl: Point2D { x: 0.16, y: 0.80 }
+    }
+    let true_px = PosterQuad {
+        tl: Point2D { x: true_q.tl.x * 239.0, y: true_q.tl.y * 179.0 }
+        tr: Point2D { x: true_q.tr.x * 239.0, y: true_q.tr.y * 179.0 }
+        br: Point2D { x: true_q.br.x * 239.0, y: true_q.br.y * 179.0 }
+        bl: Point2D { x: true_q.bl.x * 239.0, y: true_q.bl.y * 179.0 }
+    }
+    let .Some(h_map) = compute_homography_between_quads(true_px, PosterQuad.full_frame()) else {
+        assert false
+        return
+    }
+    let wall_pix: Vec<u8> = Vec.with_capacity(pw.to_u64() * ph.to_u64() * 4u64)
+    for y in 0u64..ph.to_u64() {
+        for x in 0u64..pw.to_u64() {
+            let inside = match apply_homography(h_map.forward, x.to_f64(), y.to_f64()) {
+                .Some(pt) => pt.x >= 0.0 && pt.x <= 1.0 && pt.y >= 0.0 && pt.y <= 1.0
+                .None => false
+            }
+            if inside {
+                wall_pix.push(236u8)
+                wall_pix.push(230u8)
+                wall_pix.push(220u8)
+            } else {
+                wall_pix.push(44u8)
+                wall_pix.push(48u8)
+                wall_pix.push(54u8)
+            }
+            wall_pix.push(255u8)
+        }
+    }
+    let poster_img = image.Image { w: pw, h: ph, pixels: move wall_pix }
+    let det_q = detect_poster_quad(poster_img)
+    assert det_q.detected
+    assert det_q.confidence >= 0.56
+    assert std.f64.hypot(det_q.quad.tl.x - true_q.tl.x, det_q.quad.tl.y - true_q.tl.y) < 0.05
+    assert std.f64.hypot(det_q.quad.br.x - true_q.br.x, det_q.quad.br.y - true_q.br.y) < 0.05
+}
+
+test "screenshot crop: synthetic social-feed & letterbox phone screenshots + anti-FP guards" {
+    // 1. Synthetic dark-mode phone social-feed screenshot (320x680, aspect 2.125)
+    let w = 320u64
+    let h = 680u64
+    let pix: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let rng = 998877u64
+    for y in 0u64..h {
+        for x in 0u64..w {
+            // Default dark mobile UI canvas (#101216)
+            let r = 16u8
+            let g = 18u8
+            let b = 22u8
+
+            // Status bar + app header text/icons in top rows (y = 14..26, 60..76)
+            if (y >= 14u64 && y <= 24u64) || (y >= 62u64 && y <= 74u64) {
+                if (x >= 20u64 && x <= 300u64) && ((x / 8u64) & 1u64) == 0u64 && (x % 36u64) < 20u64 {
+                    r = 235u8
+                    g = 235u8
+                    b = 240u8
+                }
+            }
+
+            // Embedded vibrant textured photo card (y = 136..496, x = 16..304)
+            if y >= 136u64 && y < 496u64 && x >= 16u64 && x < 304u64 {
+                rng = (rng * 1_664_525u64 + 1_013_904_223u64) & 0xFFFF_FFFFu64
+                let n = ((rng >> 18u64) & 31u64).to_f64()
+                let xf = (x - 16u64).to_f64() / 288.0
+                let yf = (y - 136u64).to_f64() / 360.0
+                r = clamp_byte_f64(75.0 + 135.0 * xf + 25.0 * std.f64.sin(yf * 8.0) + n)
+                g = clamp_byte_f64(60.0 + 120.0 * yf + 30.0 * std.f64.cos(xf * 7.0) + n)
+                b = clamp_byte_f64(185.0 - 110.0 * xf + 20.0 * std.f64.sin((xf + yf) * 6.0) + n)
+            }
+
+            // Bottom action icons + nav chrome rows (y = 530..544, 625..639)
+            if (y >= 530u64 && y <= 544u64) || (y >= 625u64 && y <= 639u64) {
+                if (x >= 24u64 && x <= 296u64) && ((x / 10u64) & 1u64) == 0u64 && (x % 42u64) < 22u64 {
+                    r = 225u8
+                    g = 225u8
+                    b = 232u8
+                }
+            }
+
+            pix.push(r)
+            pix.push(g)
+            pix.push(b)
+            pix.push(255u8)
+        }
+    }
+    let phone_img = image.Image { w: 320u32, h: 680u32, pixels: move pix }
+    let phone_png = image.png_encode(phone_img)?
+
+    let .Some(sc) = detect_screenshot_crop(phone_png.view_of(), ScreenshotCropOptions {}) else {
+        assert false
+        return
+    }
+    assert sc.detected
+    assert sc.confidence >= 0.58
+    assert sc.kind == "social-feed" || sc.kind == "mixed-chrome"
+    assert sc.chrome_theme == "dark"
+    assert sc.crop_y >= 128u32 && sc.crop_y <= 144u32
+    assert sc.crop_h >= 344u32 && sc.crop_h <= 372u32
+    assert sc.crop_x >= 10u32 && sc.crop_x <= 24u32
+    if sc.cropped_png is .Some(cpng) {
+        assert is_valid_png_bytes(cpng.view_of())
+        assert probe_dimensions(cpng.view_of()) == .Some((sc.crop_w, sc.crop_h))
+    } else {
+        assert false
+    }
+
+    // Anti-FP guards: camera EXIF & print recapture suppress screenshot auto-crop cleanly
+    let sc_cam = detect_screenshot_crop_from_image(phone_img, ScreenshotCropOptions { has_camera_exif: true })
+    assert !sc_cam.detected && sc_cam.reason == "camera-exif-present"
+    let sc_print = detect_screenshot_crop_from_image(phone_img, ScreenshotCropOptions { recapture_likely_print: true })
+    assert !sc_print.detected && sc_print.reason == "print-recapture-detected"
+
+    // 2. Synthetic letterbox fullscreen viewer screenshot (solid black bars top & bottom)
+    let lb_pix: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let rng2 = 551122u64
+    for y in 0u64..h {
+        for x in 0u64..w {
+            if y >= 170u64 && y < 510u64 {
+                rng2 = (rng2 * 1_664_525u64 + 1_013_904_223u64) & 0xFFFF_FFFFu64
+                let n = ((rng2 >> 18u64) & 31u64).to_f64()
+                lb_pix.push(clamp_byte_f64(90.0 + (x.to_f64() / 320.0) * 110.0 + n))
+                lb_pix.push(clamp_byte_f64(100.0 + ((y - 170u64).to_f64() / 340.0) * 90.0 + n))
+                lb_pix.push(clamp_byte_f64(160.0 - (x.to_f64() / 320.0) * 80.0 + n))
+            } else {
+                lb_pix.push(0u8)
+                lb_pix.push(0u8)
+                lb_pix.push(0u8)
+            }
+            lb_pix.push(255u8)
+        }
+    }
+    let lb_img = image.Image { w: 320u32, h: 680u32, pixels: move lb_pix }
+    let sc_lb = detect_screenshot_crop_from_image(lb_img, ScreenshotCropOptions {})
+    assert sc_lb.detected
+    assert sc_lb.kind == "letterbox"
+    assert sc_lb.crop_y >= 165u32 && sc_lb.crop_y <= 175u32
+    assert sc_lb.crop_h >= 330u32 && sc_lb.crop_h <= 350u32
+    assert sc_lb.cropped_png is .Some(_)
+}
+
+test "perspective rectify: DLT homography, bilinear/bicubic unwarp, FFT-notch descreening & artwork crop" {
+    // 1. Homography exact corner round-trip & degenerate rejection
+    let tilted = PosterQuad {
+        tl: Point2D { x: 40.0, y: 30.0 }
+        tr: Point2D { x: 200.0, y: 42.0 }
+        br: Point2D { x: 215.0, y: 170.0 }
+        bl: Point2D { x: 25.0, y: 158.0 }
+    }
+    let .Some(h_res) = compute_homography(tilted, 160u32, 120u32) else {
+        assert false
+        return
+    }
+    let .Some(p_tl) = apply_homography(h_res.forward, 40.0, 30.0) else {
+        assert false
+        return
+    }
+    let .Some(p_br) = apply_homography(h_res.forward, 215.0, 170.0) else {
+        assert false
+        return
+    }
+    assert std.f64.hypot(p_tl.x, p_tl.y) < 0.01
+    assert std.f64.hypot(p_br.x - 159.0, p_br.y - 119.0) < 0.01
+    // Degenerate collinear quad rejected
+    let bad_q = PosterQuad {
+        tl: Point2D { x: 0.0, y: 0.0 }
+        tr: Point2D { x: 50.0, y: 0.0 }
+        br: Point2D { x: 100.0, y: 0.0 }
+        bl: Point2D { x: 0.0, y: 50.0 }
+    }
+    assert compute_homography(bad_q, 64u32, 64u32) is .None
+
+    // 2. Render warped poster (distinct colored quadrants) and unwarp back via bilinear & bicubic
+    let sw = 240u32
+    let sh = 200u32
+    let .Some(h_unit) = compute_homography_between_quads(tilted, PosterQuad.full_frame()) else {
+        assert false
+        return
+    }
+    let warped_pix: Vec<u8> = Vec.with_capacity(sw.to_u64() * sh.to_u64() * 4u64)
+    for y in 0u64..sh.to_u64() {
+        for x in 0u64..sw.to_u64() {
+            let (r, g, b): (u8, u8, u8) = match apply_homography(h_unit.forward, x.to_f64(), y.to_f64()) {
+                .Some(pt) if pt.x >= 0.0 && pt.x <= 1.0 && pt.y >= 0.0 && pt.y <= 1.0 => {
+                    if pt.x < 0.5 && pt.y < 0.5 {
+                        (220u8, 40u8, 40u8)
+                    } else if pt.x >= 0.5 && pt.y < 0.5 {
+                        (40u8, 210u8, 40u8)
+                    } else if pt.x < 0.5 {
+                        (40u8, 60u8, 220u8)
+                    } else {
+                        (230u8, 210u8, 50u8)
+                    }
+                }
+                _ => (20u8, 20u8, 20u8)
+            }
+            warped_pix.push(r)
+            warped_pix.push(g)
+            warped_pix.push(b)
+            warped_pix.push(255u8)
+        }
+    }
+    let warped_img = image.Image { w: sw, h: sh, pixels: move warped_pix }
+    let warped_png = image.png_encode(warped_img)?
+
+    let .Some(rect_bi) = rectify_poster_bytes(warped_png.view_of(), tilted, RectifyOptions {
+        output_width: .Some(128u32)
+        output_height: .Some(128u32)
+        coordinate_mode: .Pixels
+        interpolation: .Bilinear
+    }) else {
+        assert false
+        return
+    }
+    assert is_valid_png_bytes(rect_bi.png.view_of())
+    assert rect_bi.image.w == 128u32 && rect_bi.image.h == 128u32
+    // Verify top-left quadrant is red and bottom-right quadrant is yellow after unwarping!
+    let p_tl_idx = (32u64 * 128u64 + 32u64) * 4u64
+    let p_br_idx = (96u64 * 128u64 + 96u64) * 4u64
+    assert rect_bi.image.pixels[p_tl_idx] > 180u8 && rect_bi.image.pixels[p_tl_idx + 1u64] < 80u8
+    assert rect_bi.image.pixels[p_br_idx] > 180u8 && rect_bi.image.pixels[p_br_idx + 1u64] > 170u8 && rect_bi.image.pixels[p_br_idx + 2u64] < 90u8
+
+    let .Some(rect_cu) = rectify_poster_region(warped_img, tilted, RectifyOptions {
+        output_width: .Some(96u32)
+        output_height: .Some(96u32)
+        coordinate_mode: .Pixels
+        interpolation: .Bicubic
+    }) else {
+        assert false
+        return
+    }
+    assert is_valid_png_bytes(rect_cu.png.view_of())
+
+    // 3. WOLA FFT-notch halftone descreening attenuates angled sinusoidal halftone dots
+    let ht_w = 160u64
+    let ht_h = 160u64
+    let ht_pix: Vec<u8> = Vec.with_capacity(ht_w * ht_h * 4u64)
+    let tau = 2.0 * std.f64.PI
+    for y in 0u64..ht_h {
+        let yf = y.to_f64()
+        for x in 0u64..ht_w {
+            let xf = x.to_f64()
+            let base = 128.0 + 30.0 * std.f64.sin(xf * 0.04) + 16.0 * (xf / ht_w.to_f64() - 0.5)
+            let dot = 28.0 * std.f64.cos(tau * (xf * 24.0 + yf * 18.0) / 128.0)
+            let v = clamp_byte_f64(base + dot)
+            ht_pix.push(v)
+            ht_pix.push(v)
+            ht_pix.push(v)
+            ht_pix.push(255u8)
+        }
+    }
+    let ht_img = image.Image { w: 160u32, h: 160u32, pixels: move ht_pix }
+    let .Some(ds) = descreen_halftone(ht_img, DescreenOptions { method: .FftNotch, flatten_illumination: true }) else {
+        assert false
+        return
+    }
+    assert is_valid_png_bytes(ds.png.view_of())
+    assert ds.applied_notches > 0u32
+    assert ds.peak_attenuation_db > 5.0
+    assert ds.illumination_flattened
+
+    let .Some(ds_lp) = descreen_halftone(ht_img, DescreenOptions { method: .Lowpass, flatten_illumination: false }) else {
+        assert false
+        return
+    }
+    assert is_valid_png_bytes(ds_lp.png.view_of())
+
+    // 4. Inner-artwork crop strips wide white poster borders and projects back onto source quad
+    let fw = 200u64
+    let fh = 240u64
+    let framed_pix: Vec<u8> = Vec.with_capacity(fw * fh * 4u64)
+    let rng = 123123u64
+    for y in 0u64..fh {
+        for x in 0u64..fw {
+            if x >= 32u64 && x < 168u64 && y >= 40u64 && y < 200u64 {
+                rng = (rng * 1_664_525u64 + 1_013_904_223u64) & 0xFFFF_FFFFu64
+                let n = ((rng >> 18u64) & 63u64).to_f64()
+                framed_pix.push(clamp_byte_f64(60.0 + x.to_f64() * 0.7 + n))
+                framed_pix.push(clamp_byte_f64(40.0 + y.to_f64() * 0.6 + n))
+                framed_pix.push(clamp_byte_f64(180.0 - x.to_f64() * 0.5 + n))
+            } else {
+                framed_pix.push(244u8)
+                framed_pix.push(244u8)
+                framed_pix.push(244u8)
+            }
+            framed_pix.push(255u8)
+        }
+    }
+    let framed_img = image.Image { w: 200u32, h: 240u32, pixels: move framed_pix }
+    let art = detect_poster_artwork_crop(framed_img, .Some(PosterQuad.full_frame()))
+    assert art.detected
+    assert art.removed_area_fraction > 0.35
+    assert art.mapped_quad is .Some(_)
+
+    // End-to-end rectify_and_descreen_poster
+    let .Some(pipe) = rectify_and_descreen_poster(
+        warped_png.view_of(),
+        PosterQuad {
+            tl: Point2D { x: 40.0 / 239.0, y: 30.0 / 199.0 }
+            tr: Point2D { x: 200.0 / 239.0, y: 42.0 / 199.0 }
+            br: Point2D { x: 215.0 / 239.0, y: 170.0 / 199.0 }
+            bl: Point2D { x: 25.0 / 239.0, y: 158.0 / 199.0 }
+        },
+        RectifyPipelineOptions { descreen: true, crop_artwork: false },
+    ) else {
+        assert false
+        return
+    }
+    assert is_valid_png_bytes(pipe.rectified_png.view_of())
+}
+
+test "PosterQuadNet: PQNT v1 parser, pure-Blood CPU forward pass, edge snapping & integrity checks" {
+    // 1. Corrupted/truncated/bad-magic buffers rejected cleanly
+    assert parse_poster_quad_weights([]) is .None
+    assert parse_poster_quad_weights([0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 31u8, 0u8]) is .None
+    let synth = build_synthetic_pqnt_v1(2.2)
+    assert synth.len() == POSTER_QUAD_NET_BYTES
+    assert parse_poster_quad_weights(synth[0u64..(synth.len() - 10u64)]) is .None
+    assert !verify_poster_quad_weights_bytes(synth.view_of())
+
+    // 2. Full 31-layer forward pass matches exact analytical output on synthetic PQNT v1 weights
+    let .Some(weights) = parse_poster_quad_weights(synth.view_of()) else {
+        assert false
+        return
+    }
+    assert weights.version == 1u32
+    assert weights.layers.len() == 31u64
+
+    let w = 200u32
+    let h = 150u32
+    let pix: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for _ in 0u64..(w.to_u64() * h.to_u64()) {
+        pix.push(180u8)
+        pix.push(120u8)
+        pix.push(70u8)
+        pix.push(255u8)
+    }
+    let img = image.Image { w, h, pixels: move pix }
+    let pre = preprocess_poster_net_input(img)
+    assert pre.len() == 3u64 * 128u64 * 128u64
+    assert std.f64.abs(pre[0u64].to_f64() - (180.0 / 127.5 - 1.0)) < 0.001
+
+    let .Some(raw) = infer_poster_quad_net_raw(img, weights) else {
+        assert false
+        return
+    }
+    let expected_p = 1.0 / (1.0 + std.f64.exp(-2.2))
+    assert std.f64.abs(raw.presence_prob - expected_p) < 0.001
+    assert std.f64.is_finite(raw.mask_mean)
+    for i in 0u64..4u64 {
+        let pt = raw.corners.at(i)
+        assert pt.x >= 0.0 && pt.x <= 1.0
+        assert pt.y >= 0.0 && pt.y <= 1.0
+    }
+    // Uniform zero-weight corner maps collapse to center -> hybrid rejects degenerate quad cleanly
+    let hybrid = detect_poster_quad_hybrid(img, weights, PosterQuadNetOptions {})
+    assert !hybrid.detected
+    assert hybrid.fallback_reason is .Some(_)
+
+    // 3. `snap_quad_to_edges` refines slightly perturbed quad onto exact crisp tilted poster edges
+    let sw = 320u32
+    let sh = 240u32
+    let true_n = PosterQuad {
+        tl: Point2D { x: 0.20, y: 0.16 }
+        tr: Point2D { x: 0.80, y: 0.20 }
+        br: Point2D { x: 0.84, y: 0.84 }
+        bl: Point2D { x: 0.16, y: 0.80 }
+    }
+    let true_px = PosterQuad {
+        tl: Point2D { x: true_n.tl.x * 319.0, y: true_n.tl.y * 239.0 }
+        tr: Point2D { x: true_n.tr.x * 319.0, y: true_n.tr.y * 239.0 }
+        br: Point2D { x: true_n.br.x * 319.0, y: true_n.br.y * 239.0 }
+        bl: Point2D { x: true_n.bl.x * 319.0, y: true_n.bl.y * 239.0 }
+    }
+    let .Some(hm) = compute_homography_between_quads(true_px, PosterQuad.full_frame()) else {
+        assert false
+        return
+    }
+    let p_pix: Vec<u8> = Vec.with_capacity(sw.to_u64() * sh.to_u64() * 4u64)
+    for y in 0u64..sh.to_u64() {
+        for x in 0u64..sw.to_u64() {
+            let inside = match apply_homography(hm.forward, x.to_f64(), y.to_f64()) {
+                .Some(pt) => pt.x >= 0.0 && pt.x <= 1.0 && pt.y >= 0.0 && pt.y <= 1.0
+                .None => false
+            }
+            if inside {
+                p_pix.push(236u8)
+                p_pix.push(232u8)
+                p_pix.push(224u8)
+            } else {
+                p_pix.push(52u8)
+                p_pix.push(48u8)
+                p_pix.push(44u8)
+            }
+            p_pix.push(255u8)
+        }
+    }
+    let poster_img = image.Image { w: sw, h: sh, pixels: move p_pix }
+    let noisy = PosterQuad {
+        tl: Point2D { x: 0.218, y: 0.175 }
+        tr: Point2D { x: 0.785, y: 0.218 }
+        br: Point2D { x: 0.822, y: 0.825 }
+        bl: Point2D { x: 0.178, y: 0.782 }
+    }
+    let (snapped_q, snapped_sides) = snap_quad_to_edges(poster_img, noisy)
+    assert snapped_sides == 4u32
+    for i in 0u64..4u64 {
+        let tn = true_n.at(i)
+        let nb = noisy.at(i)
+        let sa = snapped_q.at(i)
+        let err_before = std.f64.hypot(nb.x - tn.x, nb.y - tn.y)
+        let err_after = std.f64.hypot(sa.x - tn.x, sa.y - tn.y)
+        assert err_after < err_before
+        assert err_after < 0.012
+    }
+
+    // 4. Convenience `infer_poster_quad_from_bytes` accepts encoded PNG + PQNT v1 weights
+    let poster_png = image.png_encode(poster_img)?
+    let .Some(from_bytes) = infer_poster_quad_from_bytes(poster_png.view_of(), synth.view_of()) else {
+        assert false
+        return
+    }
+    assert !from_bytes.detected
+    assert std.f64.abs(from_bytes.presence_prob - expected_p) < 0.001
+
+    // 5. Negative bounds/shape guards: crafted 31-tensor wrong-shape PQNT, trailing bytes,
+    // manually mutated PosterQuadNetWeights, zero-dim/truncated image, and huge Pixels quad
+    let with_trailing = synth.clone()
+    with_trailing.push(0u8)
+    assert parse_poster_quad_weights(with_trailing.view_of()) is .None
+
+    // Crafted 31-tensor PQNT with altered layer 0 shape (kh=1 instead of 3) & matching payload size
+    let bad_shape = std.bytes.Bytes.new()
+    bad_shape.push_str("PQNT")
+    bad_shape.push_u16_le(1u16)
+    bad_shape.push_u16_le(31u16)
+    let scale_bits = std.f32.to_bits(0.001f32)
+    for _ in 0u32..31u32 {
+        bad_shape.push_u16_le(1u16)
+        bad_shape.push_u16_le(1u16)
+        bad_shape.push_byte(1u8)
+        bad_shape.push_byte(1u8)
+        bad_shape.push_byte(1u8)
+        bad_shape.push_byte(1u8)
+        bad_shape.push_u32_le(scale_bits)
+        bad_shape.push_u32_le(0u32)
+        bad_shape.push_byte(0u8)
+    }
+    assert parse_poster_quad_weights(std.bytes.Bytes.into_vec(move bad_shape).view_of()) is .None
+
+    // Crafted 31-tensor PQNT with exact 120_816 bytes but altered stride=0 on layer 1
+    let bad_stride = synth.clone()
+    // Header(8) + layer0 header(8) + layer0 scales(96) + bias(96) + weights(648) = 856; stride is at +6
+    bad_stride[862u64] = 0u8
+    assert parse_poster_quad_weights(bad_stride.view_of()) is .None
+
+    // Direct call to `infer_poster_quad_net_raw` with mutated layer dimensions or truncated weight Vec -> .None
+    let .Some(mut_w) = parse_poster_quad_weights(synth.view_of()) else {
+        assert false
+        return
+    }
+    mut_w.layers[30u64].out_ch = 1u32
+    assert infer_poster_quad_net_raw(img, mut_w) is .None
+    mut_w.layers[30u64].out_ch = 5u32
+    mut_w.layers[0u64].weight.clear()
+    assert infer_poster_quad_net_raw(img, mut_w) is .None
+
+    // Zero-dim and truncated pixel buffer images -> .None (no panic, no silent zero tensor)
+    let zero_img = image.Image { w: 0u32, h: 0u32, pixels: [] }
+    assert infer_poster_quad_net_raw(zero_img, weights) is .None
+    let trunc_img = image.Image { w: 16u32, h: 16u32, pixels: [0u8, 0u8, 0u8, 255u8] }
+    assert infer_poster_quad_net_raw(trunc_img, weights) is .None
+
+    // Huge finite Pixels-mode quad (> u32::MAX) never wraps u32 dimensions in `estimate_rectify_dims`
+    // and never panics in `rectify_poster_region`
+    let huge_q = PosterQuad {
+        tl: Point2D { x: 0.0, y: 0.0 }
+        tr: Point2D { x: 10_000_000_000.0, y: 0.0 }
+        br: Point2D { x: 10_000_000_000.0, y: 5_000_000_000.0 }
+        bl: Point2D { x: 0.0, y: 5_000_000_000.0 }
+    }
+    let .Some((hw, hh)) = estimate_rectify_dims(
+        huge_q,
+        RectifyOptions { coordinate_mode: .Pixels, max_dimension: .Some(128u32) },
+    ) else {
+        assert false
+        return
+    }
+    assert hw == 128u32
+    assert hh == 64u32
+    // Overflow-scale quad does not panic in full rectify pipeline
+    let _ = rectify_poster_region(
+        img,
+        huge_q,
+        RectifyOptions { coordinate_mode: .Pixels, max_dimension: .Some(128u32) },
+    )
+    // Large finite quad (10M x 5M) completes end-to-end with exact clamped 128x64 aspect
+    let large_q = PosterQuad {
+        tl: Point2D { x: 0.0, y: 0.0 }
+        tr: Point2D { x: 10_000_000.0, y: 0.0 }
+        br: Point2D { x: 10_000_000.0, y: 5_000_000.0 }
+        bl: Point2D { x: 0.0, y: 5_000_000.0 }
+    }
+    let .Some(large_rect) = rectify_poster_region(
+        img,
+        large_q,
+        RectifyOptions { coordinate_mode: .Pixels, max_dimension: .Some(128u32) },
+    ) else {
+        assert false
+        return
+    }
+    assert large_rect.image.w == 128u32
+    assert large_rect.image.h == 64u32
+}

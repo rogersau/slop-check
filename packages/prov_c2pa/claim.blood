@@ -8,6 +8,7 @@ const MAX_CBOR_DEPTH: u64 = 32
 const MAX_CBOR_ITEMS: u64 = 16_384
 const MAX_INGREDIENT_DEPTH: u64 = 8
 const MAX_EXCLUSIONS: u64 = 512
+const MAX_BMFF_DEPTH: u64 = 12
 
 const AI_GEN_URI: str = "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
 const AI_GEN_URI_HTTPS: str = "https://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
@@ -76,6 +77,8 @@ priv struct ParsedManifestData {
     ingredient_refs: Vec<IngredientRef> = []
     has_data_hash: bool = false
     has_bmff_hash: bool = false
+    has_unsupported_hard_binding: bool = false
+    unsupported_hard_binding_label: Option<str> = .None
     data_hash_ok: bool = false
     data_hash_malformed: bool = false
     bmff_hash_ok: bool = false
@@ -104,11 +107,25 @@ priv struct BmffExclusionRule {
 priv struct IngredientFindingEntry {
     field_path: str
     summary: str
+    ai_related: bool = true
+    validation: prov_types.CredentialValidation = .Trusted
+}
+
+priv struct AncestorVerifyOutcome {
+    validation: prov_types.CredentialValidation
+    failure_codes: Vec<str> = []
+    informational_codes: Vec<str> = []
+    limitations: Vec<str> = []
+    saw_unsupported_crypto: bool = false
 }
 
 priv struct IngredientResolution {
     ingredients: Vec<prov_types.C2paIngredient> = []
     ingredient_findings: Vec<IngredientFindingEntry> = []
+    failure_codes: Vec<str> = []
+    informational_codes: Vec<str> = []
+    limitations: Vec<str> = []
+    saw_unsupported_crypto: bool = false
     history_is_partial: bool = false
 }
 
@@ -422,7 +439,7 @@ priv fn parse_manifest_data(
                 summary: "$count recorded action(s)"
             })
         } else if lbl == "c2pa.hash.data" {
-            if out.has_data_hash || out.has_bmff_hash || out.multiple_hard_bindings {
+            if out.has_data_hash || out.has_bmff_hash || out.has_unsupported_hard_binding || out.multiple_hard_bindings {
                 out.multiple_hard_bindings = true
                 out.data_hash_ok = false
             } else {
@@ -445,13 +462,20 @@ priv fn parse_manifest_data(
                 }
             }
         } else if lbl == "c2pa.hash.bmff" || lbl == "c2pa.hash.bmff.v2" || lbl == "c2pa.hash.bmff.v3" {
-            if out.has_data_hash || out.has_bmff_hash || out.multiple_hard_bindings {
+            if out.has_data_hash || out.has_bmff_hash || out.has_unsupported_hard_binding || out.multiple_hard_bindings {
                 out.multiple_hard_bindings = true
                 out.bmff_hash_ok = false
             } else {
                 out.has_bmff_hash = true
                 if verify_hard_binding {
-                    let (ok, malformed, summary) = verify_bmff_hash_cbor(content, default_alg, image_bytes, container_exclusions)
+                    let include_offsets = lbl != "c2pa.hash.bmff"
+                    let (ok, malformed, summary) = verify_bmff_hash_cbor_versioned(
+                        content,
+                        default_alg,
+                        image_bytes,
+                        container_exclusions,
+                        include_offsets
+                    )
                     out.bmff_hash_ok = ok
                     out.bmff_hash_malformed = malformed
                     out.assertions.push(prov_types.C2paAssertion {
@@ -466,6 +490,18 @@ priv fn parse_manifest_data(
                         summary: "Ancestor BMFF box hash"
                     })
                 }
+            }
+        } else if lbl == "c2pa.hash.boxes" || lbl == "c2pa.hash.collection.data" {
+            if out.has_data_hash || out.has_bmff_hash || out.has_unsupported_hard_binding || out.multiple_hard_bindings {
+                out.multiple_hard_bindings = true
+            } else {
+                out.has_unsupported_hard_binding = true
+                out.unsupported_hard_binding_label = .Some(lbl.clone())
+                out.assertions.push(prov_types.C2paAssertion {
+                    label: lbl
+                    kind: "hard-binding"
+                    summary: "Unsupported hard-binding assertion ($lbl)"
+                })
             }
         } else if is_ingredient_label(lbl) {
             if parse_ingredient_cbor(content) is .Some(ing) {
@@ -991,21 +1027,151 @@ priv fn hash_excluded_image_bytes(alg: str, image_bytes: [u8], merged_exclusions
     .None
 }
 
+priv fn is_bmff_container_box(btype: [u8]) -> bool {
+    std.bytes.eq(btype, b"meta")
+        || std.bytes.eq(btype, b"moov")
+        || std.bytes.eq(btype, b"trak")
+        || std.bytes.eq(btype, b"mdia")
+        || std.bytes.eq(btype, b"minf")
+        || std.bytes.eq(btype, b"stbl")
+        || std.bytes.eq(btype, b"dinf")
+        || std.bytes.eq(btype, b"edts")
+        || std.bytes.eq(btype, b"iprp")
+        || std.bytes.eq(btype, b"ipco")
+}
+
+priv fn has_descendant_bmff_rule(rules: [BmffExclusionRule], xpath_prefix: str) -> bool {
+    for rule in rules {
+        if std.text.starts_with(rule.xpath, xpath_prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_nested_bmff_exclusions(
+    image_bytes: [u8],
+    start: u64,
+    end: u64,
+    parent_xpath: str,
+    rules: [BmffExclusionRule],
+    depth: u64,
+    mut box_count: u64,
+    mut out_exclusions: Vec<ByteRange>
+) -> Option<str> {
+    if depth > MAX_BMFF_DEPTH {
+        return .Some("ISOBMFF container nesting exceeded maximum depth during BMFF hash check")
+    }
+    let pos = start
+    while pos < end {
+        if box_count >= MAX_CONTAINER_SEGMENTS {
+            return .Some("ISOBMFF box count exceeded maximum limit during BMFF hash check")
+        }
+        if pos + 8 > end {
+            return .Some("Truncated nested ISOBMFF box header during BMFF hash check")
+        }
+        box_count += 1
+        let size32 = std.bytes.load_u32_be(image_bytes, pos).to_u64()
+        let btype_slice = image_bytes[(pos + 4)..(pos + 8)]
+        let hdr_len: u64 = 8
+        let box_len: u64 = if size32 == 1 {
+            if pos + 16 > end {
+                return .Some("Truncated nested extended ISOBMFF box during BMFF hash check")
+            }
+            hdr_len = 16
+            std.bytes.load_u64_be(image_bytes, pos + 8)
+        } else if size32 == 0 {
+            end - pos
+        } else {
+            size32
+        }
+        if box_len < hdr_len || box_len > end - pos {
+            return .Some("Invalid nested ISOBMFF box size during BMFF hash check")
+        }
+
+        let btype_str = std.text.from_utf8_lossy(btype_slice)
+        let xpath = "$parent_xpath/$btype_str"
+        let box_bytes = image_bytes[pos..(pos + box_len)]
+        let matched = for rule in rules {
+            if rule.xpath == xpath && bmff_data_filters_match(box_bytes, rule.data_filters) {
+                break true
+            }
+        } else {
+            false
+        }
+        if matched {
+            out_exclusions.push(ByteRange { start: pos, length: box_len })
+        } else if is_bmff_container_box(btype_slice) && has_descendant_bmff_rule(rules, "$xpath/") {
+            let child_hdr = if std.bytes.eq(btype_slice, b"meta") { hdr_len + 4 } else { hdr_len }
+            if box_len < child_hdr {
+                return .Some("Truncated ISOBMFF FullBox header inside container box during BMFF hash check")
+            }
+            if collect_nested_bmff_exclusions(
+                image_bytes,
+                pos + child_hdr,
+                pos + box_len,
+                xpath,
+                rules,
+                depth + 1,
+                mut box_count,
+                mut out_exclusions
+            ) is .Some(err) {
+                return .Some(err)
+            }
+        }
+        pos += box_len
+    }
+    .None
+}
+
+priv fn merge_byte_ranges(mut ranges: Vec<ByteRange>) -> Vec<ByteRange> {
+    ranges.sort_by { a, b => a.start.cmp(b.start) }
+    let merged: Vec<ByteRange> = []
+    for ex in ranges {
+        if ex.length == 0 {
+            continue
+        }
+        if !merged.is_empty() {
+            let last_idx = merged.len() - 1
+            let last = merged[last_idx]
+            let last_end = last.start + last.length
+            let ex_end = ex.start + ex.length
+            if ex.start <= last_end {
+                let new_end = if ex_end > last_end { ex_end } else { last_end }
+                merged[last_idx] = ByteRange { start: last.start, length: new_end - last.start }
+                continue
+            }
+        }
+        merged.push(ex)
+    }
+    merged
+}
+
 priv fn verify_bmff_hash_cbor(
     raw: [u8],
     default_alg: str,
     image_bytes: [u8],
     container_exclusions: [ByteRange]
 ) -> (bool, bool, str) {
+    verify_bmff_hash_cbor_versioned(raw, default_alg, image_bytes, container_exclusions, true)
+}
+
+priv fn verify_bmff_hash_cbor_versioned(
+    raw: [u8],
+    default_alg: str,
+    image_bytes: [u8],
+    container_exclusions: [ByteRange],
+    include_offsets: bool
+) -> (bool, bool, str) {
     let doc_opt: Option<cbor.Doc> = try { .Some(cbor.Doc.parse_with(raw, cbor_safe_opts())?) } catch {
         cbor.Error { at: _, fault: _ } => .None
     }
     let .Some(doc) = doc_opt else {
-        return (false, true, "Malformed CBOR in c2pa.hash.bmff.v2")
+        return (false, true, "Malformed CBOR in BMFF hash assertion")
     }
     let root = doc.root()
     if doc.kind(root) != .Map {
-        return (false, true, "c2pa.hash.bmff.v2 root is not a CBOR map")
+        return (false, true, "BMFF hash assertion root is not a CBOR map")
     }
     if doc.get_text(root, raw, "merkle") is .Some(mid) && doc.kind(mid) != .Null {
         return (false, true, "Chunked merkle BMFF hashing is not supported by this local verifier")
@@ -1016,66 +1182,66 @@ priv fn verify_bmff_hash_cbor(
         default_alg.clone()
     }
     let .Some(hash_id) = doc.get_text(root, raw, "hash") else {
-        return (false, true, "c2pa.hash.bmff.v2 missing top-level hash digest")
+        return (false, true, "BMFF hash assertion missing top-level hash digest")
     }
     let .Some(expected_hash) = doc.as_bytes(hash_id, raw) else {
-        return (false, true, "c2pa.hash.bmff.v2 hash is not bytes")
+        return (false, true, "BMFF hash assertion hash is not bytes")
     }
     if expected_hash.is_empty() {
-        return (false, true, "c2pa.hash.bmff.v2 hash is empty")
+        return (false, true, "BMFF hash assertion hash is empty")
     }
 
-    // Collect excluded top-level xpaths with optional `data` byte-match filters;
+    // Collect excluded xpaths (root or nested like /meta/iloc, /meta/iinf, /moov/...) with optional `data` filters;
     // reject unsupported partial `subset` / `version` / `flags` filters instead of over-excluding.
     let exclusion_rules: Vec<BmffExclusionRule> = []
     if doc.get_text(root, raw, "exclusions") is .Some(earr) {
         if doc.kind(earr) != .Array {
-            return (false, true, "c2pa.hash.bmff.v2 exclusions is not an array")
+            return (false, true, "BMFF hash exclusions is not an array")
         }
         let it = doc.array_iter(earr)
         while it.next(doc) is .Some(eitem) {
             if exclusion_rules.len() >= MAX_EXCLUSIONS {
-                return (false, true, "c2pa.hash.bmff.v2 exceeded maximum exclusion count")
+                return (false, true, "BMFF hash exceeded maximum exclusion count")
             }
             if doc.kind(eitem) != .Map {
-                return (false, true, "c2pa.hash.bmff.v2 exclusion entry is not a map")
+                return (false, true, "BMFF hash exclusion entry is not a map")
             }
             if doc.get_text(eitem, raw, "subset") is .Some(sid) && doc.kind(sid) != .Null {
-                return (false, true, "Unsupported BMFF subset exclusion in c2pa.hash.bmff.v2")
+                return (false, true, "Unsupported BMFF subset exclusion")
             }
             if doc.get_text(eitem, raw, "version") is .Some(vid) && doc.kind(vid) != .Null {
-                return (false, true, "Unsupported BMFF version filter in c2pa.hash.bmff.v2")
+                return (false, true, "Unsupported BMFF version filter")
             }
             if doc.get_text(eitem, raw, "flags") is .Some(fid) && doc.kind(fid) != .Null {
-                return (false, true, "Unsupported BMFF flags filter in c2pa.hash.bmff.v2")
+                return (false, true, "Unsupported BMFF flags filter")
             }
             let .Some(xid) = doc.get_text(eitem, raw, "xpath") else {
-                return (false, true, "c2pa.hash.bmff.v2 exclusion missing xpath")
+                return (false, true, "BMFF hash exclusion missing xpath")
             }
             let .Some(xp) = doc.as_str(xid, raw) else {
-                return (false, true, "c2pa.hash.bmff.v2 exclusion xpath is not text")
+                return (false, true, "BMFF hash exclusion xpath is not text")
             }
             let filters: Vec<BmffDataFilter> = []
             if doc.get_text(eitem, raw, "data") is .Some(darr) && doc.kind(darr) != .Null {
                 if doc.kind(darr) != .Array {
-                    return (false, true, "c2pa.hash.bmff.v2 exclusion data filter is not an array")
+                    return (false, true, "BMFF hash exclusion data filter is not an array")
                 }
                 let dit = doc.array_iter(darr)
                 while dit.next(doc) is .Some(ditem) {
                     if doc.kind(ditem) != .Map {
-                        return (false, true, "c2pa.hash.bmff.v2 data filter entry is not a map")
+                        return (false, true, "BMFF hash data filter entry is not a map")
                     }
                     let .Some(oid) = doc.get_text(ditem, raw, "offset") else {
-                        return (false, true, "c2pa.hash.bmff.v2 data filter missing offset")
+                        return (false, true, "BMFF hash data filter missing offset")
                     }
                     let .Some(vid) = doc.get_text(ditem, raw, "value") else {
-                        return (false, true, "c2pa.hash.bmff.v2 data filter missing value")
+                        return (false, true, "BMFF hash data filter missing value")
                     }
                     let .Some(off) = doc.as_u64(oid) else {
-                        return (false, true, "c2pa.hash.bmff.v2 data filter offset is not unsigned")
+                        return (false, true, "BMFF hash data filter offset is not unsigned")
                     }
                     let .Some(val_slice) = doc.as_bytes(vid, raw) else {
-                        return (false, true, "c2pa.hash.bmff.v2 data filter value is not bytes")
+                        return (false, true, "BMFF hash data filter value is not bytes")
                     }
                     let vb = std.bytes.Bytes.with_capacity(val_slice.len())
                     vb.push_bytes(val_slice)
@@ -1086,7 +1252,9 @@ priv fn verify_bmff_hash_cbor(
         }
     }
 
-    // Walk top-level ISOBMFF boxes and hash included boxes with their 8-byte BE file offset prefix (C2PA BMFF v2)
+    // Walk top-level ISOBMFF boxes (and traverse container boxes for nested xpaths like /meta/iloc).
+    // For c2pa.hash.bmff (v1, include_offsets=false): hash included box bytes directly WITHOUT 8-byte offsets.
+    // For c2pa.hash.bmff.v2/v3 (include_offsets=true): prepend 8-byte BE file offset of each non-excluded root box.
     let included = std.bytes.Bytes.new()
     let excluded_boxes: Vec<ByteRange> = []
     let included_box_bytes: u64 = 0
@@ -1113,7 +1281,8 @@ priv fn verify_bmff_hash_cbor(
         }
         let btype_str = std.text.from_utf8_lossy(btype_slice)
         let xpath = "/$btype_str"
-        let box_bytes = image_bytes[pos..(pos + box_len)]
+        let box_end = pos + box_len
+        let box_bytes = image_bytes[pos..box_end]
         let is_excluded = for rule in exclusion_rules {
             if rule.xpath == xpath && bmff_data_filters_match(box_bytes, rule.data_filters) {
                 break true
@@ -1124,23 +1293,62 @@ priv fn verify_bmff_hash_cbor(
         if is_excluded {
             excluded_boxes.push(ByteRange { start: pos, length: box_len })
         } else {
-            included.push_u64_be(pos)
-            included.push_bytes(box_bytes)
-            included_box_bytes += box_len
+            let child_excls: Vec<ByteRange> = []
+            if is_bmff_container_box(btype_slice) && has_descendant_bmff_rule(exclusion_rules, "$xpath/") {
+                let child_hdr = if std.bytes.eq(btype_slice, b"meta") { hdr_len + 4 } else { hdr_len }
+                if box_len < child_hdr {
+                    return (false, true, "Truncated ISOBMFF container FullBox header during BMFF hash check")
+                }
+                if collect_nested_bmff_exclusions(
+                    image_bytes,
+                    pos + child_hdr,
+                    box_end,
+                    xpath,
+                    exclusion_rules,
+                    1,
+                    mut box_count,
+                    mut child_excls
+                ) is .Some(err_msg) {
+                    return (false, true, err_msg)
+                }
+            }
+            let merged_child_excls = merge_byte_ranges(mut child_excls)
+            for ce in merged_child_excls {
+                excluded_boxes.push(ce)
+            }
+            if include_offsets {
+                included.push_u64_be(pos)
+            }
+            let cur = pos
+            for ex in merged_child_excls {
+                if ex.start > cur {
+                    included.push_bytes(image_bytes[cur..ex.start])
+                    included_box_bytes += ex.start - cur
+                }
+                let ex_end = ex.start + ex.length
+                if ex_end > cur {
+                    cur = ex_end
+                }
+            }
+            if cur < box_end {
+                included.push_bytes(image_bytes[cur..box_end])
+                included_box_bytes += box_end - cur
+            }
         }
-        pos += box_len
+        pos = box_end
     }
 
     if pos != image_bytes.len() {
         return (false, true, "Trailing unparsed bytes outside ISOBMFF boxes during BMFF hash check")
     }
     if included_box_bytes == 0 {
-        return (false, true, "c2pa.hash.bmff.v2 excludes entire asset")
+        return (false, true, "BMFF hash excludes entire asset")
     }
+    let merged_excluded = merge_byte_ranges(mut excluded_boxes)
     // Verify embedded C2PA container uuid box(es) are covered by BMFF exclusions
     for ce in container_exclusions {
         let ce_end = ce.start + ce.length
-        let covered = for eb in excluded_boxes {
+        let covered = for eb in merged_excluded {
             if eb.start <= ce.start && (eb.start + eb.length) >= ce_end {
                 break true
             }
@@ -1148,13 +1356,13 @@ priv fn verify_bmff_hash_cbor(
             false
         }
         if !covered {
-            return (false, false, "c2pa.hash.bmff.v2 exclusions do not cover embedded JUMBF uuid box")
+            return (false, false, "BMFF hash exclusions do not cover embedded JUMBF uuid box")
         }
     }
 
     let computed_opt = hash_bytes_with_alg(alg, included.view_of())
     let .Some(computed) = computed_opt else {
-        return (false, true, "Unsupported digest algorithm in c2pa.hash.bmff.v2")
+        return (false, true, "Unsupported digest algorithm in BMFF hash assertion")
     }
     if std.crypto.ct_eq(computed, expected_hash) {
         (true, false, "Verified BMFF box hash ($alg)")
@@ -1283,10 +1491,202 @@ priv fn find_manifest_by_label(manifests: [ParsedManifestData], label: str) -> O
     .None
 }
 
+priv fn combine_credential_validation(
+    a: prov_types.CredentialValidation,
+    b: prov_types.CredentialValidation
+) -> prov_types.CredentialValidation {
+    if a == .Invalid || b == .Invalid {
+        return .Invalid
+    }
+    if a == .Incomplete || b == .Incomplete || a == .NotPresent || b == .NotPresent || a == .NotApplicable || b == .NotApplicable {
+        return .Incomplete
+    }
+    if a == .ValidUntrusted || b == .ValidUntrusted {
+        return .ValidUntrusted
+    }
+    .Trusted
+}
+
+priv fn push_unique_code(mut xs: Vec<str>, val: str) {
+    if !vec_contains_str(xs, val) {
+        xs.push(val.clone())
+    }
+}
+
+priv fn verify_ancestor_manifest(
+    ancestor: ParsedManifestData,
+    jumbf_bytes: [u8],
+    trust_pem_bytes: [u8],
+    eval_epoch_secs: i64
+) -> AncestorVerifyOutcome {
+    let out = AncestorVerifyOutcome { validation: .Incomplete }
+
+    // 1. Verify claim structure & assertion hashes on the embedded ancestor manifest
+    if ancestor.claim_malformed || !ancestor.has_claim {
+        push_unique_code(mut out.failure_codes, "claim.malformed")
+        push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+    }
+    if ancestor.hard_binding_redacted {
+        push_unique_code(mut out.failure_codes, "assertion.hardBinding.redacted")
+        push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+    }
+    if ancestor.multiple_hard_bindings {
+        push_unique_code(mut out.failure_codes, "assertion.multipleHardBindings")
+        push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+    }
+    if ancestor.duplicate_assertion_label || ancestor.unverified_assertion_present {
+        push_unique_code(mut out.failure_codes, "assertion.hashedURI.mismatch")
+        push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+    }
+    if ancestor.assertion_hash_missing > 0u32 {
+        push_unique_code(mut out.failure_codes, "assertion.hashedURI.missing")
+        push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+    }
+    if ancestor.assertion_hash_mismatches > 0u32 {
+        push_unique_code(mut out.failure_codes, "assertion.hashedURI.mismatch")
+        push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+    }
+
+    // 2. Cryptographically verify COSE_Sign1, RFC 3161 sigTst, and X.509 chain & validity window
+    let external_sig_ref = if ancestor.claim is .Some(c) {
+        if c.signature_ref is .Some(sr) {
+            !sr.is_empty() && !std.text.starts_with(sr, "self#jumbf=")
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+
+    let chain_trusted = false
+    let chain_untrusted = false
+    let saw_incomplete = false
+
+    if external_sig_ref {
+        saw_incomplete = true
+        push_unique_code(mut out.informational_codes, "claimSignature.remote.blocked")
+        out.limitations.push("An embedded ingredient manifest references an external signature URI that local verification does not fetch.")
+    } else if !ancestor.has_sig || !ancestor.has_claim
+        || ancestor.sig_cbor_end > jumbf_bytes.len()
+        || ancestor.sig_cbor_start > ancestor.sig_cbor_end
+        || ancestor.claim_cbor_end > jumbf_bytes.len()
+        || ancestor.claim_cbor_start > ancestor.claim_cbor_end
+    {
+        push_unique_code(mut out.failure_codes, "claimSignature.missing")
+        push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+    } else {
+        let sig_slice = jumbf_bytes[ancestor.sig_cbor_start..ancestor.sig_cbor_end]
+        let claim_slice = jumbf_bytes[ancestor.claim_cbor_start..ancestor.claim_cbor_end]
+        let vres = verify_cose_and_chain_at(sig_slice, claim_slice, trust_pem_bytes, eval_epoch_secs)
+
+        if vres.unsupported_detail is .Some(ud) {
+            out.limitations.push(ud)
+        }
+        match vres.tst_outcome {
+            .Validated { gen_time_iso: _, gen_time_epoch: _ } => {}
+            .NotPresent => {}
+            .Mismatch { detail } => {
+                push_unique_code(mut out.failure_codes, "timeStamp.mismatch")
+                push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+                out.limitations.push(detail)
+            }
+            .Unsupported { detail } => {
+                out.saw_unsupported_crypto = true
+                saw_incomplete = true
+                push_unique_code(mut out.informational_codes, "timeStamp.algorithm.unknown")
+                out.limitations.push(detail)
+            }
+        }
+        match vres.sig_outcome {
+            .Valid => {
+                match vres.chain_outcome {
+                    .Trusted => {
+                        chain_trusted = true
+                    }
+                    .ValidUntrusted => {
+                        chain_untrusted = true
+                    }
+                    .Expired => {
+                        push_unique_code(mut out.failure_codes, "signingCredential.expired")
+                        push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+                        if vres.detail is .Some(d) {
+                            out.limitations.push(d)
+                        }
+                    }
+                    .InvalidCertOrChain => {
+                        push_unique_code(mut out.failure_codes, "signingCredential.invalid")
+                        push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+                        if vres.detail is .Some(d) {
+                            out.limitations.push(d)
+                        }
+                    }
+                    .NoCertChain => {
+                        push_unique_code(mut out.failure_codes, "signingCredential.invalid")
+                        push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+                    }
+                    .UnsupportedAnchorOrCurve => {
+                        out.saw_unsupported_crypto = true
+                        saw_incomplete = true
+                        push_unique_code(mut out.informational_codes, "signingCredential.algorithm.unknown")
+                    }
+                }
+            }
+            .UnsupportedAlgorithm => {
+                out.saw_unsupported_crypto = true
+                saw_incomplete = true
+                push_unique_code(mut out.informational_codes, "claimSignature.algorithm.unknown")
+            }
+            .MissingSignature => {
+                push_unique_code(mut out.failure_codes, "claimSignature.missing")
+                push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+            }
+            .CertProfileInvalid => {
+                push_unique_code(mut out.failure_codes, "signingCredential.invalid")
+                push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+                if vres.detail is .Some(d) {
+                    out.limitations.push(d)
+                }
+            }
+            .MissingCertChain => {
+                push_unique_code(mut out.failure_codes, "signingCredential.invalid")
+                push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+                if vres.detail is .Some(d) {
+                    out.limitations.push(d)
+                }
+            }
+            .InvalidSignature => {
+                push_unique_code(mut out.failure_codes, "claimSignature.mismatch")
+                push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+            }
+            .MalformedCose => {
+                push_unique_code(mut out.failure_codes, "claimSignature.mismatch")
+                push_unique_code(mut out.failure_codes, "ingredient.manifest.invalid")
+            }
+        }
+    }
+
+    if !out.failure_codes.is_empty() {
+        out.validation = .Invalid
+        out.limitations.push("An embedded ingredient manifest failed cryptographic or assertion-hash verification and was rejected.")
+    } else if saw_incomplete {
+        out.validation = .Incomplete
+    } else if chain_trusted {
+        out.validation = .Trusted
+    } else if chain_untrusted {
+        out.validation = .ValidUntrusted
+    } else {
+        out.validation = .Incomplete
+    }
+    out
+}
+
 priv fn resolve_ingredients(
     active_label: Option<str>,
     active_refs: [IngredientRef],
-    all_manifests: [ParsedManifestData]
+    all_manifests: [ParsedManifestData],
+    jumbf_bytes: [u8],
+    trust_pem_bytes: [u8],
+    eval_epoch_secs: i64
 ) -> IngredientResolution {
     let res = IngredientResolution {}
 
@@ -1315,11 +1715,14 @@ priv fn resolve_ingredients(
                 1,
                 ing_idx,
                 all_manifests,
+                jumbf_bytes,
+                trust_pem_bytes,
+                eval_epoch_secs,
+                .Trusted,
                 mut visited,
                 mut first_ai_dst,
                 mut seen_paths,
-                mut res.ingredient_findings,
-                mut res.history_is_partial
+                mut res
             )
             let is_ai = first_ai_dst is .Some(_)
             res.ingredients.push(prov_types.C2paIngredient {
@@ -1357,6 +1760,8 @@ priv fn resolve_ingredients(
             res.ingredient_findings.push(IngredientFindingEntry {
                 field_path: "c2pa.ingredients[$ing_idx].digitalSourceType"
                 summary: "The signed record identifies an AI-related source ingredient; that does not establish the whole image was AI-generated."
+                ai_related: true
+                validation: .Trusted
             })
         }
     }
@@ -1378,40 +1783,104 @@ priv fn walk_ancestor_manifest(
     depth: u64,
     ing_idx: u64,
     all_manifests: [ParsedManifestData],
+    jumbf_bytes: [u8],
+    trust_pem_bytes: [u8],
+    eval_epoch_secs: i64,
+    inherited_validation: prov_types.CredentialValidation,
     mut visited: Vec<str>,
     mut first_ai_dst: Option<str>,
     mut seen_paths: Vec<str>,
-    mut findings: Vec<IngredientFindingEntry>,
-    mut history_is_partial: bool
+    mut res: IngredientResolution
 ) {
     if depth > MAX_INGREDIENT_DEPTH || vec_contains_str(visited, manifest_label) {
         return
     }
     let .Some(midx) = find_manifest_by_label(all_manifests, manifest_label) else {
-        history_is_partial = true
+        res.history_is_partial = true
         return
     }
     visited.push(manifest_label.clone())
     let ancestor = all_manifests[midx]
 
+    // Cryptographically verify this embedded ancestor manifest BEFORE trusting any of its actions!
+    let anc_verify = verify_ancestor_manifest(ancestor, jumbf_bytes, trust_pem_bytes, eval_epoch_secs)
+    for fc in anc_verify.failure_codes {
+        push_unique_code(mut res.failure_codes, fc)
+    }
+    for ic in anc_verify.informational_codes {
+        push_unique_code(mut res.informational_codes, ic)
+    }
+    for lim in anc_verify.limitations {
+        push_unique_code(mut res.limitations, lim)
+    }
+    if anc_verify.saw_unsupported_crypto {
+        res.saw_unsupported_crypto = true
+    }
+    if anc_verify.validation == .Incomplete {
+        res.history_is_partial = true
+    }
+
+    let eff_validation = combine_credential_validation(inherited_validation, anc_verify.validation)
+    let is_verified_valid = eff_validation == .Trusted || eff_validation == .ValidUntrusted
+    let emitted_any = false
+
     for aidx in 0..ancestor.actions.len() {
         let act = ancestor.actions[aidx]
-        if !act.ai_related {
-            continue
+        if act.ai_related {
+            let .Some(dst) = act.digital_source_type else { continue }
+            if is_verified_valid && first_ai_dst is .None {
+                first_ai_dst = .Some(dst.clone())
+            }
+            let fp = "c2pa.ingredients[$ing_idx]->manifest.actions[$aidx].digitalSourceType"
+            if !vec_contains_str(seen_paths, fp) {
+                seen_paths.push(fp.clone())
+                let summary = if eff_validation == .Invalid {
+                    "An embedded source ingredient manifest claiming AI involvement failed cryptographic verification."
+                } else if act.scope == .Generation {
+                    "An embedded source ingredient's signed record declares AI generation; that does not establish the whole image was AI-generated."
+                } else {
+                    "An embedded source ingredient's signed record declares AI-assisted editing; that does not establish the whole image was AI-generated."
+                }
+                res.ingredient_findings.push(IngredientFindingEntry {
+                    field_path: fp
+                    summary
+                    ai_related: true
+                    validation: eff_validation
+                })
+                emitted_any = true
+            }
+        } else if act.scope == .Capture {
+            let fp = "c2pa.ingredients[$ing_idx]->manifest.actions[$aidx].digitalSourceType"
+            if !vec_contains_str(seen_paths, fp) {
+                seen_paths.push(fp.clone())
+                let summary = if eff_validation == .Invalid {
+                    "An embedded source ingredient manifest claiming camera capture failed cryptographic verification."
+                } else {
+                    "An embedded source ingredient's signed record declares camera capture."
+                }
+                res.ingredient_findings.push(IngredientFindingEntry {
+                    field_path: fp
+                    summary
+                    ai_related: false
+                    validation: eff_validation
+                })
+                emitted_any = true
+            }
         }
-        let .Some(dst) = act.digital_source_type else { continue }
-        if first_ai_dst is .None {
-            first_ai_dst = .Some(dst.clone())
-        }
-        let fp = "c2pa.ingredients[$ing_idx]->manifest.actions[$aidx].digitalSourceType"
+    }
+
+    // If the ancestor failed verification and had no verified actions (e.g. unhashed/forged assertions),
+    // still emit an explicit `.Invalid` ingredient finding so the failure is never silently dropped.
+    if eff_validation == .Invalid && !emitted_any {
+        let fp = "c2pa.ingredients[$ing_idx]->manifest"
         if !vec_contains_str(seen_paths, fp) {
             seen_paths.push(fp.clone())
-            let summary = if act.scope == .Generation {
-                "An embedded source ingredient's signed record declares AI generation; that does not establish the whole image was AI-generated."
-            } else {
-                "An embedded source ingredient's signed record declares AI-assisted editing; that does not establish the whole image was AI-generated."
-            }
-            findings.push(IngredientFindingEntry { field_path: fp, summary })
+            res.ingredient_findings.push(IngredientFindingEntry {
+                field_path: fp
+                summary: "An embedded source ingredient manifest failed cryptographic or assertion-hash verification."
+                ai_related: false
+                validation: .Invalid
+            })
         }
     }
 
@@ -1426,17 +1895,20 @@ priv fn walk_ancestor_manifest(
                     depth + 1,
                     ing_idx,
                     all_manifests,
+                    jumbf_bytes,
+                    trust_pem_bytes,
+                    eval_epoch_secs,
+                    eff_validation,
                     mut visited,
                     mut first_ai_dst,
                     mut seen_paths,
-                    mut findings,
-                    mut history_is_partial
+                    mut res
                 )
             } else {
-                history_is_partial = true
+                res.history_is_partial = true
             }
         } else if child_ing.has_opaque_ref {
-            history_is_partial = true
+            res.history_is_partial = true
         }
     }
 }

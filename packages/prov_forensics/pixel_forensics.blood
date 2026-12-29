@@ -1814,3 +1814,139 @@ pub fn diff_images(bytes_a: [u8], bytes_b: [u8]) -> Option<PixelDiffReport> {
     let .Some(img_b) = decode_image_bounded(bytes_b, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
     .Some(diff_rasters(img_a, img_b))
 }
+
+pub struct PixelDiffDetailedResult {
+    pub report: PixelDiffReport
+    pub gain: u32
+    pub threshold: u8
+    pub heatmap_png: Vec<u8>
+}
+
+/// Computes aligned pixel diff metrics AND renders an amplified Inferno heatmap PNG
+/// (`gain`: typically `1`, `5`, or `15`; `threshold`: minimum max-channel delta `0..=255`
+/// to mark a pixel as changed; unchanged pixels show a muted 0.22x luminance ghost of A).
+pub fn diff_rasters_detailed(
+    img_a: view image.Image,
+    img_b: view image.Image,
+    gain: u32,
+    threshold: u8,
+) -> Option<PixelDiffDetailedResult> {
+    let valid_a = img_a.w > 0u32 && img_a.h > 0u32 && img_a.pixels.len() >= img_a.w.to_u64() * img_a.h.to_u64() * 4u64
+    let valid_b = img_b.w > 0u32 && img_b.h > 0u32 && img_b.pixels.len() >= img_b.w.to_u64() * img_b.h.to_u64() * 4u64
+    if !valid_a || !valid_b { return .None }
+
+    let eff_gain = if gain == 0u32 { 1u32 } else if gain > 50u32 { 50u32 } else { gain }
+    let dims_match = img_a.w == img_b.w && img_a.h == img_b.h
+    let (tw, th, _) = compute_bounded_dims(img_a.w, img_a.h, VISUAL_MAP_MAX_EDGE)
+    let aligned_a = resample_rgba_bilinear(img_a, tw, th)
+    let aligned_b = resample_rgba_bilinear(img_b, tw, th)
+
+    let pix_count = tw.to_u64() * th.to_u64()
+    let lut = make_diff_heatmap_lut()
+    let diff_pix: Vec<u8> = Vec.with_capacity(pix_count * 4u64)
+
+    let changed: u64 = 0u64
+    let sum_sq = 0.0
+    let sum_delta = 0.0
+    let max_delta = 0u32
+    let thr_u32 = threshold.to_u32()
+
+    for i in 0u64..pix_count {
+        let p = i * 4u64
+        let ra = aligned_a.pixels[p].to_f64()
+        let ga = aligned_a.pixels[p + 1u64].to_f64()
+        let ba = aligned_a.pixels[p + 2u64].to_f64()
+        let aa = aligned_a.pixels[p + 3u64].to_f64()
+
+        let dr = std.f64.abs(ra - aligned_b.pixels[p].to_f64())
+        let dg = std.f64.abs(ga - aligned_b.pixels[p + 1u64].to_f64())
+        let db = std.f64.abs(ba - aligned_b.pixels[p + 2u64].to_f64())
+        let da = std.f64.abs(aa - aligned_b.pixels[p + 3u64].to_f64())
+
+        sum_sq = sum_sq + (dr * dr + dg * dg + db * db) / 3.0
+        let rgb_mean = (dr + dg + db) / 3.0
+        let p_delta = if da > 0.0 { std.f64.max(rgb_mean, da) } else { rgb_mean }
+        sum_delta = sum_delta + p_delta
+
+        let ch_max_f = std.f64.max(std.f64.max(dr, dg), std.f64.max(db, da))
+        let ch_max = ch_max_f.to_u32()
+        if ch_max > max_delta { max_delta = ch_max }
+
+        if ch_max > thr_u32 {
+            changed = changed + 1u64
+            let intensity = clamp_f64((ch_max_f * eff_gain.to_f64()) / 255.0, 0.0, 1.0)
+            let lut_i = clamp_byte_f64(intensity * 255.0).to_u64() * 3u64
+            diff_pix.push(lut[lut_i])
+            diff_pix.push(lut[lut_i + 1u64])
+            diff_pix.push(lut[lut_i + 2u64])
+            diff_pix.push(255u8)
+        } else {
+            let luma = clamp_byte_f64((0.299 * ra + 0.587 * ga + 0.114 * ba) * 0.22)
+            diff_pix.push(luma)
+            diff_pix.push(luma)
+            diff_pix.push(luma)
+            diff_pix.push(255u8)
+        }
+    }
+
+    let .Some(heatmap_png) = encode_png_exact(image.Image { w: tw, h: th, pixels: move diff_pix }) else {
+        return .None
+    }
+
+    let mse = if pix_count > 0u64 { sum_sq / pix_count.to_f64() } else { 0.0 }
+    let rmse = std.f64.sqrt(mse)
+    let psnr = if mse <= 0.000000001 {
+        99.99
+    } else {
+        clamp_f64(10.0 * std.f64.log10((255.0 * 255.0) / mse), 0.0, 99.99)
+    }
+    let changed_pct = if pix_count > 0u64 {
+        clamp_f64((changed.to_f64() / pix_count.to_f64()) * 100.0, 0.0, 100.0)
+    } else {
+        0.0
+    }
+    let mean_delta = if pix_count > 0u64 { sum_delta / pix_count.to_f64() } else { 0.0 }
+
+    let summary = if changed == 0u64 {
+        "Pixels match within threshold $threshold at ${tw}x${th} — no highlighted visual differences."
+    } else {
+        let pct_s = std.text.fmt_f64_fixed(changed_pct, 2u64)
+        let rmse_s = std.text.fmt_f64_fixed(rmse, 2u64)
+        let psnr_s = std.text.fmt_f64_fixed(psnr, 2u64)
+        "${pct_s}% of pixels differ at ${eff_gain}x gain (threshold ${threshold}, RMSE ${rmse_s}, PSNR ${psnr_s} dB, max delta ${max_delta}/255)."
+    }
+
+    .Some(PixelDiffDetailedResult {
+        report: PixelDiffReport {
+            dimensions_match: dims_match
+            width_a: img_a.w
+            height_a: img_a.h
+            width_b: img_b.w
+            height_b: img_b.h
+            compared_width: tw
+            compared_height: th
+            rmse: round_metric(rmse, 4u32)
+            psnr_db: round_metric(psnr, 2u32)
+            changed_pixels_pct: round_metric(changed_pct, 2u32)
+            mean_delta: round_metric(mean_delta, 2u32)
+            max_delta
+            summary
+        }
+        gain: eff_gain
+        threshold
+        heatmap_png: move heatmap_png
+    })
+}
+
+/// Decodes two image buffers (bounded) and returns amplified pixel diff heatmap PNG + exact stats.
+/// Supports `gain` (e.g. `1`, `5`, `15`) and `threshold` (`0..=255`). Never mutates input bytes.
+pub fn diff_images_detailed(
+    bytes_a: [u8],
+    bytes_b: [u8],
+    gain: u32,
+    threshold: u8,
+) -> Option<PixelDiffDetailedResult> {
+    let .Some(img_a) = decode_image_bounded(bytes_a, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
+    let .Some(img_b) = decode_image_bounded(bytes_b, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
+    diff_rasters_detailed(img_a, img_b, gain, threshold)
+}

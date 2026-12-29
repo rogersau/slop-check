@@ -570,8 +570,11 @@ pub fn scrub_lossless_with(bytes: [u8], keep_color_profile: bool) -> prov_types.
                 format: .Some(.Avif)
                 original_bytes: bytes.len()
                 sha256_before: sha_before
-                notes: ["AVIF stores metadata inside ISOBMFF item location tables (iloc/iinf); lossless byte stripping is not supported."]
-                error: .Some("Lossless binary metadata stripping is available for JPEG, PNG, and WebP. For AVIF images, use Re-encode clean copy instead.")
+                notes: [
+                    "AVIF stores metadata inside ISOBMFF item location tables (iloc/iinf); lossless byte stripping is not supported.",
+                    "Blood pkg/image does not yet include an AV1/AVIF pixel decoder, so pure-Blood AVIF pixel re-encoding is also unavailable.",
+                ]
+                error: .Some("AVIF lossless metadata scrubbing and pure-Blood AVIF pixel re-encoding are not yet supported in pkg/image. Export or convert the AVIF externally to PNG, JPEG, or WebP first.")
             }
         }
     }
@@ -663,6 +666,20 @@ pub fn scrub_reencode(
                 original_bytes: bytes.len()
                 sha256_before: sha_before
                 error: .Some("Re-encode scrubber outputs clean PNG or JPEG copies; choose PNG or JPEG.")
+            }
+        }
+    }
+
+    if is_avif_bytes(bytes) {
+        return prov_types.ScrubOutput {
+            bytes: []
+            result: prov_types.ScrubResult {
+                ok: false
+                format: .Some(.Avif)
+                original_bytes: bytes.len()
+                sha256_before: sha_before
+                notes: ["Blood pkg/image does not yet include an AV1/AVIF pixel decoder."]
+                error: .Some("Pure-Blood AVIF pixel decoding and re-encoding are not yet supported in pkg/image. Export or convert the AVIF externally to PNG, JPEG, or WebP first.")
             }
         }
     }

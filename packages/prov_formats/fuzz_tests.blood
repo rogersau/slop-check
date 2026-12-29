@@ -1,0 +1,1800 @@
+namespace prov_formats
+
+// =============================================================================
+// Deterministic Parser Fuzz, Prefix Truncation, Adversarial Bomb, Hostile URL,
+// and Redaction-Classification / Zero-Leakage Property Test Suite.
+//
+// Ported from `master:src/analysis/fuzz.test.ts` and expanded to cover every
+// public parser & helper in `prov_formats`.
+// =============================================================================
+
+// --- Deterministic Mulberry32 PRNG (bit-exact in u64, zero overflow traps) ---
+
+@derive(Copy)
+priv struct FuzzRng {
+    state: u64
+}
+
+priv fn fuzz_rng_new(seed: u64) -> FuzzRng {
+    FuzzRng { state: seed & 0xffff_ffffu64 }
+}
+
+priv fn fuzz_next_u32(mut r: FuzzRng) -> u64 {
+    r.state = (r.state + 0x6d2b_79f5u64) & 0xffff_ffffu64
+    let t = ((r.state ^ (r.state >> 15u64)) * (1u64 | r.state)) & 0xffff_ffffu64
+    let p = ((t ^ (t >> 7u64)) * (61u64 | t)) & 0xffff_ffffu64
+    let t2 = ((t + p) & 0xffff_ffffu64) ^ t
+    (t2 ^ (t2 >> 14u64)) & 0xffff_ffffu64
+}
+
+priv fn fuzz_next_byte(mut r: FuzzRng) -> u8 {
+    (fuzz_next_u32(mut r) & 0xffu64).to_u8()
+}
+
+priv fn fuzz_int(mut r: FuzzRng, min: u64, max_excl: u64) -> u64 {
+    if max_excl <= min {
+        return min
+    }
+    min + (fuzz_next_u32(mut r) % (max_excl - min))
+}
+
+priv fn fuzz_random_bytes(mut r: FuzzRng, len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for _i in 0u64..len {
+        out.push_byte(fuzz_next_byte(mut r))
+    }
+    out.into_vec()
+}
+
+priv fn write_u32_in_vec(mut buf: Vec<u8>, at: u64, val: u64, le: bool) {
+    if at + 4u64 > buf.len() {
+        return
+    }
+    if le {
+        buf[at] = (val & 0xffu64).to_u8()
+        buf[at + 1u64] = ((val >> 8u64) & 0xffu64).to_u8()
+        buf[at + 2u64] = ((val >> 16u64) & 0xffu64).to_u8()
+        buf[at + 3u64] = ((val >> 24u64) & 0xffu64).to_u8()
+    } else {
+        buf[at] = ((val >> 24u64) & 0xffu64).to_u8()
+        buf[at + 1u64] = ((val >> 16u64) & 0xffu64).to_u8()
+        buf[at + 2u64] = ((val >> 8u64) & 0xffu64).to_u8()
+        buf[at + 3u64] = (val & 0xffu64).to_u8()
+    }
+}
+
+priv fn write_u16_in_vec(mut buf: Vec<u8>, at: u64, val: u64, le: bool) {
+    if at + 2u64 > buf.len() {
+        return
+    }
+    if le {
+        buf[at] = (val & 0xffu64).to_u8()
+        buf[at + 1u64] = ((val >> 8u64) & 0xffu64).to_u8()
+    } else {
+        buf[at] = ((val >> 8u64) & 0xffu64).to_u8()
+        buf[at + 1u64] = (val & 0xffu64).to_u8()
+    }
+}
+
+priv fn clone_u8_slice(src: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(src)
+    b.into_vec()
+}
+
+priv fn fuzz_mutate_bytes(mut r: FuzzRng, source: [u8]) -> Vec<u8> {
+    let copy = clone_u8_slice(source)
+    if copy.is_empty() {
+        return copy
+    }
+    let mode = fuzz_int(mut r, 0u64, 6u64)
+    if mode == 0u64 {
+        // Flip 1..4 random bytes
+        let flips = fuzz_int(mut r, 1u64, 5u64)
+        for _i in 0u64..flips {
+            let pos = fuzz_int(mut r, 0u64, copy.len())
+            copy[pos] = fuzz_next_byte(mut r)
+        }
+        return copy
+    }
+    if mode == 1u64 {
+        // Corrupt a 32-bit length/offset field
+        if copy.len() >= 12u64 {
+            let at = fuzz_int(mut r, 0u64, copy.len() - 4u64)
+            let pick = fuzz_int(mut r, 0u64, 5u64)
+            let nasty: u64 = if pick == 0u64 {
+                0u64
+            } else if pick == 1u64 {
+                1u64
+            } else if pick == 2u64 {
+                0x7fff_ffffu64
+            } else if pick == 3u64 {
+                0xffff_ffffu64
+            } else {
+                0x0010_0001u64
+            }
+            let le = fuzz_int(mut r, 0u64, 2u64) == 0u64
+            write_u32_in_vec(mut copy, at, nasty, le)
+        }
+        return copy
+    }
+    if mode == 2u64 {
+        // Truncate at random offset
+        let cut = fuzz_int(mut r, 0u64, copy.len())
+        return clone_u8_slice(copy[0u64..cut])
+    }
+    if mode == 3u64 {
+        // Splice 1..15 random bytes into the middle
+        let at = fuzz_int(mut r, 0u64, copy.len())
+        let extra = fuzz_random_bytes(mut r, fuzz_int(mut r, 1u64, 16u64))
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(copy[0u64..at])
+        out.push_bytes(extra)
+        out.push_bytes(copy[at..copy.len()])
+        return out.into_vec()
+    }
+    if mode == 4u64 {
+        // Bit-flip single bit inside header or payload
+        let pos = fuzz_int(mut r, 0u64, copy.len())
+        let bit = fuzz_int(mut r, 0u64, 8u64).to_u8()
+        copy[pos] = copy[pos] ^ (1u8 << bit)
+        return copy
+    }
+    // Mode 5: Corrupt a 16-bit length/count field (JPEG segment lengths, TIFF entry counts, IPTC sizes)
+    if copy.len() >= 6u64 {
+        let at = fuzz_int(mut r, 0u64, copy.len() - 2u64)
+        let pick = fuzz_int(mut r, 0u64, 5u64)
+        let nasty16: u64 = if pick == 0u64 {
+            0u64
+        } else if pick == 1u64 {
+            1u64
+        } else if pick == 2u64 {
+            2u64
+        } else if pick == 3u64 {
+            0x7fffu64
+        } else {
+            0xffffu64
+        }
+        let le = fuzz_int(mut r, 0u64, 2u64) == 0u64
+        write_u16_in_vec(mut copy, at, nasty16, le)
+    }
+    copy
+}
+
+// --- Binary Container Construction Helpers ---
+
+priv fn fuzz_push_u16_le(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte((v & 0xffu16).to_u8())
+    out.push_byte(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn fuzz_push_u16_endian(mut out: std.bytes.Bytes, v: u16, le: bool) {
+    if le {
+        fuzz_push_u16_le(mut out, v)
+    } else {
+        out.push_u16_be(v)
+    }
+}
+
+priv fn fuzz_push_u32_endian(mut out: std.bytes.Bytes, v: u32, le: bool) {
+    if le {
+        out.push_u32_le(v)
+    } else {
+        out.push_u32_be(v)
+    }
+}
+
+priv fn fuzz_png_chunk(tag: str, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(data.len.to_u32())
+    out.push_str(tag)
+    out.push_bytes(data)
+    out.push_u32_be(0u32)
+    out.into_vec()
+}
+
+priv fn fuzz_webp_chunk(tag: str, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(tag)
+    out.push_u32_le(data.len.to_u32())
+    out.push_bytes(data)
+    if data.len % 2u64 == 1u64 {
+        out.push_byte(0u8)
+    }
+    out.into_vec()
+}
+
+priv fn fuzz_bmff_box(tag: str, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((8u64 + payload.len).to_u32())
+    out.push_str(tag)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn fuzz_bmff_full_box(tag: str, version: u8, payload: [u8]) -> Vec<u8> {
+    let inner = std.bytes.Bytes.new()
+    inner.push_byte(version)
+    inner.push_byte(0u8)
+    inner.push_byte(0u8)
+    inner.push_byte(0u8)
+    inner.push_bytes(payload)
+    fuzz_bmff_box(tag, inner.view_of())
+}
+
+priv fn fuzz_minimal_tiff(software: str) -> Vec<u8> {
+    let sw_bytes = std.bytes.Bytes.new()
+    sw_bytes.push_str(software)
+    sw_bytes.push_byte(0u8)
+    let sw_len = sw_bytes.len().to_u32()
+
+    let tiff = std.bytes.Bytes.new()
+    tiff.push_bytes(b"MM")
+    tiff.push_u16_be(42u16)
+    tiff.push_u32_be(8u32)
+    tiff.push_u16_be(1u16)
+    tiff.push_u16_be(0x0131u16)
+    tiff.push_u16_be(2u16)
+    tiff.push_u32_be(sw_len)
+    tiff.push_u32_be(26u32)
+    tiff.push_u32_be(0u32)
+    tiff.push_bytes(sw_bytes.view_of())
+    tiff.into_vec()
+}
+
+priv fn build_fuzz_png_seed() -> Vec<u8> {
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(32u32)
+    ihdr.push_u32_be(32u32)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(2u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(b"Software\x00SeedApp")
+
+    let itxt = std.bytes.Bytes.new()
+    itxt.push_bytes(b"XML:com.adobe.xmp\x00\x00\x00\x00\x00")
+    itxt.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:CreatorTool=\"SeedTool\"/></rdf:RDF></x:xmpmeta>")
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    out.push_bytes(fuzz_png_chunk("IHDR", ihdr.view_of()))
+    out.push_bytes(fuzz_png_chunk("tEXt", text.view_of()))
+    out.push_bytes(fuzz_png_chunk("iTXt", itxt.view_of()))
+    out.push_bytes(fuzz_png_chunk("IEND", b""))
+    out.into_vec()
+}
+
+priv fn build_fuzz_jpeg_seed() -> Vec<u8> {
+    let exif = std.bytes.Bytes.new()
+    exif.push_bytes(b"Exif\x00\x00")
+    exif.push_bytes(fuzz_minimal_tiff("SeedCam"))
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\xff\xd8")
+    // APP1 EXIF
+    out.push_bytes(b"\xff\xe1")
+    out.push_u16_be((exif.len() + 2u64).to_u16())
+    out.push_bytes(exif.view_of())
+    // DQT (Annex-K Q85 luminance)
+    let l85 = build_standard_quant_table(.Luminance, 85u32, true)
+    out.push_bytes(b"\xff\xdb")
+    out.push_u16_be(67u16)
+    out.push_byte(0u8)
+    for k in 0u64..64u64 {
+        out.push_byte(l85[JPEG_ZIGZAG_TO_NATURAL[k]].to_u8())
+    }
+    // SOF0 32x32 1-component
+    out.push_bytes(b"\xff\xc0")
+    out.push_u16_be(11u16)
+    out.push_byte(8u8)
+    out.push_u16_be(32u16)
+    out.push_u16_be(32u16)
+    out.push_byte(1u8)
+    out.push_byte(1u8)
+    out.push_byte(0x11u8)
+    out.push_byte(0u8)
+    // EOI
+    out.push_bytes(b"\xff\xd9")
+    out.into_vec()
+}
+
+priv fn build_fuzz_webp_seed() -> Vec<u8> {
+    let vp8x = std.bytes.Bytes.zeroed(10u64)
+    let vp8x_v = vp8x.into_vec()
+    vp8x_v[4u64] = 31u8
+    vp8x_v[7u64] = 31u8
+
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(fuzz_webp_chunk("VP8X", vp8x_v))
+    payload.push_bytes(fuzz_webp_chunk("EXIF", fuzz_minimal_tiff("SeedCam")))
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"RIFF")
+    out.push_u32_le((payload.len() + 4u64).to_u32())
+    out.push_bytes(b"WEBP")
+    out.push_bytes(payload.view_of())
+    out.into_vec()
+}
+
+priv fn build_fuzz_avif_meta(iprp: [u8], iinf: [u8], offset: u32, exif_len: u32) -> Vec<u8> {
+    let iloc_p = std.bytes.Bytes.new()
+    iloc_p.push_byte(0x44u8)
+    iloc_p.push_byte(0x00u8)
+    iloc_p.push_u16_be(1u16)
+    iloc_p.push_u16_be(1u16)
+    iloc_p.push_u16_be(0u16)
+    iloc_p.push_u16_be(1u16)
+    iloc_p.push_u32_be(offset)
+    iloc_p.push_u32_be(exif_len)
+    let iloc = fuzz_bmff_full_box("iloc", 0u8, iloc_p.view_of())
+
+    let children = std.bytes.Bytes.new()
+    children.push_bytes(iprp)
+    children.push_bytes(iinf)
+    children.push_bytes(iloc)
+    fuzz_bmff_full_box("meta", 0u8, children.view_of())
+}
+
+priv fn build_fuzz_avif_seed() -> Vec<u8> {
+    let ftyp_p = std.bytes.Bytes.new()
+    ftyp_p.push_bytes(b"avif\x00\x00\x00\x00mif1avif")
+    let ftyp = fuzz_bmff_box("ftyp", ftyp_p.view_of())
+
+    let ispe_p = std.bytes.Bytes.new()
+    ispe_p.push_u32_be(32u32)
+    ispe_p.push_u32_be(32u32)
+    let ispe = fuzz_bmff_full_box("ispe", 0u8, ispe_p.view_of())
+    let iprp = fuzz_bmff_box("iprp", fuzz_bmff_box("ipco", ispe))
+
+    let infe_p = std.bytes.Bytes.new()
+    infe_p.push_u16_be(1u16)
+    infe_p.push_u16_be(0u16)
+    infe_p.push_bytes(b"Exif")
+    let infe = fuzz_bmff_full_box("infe", 2u8, infe_p.view_of())
+
+    let iinf_p = std.bytes.Bytes.new()
+    iinf_p.push_u16_be(1u16)
+    iinf_p.push_bytes(infe)
+    let iinf = fuzz_bmff_full_box("iinf", 0u8, iinf_p.view_of())
+
+    let exif_p = std.bytes.Bytes.new()
+    exif_p.push_u32_be(0u32)
+    exif_p.push_bytes(fuzz_minimal_tiff("SeedCam"))
+    let exif_len = exif_p.len().to_u32()
+
+    let dummy_meta = build_fuzz_avif_meta(iprp, iinf, 0u32, exif_len)
+    let mdat_data_start = (ftyp.len() + dummy_meta.len() + 8u64).to_u32()
+    let real_meta = build_fuzz_avif_meta(iprp, iinf, mdat_data_start, exif_len)
+    let mdat = fuzz_bmff_box("mdat", exif_p.view_of())
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(ftyp)
+    out.push_bytes(real_meta)
+    out.push_bytes(mdat)
+    out.into_vec()
+}
+
+priv fn count_unicode_chars(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _c in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+priv fn has_limitation(lims: [str], needle: str) -> bool {
+    for l in lims {
+        if l == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_limitation_ci(lims: [str], needle_lower: str) -> bool {
+    for l in lims {
+        if ascii_lower(l).contains(needle_lower) {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs ALL 8 public byte-level parsers & helpers on an arbitrary/mutated/hostile
+/// byte slice and asserts core safety, boundedness, and redaction invariants.
+priv fn exercise_all_parsers(data: [u8], fallback_format: prov_types.ImageFormat) needs { std.r#test.Asserts } {
+    // 1. validate_image_bytes
+    let info = match validate_image_bytes(data) {
+        .Ok(inf) => {
+            assert inf.width > 0u32 && inf.width <= prov_types.MAX_SIDE
+            assert inf.height > 0u32 && inf.height <= prov_types.MAX_SIDE
+            assert inf.bytes == data.len
+            inf
+        }
+        .Err(_) => prov_types.ImageInfo {
+            format: fallback_format
+            mime: fallback_format.mime()
+            width: 32u32
+            height: 32u32
+            animated: false
+            bytes: data.len
+        }
+    }
+
+    // 2. parse_metadata
+    let meta = parse_metadata(data)
+    assert meta.entries.len() <= 64u64
+    assert meta.total_bytes_read <= prov_types.MAX_METADATA_TOTAL_BYTES
+    for entry in meta.entries {
+        if entry.redacted {
+            assert entry.value.is_empty()
+        } else {
+            assert count_unicode_chars(entry.value) <= 200u64
+        }
+    }
+
+    // 3. evaluate_metadata_rules
+    let (matches, findings) = evaluate_metadata_rules(meta.entries)
+    assert matches.len() == findings.len()
+    assert matches.len() <= meta.entries.len()
+    assert matches == meta.rule_matches
+    assert findings == meta.findings
+
+    // 4. inspect_forensic_context
+    let fc = inspect_forensic_context(data, info, meta, .None)
+    assert fc.software_tools.len() <= 6u64
+    assert fc.safe_inventory.len() <= MAX_SAFE_METADATA_ENTRIES
+    for item in fc.safe_inventory {
+        let rk = classify_safe_entry_redaction(item.label, item.value)
+        if item.value == REDACTED_VALUE {
+            assert rk is .Some(kind) && (kind == "gps" || kind == "prompt" || kind == "pii" || kind == "sensitive")
+        } else {
+            assert rk.is_none()
+        }
+    }
+
+    // 5. inspect_container_structure
+    let cs = inspect_container_structure(data)
+    assert cs.total_bytes == data.len
+    assert cs.segments.len() <= 200u64
+    assert cs.printable_strings.is_empty()
+
+    // 6. inspect_jpeg_fingerprint
+    if inspect_jpeg_fingerprint(data) is .Some(fp) {
+        assert fp.quant_table_count <= 4u32
+    }
+
+    // 7. detect_remote_c2pa_manifest_uri
+    let _ = detect_remote_c2pa_manifest_uri(data)
+
+    // 8. extract_printable_strings
+    let pstrings = extract_printable_strings(data, 6u64, 32u64, 65_536u64, 128u64, true)
+    assert pstrings.len() <= 32u64
+    let prev_off: u64 = 0u64
+    for ps in pstrings {
+        assert ps.offset >= prev_off
+        assert ps.offset < data.len
+        prev_off = ps.offset
+    }
+}
+
+// =============================================================================
+// 1. Seed Validation
+// =============================================================================
+
+test "fuzz: synthetic PNG, JPEG, WebP, and AVIF seeds validate before mutation" {
+    let png = build_fuzz_png_seed()
+    let jpg = build_fuzz_jpeg_seed()
+    let webp = build_fuzz_webp_seed()
+    let avif = build_fuzz_avif_seed()
+
+    let p_info = validate_image_bytes(png)?
+    assert (p_info.format is .Png) && p_info.width == 32u32 && p_info.height == 32u32
+    let p_meta = parse_metadata(png)
+    assert p_meta.entries.len() == 2u64
+
+    let j_info = validate_image_bytes(jpg)?
+    assert (j_info.format is .Jpeg) && j_info.width == 32u32 && j_info.height == 32u32
+    let j_meta = parse_metadata(jpg)
+    assert j_meta.entries.len() == 1u64
+
+    let w_info = validate_image_bytes(webp)?
+    assert (w_info.format is .Webp) && w_info.width == 32u32 && w_info.height == 32u32
+    let w_meta = parse_metadata(webp)
+    assert w_meta.entries.len() == 1u64
+
+    let a_info = validate_image_bytes(avif)?
+    assert (a_info.format is .Avif) && a_info.width == 32u32 && a_info.height == 32u32
+    let a_meta = parse_metadata(avif)
+    assert a_meta.entries.len() == 1u64
+
+    exercise_all_parsers(png, .Png)
+    exercise_all_parsers(jpg, .Jpeg)
+    exercise_all_parsers(webp, .Webp)
+    exercise_all_parsers(avif, .Avif)
+}
+
+// =============================================================================
+// 2. Deterministic PRNG Byte Mutation Fuzzing (Synthetic + Fixtures + Random)
+// =============================================================================
+
+test "fuzz: deterministic PRNG mutations across PNG, JPEG, WebP, AVIF seeds, fixtures, and random buffers" {
+    provide { std.sys.Host } {
+        let rng = fuzz_rng_new(0x5eed_cafeu64)
+
+        let png_seed = build_fuzz_png_seed()
+        let jpg_seed = build_fuzz_jpeg_seed()
+        let webp_seed = build_fuzz_webp_seed()
+        let avif_seed = build_fuzz_avif_seed()
+
+        // 80 mutations x 4 synthetic seeds = 320 single-step + 80 chained 3x havoc mutations
+        for _i in 0u64..80u64 {
+            let m_png = fuzz_mutate_bytes(mut rng, png_seed)
+            let m_jpg = fuzz_mutate_bytes(mut rng, jpg_seed)
+            let m_webp = fuzz_mutate_bytes(mut rng, webp_seed)
+            let m_avif = fuzz_mutate_bytes(mut rng, avif_seed)
+            exercise_all_parsers(m_png, .Png)
+            exercise_all_parsers(m_jpg, .Jpeg)
+            exercise_all_parsers(m_webp, .Webp)
+            exercise_all_parsers(m_avif, .Avif)
+        }
+        for _i in 0u64..20u64 {
+            let h_png = fuzz_mutate_bytes(mut rng, fuzz_mutate_bytes(mut rng, fuzz_mutate_bytes(mut rng, png_seed)))
+            let h_jpg = fuzz_mutate_bytes(mut rng, fuzz_mutate_bytes(mut rng, fuzz_mutate_bytes(mut rng, jpg_seed)))
+            let h_webp = fuzz_mutate_bytes(mut rng, fuzz_mutate_bytes(mut rng, fuzz_mutate_bytes(mut rng, webp_seed)))
+            let h_avif = fuzz_mutate_bytes(mut rng, fuzz_mutate_bytes(mut rng, fuzz_mutate_bytes(mut rng, avif_seed)))
+            exercise_all_parsers(h_png, .Png)
+            exercise_all_parsers(h_jpg, .Jpeg)
+            exercise_all_parsers(h_webp, .Webp)
+            exercise_all_parsers(h_avif, .Avif)
+        }
+
+        // 50 mutations x 11 real fixture seeds = 550 fixture mutations
+        let fixture_seeds: Vec<(str, prov_types.ImageFormat)> = [
+            ("tests/fixtures/images/metadata-ai-tool.png", .Png),
+            ("tests/fixtures/images/png-retina-screenshot.png", .Png),
+            ("tests/fixtures/images/ai-claim-test-root.png", .Png),
+            ("tests/fixtures/images/remote-manifest.png", .Png),
+            ("tests/fixtures/images/jpeg-camera-leica-gps.jpg", .Jpeg),
+            ("tests/fixtures/images/jpeg-iptc-ai-credit-edit.jpg", .Jpeg),
+            ("tests/fixtures/images/jpeg-exif-a1111.jpg", .Jpeg),
+            ("tests/fixtures/images/jpeg-exif-comfyui-unicode.jpg", .Jpeg),
+            ("tests/fixtures/images/webp-xmp-iptc-ai-edit.webp", .Webp),
+            ("tests/fixtures/images/avif-exif-midjourney.avif", .Avif),
+            ("tests/fixtures/images/avif-xmp-iptc-ai.avif", .Avif),
+        ]
+        for fs in fixture_seeds {
+            let raw = std.sys.Fs.read(fs.0)?
+            for _i in 0u64..50u64 {
+                exercise_all_parsers(fuzz_mutate_bytes(mut rng, raw), fs.1)
+            }
+        }
+
+        // 100 pure random byte buffers of varied lengths (0..1024) + container options clamping
+        for _i in 0u64..100u64 {
+            let len = fuzz_int(mut rng, 0u64, 1024u64)
+            let raw = fuzz_random_bytes(mut rng, len)
+            exercise_all_parsers(raw, .Png)
+        }
+        let cs_min = inspect_container_structure_with_options(png_seed, 0u64, true)
+        assert cs_min.segments.len() <= 1u64
+        let cs_max = inspect_container_structure_with_options(jpg_seed, 9999u64, true)
+        assert cs_max.segments.len() <= 500u64
+    }
+}
+
+// =============================================================================
+// 3. Byte-by-Byte Prefix Truncation Sweeps across PNG, JPEG, WebP, and AVIF
+// =============================================================================
+
+test "fuzz: byte-by-byte prefix truncation sweeps across synthetic and fixture PNG, JPEG, WebP, and AVIF" {
+    provide { std.sys.Host } {
+        // Exhaustive byte-by-byte sweeps on all 4 synthetic seeds
+        let synth_seeds: Vec<(Vec<u8>, prov_types.ImageFormat)> = [
+            (build_fuzz_png_seed(), .Png),
+            (build_fuzz_jpeg_seed(), .Jpeg),
+            (build_fuzz_webp_seed(), .Webp),
+            (build_fuzz_avif_seed(), .Avif),
+        ]
+        for pair in synth_seeds {
+            let bytes = pair.0
+            for len in 0u64..bytes.len() {
+                exercise_all_parsers(bytes[0u64..len], pair.1)
+            }
+        }
+
+        // Exhaustive byte-by-byte sweeps on compact real fixtures across all 4 formats
+        let compact_fixtures: Vec<(str, prov_types.ImageFormat)> = [
+            ("tests/fixtures/images/large-dimensions.png", .Png),
+            ("tests/fixtures/images/jpeg-camera-leica-gps.jpg", .Jpeg),
+            ("tests/fixtures/images/jpeg-iptc-ai-credit-edit.jpg", .Jpeg),
+            ("tests/fixtures/images/webp-exif-flux.webp", .Webp),
+            ("tests/fixtures/images/webp-xmp-iptc-ai-edit.webp", .Webp),
+            ("tests/fixtures/images/avif-exif-midjourney.avif", .Avif),
+            ("tests/fixtures/images/avif-xmp-iptc-ai.avif", .Avif),
+        ]
+        for cf in compact_fixtures {
+            let raw = std.sys.Fs.read(cf.0)?
+            for len in 0u64..raw.len() {
+                exercise_all_parsers(raw[0u64..len], cf.1)
+            }
+        }
+
+        // Header + metadata + tail prefix sweep on larger PNG fixture (metadata-ai-tool.png)
+        let meta_png = std.sys.Fs.read("tests/fixtures/images/metadata-ai-tool.png")?
+        let head_end = if meta_png.len() < 320u64 { meta_png.len() } else { 320u64 }
+        for len in 0u64..head_end {
+            exercise_all_parsers(meta_png[0u64..len], .Png)
+        }
+        if meta_png.len() > 64u64 {
+            for len in (meta_png.len() - 64u64)..meta_png.len() {
+                exercise_all_parsers(meta_png[0u64..len], .Png)
+            }
+        }
+    }
+}
+
+// =============================================================================
+// 4. Oversized Chunk and Box Length Headers
+// =============================================================================
+
+test "fuzz: rejects oversized chunk and box length headers across PNG, JPEG, WebP, and AVIF" {
+    // Huge PNG tEXt length
+    let huge_png = std.bytes.Bytes.new()
+    huge_png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    huge_png.push_u32_be(0x7fff_ffffu32)
+    huge_png.push_bytes(b"tEXt\x01\x02")
+    assert validate_image_bytes(huge_png.view_of()).is_err()
+    let png_res = parse_metadata(huge_png.view_of())
+    assert png_res.entries.is_empty()
+    assert has_limitation_ci(png_res.limitations, "truncated")
+    exercise_all_parsers(huge_png.view_of(), .Png)
+
+    // Huge JPEG APP1 length
+    let huge_jpeg: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe1u8, 0xffu8, 0xffu8, 0x45u8, 0x78u8]
+    assert validate_image_bytes(huge_jpeg).is_err()
+    let jpg_res = parse_metadata(huge_jpeg)
+    assert jpg_res.entries.is_empty()
+    assert has_limitation_ci(jpg_res.limitations, "truncated")
+    exercise_all_parsers(huge_jpeg, .Jpeg)
+
+    // Huge WebP RIFF + EXIF length
+    let huge_webp = std.bytes.Bytes.new()
+    huge_webp.push_bytes(b"RIFF")
+    huge_webp.push_u32_le(0xffff_ffffu32)
+    huge_webp.push_bytes(b"WEBPEXIF")
+    huge_webp.push_u32_le(0xffff_ffffu32)
+    assert validate_image_bytes(huge_webp.view_of()).is_err()
+    let webp_res = parse_metadata(huge_webp.view_of())
+    assert webp_res.entries.is_empty()
+    assert has_limitation_ci(webp_res.limitations, "truncated")
+    exercise_all_parsers(huge_webp.view_of(), .Webp)
+
+    // Huge AVIF 64-bit meta box
+    let huge_avif = std.bytes.Bytes.new()
+    huge_avif.push_bytes(fuzz_bmff_box("ftyp", b"avif\x00\x00\x00\x00avif"))
+    huge_avif.push_u32_be(1u32)
+    huge_avif.push_bytes(b"meta")
+    huge_avif.push_u32_be(0x0010_0000u32)
+    huge_avif.push_u32_be(0x0000_0000u32)
+    assert validate_image_bytes(huge_avif.view_of()).is_err()
+    let avif_res = parse_metadata(huge_avif.view_of())
+    assert avif_res.entries.is_empty()
+    exercise_all_parsers(huge_avif.view_of(), .Avif)
+}
+
+// =============================================================================
+// 5. PNG zTXt & Compressed iTXt Decompression Bombs (>1 MiB / >4 MiB total)
+// =============================================================================
+
+test "fuzz: stops PNG zTXt and compressed iTXt zip bombs (>1 MiB field and >4 MiB cumulative)" {
+    let bomb_plain = std.bytes.Bytes.zeroed(1_048_576u64 + 4096u64)
+    let bomb_deflated = std.compress.deflate.deflate_zlib(bomb_plain.view_of())
+
+    // 1. zTXt Software zip bomb
+    let ztxt_p = std.bytes.Bytes.new()
+    ztxt_p.push_bytes(b"Software\x00\x00")
+    ztxt_p.push_bytes(bomb_deflated)
+    let ztxt_png = std.bytes.Bytes.new()
+    ztxt_png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    ztxt_png.push_bytes(fuzz_png_chunk("zTXt", ztxt_p.view_of()))
+    ztxt_png.push_bytes(fuzz_png_chunk("IEND", b""))
+    let ztxt_res = parse_metadata(ztxt_png.view_of())
+    assert ztxt_res.entries.is_empty()
+    assert ztxt_res.truncated
+    assert has_limitation(ztxt_res.limitations, "field exceeds 1 MiB")
+    exercise_all_parsers(ztxt_png.view_of(), .Png)
+
+    // 2. Compressed iTXt parameters zip bomb
+    let itxt_params_p = std.bytes.Bytes.new()
+    itxt_params_p.push_bytes(b"parameters\x00\x01\x00\x00\x00")
+    itxt_params_p.push_bytes(bomb_deflated)
+    let itxt_params_png = std.bytes.Bytes.new()
+    itxt_params_png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    itxt_params_png.push_bytes(fuzz_png_chunk("iTXt", itxt_params_p.view_of()))
+    itxt_params_png.push_bytes(fuzz_png_chunk("IEND", b""))
+    let itxt_params_res = parse_metadata(itxt_params_png.view_of())
+    assert itxt_params_res.entries.is_empty()
+    assert itxt_params_res.truncated
+    assert has_limitation(itxt_params_res.limitations, "field exceeds 1 MiB")
+    exercise_all_parsers(itxt_params_png.view_of(), .Png)
+
+    // 3. Compressed iTXt XML:com.adobe.xmp zip bomb
+    let itxt_xmp_p = std.bytes.Bytes.new()
+    itxt_xmp_p.push_bytes(b"XML:com.adobe.xmp\x00\x01\x00\x00\x00")
+    itxt_xmp_p.push_bytes(bomb_deflated)
+    let itxt_xmp_png = std.bytes.Bytes.new()
+    itxt_xmp_png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    itxt_xmp_png.push_bytes(fuzz_png_chunk("iTXt", itxt_xmp_p.view_of()))
+    itxt_xmp_png.push_bytes(fuzz_png_chunk("IEND", b""))
+    let itxt_xmp_res = parse_metadata(itxt_xmp_png.view_of())
+    assert itxt_xmp_res.entries.is_empty()
+    assert itxt_xmp_res.truncated
+    assert has_limitation(itxt_xmp_res.limitations, "field exceeds 1 MiB")
+    exercise_all_parsers(itxt_xmp_png.view_of(), .Png)
+
+    // 4. Cumulative >4 MiB across 5 valid <1 MiB compressed zTXt chunks
+    let plain_900k = std.bytes.Bytes.zeroed(900u64 * 1024u64)
+    let def_900k = std.compress.deflate.deflate_zlib(plain_900k.view_of())
+    let cum_ztxt = std.bytes.Bytes.new()
+    cum_ztxt.push_bytes(b"\x89PNG\r\n\x1a\n")
+    for _i in 0u64..5u64 {
+        let p = std.bytes.Bytes.new()
+        p.push_bytes(b"parameters\x00\x00")
+        p.push_bytes(def_900k)
+        cum_ztxt.push_bytes(fuzz_png_chunk("zTXt", p.view_of()))
+    }
+    cum_ztxt.push_bytes(fuzz_png_chunk("IEND", b""))
+    let cum_res = parse_metadata(cum_ztxt.view_of())
+    assert cum_res.entries.len() == 4u64
+    assert cum_res.truncated
+    assert has_limitation(cum_res.limitations, "cumulative metadata exceeds 4 MiB")
+    exercise_all_parsers(cum_ztxt.view_of(), .Png)
+
+    // 5. Cumulative >4 MiB across 5 valid <1 MiB compressed iTXt chunks
+    let cum_itxt = std.bytes.Bytes.new()
+    cum_itxt.push_bytes(b"\x89PNG\r\n\x1a\n")
+    for _i in 0u64..5u64 {
+        let p = std.bytes.Bytes.new()
+        p.push_bytes(b"workflow\x00\x01\x00\x00\x00")
+        p.push_bytes(def_900k)
+        cum_itxt.push_bytes(fuzz_png_chunk("iTXt", p.view_of()))
+    }
+    cum_itxt.push_bytes(fuzz_png_chunk("IEND", b""))
+    let cum_itxt_res = parse_metadata(cum_itxt.view_of())
+    assert cum_itxt_res.entries.len() == 4u64
+    assert cum_itxt_res.truncated
+    assert has_limitation(cum_itxt_res.limitations, "cumulative metadata exceeds 4 MiB")
+
+    // 6. Corrupted / truncated zlib stream in zTXt & compressed iTXt
+    let bad_z = std.bytes.Bytes.new()
+    bad_z.push_bytes(b"\x89PNG\r\n\x1a\n")
+    bad_z.push_bytes(fuzz_png_chunk("zTXt", b"Software\x00\x00\x78\x9c\xff\xff\xde\xad"))
+    bad_z.push_bytes(fuzz_png_chunk("iTXt", b"XML:com.adobe.xmp\x00\x01\x00\x00\x00\x78\x9c\x03"))
+    bad_z.push_bytes(fuzz_png_chunk("IEND", b""))
+    let bad_z_res = parse_metadata(bad_z.view_of())
+    assert bad_z_res.entries.is_empty()
+    assert has_limitation(bad_z_res.limitations, "invalid compressed metadata")
+    exercise_all_parsers(bad_z.view_of(), .Png)
+}
+
+// =============================================================================
+// 6. Deep XMP XML Nesting (135 & 300 Levels) and >4,096 Element Flood
+// =============================================================================
+
+priv fn build_deep_xmp(depth: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">")
+    for i in 0u64..depth {
+        out.push_str("<d${i}>")
+    }
+    out.push_str("<xmp:CreatorTool>Midjourney</xmp:CreatorTool>")
+    for j in 0u64..depth {
+        let idx = depth - j - 1u64
+        out.push_str("</d${idx}>")
+    }
+    out.push_str("</rdf:Description></rdf:RDF></x:xmpmeta>")
+    out.into_vec()
+}
+
+priv fn build_wide_xmp(count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">")
+    for _i in 0u64..count {
+        out.push_str("<x/>")
+    }
+    out.push_str("<xmp:CreatorTool>Midjourney</xmp:CreatorTool></rdf:Description></rdf:RDF></x:xmpmeta>")
+    out.into_vec()
+}
+
+priv fn wrap_xmp_in_jpeg(xmp: [u8]) -> Vec<u8> {
+    let app1_body = std.bytes.Bytes.new()
+    app1_body.push_bytes(b"http://ns.adobe.com/xap/1.0/\x00")
+    app1_body.push_bytes(xmp)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\xff\xd8\xff\xe1")
+    out.push_u16_be((app1_body.len() + 2u64).to_u16())
+    out.push_bytes(app1_body.view_of())
+    out.push_bytes(b"\xff\xd9")
+    out.into_vec()
+}
+
+test "fuzz: enforces 135-300 level deep XMP nesting and >4096 element flood caps" {
+    // 135-level deep XMP in JPEG APP1
+    let deep_135_jpg = wrap_xmp_in_jpeg(build_deep_xmp(135u64))
+    let deep_135_res = parse_metadata(deep_135_jpg)
+    assert deep_135_res.entries.is_empty()
+    assert deep_135_res.truncated
+    assert has_limitation(deep_135_res.limitations, "XMP depth limit reached")
+    exercise_all_parsers(deep_135_jpg, .Jpeg)
+
+    // 300-level deep XMP in PNG iTXt
+    let deep_300_itxt = std.bytes.Bytes.new()
+    deep_300_itxt.push_bytes(b"XML:com.adobe.xmp\x00\x00\x00\x00\x00")
+    deep_300_itxt.push_bytes(build_deep_xmp(300u64))
+    let deep_300_png = std.bytes.Bytes.new()
+    deep_300_png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    deep_300_png.push_bytes(fuzz_png_chunk("iTXt", deep_300_itxt.view_of()))
+    deep_300_png.push_bytes(fuzz_png_chunk("IEND", b""))
+    let deep_300_res = parse_metadata(deep_300_png.view_of())
+    assert deep_300_res.entries.is_empty()
+    assert deep_300_res.truncated
+    assert has_limitation(deep_300_res.limitations, "XMP depth limit reached")
+    exercise_all_parsers(deep_300_png.view_of(), .Png)
+
+    // 4,200-element flood in WebP XMP
+    let wide_4200 = build_wide_xmp(4200u64)
+    let xmp_chunk = fuzz_webp_chunk("XMP ", wide_4200)
+    let wide_webp = std.bytes.Bytes.new()
+    wide_webp.push_bytes(b"RIFF")
+    wide_webp.push_u32_le((4u64 + xmp_chunk.len()).to_u32())
+    wide_webp.push_bytes(b"WEBP")
+    wide_webp.push_bytes(xmp_chunk)
+    let wide_res = parse_metadata(wide_webp.view_of())
+    assert wide_res.entries.is_empty()
+    assert wide_res.truncated
+    assert has_limitation(wide_res.limitations, "XMP element limit reached")
+    exercise_all_parsers(wide_webp.view_of(), .Webp)
+
+    // 5,000-element flood in JPEG APP1 XMP
+    let wide_5000_jpg = wrap_xmp_in_jpeg(build_wide_xmp(5000u64))
+    let wide_5000_res = parse_metadata(wide_5000_jpg)
+    assert wide_5000_res.entries.is_empty()
+    assert wide_5000_res.truncated
+    assert has_limitation(wide_5000_res.limitations, "XMP element limit reached")
+    exercise_all_parsers(wide_5000_jpg, .Jpeg)
+
+    // Unclosed 200-level deep XMP & >1024 attribute flood & Billion-Laughs DOCTYPE
+    let unclosed = std.bytes.Bytes.new()
+    for i in 0u64..200u64 {
+        unclosed.push_str("<u${i}>")
+    }
+    let unclosed_res = parse_metadata(wrap_xmp_in_jpeg(unclosed.view_of()))
+    assert unclosed_res.entries.is_empty()
+    assert has_limitation(unclosed_res.limitations, "XMP depth limit reached")
+
+    let attr_flood = std.bytes.Bytes.new()
+    attr_flood.push_str("<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description")
+    for i in 0u64..1100u64 {
+        attr_flood.push_str(" a${i}=\"1\"")
+    }
+    attr_flood.push_str("/></rdf:RDF>")
+    let attr_res = parse_metadata(wrap_xmp_in_jpeg(attr_flood.view_of()))
+    assert attr_res.entries.is_empty()
+    assert attr_res.truncated
+    assert has_limitation(attr_res.limitations, "XMP attribute limit reached")
+
+    let laughs_jpg = wrap_xmp_in_jpeg(b"<!DOCTYPE lolz [<!ENTITY lol \"lol\"><!ENTITY lol2 \"&lol;&lol;\">]><rdf:RDF>&lol2;</rdf:RDF>")
+    let laughs_res = parse_metadata(laughs_jpg)
+    assert laughs_res.entries.is_empty()
+    assert has_limitation(laughs_res.limitations, "unsupported XMP declaration")
+    exercise_all_parsers(laughs_jpg, .Jpeg)
+}
+
+// =============================================================================
+// 7. Cyclic TIFF IFD Loops, Self-Referencing ExifIFD/GPSIFD, Huge Entry Counts
+// =============================================================================
+
+priv fn wrap_tiff_in_png(tiff: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    out.push_bytes(fuzz_png_chunk("eXIf", tiff))
+    out.push_bytes(fuzz_png_chunk("IEND", b""))
+    out.into_vec()
+}
+
+priv fn wrap_tiff_in_jpeg(tiff: [u8]) -> Vec<u8> {
+    let exif = std.bytes.Bytes.new()
+    exif.push_bytes(b"Exif\x00\x00")
+    exif.push_bytes(tiff)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\xff\xd8\xff\xe1")
+    out.push_u16_be((exif.len() + 2u64).to_u16())
+    out.push_bytes(exif.view_of())
+    out.push_bytes(b"\xff\xd9")
+    out.into_vec()
+}
+
+test "fuzz: cyclic TIFF IFD pointer loops, self-referencing ExifIFD/GPSIFD, and 65535 entry counts" {
+    // 1. Self-referencing ExifIFD (0x8769 -> IFD0=8) + OOB GPSIFD (0xffffff00) + >1 MiB Software count
+    let cyclic = std.bytes.Bytes.zeroed(64u64).into_vec()
+    cyclic[0u64] = 0x49u8 // 'I'
+    cyclic[1u64] = 0x49u8 // 'I'
+    write_u16_in_vec(mut cyclic, 2u64, 42u64, true)
+    write_u32_in_vec(mut cyclic, 4u64, 8u64, true) // IFD0 at 8
+    write_u16_in_vec(mut cyclic, 8u64, 3u64, true) // 3 entries
+    // Entry 0: ExifIFD -> 8 (self-cycle)
+    write_u16_in_vec(mut cyclic, 10u64, 0x8769u64, true)
+    write_u16_in_vec(mut cyclic, 12u64, 4u64, true)
+    write_u32_in_vec(mut cyclic, 14u64, 1u64, true)
+    write_u32_in_vec(mut cyclic, 18u64, 8u64, true)
+    // Entry 1: GPS IFD -> 0xffffff00 (out-of-bounds)
+    write_u16_in_vec(mut cyclic, 22u64, 0x8825u64, true)
+    write_u16_in_vec(mut cyclic, 24u64, 4u64, true)
+    write_u32_in_vec(mut cyclic, 26u64, 1u64, true)
+    write_u32_in_vec(mut cyclic, 30u64, 0xffff_ff00u64, true)
+    // Entry 2: Software with count > 1 MiB
+    write_u16_in_vec(mut cyclic, 34u64, 0x0131u64, true)
+    write_u16_in_vec(mut cyclic, 36u64, 2u64, true)
+    write_u32_in_vec(mut cyclic, 38u64, 1_048_576u64 + 50u64, true)
+    write_u32_in_vec(mut cyclic, 42u64, 48u64, true)
+    // Next IFD0 pointer -> 8 (IFD0 -> next -> IFD0 loop!)
+    write_u32_in_vec(mut cyclic, 46u64, 8u64, true)
+
+    let cyclic_png = wrap_tiff_in_png(cyclic)
+    let cyclic_meta = parse_metadata(cyclic_png)
+    assert cyclic_meta.entries.is_empty()
+    assert cyclic_meta.truncated
+    assert has_limitation(cyclic_meta.limitations, "field exceeds 1 MiB")
+    let dummy_png_info = prov_types.ImageInfo {
+        format: .Png
+        mime: "image/png"
+        width: 32u32
+        height: 32u32
+        animated: false
+        bytes: cyclic_png.len()
+    }
+    let cyclic_fc = inspect_forensic_context(cyclic_png, dummy_png_info, cyclic_meta, .None)
+    assert cyclic_fc.camera.is_none()
+    assert !cyclic_fc.has_gps
+    exercise_all_parsers(cyclic_png, .Png)
+    exercise_all_parsers(wrap_tiff_in_jpeg(cyclic), .Jpeg)
+
+    // 2. IFD0 -> IFD1 -> IFD0 2-cycle + self-referencing GPSIFD -> IFD0
+    let two_cycle = std.bytes.Bytes.new()
+    two_cycle.push_bytes(b"MM")
+    two_cycle.push_u16_be(42u16)
+    two_cycle.push_u32_be(8u32) // IFD0 at 8
+    two_cycle.push_u16_be(1u16) // 1 entry in IFD0
+    // GPSIFD -> 8 (self-cycle to IFD0!)
+    two_cycle.push_u16_be(0x8825u16)
+    two_cycle.push_u16_be(4u16)
+    two_cycle.push_u32_be(1u32)
+    two_cycle.push_u32_be(8u32)
+    two_cycle.push_u32_be(26u32) // next IFD -> IFD1 at 26
+    // IFD1 at 26: 1 entry (JPEGInterchangeFormat pointing to 8) + next IFD -> 8
+    two_cycle.push_u16_be(1u16)
+    two_cycle.push_u16_be(0x0201u16)
+    two_cycle.push_u16_be(4u16)
+    two_cycle.push_u32_be(1u32)
+    two_cycle.push_u32_be(8u32)
+    two_cycle.push_u32_be(8u32) // cycle back to IFD0
+    exercise_all_parsers(wrap_tiff_in_png(two_cycle.view_of()), .Png)
+    exercise_all_parsers(wrap_tiff_in_jpeg(two_cycle.view_of()), .Jpeg)
+
+    // 3. Huge TIFF entry count (65535) in small truncated TIFF & 4 KiB TIFF (LE and BE)
+    for is_le in [true, false] {
+        let small_65535 = std.bytes.Bytes.new()
+        small_65535.push_bytes(if is_le { b"II" } else { b"MM" })
+        fuzz_push_u16_endian(mut small_65535, 42u16, is_le)
+        fuzz_push_u32_endian(mut small_65535, 8u32, is_le)
+        fuzz_push_u16_endian(mut small_65535, 65535u16, is_le)
+        // Add 2 valid-looking entries followed by abrupt EOF
+        fuzz_push_u16_endian(mut small_65535, 0x8769u16, is_le)
+        fuzz_push_u16_endian(mut small_65535, 4u16, is_le)
+        fuzz_push_u32_endian(mut small_65535, 1u32, is_le)
+        fuzz_push_u32_endian(mut small_65535, 22u32, is_le)
+        fuzz_push_u16_endian(mut small_65535, 65535u16, is_le) // sub-IFD also claims 65535!
+
+        let png_65535 = wrap_tiff_in_png(small_65535.view_of())
+        let res_65535 = parse_metadata(png_65535)
+        assert res_65535.entries.is_empty()
+        assert has_limitation_ci(res_65535.limitations, "truncated exif")
+        exercise_all_parsers(png_65535, .Png)
+
+        // Larger 4 KiB TIFF declaring 65535 entries in IFD0
+        let big_65535 = std.bytes.Bytes.new()
+        big_65535.push_bytes(if is_le { b"II" } else { b"MM" })
+        fuzz_push_u16_endian(mut big_65535, 42u16, is_le)
+        fuzz_push_u32_endian(mut big_65535, 8u32, is_le)
+        fuzz_push_u16_endian(mut big_65535, 65535u16, is_le)
+        big_65535.push_bytes(std.bytes.Bytes.zeroed(4096u64).view_of())
+        exercise_all_parsers(wrap_tiff_in_jpeg(big_65535.view_of()), .Jpeg)
+    }
+
+    // 4. Invalid TIFF header magic and byte order
+    let bad_tiff = wrap_tiff_in_png(b"XX\x00\x99\x00\x00\x00\x08")
+    let bad_res = parse_metadata(bad_tiff)
+    assert bad_res.entries.is_empty()
+    assert has_limitation_ci(bad_res.limitations, "malformed exif")
+    exercise_all_parsers(bad_tiff, .Png)
+}
+
+// =============================================================================
+// 8. Malformed 64-Bit AVIF iloc / ispe Integer Overflow & Nested Box Bombs
+// =============================================================================
+
+priv fn build_avif_with_meta_children(children: [u8], tail: [u8]) -> Vec<u8> {
+    let ftyp = fuzz_bmff_box("ftyp", b"avif\x00\x00\x00\x00mif1avif")
+    let meta = fuzz_bmff_full_box("meta", 0u8, children)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(ftyp)
+    out.push_bytes(meta)
+    out.push_bytes(tail)
+    out.into_vec()
+}
+
+test "fuzz: malformed 64-bit AVIF iloc/ispe integer overflow payloads and nested box bombs" {
+    let ftyp = fuzz_bmff_box("ftyp", b"avif\x00\x00\x00\x00mif1avif")
+
+    // 1. 64-bit meta box overflow sizes (u64::MAX, < 16, 0x8000_0000_0000_0010)
+    for bad_sz in [0xffff_ffff_ffff_ffffu64, 15u64, 0x8000_0000_0000_0010u64] {
+        let av = std.bytes.Bytes.new()
+        av.push_bytes(ftyp)
+        av.push_u32_be(1u32)
+        av.push_bytes(b"meta")
+        av.push_u64_be(bad_sz)
+        av.push_bytes(b"\x00\x00\x00\x00")
+        assert validate_image_bytes(av.view_of()).is_err()
+        exercise_all_parsers(av.view_of(), .Avif)
+    }
+
+    // 2. ispe with 0xffffffff x 0xffffffff (huge dimensions overflow check)
+    let ispe_max_p = std.bytes.Bytes.new()
+    ispe_max_p.push_u32_be(0xffff_ffffu32)
+    ispe_max_p.push_u32_be(0xffff_ffffu32)
+    let iprp_max = fuzz_bmff_box("iprp", fuzz_bmff_box("ipco", fuzz_bmff_full_box("ispe", 0u8, ispe_max_p.view_of())))
+    let av_ispe_max = build_avif_with_meta_children(iprp_max, b"")
+    assert validate_image_bytes(av_ispe_max) is .Err(e) && (e.code is .Dimensions)
+    exercise_all_parsers(av_ispe_max, .Avif)
+
+    // 3. iloc v2 with 64-bit offset/length/base_offset overflow payloads
+    let infe_p = std.bytes.Bytes.new()
+    infe_p.push_u32_be(1u32) // v3 32-bit item_id = 1
+    infe_p.push_u16_be(0u16)
+    infe_p.push_bytes(b"Exif")
+    let infe_v3 = fuzz_bmff_full_box("infe", 3u8, infe_p.view_of())
+
+    let iinf_p = std.bytes.Bytes.new()
+    iinf_p.push_u32_be(1u32)
+    iinf_p.push_bytes(infe_v3)
+    let iinf_v1 = fuzz_bmff_full_box("iinf", 1u8, iinf_p.view_of())
+
+    // Case 3a: base_offset + ext_off wraps u64 (0xffffffff_fffffff0 + 0x20)
+    let iloc_wrap_p = std.bytes.Bytes.new()
+    iloc_wrap_p.push_byte(0x88u8) // offset_size=8, length_size=8
+    iloc_wrap_p.push_byte(0x80u8) // base_offset_size=8, index_size=0
+    iloc_wrap_p.push_u32_be(1u32) // item_count = 1
+    iloc_wrap_p.push_u32_be(1u32) // item_id = 1
+    iloc_wrap_p.push_u16_be(0u16) // construction_method = 0
+    iloc_wrap_p.push_u16_be(0u16) // data_ref_index = 0
+    iloc_wrap_p.push_u64_be(0xffff_ffff_ffff_fff0u64) // base_offset
+    iloc_wrap_p.push_u16_be(1u16) // extent_count = 1
+    iloc_wrap_p.push_u64_be(0x20u64) // extent_offset (wraps u64!)
+    iloc_wrap_p.push_u64_be(64u64) // extent_length
+    let iloc_wrap = fuzz_bmff_full_box("iloc", 2u8, iloc_wrap_p.view_of())
+
+    let c3a = std.bytes.Bytes.new()
+    c3a.push_bytes(iinf_v1)
+    c3a.push_bytes(iloc_wrap)
+    let av3a = build_avif_with_meta_children(c3a.view_of(), b"")
+    assert parse_metadata(av3a).entries.is_empty()
+    exercise_all_parsers(av3a, .Avif)
+
+    // Case 3b: ext_len = u64::MAX (0xffff_ffff_ffff_ffff) triggers field-exceeds-1MiB cleanly
+    let iloc_huge_len_p = std.bytes.Bytes.new()
+    iloc_huge_len_p.push_byte(0x88u8)
+    iloc_huge_len_p.push_byte(0x80u8)
+    iloc_huge_len_p.push_u32_be(1u32)
+    iloc_huge_len_p.push_u32_be(1u32)
+    iloc_huge_len_p.push_u16_be(0u16)
+    iloc_huge_len_p.push_u16_be(0u16)
+    iloc_huge_len_p.push_u64_be(0u64)
+    iloc_huge_len_p.push_u16_be(1u16)
+    iloc_huge_len_p.push_u64_be(0u64)
+    iloc_huge_len_p.push_u64_be(0xffff_ffff_ffff_ffffu64)
+    let iloc_huge_len = fuzz_bmff_full_box("iloc", 2u8, iloc_huge_len_p.view_of())
+
+    let c3b = std.bytes.Bytes.new()
+    c3b.push_bytes(iinf_v1)
+    c3b.push_bytes(iloc_huge_len)
+    let av3b = build_avif_with_meta_children(c3b.view_of(), b"")
+    let res3b = parse_metadata(av3b)
+    assert res3b.entries.is_empty()
+    assert has_limitation(res3b.limitations, "field exceeds 1 MiB")
+    exercise_all_parsers(av3b, .Avif)
+
+    // Case 3c: construction_method=1 (idat-relative) with idat_start + offset overflowing u64
+    let idat = fuzz_bmff_box("idat", b"0123456789abcdef")
+    let iloc_idat_p = std.bytes.Bytes.new()
+    iloc_idat_p.push_byte(0x88u8)
+    iloc_idat_p.push_byte(0x80u8)
+    iloc_idat_p.push_u32_be(1u32)
+    iloc_idat_p.push_u32_be(1u32)
+    iloc_idat_p.push_u16_be(1u16) // construction_method = 1 (idat)
+    iloc_idat_p.push_u16_be(0u16)
+    iloc_idat_p.push_u64_be(0u64)
+    iloc_idat_p.push_u16_be(1u16)
+    iloc_idat_p.push_u64_be(0xffff_ffff_ffff_fff8u64)
+    iloc_idat_p.push_u64_be(16u64)
+    let iloc_idat = fuzz_bmff_full_box("iloc", 2u8, iloc_idat_p.view_of())
+
+    let c3c = std.bytes.Bytes.new()
+    c3c.push_bytes(idat)
+    c3c.push_bytes(iinf_v1)
+    c3c.push_bytes(iloc_idat)
+    let av3c = build_avif_with_meta_children(c3c.view_of(), b"")
+    assert parse_metadata(av3c).entries.is_empty()
+    exercise_all_parsers(av3c, .Avif)
+
+    // Case 3d: invalid iloc nibble sizes (15, 12, 9) and huge item_count=0xffffffff / ext_count=0xffff
+    let iloc_bad_p = std.bytes.Bytes.new()
+    iloc_bad_p.push_byte(0xfcu8)
+    iloc_bad_p.push_byte(0x9fu8)
+    iloc_bad_p.push_u32_be(0xffff_ffffu32)
+    iloc_bad_p.push_u32_be(1u32)
+    iloc_bad_p.push_u16_be(0u16)
+    iloc_bad_p.push_u16_be(0u16)
+    iloc_bad_p.push_u16_be(0xffffu16)
+    let iloc_bad = fuzz_bmff_full_box("iloc", 2u8, iloc_bad_p.view_of())
+    let c3d = std.bytes.Bytes.new()
+    c3d.push_bytes(iinf_v1)
+    c3d.push_bytes(iloc_bad)
+    exercise_all_parsers(build_avif_with_meta_children(c3d.view_of(), b""), .Avif)
+
+    // 4. 20-deep nested meta -> meta -> ... box recursion bomb
+    let nested = fuzz_bmff_full_box("ispe", 0u8, b"\x00\x00\x00\x20\x00\x00\x00\x20")
+    for _d in 0u64..20u64 {
+        nested = fuzz_bmff_full_box("meta", 0u8, nested)
+    }
+    let av_nest = std.bytes.Bytes.new()
+    av_nest.push_bytes(ftyp)
+    av_nest.push_bytes(nested)
+    exercise_all_parsers(av_nest.view_of(), .Avif)
+
+    // 5. 64-bit ispe box (size32=1, size64=28) with valid dimensions + size32=0 EOF-extending meta box
+    let ispe64 = std.bytes.Bytes.new()
+    ispe64.push_u32_be(1u32)
+    ispe64.push_bytes(b"ispe")
+    ispe64.push_u64_be(28u64)
+    ispe64.push_u32_be(0u32) // fullbox version+flags
+    ispe64.push_u32_be(0x0001_0001u32) // > MAX_SIDE
+    ispe64.push_u32_be(0x0001_0001u32)
+    let av_eof_meta = std.bytes.Bytes.new()
+    av_eof_meta.push_bytes(ftyp)
+    av_eof_meta.push_u32_be(0u32) // size=0 -> extends to EOF
+    av_eof_meta.push_bytes(b"meta\x00\x00\x00\x00")
+    av_eof_meta.push_bytes(fuzz_bmff_box("iprp", fuzz_bmff_box("ipco", ispe64.view_of())))
+    assert validate_image_bytes(av_eof_meta.view_of()) is .Err(e) && (e.code is .Dimensions)
+    exercise_all_parsers(av_eof_meta.view_of(), .Avif)
+}
+
+// =============================================================================
+// 9. Malformed JPEG APP13 / Photoshop IRB / IPTC-IIM Lengths & Dataset Floods
+// =============================================================================
+
+priv fn wrap_app13_in_jpeg(irb: [u8]) -> Vec<u8> {
+    let seg = std.bytes.Bytes.new()
+    seg.push_bytes(b"Photoshop 3.0\x00")
+    seg.push_bytes(irb)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\xff\xd8\xff\xed")
+    out.push_u16_be((seg.len() + 2u64).to_u16())
+    out.push_bytes(seg.view_of())
+    out.push_bytes(b"\xff\xd9")
+    out.into_vec()
+}
+
+test "fuzz: malformed JPEG APP13/IPTC lengths, extended size overflows, and dataset floods" {
+    // 1. Truncated 8BIM header (< 8 bytes)
+    let j1 = wrap_app13_in_jpeg(b"8BIM\x04\x04")
+    let r1 = parse_metadata(j1)
+    assert r1.entries.is_empty()
+    assert has_limitation_ci(r1.limitations, "truncated jpeg app13")
+    exercise_all_parsers(j1, .Jpeg)
+
+    // 2. Pascal name length 0xff exceeding APP13 segment boundary
+    let j2 = wrap_app13_in_jpeg(b"8BIM\x04\x04\xffABC")
+    let r2 = parse_metadata(j2)
+    assert r2.entries.is_empty()
+    assert has_limitation_ci(r2.limitations, "truncated jpeg app13")
+    exercise_all_parsers(j2, .Jpeg)
+
+    // 3. 8BIM resource block size > 1 MiB (0x0010_0001 and 0xffff_ffff)
+    for bad_sz in [0x0010_0001u32, 0xffff_ffffu32] {
+        let irb = std.bytes.Bytes.new()
+        irb.push_bytes(b"8BIM")
+        irb.push_u16_be(0x0404u16)
+        irb.push_u16_be(0u16) // empty pascal name
+        irb.push_u32_be(bad_sz)
+        let j3 = wrap_app13_in_jpeg(irb.view_of())
+        let r3 = parse_metadata(j3)
+        assert r3.entries.is_empty()
+        assert r3.truncated
+        assert has_limitation(r3.limitations, "field exceeds 1 MiB")
+        exercise_all_parsers(j3, .Jpeg)
+    }
+
+    // 4. 8BIM resource block size exceeding remaining segment bytes
+    let irb_trunc = std.bytes.Bytes.new()
+    irb_trunc.push_bytes(b"8BIM")
+    irb_trunc.push_u16_be(0x0404u16)
+    irb_trunc.push_u16_be(0u16)
+    irb_trunc.push_u32_be(5000u32)
+    irb_trunc.push_bytes(b"\x1c\x02\x6e\x00\x04test")
+    let j4 = wrap_app13_in_jpeg(irb_trunc.view_of())
+    let r4 = parse_metadata(j4)
+    assert r4.entries.is_empty()
+    assert has_limitation_ci(r4.limitations, "truncated jpeg app13")
+    exercise_all_parsers(j4, .Jpeg)
+
+    // 5. Malformed IPTC-IIM extended datasets: ext_len_bytes = 0, 8 (>4), 4 with u32::MAX, 4 with truncated length
+    let bad_iptc_cases: Vec<(Vec<u8>, str)> = [
+        ([0x1cu8, 2u8, 110u8, 0x80u8, 0x00u8], "malformed iptc"),
+        ([0x1cu8, 2u8, 110u8, 0x80u8, 0x08u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8], "malformed iptc"),
+        ([0x1cu8, 2u8, 110u8, 0x80u8, 0x04u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8], "field exceeds 1 mib"),
+        ([0x1cu8, 2u8, 110u8, 0x80u8, 0x04u8, 0x00u8, 0x00u8, 0xffu8, 0xffu8, 0x41u8], "truncated iptc"),
+        ([0x1cu8, 2u8, 110u8, 0x00u8, 0x80u8, 0x41u8, 0x42u8], "truncated iptc"),
+    ]
+    for c in bad_iptc_cases {
+        let irb = std.bytes.Bytes.new()
+        irb.push_bytes(b"8BIM")
+        irb.push_u16_be(0x0404u16)
+        irb.push_u16_be(0u16)
+        irb.push_u32_be(c.0.len().to_u32())
+        irb.push_bytes(c.0)
+        let j = wrap_app13_in_jpeg(irb.view_of())
+        let r = parse_metadata(j)
+        assert r.entries.is_empty()
+        assert has_limitation_ci(r.limitations, c.1)
+        exercise_all_parsers(j, .Jpeg)
+    }
+
+    // 6. IPTC dataset flood (600 datasets > 512 cap) + 8BIM block flood (300 blocks > 256 cap)
+    let ds_flood = std.bytes.Bytes.new()
+    for _i in 0u64..600u64 {
+        ds_flood.push_bytes(b"\x1c\x02\x6e\x00\x04AI-X")
+    }
+    let irb_ds = std.bytes.Bytes.new()
+    irb_ds.push_bytes(b"8BIM")
+    irb_ds.push_u16_be(0x0404u16)
+    irb_ds.push_u16_be(0u16)
+    irb_ds.push_u32_be(ds_flood.len().to_u32())
+    irb_ds.push_bytes(ds_flood.view_of())
+    let j_ds = wrap_app13_in_jpeg(irb_ds.view_of())
+    let r_ds = parse_metadata(j_ds)
+    assert r_ds.entries.len() == 64u64
+    assert r_ds.truncated
+    exercise_all_parsers(j_ds, .Jpeg)
+
+    let irb_blocks = std.bytes.Bytes.new()
+    for _i in 0u64..300u64 {
+        irb_blocks.push_bytes(b"8BIM")
+        irb_blocks.push_u16_be(0x0405u16)
+        irb_blocks.push_u16_be(0u16)
+        irb_blocks.push_u32_be(0u32)
+    }
+    exercise_all_parsers(wrap_app13_in_jpeg(irb_blocks.view_of()), .Jpeg)
+}
+
+// =============================================================================
+// 10. Hostile URL Fuzzing (validate_image_url + get_social_url_guidance)
+// =============================================================================
+
+priv fn check_validated_url_invariants(raw: str) needs { std.r#test.Asserts } {
+    let _ = get_social_url_guidance(raw)
+    if validate_image_url(raw) is .Ok(v) {
+        assert raw.trim().len() <= MAX_URL_LENGTH
+        assert v.normalized.starts_with("https://")
+        assert !v.host.is_empty()
+        assert v.host.contains(".")
+        assert !v.host.contains("@")
+        assert !v.host.contains(":")
+        assert !v.host.starts_with(".")
+        assert !v.host.ends_with(".")
+        assert !v.host.contains("..")
+        assert v.host != "localhost"
+        assert !v.host.ends_with(".localhost")
+        assert !v.host.ends_with(".local")
+        assert !v.host.ends_with(".internal")
+        assert !v.host.ends_with(".lan")
+        assert !v.host.ends_with(".home.arpa")
+    }
+}
+
+test "fuzz: hostile URL validation and social URL guidance adversarial corpus + PRNG fuzzing" {
+    // Boundary length tests (exact 2048 passes, 2049 & 8192 fail with TooLong)
+    let path_2048 = std.bytes.Bytes.new()
+    path_2048.push_str("https://cdn.example.com/")
+    while path_2048.len() < 2048u64 {
+        path_2048.push_byte(0x61u8)
+    }
+    let url_2048 = path_2048.into_str_lossy()
+    assert url_2048.len() == 2048u64
+    assert validate_image_url(url_2048).is_ok()
+
+    let url_2049 = "${url_2048}a"
+    assert validate_image_url(url_2049) is .Err(e) && (e.code is .TooLong)
+
+    let huge_url_b = std.bytes.Bytes.new()
+    huge_url_b.push_str("https://cdn.example.com/")
+    for _i in 0u64..8192u64 {
+        huge_url_b.push_byte(0x78u8)
+    }
+    let huge_url = huge_url_b.into_str_lossy()
+    assert validate_image_url(huge_url) is .Err(e) && (e.code is .TooLong)
+    assert get_social_url_guidance(huge_url).is_none()
+
+    // Explicit hostile corpus: schemes, SSRF IPs, obfuscated numeric IPs, credentials, ports, control chars, XSS
+    let must_reject: Vec<str> = [
+        "",
+        "   \t\n  ",
+        "not-a-url",
+        "://missing-scheme.com/img.png",
+        "http://example.com/a.jpg",
+        "ftp://example.com/a.jpg",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "JAVASCRIPT://example.com/%0aalert(1)",
+        "data:image/png;base64,iVBORw0KGgo=",
+        "blob:https://example.com/1234",
+        "gopher://127.0.0.1:6379/_INFO",
+        "vbscript:msgbox(1)",
+        "httpss://example.com/a.jpg",
+        "https://",
+        "https:///path-only.png",
+        "https://user:pass@cdn.example.com/a.jpg",
+        "https://user@cdn.example.com/a.jpg",
+        "https://@cdn.example.com/a.jpg",
+        "https://example.com@127.0.0.1/a.jpg",
+        "https://cdn.example.com:0/a.jpg",
+        "https://cdn.example.com:80/a.jpg",
+        "https://cdn.example.com:8080/a.jpg",
+        "https://cdn.example.com:8443/a.jpg",
+        "https://cdn.example.com:65535/a.jpg",
+        "https://cdn.example.com:65536/a.jpg",
+        "https://cdn.example.com:999999/a.jpg",
+        "https://cdn.example.com:abc/a.jpg",
+        "https://127.0.0.1/a.jpg",
+        "https://127.1/a.jpg",
+        "https://127.0.1/a.jpg",
+        "https://0177.0.0.1/a.jpg",
+        "https://0x7f.0.0.1/a.jpg",
+        "https://2130706433/a.jpg",
+        "https://0x7f000001/a.jpg",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/a.jpg",
+        "https://192.168.1.1/a.jpg",
+        "https://0.0.0.0/a.jpg",
+        "https://[::1]/a.jpg",
+        "https://[::1]:443/a.jpg",
+        "https://[::ffff:127.0.0.1]/a.jpg",
+        "https://[0:0:0:0:0:ffff:7f00:1]/a.jpg",
+        "https://[::1/unclosed",
+        "https://[::1]garbage/a.jpg",
+        "https://localhost/a.jpg",
+        "https://localhost./a.jpg",
+        "https://sub.localhost/a.jpg",
+        "https://printer.local/a.jpg",
+        "https://metadata.google.internal/a.jpg",
+        "https://router.lan/a.jpg",
+        "https://nas.home.arpa/a.jpg",
+        "https://foo.test/a.jpg",
+        "https://foo.invalid/a.jpg",
+        "https://foo.example/a.jpg",
+        "https://singlelabel/a.jpg",
+        "https://.leadingdot.com/a.jpg",
+        "https://double..dot.com/a.jpg",
+        "https://evil.com/a.jpg\r\nX-Injected: true",
+        "https://evil.com/a\x00.jpg",
+        "https://evil.com/a b.jpg",
+        "https://evil\x7f.com/a.jpg",
+        "https://evil<script>.com/a.jpg",
+        "https://evil.com\\@good.com/a.jpg",
+        "https://foo.12345/a.jpg",
+        "https://foo.0x1a/a.jpg",
+    ]
+    for bad in must_reject {
+        assert validate_image_url(bad).is_err()
+        check_validated_url_invariants(bad)
+    }
+
+    // Social URL guidance handles tricky case/trailing-dot/scheme variants cleanly
+    assert get_social_url_guidance("HTTPS://X.COM./alice/status/1") is .Some(g) && (g.platform is .X)
+    assert get_social_url_guidance("http://www.instagram.com/p/123/") is .Some(g) && (g.platform is .Instagram)
+    assert get_social_url_guidance("javascript://instagram.com/p/123/") is .None
+    assert get_social_url_guidance("ftp://x.com/1") is .None
+    assert get_social_url_guidance("https://de.linkedin.com/posts/abc") is .Some(g) && (g.platform is .LinkedIn)
+    assert get_social_url_guidance("https://fr.pinterest.com/pin/99/") is .Some(g) && (g.platform is .Pinterest)
+
+    // Deterministic PRNG mutation fuzzing on URLs (250 adversarial strings)
+    let rng = fuzz_rng_new(0x1337_beefu64)
+    let url_seeds: Vec<str> = [
+        "https://pbs.twimg.com/media/abc.jpg",
+        "https://www.instagram.com/p/xyz/?img_index=1",
+        "https://[::1]:443/img.png",
+        "https://user:pass@127.0.0.1:8443/a.webp",
+        "https://uk.pinterest.com/pin/12345/#frag",
+    ]
+    for seed in url_seeds {
+        let seed_b = std.bytes.Bytes.new()
+        seed_b.push_str(seed)
+        let seed_v = seed_b.into_vec()
+        for _i in 0u64..30u64 {
+            let mut_b = fuzz_mutate_bytes(mut rng, seed_v)
+            let candidate = decode_utf8_lossy(mut_b)
+            check_validated_url_invariants(candidate)
+        }
+    }
+    // 100 pure random ASCII / control / punctuation / UTF-8 URL strings
+    for _i in 0u64..100u64 {
+        let raw = fuzz_random_bytes(mut rng, fuzz_int(mut rng, 0u64, 256u64))
+        let s = decode_utf8_lossy(raw)
+        check_validated_url_invariants(s)
+        check_validated_url_invariants("https://${s}")
+    }
+}
+
+// =============================================================================
+// 11. Zero Raw Secret/GPS/Prompt/XSS/PII Leakage & classify_safe_entry_redaction
+// =============================================================================
+
+priv fn push_tiff_ifd_entry_be(mut tiff: std.bytes.Bytes, tag: u16, ftype: u16, count: u32, val: u32) {
+    tiff.push_u16_be(tag)
+    tiff.push_u16_be(ftype)
+    tiff.push_u32_be(count)
+    tiff.push_u32_be(val)
+}
+
+priv fn fuzz_make_png_text_payload(kw: str, val: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(kw)
+    b.push_byte(0u8)
+    b.push_str(val)
+    b.into_vec()
+}
+
+priv fn build_exif_with_gps_pii_and_secrets(
+    pii_canary: str,
+    serial_canary: str,
+    desc_canary: str,
+    comment_canary: str,
+) -> Vec<u8> {
+    // Build a big-endian TIFF containing:
+    // IFD0: Make, Artist (0x013b PII), HostComputer (0x013c PII), Copyright (0x8298 PII),
+    //       ImageDescription (0x010e sensitive), DateTime (0x0132 sensitive),
+    //       ExifIFD (0x8769), GPSIFD (0x8825)
+    // ExifIFD: BodySerialNumber (0xa431 PII), LensSerialNumber (0xa435 PII),
+    //          CameraOwnerName (0xa430 PII), UserComment (0x9286 sensitive)
+    // GPSIFD: 2 entries (GPSLatitudeRef + GPSLatitude)
+    let make_b = b"TestCam\x00"
+    let artist_b = std.bytes.Bytes.new()
+    artist_b.push_str(pii_canary)
+    artist_b.push_byte(0u8)
+    let host_b = std.bytes.Bytes.new()
+    host_b.push_str("HOST_${pii_canary}")
+    host_b.push_byte(0u8)
+    let copy_b = std.bytes.Bytes.new()
+    copy_b.push_str("COPY_${pii_canary}")
+    copy_b.push_byte(0u8)
+    let desc_b = std.bytes.Bytes.new()
+    desc_b.push_str(desc_canary)
+    desc_b.push_byte(0u8)
+    let dt_b = b"2026:09:15 12:34:56\x00"
+    let owner_b = std.bytes.Bytes.new()
+    owner_b.push_str("OWNER_${pii_canary}")
+    owner_b.push_byte(0u8)
+    let serial_b = std.bytes.Bytes.new()
+    serial_b.push_str(serial_canary)
+    serial_b.push_byte(0u8)
+    let lens_sn_b = std.bytes.Bytes.new()
+    lens_sn_b.push_str("LENS_${serial_canary}")
+    lens_sn_b.push_byte(0u8)
+    let uc_b = std.bytes.Bytes.new()
+    uc_b.push_bytes(b"ASCII\x00\x00\x00")
+    uc_b.push_str(comment_canary)
+
+    // Layout:
+    // 0..8: TIFF header (MM, 42, 8)
+    // 8..110: IFD0 (8 entries = 2 + 96 + 4 = 102 bytes -> ends at 110)
+    // 110..164: ExifIFD (4 entries = 2 + 48 + 4 = 54 bytes -> ends at 164)
+    // 164..194: GPSIFD (2 entries = 2 + 24 + 4 = 30 bytes -> ends at 194)
+    // 194..: string data heap
+    let heap = std.bytes.Bytes.new()
+    let heap_base: u32 = 194u32
+
+    let make_off = heap_base + heap.len().to_u32()
+    heap.push_bytes(make_b)
+    let artist_off = heap_base + heap.len().to_u32()
+    heap.push_bytes(artist_b.view_of())
+    let host_off = heap_base + heap.len().to_u32()
+    heap.push_bytes(host_b.view_of())
+    let copy_off = heap_base + heap.len().to_u32()
+    heap.push_bytes(copy_b.view_of())
+    let desc_off = heap_base + heap.len().to_u32()
+    heap.push_bytes(desc_b.view_of())
+    let dt_off = heap_base + heap.len().to_u32()
+    heap.push_bytes(dt_b)
+    let owner_off = heap_base + heap.len().to_u32()
+    heap.push_bytes(owner_b.view_of())
+    let serial_off = heap_base + heap.len().to_u32()
+    heap.push_bytes(serial_b.view_of())
+    let lens_sn_off = heap_base + heap.len().to_u32()
+    heap.push_bytes(lens_sn_b.view_of())
+    let uc_off = heap_base + heap.len().to_u32()
+    heap.push_bytes(uc_b.view_of())
+
+    let tiff = std.bytes.Bytes.new()
+    tiff.push_bytes(b"MM")
+    tiff.push_u16_be(42u16)
+    tiff.push_u32_be(8u32)
+
+    // IFD0 (8 entries)
+    tiff.push_u16_be(8u16)
+    push_tiff_ifd_entry_be(mut tiff, 0x010fu16, 2u16, make_b.len.to_u32(), make_off)
+    push_tiff_ifd_entry_be(mut tiff, 0x010eu16, 2u16, desc_b.len().to_u32(), desc_off)
+    push_tiff_ifd_entry_be(mut tiff, 0x0132u16, 2u16, dt_b.len.to_u32(), dt_off)
+    push_tiff_ifd_entry_be(mut tiff, 0x013bu16, 2u16, artist_b.len().to_u32(), artist_off)
+    push_tiff_ifd_entry_be(mut tiff, 0x013cu16, 2u16, host_b.len().to_u32(), host_off)
+    push_tiff_ifd_entry_be(mut tiff, 0x8298u16, 2u16, copy_b.len().to_u32(), copy_off)
+    push_tiff_ifd_entry_be(mut tiff, 0x8769u16, 4u16, 1u32, 110u32)
+    push_tiff_ifd_entry_be(mut tiff, 0x8825u16, 4u16, 1u32, 164u32)
+    tiff.push_u32_be(0u32) // next IFD
+
+    // ExifIFD at 110 (4 entries)
+    tiff.push_u16_be(4u16)
+    push_tiff_ifd_entry_be(mut tiff, 0x9286u16, 7u16, uc_b.len().to_u32(), uc_off)
+    push_tiff_ifd_entry_be(mut tiff, 0xa430u16, 2u16, owner_b.len().to_u32(), owner_off)
+    push_tiff_ifd_entry_be(mut tiff, 0xa431u16, 2u16, serial_b.len().to_u32(), serial_off)
+    push_tiff_ifd_entry_be(mut tiff, 0xa435u16, 2u16, lens_sn_b.len().to_u32(), lens_sn_off)
+    tiff.push_u32_be(0u32)
+
+    // GPSIFD at 164 (2 entries)
+    tiff.push_u16_be(2u16)
+    tiff.push_u16_be(0x0001u16)
+    tiff.push_u16_be(2u16)
+    tiff.push_u32_be(2u32)
+    tiff.push_bytes(b"N\x00\x00\x00")
+    tiff.push_u16_be(0x0003u16)
+    tiff.push_u16_be(2u16)
+    tiff.push_u32_be(2u32)
+    tiff.push_bytes(b"W\x00\x00\x00")
+    tiff.push_u32_be(0u32)
+
+    // Heap at 194
+    tiff.push_bytes(heap.view_of())
+    tiff.into_vec()
+}
+
+test "fuzz: classify_safe_entry_redaction covers all 4 redaction kinds and non-redacted entries" {
+    // Non-redacted entries MUST return .None regardless of label
+    assert classify_safe_entry_redaction("GPS coordinates", "Not redacted").is_none()
+    assert classify_safe_entry_redaction("AI generation parameters", "").is_none()
+    assert classify_safe_entry_redaction("Artist / author", "Public Value").is_none()
+    assert classify_safe_entry_redaction("Camera make", "LEICA CAMERA AG").is_none()
+    assert classify_safe_entry_redaction("Embedded EXIF thumbnail", "Present (hidden until revealed)").is_none()
+
+    // GPS
+    assert classify_safe_entry_redaction("GPS coordinates", REDACTED_VALUE) == .Some("gps")
+    assert classify_safe_entry_redaction("XMP GPS location", REDACTED_VALUE) == .Some("gps")
+    assert classify_safe_entry_redaction("EXIF:GPSInfo", REDACTED_VALUE) == .Some("gps")
+    assert classify_safe_entry_redaction("XMP:GPSCoordinates", REDACTED_VALUE) == .Some("gps")
+
+    // Prompt (all friendly labels + raw keys + extra PNG text chunks)
+    for lbl in [
+        "AI generation parameters",
+        "AI workflow graph",
+        "AI prompt / graph",
+        "NovelAI generation parameters",
+        "Midjourney job description",
+        "EXIF AI generation parameters",
+        "parameters",
+        "workflow",
+        "prompt",
+        "prompt:comfyui-graph",
+        "Comment:novelai-params",
+        "Description:midjourney-job",
+        "UserComment:ai-parameters",
+        "invokeai_metadata",
+        "invokeai_graph",
+        "sd-metadata",
+        "dream",
+        "sui_image_params",
+        "generation_data",
+        "novelai_metadata",
+        "comfyui",
+        "PNG text chunk (parameters)",
+        "PNG text chunk (sui_image_params)",
+    ] {
+        assert classify_safe_entry_redaction(lbl, REDACTED_VALUE) == .Some("prompt")
+    }
+
+    // PII (all 9 EXIF PII tags + XMP CreatorPII)
+    for lbl in [
+        "Artist / author",
+        "Host computer / device",
+        "Copyright notice",
+        "Windows comment",
+        "Windows author",
+        "Image unique ID",
+        "Camera owner name",
+        "Camera serial number",
+        "Lens serial number",
+        "XMP author / owner details",
+        "EXIF:Artist",
+        "EXIF:BodySerialNumber",
+        "XMP:CreatorPII",
+    ] {
+        assert classify_safe_entry_redaction(lbl, REDACTED_VALUE) == .Some("pii")
+    }
+
+    // Sensitive (comments, descriptions, timestamps, extra non-prompt PNG chunks, UTF-8 / edge cases)
+    for lbl in [
+        "Image description",
+        "User comment",
+        "File timestamp (EXIF DateTime)",
+        "Embedded comment",
+        "Embedded description",
+        "JPEG comment segment",
+        "PNG text chunk (CustomAuthorNote)",
+        "PNG text chunk ()",
+        "PNG text chunk (日本語ノート)",
+        "Unknown redacted field",
+    ] {
+        assert classify_safe_entry_redaction(lbl, REDACTED_VALUE) == .Some("sensitive")
+    }
+    // Case-insensitivity & surrounding whitespace handling
+    assert classify_safe_entry_redaction("  GPS COORDINATES  ", REDACTED_VALUE) == .Some("gps")
+    assert classify_safe_entry_redaction("  AI Generation Parameters ", REDACTED_VALUE) == .Some("prompt")
+    assert classify_safe_entry_redaction("  ARTIST / AUTHOR ", REDACTED_VALUE) == .Some("pii")
+}
+
+test "fuzz: never leaks prompt secrets, XSS, GPS coordinates, or PII across all redacted paths" {
+    let prompt_canary = "ADVERSARIAL_PROMPT_CANARY_88421"
+    let xss_canary = "<img src=x onerror=\"alert(88421)\"><script>steal()</script>"
+    let hostile_prompt = "${prompt_canary} ${xss_canary} Steps: 40, Sampler: Euler a, CFG scale: 7"
+    let custom_png_canary = "CUSTOM_PNG_TEXT_SECRET_55123"
+
+    // 1. Hostile PNG with prompt chunks + custom PNG text chunk
+    let hostile_png = make_test_png(32u32, 32u32, [
+        ("tEXt", fuzz_make_png_text_payload("parameters", hostile_prompt)),
+        ("tEXt", fuzz_make_png_text_payload("workflow", hostile_prompt)),
+        ("tEXt", fuzz_make_png_text_payload("prompt", hostile_prompt)),
+        ("tEXt", fuzz_make_png_text_payload("sui_image_params", hostile_prompt)),
+        ("tEXt", fuzz_make_png_text_payload("AuthorPrivateNote", custom_png_canary)),
+    ])
+
+    let png_analysis = analyze_formats(hostile_png, .None)?
+    assert png_analysis.metadata.entries.len() == 4u64
+    for e in png_analysis.metadata.entries {
+        assert e.redacted && e.value.is_empty()
+    }
+    assert png_analysis.metadata.redacted_prompt_count == 4u32
+    assert png_analysis.forensic_context.redacted_prompt_count == 4u32
+
+    let png_json = std.json.encode(png_analysis)
+    assert !png_json.contains(prompt_canary)
+    assert !png_json.contains("onerror=")
+    assert !png_json.contains("<script>")
+    assert !png_json.contains(custom_png_canary)
+
+    let saw_prompt_kind = 0u64
+    let saw_sensitive_png_kind = 0u64
+    for item in png_analysis.forensic_context.safe_inventory {
+        match classify_safe_entry_redaction(item.label, item.value) {
+            .Some("prompt") => saw_prompt_kind += 1u64
+            .Some("sensitive") => saw_sensitive_png_kind += 1u64
+            .Some(_) => std.r#test.fail_msg("unexpected redaction kind on PNG item: ${item.label}")
+            .None => assert item.value != REDACTED_VALUE
+        }
+    }
+    assert saw_prompt_kind == 4u64
+    assert saw_sensitive_png_kind == 1u64
+
+    // 2. Hostile JPEG combining EXIF GPS, EXIF PII, EXIF sensitive, XMP GPS/PII, and JPEG COM
+    let pii_canary = "SECRET_PII_ALICE_9911"
+    let serial_canary = "SECRET_SERIAL_SN778899"
+    let desc_canary = "SECRET_DESC_CANARY_44332"
+    let comment_canary = "SECRET_USERCOMMENT_66778"
+    let xmp_gps_canary = "37.774929,-122.419416"
+    let xmp_creator_canary = "SECRET_XMP_CREATOR_33219"
+    let jpeg_com_canary = "SECRET_JPEG_COM_11029"
+
+    let tiff = build_exif_with_gps_pii_and_secrets(pii_canary, serial_canary, desc_canary, comment_canary)
+    let app1_exif = std.bytes.Bytes.new()
+    app1_exif.push_bytes(b"Exif\x00\x00")
+    app1_exif.push_bytes(tiff)
+
+    let app1_xmp = std.bytes.Bytes.new()
+    app1_xmp.push_bytes(b"http://ns.adobe.com/xap/1.0/\x00")
+    app1_xmp.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><rdf:Description rdf:about=\"\" exif:GPSLatitude=\"${xmp_gps_canary}\" exif:GPSLongitude=\"-122.419416\"><dc:creator>${xmp_creator_canary}</dc:creator></rdf:Description></rdf:RDF></x:xmpmeta>")
+
+    let com_b = std.bytes.Bytes.new()
+    com_b.push_str(jpeg_com_canary)
+
+    let l85 = build_standard_quant_table(.Luminance, 85u32, true)
+    let hostile_jpg = make_test_jpeg_with_dqt(
+        64u16,
+        64u16,
+        false,
+        1u8,
+        1u8,
+        0u8,
+        0u8,
+        l85,
+        .None,
+        [
+            (0xe1u8, app1_exif.into_vec()),
+            (0xe1u8, app1_xmp.into_vec()),
+            (0xfeu8, com_b.into_vec()),
+        ],
+    )
+
+    let jpg_analysis = analyze_formats(hostile_jpg, .None)?
+    assert jpg_analysis.forensic_context.has_gps
+    assert jpg_analysis.forensic_context.has_pii
+
+    let jpg_json = std.json.encode(jpg_analysis)
+    assert !jpg_json.contains(pii_canary)
+    assert !jpg_json.contains(serial_canary)
+    assert !jpg_json.contains(desc_canary)
+    assert !jpg_json.contains(comment_canary)
+    assert !jpg_json.contains(xmp_gps_canary)
+    assert !jpg_json.contains(xmp_creator_canary)
+    assert !jpg_json.contains(jpeg_com_canary)
+
+    let gps_cnt: u64 = 0u64
+    let pii_cnt: u64 = 0u64
+    let sens_cnt: u64 = 0u64
+    for item in jpg_analysis.forensic_context.safe_inventory {
+        match classify_safe_entry_redaction(item.label, item.value) {
+            .Some("gps") => gps_cnt += 1u64
+            .Some("pii") => pii_cnt += 1u64
+            .Some("sensitive") => sens_cnt += 1u64
+            .Some(_) => std.r#test.fail_msg("unexpected prompt kind on JPEG item: ${item.label}")
+            .None => assert item.value != REDACTED_VALUE
+        }
+    }
+    assert gps_cnt == 2u64   // EXIF GPS + XMP GPS
+    assert pii_cnt >= 7u64   // 6 EXIF PII tags + XMP CreatorPII
+    assert sens_cnt >= 4u64  // ImageDescription + UserComment + DateTime + JPEG COM
+
+    // 3. Verify redaction classification on real fixtures (GPS + prompt fixtures)
+    provide { std.sys.Host } {
+        let gps_raw = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+        let gps_an = analyze_formats(gps_raw, .None)?
+        let found_gps = for item in gps_an.forensic_context.safe_inventory {
+            if classify_safe_entry_redaction(item.label, item.value) == .Some("gps") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert found_gps
+
+        let param_raw = std.sys.Fs.read("tests/fixtures/images/metadata-params.png")?
+        let param_an = analyze_formats(param_raw, .None)?
+        let found_prompt = for item in param_an.forensic_context.safe_inventory {
+            if classify_safe_entry_redaction(item.label, item.value) == .Some("prompt") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert found_prompt
+    }
+}

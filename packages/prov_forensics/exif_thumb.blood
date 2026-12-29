@@ -1,7 +1,7 @@
 namespace prov_forensics
 
-// Bounded embedded EXIF IFD1 JPEG thumbnail extraction and main-vs-thumbnail
-// perceptual mismatch detection (dHash Hamming distance + resized luma MAD).
+// Bounded embedded EXIF IFD1 JPEG thumbnail extraction, IFD0 Orientation (0x0112)
+// alignment, and main-vs-thumbnail perceptual mismatch detection (dHash + luma MAD).
 
 pub const MAX_EXIF_THUMBNAIL_BYTES: u64 = 262_144u64
 
@@ -11,6 +11,20 @@ pub struct ExtractedExifThumbnail {
     pub width: Option<u32> = .None
     pub height: Option<u32> = .None
     pub source: str
+}
+
+/// Extended EXIF thumbnail report including orientation alignment telemetry and
+/// raw embedded JPEG preview bytes for side-by-side display.
+pub struct ExifThumbnailDetailedReport {
+    pub report: prov_types.ExifThumbnailReport
+    pub exif_orientation: u32 = 1u32
+    pub orientation_adjusted: bool = false
+    pub aspect_ratio_delta: f64 = 0.0
+    pub main_width: u32 = 0u32
+    pub main_height: u32 = 0u32
+    pub main_dhash: str = ""
+    pub thumb_dhash: str = ""
+    pub thumbnail_bytes: Option<Vec<u8>> = .None
 }
 
 priv enum ThumbExtractStatus {
@@ -70,6 +84,98 @@ priv fn read_jpeg_sof_dimensions(jpeg: [u8]) -> (Option<u32>, Option<u32>) {
         offset = offset + seg_len
     }
     (.None, .None)
+}
+
+/// Reads EXIF IFD0 Orientation (`0x0112`, values `1..=8`) from JPEG/PNG/WebP/AVIF
+/// container metadata. Returns `1` when absent or invalid. Never mutates `bytes`.
+pub fn read_exif_orientation(bytes: [u8]) -> u32 {
+    let blocks = collect_container_blocks(bytes)
+    for span in blocks.tiffs {
+        let tiff = bytes[span.start..span.end]
+        if tiff.len() < 8u64 { continue }
+        let le = tiff[0u64] == 0x49u8 && tiff[1u64] == 0x49u8
+        let be = tiff[0u64] == 0x4Du8 && tiff[1u64] == 0x4Du8
+        if !le && !be { continue }
+        if read_u16_endian(tiff, 2u64, le) != .Some(42u32) { continue }
+        let .Some(ifd0) = read_u32_endian(tiff, 4u64, le) else { continue }
+        if !can_read(tiff, ifd0, 2u64) { continue }
+        let .Some(count0_u32) = read_u16_endian(tiff, ifd0, le) else { continue }
+        let start0 = ifd0 + 2u64
+        let avail0 = (tiff.len() - start0) / 12u64
+        let max0 = std.num.min<u64>(std.num.min<u64>(count0_u32.to_u64(), avail0), 256u64)
+        for i in 0u64..max0 {
+            let entry = start0 + i * 12u64
+            let tag = read_u16_endian(tiff, entry, le)
+            let typ = read_u16_endian(tiff, entry + 2u64, le)
+            if tag == .Some(0x0112u32) && typ == .Some(3u32) {
+                if read_u16_endian(tiff, entry + 8u64, le) is .Some(val) {
+                    if val >= 1u32 && val <= 8u32 {
+                        return val
+                    }
+                }
+            }
+        }
+    }
+    1u32
+}
+
+/// Applies the exact EXIF Orientation (`1..=8`) pixel transform to an RGBA8 image,
+/// returning a newly allocated oriented `image.Image` without mutating `img`.
+/// - 1: identity
+/// - 2: flip horizontal
+/// - 3: rotate 180 deg
+/// - 4: flip vertical
+/// - 5: transpose (diagonal flip)
+/// - 6: rotate 90 deg CW
+/// - 7: transverse (anti-diagonal flip)
+/// - 8: rotate 270 deg CW (90 deg CCW)
+pub fn apply_exif_orientation(img: view image.Image, orientation: u32) -> image.Image {
+    let w = img.w
+    let h = img.h
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let total = wu * hu
+    if w == 0u32 || h == 0u32 || img.pixels.len() < total * 4u64 {
+        return image.Image { w: 0u32, h: 0u32, pixels: [] }
+    }
+    if orientation <= 1u32 || orientation > 8u32 {
+        let cp: Vec<u8> = Vec.with_capacity(total * 4u64)
+        for i in 0u64..(total * 4u64) {
+            cp.push(img.pixels[i])
+        }
+        return image.Image { w, h, pixels: move cp }
+    }
+
+    let swaps = orientation >= 5u32 && orientation <= 8u32
+    let dst_w = if swaps { h } else { w }
+    let dst_h = if swaps { w } else { h }
+    let dwu = dst_w.to_u64()
+    let out: Vec<u8> = Vec.filled(total * 4u64, 0u8)
+    let src = img.pixels.view_of()
+
+    for sy in 0u64..hu {
+        let srow = sy * wu
+        for sx in 0u64..wu {
+            let (dx, dy) = match orientation {
+                2u32 => (wu - 1u64 - sx, sy)
+                3u32 => (wu - 1u64 - sx, hu - 1u64 - sy)
+                4u32 => (sx, hu - 1u64 - sy)
+                5u32 => (sy, sx)
+                6u32 => (hu - 1u64 - sy, sx)
+                7u32 => (hu - 1u64 - sy, wu - 1u64 - sx)
+                8u32 => (sy, wu - 1u64 - sx)
+                _ => (sx, sy)
+            }
+            let sp = (srow + sx) * 4u64
+            let dp = (dy * dwu + dx) * 4u64
+            out[dp] = src[sp]
+            out[dp + 1u64] = src[sp + 1u64]
+            out[dp + 2u64] = src[sp + 2u64]
+            out[dp + 3u64] = src[sp + 3u64]
+        }
+    }
+
+    image.Image { w: dst_w, h: dst_h, pixels: move out }
 }
 
 priv fn extract_thumbnail_from_tiff(tiff: [u8], source: str) -> ThumbExtractStatus {
@@ -217,10 +323,20 @@ priv fn extract_exif_thumbnail_internal(bytes: [u8]) -> ThumbExtractStatus {
     }
 }
 
-/// Extracts bounded embedded IFD1 JPEG thumbnail bytes if present and valid.
+/// Extracts bounded embedded IFD1 JPEG thumbnail metadata & bytes if present and valid.
 pub fn extract_exif_thumbnail(bytes: [u8]) -> Option<ExtractedExifThumbnail> {
     match extract_exif_thumbnail_internal(bytes) {
         .Found(thumb) => .Some(move thumb)
+        .NotFound(_) => .None
+        .Rejected { .. } => .None
+    }
+}
+
+/// Extracts raw embedded EXIF IFD1 JPEG thumbnail bytes for side-by-side display.
+/// Never mutates `bytes`.
+pub fn extract_exif_thumbnail_bytes(bytes: [u8]) -> Option<Vec<u8>> {
+    match extract_exif_thumbnail_internal(bytes) {
+        .Found(thumb) => .Some(move thumb.bytes)
         .NotFound(_) => .None
         .Rejected { .. } => .None
     }
@@ -243,6 +359,13 @@ pub fn compute_luma_grid_mad(a8x8: [f64], b8x8: [f64]) -> f64 {
     round_metric(sum / len.to_f64(), 4u32)
 }
 
+priv fn compute_aspect_ratio_delta(main_w: u32, main_h: u32, thumb_w: u32, thumb_h: u32) -> f64 {
+    let main_ar = if main_h > 0u32 { main_w.to_f64() / main_h.to_f64() } else { 1.0 }
+    let thumb_ar = if thumb_h > 0u32 { thumb_w.to_f64() / thumb_h.to_f64() } else { 1.0 }
+    let denom = std.f64.max(std.f64.max(main_ar, thumb_ar), 0.0001)
+    round_metric(std.f64.abs(main_ar - thumb_ar) / denom, 4u32)
+}
+
 /// Classifies thumbnail vs main image comparison metrics into an honest verdict.
 pub fn classify_thumbnail_verdict(
     main_w: u32,
@@ -252,10 +375,7 @@ pub fn classify_thumbnail_verdict(
     dhash_dist: u32,
     luma_mad: f64,
 ) -> (prov_types.ExifThumbnailVerdict, str) {
-    let main_ar = if main_h > 0u32 { main_w.to_f64() / main_h.to_f64() } else { 1.0 }
-    let thumb_ar = if thumb_h > 0u32 { thumb_w.to_f64() / thumb_h.to_f64() } else { 1.0 }
-    let denom = std.f64.max(std.f64.max(main_ar, thumb_ar), 0.0001)
-    let ar_delta = std.f64.abs(main_ar - thumb_ar) / denom
+    let ar_delta = compute_aspect_ratio_delta(main_w, main_h, thumb_w, thumb_h)
 
     let is_mismatch = dhash_dist >= 18u32
         || luma_mad >= 0.22
@@ -283,56 +403,27 @@ pub fn classify_thumbnail_verdict(
     )
 }
 
-/// Extracts an embedded EXIF IFD1 JPEG thumbnail (if present), decodes both the
-/// main image and thumbnail using bounded `image.Caps`, and checks for thumbnail/main
-/// mismatch using 64-bit dHash Hamming distance and 8x8 luma MAD.
-pub fn analyze_exif_thumbnail(bytes: [u8]) -> prov_types.ExifThumbnailReport {
-    let extracted = extract_exif_thumbnail_internal(bytes)
-    let thumb = match extracted {
-        .Found(t) => move t
-        .NotFound(reason) => {
-            return prov_types.ExifThumbnailReport {
-                present: false
-                verdict: .NotPresent
-                summary: reason
-            }
-        }
-        .Rejected { reason, byte_length } => {
-            return prov_types.ExifThumbnailReport {
-                present: false
-                byte_length
-                verdict: .Unavailable
-                summary: reason
-            }
-        }
-    }
+priv struct ThumbEvalCandidate {
+    verdict: prov_types.ExifThumbnailVerdict
+    summary: str
+    dhash_dist: u32
+    luma_mad: f64
+    ar_delta: f64
+    main_w: u32
+    main_h: u32
+    thumb_w: u32
+    thumb_h: u32
+    main_dhash: str
+    thumb_dhash: str
+    orientation_adjusted: bool
+    composite_score: f64
+}
 
-    let main_opt = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT)
-    let thumb_opt = decode_image_bounded(thumb.bytes.view_of(), 4_000_000u64)
-
-    let .Some(main_img) = main_opt else {
-        return prov_types.ExifThumbnailReport {
-            present: true
-            source: .Some(thumb.source)
-            width: thumb.width
-            height: thumb.height
-            byte_length: thumb.byte_length
-            verdict: .Unavailable
-            summary: "Embedded EXIF thumbnail was extracted, but the main image could not be decoded within safe bounds for pixel comparison."
-        }
-    }
-    let .Some(thumb_img) = thumb_opt else {
-        return prov_types.ExifThumbnailReport {
-            present: true
-            source: .Some(thumb.source)
-            width: thumb.width
-            height: thumb.height
-            byte_length: thumb.byte_length
-            verdict: .Unavailable
-            summary: "Embedded EXIF thumbnail was found, but its JPEG bitstream could not be decoded cleanly."
-        }
-    }
-
+priv fn evaluate_thumb_pair(
+    main_img: view image.Image,
+    thumb_img: view image.Image,
+    orientation_adjusted: bool,
+) -> ThumbEvalCandidate {
     let main_luma = rgba_to_luma_f64(main_img.pixels.view_of(), main_img.w, main_img.h)
     let thumb_luma = rgba_to_luma_f64(thumb_img.pixels.view_of(), thumb_img.w, thumb_img.h)
 
@@ -344,15 +435,14 @@ pub fn analyze_exif_thumbnail(bytes: [u8]) -> prov_types.ExifThumbnailReport {
 
     let main_8x8 = resample_luma_bilinear(main_luma.view_of(), main_img.w, main_img.h, 8u32, 8u32)
     let thumb_8x8 = resample_luma_bilinear(thumb_luma.view_of(), thumb_img.w, thumb_img.h, 8u32, 8u32)
-    // Always normalize [0..255] luma samples to [0..1] before MAD so very dark
-    // images (all luma <= 1.0) are never mis-scaled by 255x.
     let main_norm: Vec<f64> = Vec.with_capacity(main_8x8.len())
     for v in main_8x8 { main_norm.push(v / 255.0) }
     let thumb_norm: Vec<f64> = Vec.with_capacity(thumb_8x8.len())
     for v in thumb_8x8 { thumb_norm.push(v / 255.0) }
     let luma_mad = compute_luma_grid_mad(main_norm.view_of(), thumb_norm.view_of())
+    let ar_delta = compute_aspect_ratio_delta(main_img.w, main_img.h, thumb_img.w, thumb_img.h)
 
-    let (verdict, summary) = classify_thumbnail_verdict(
+    let (verdict, base_summary) = classify_thumbnail_verdict(
         main_img.w,
         main_img.h,
         thumb_img.w,
@@ -360,16 +450,146 @@ pub fn analyze_exif_thumbnail(bytes: [u8]) -> prov_types.ExifThumbnailReport {
         dist,
         luma_mad,
     )
+    let summary = if orientation_adjusted && verdict == .Matches {
+        "Embedded EXIF thumbnail closely matches the main image after aligning for the file's EXIF orientation tag."
+    } else {
+        base_summary
+    }
+    let composite = (dist.to_f64() / 64.0) + luma_mad + ar_delta
 
-    prov_types.ExifThumbnailReport {
+    ThumbEvalCandidate {
+        verdict
+        summary
+        dhash_dist: dist
+        luma_mad
+        ar_delta
+        main_w: main_img.w
+        main_h: main_img.h
+        thumb_w: thumb_img.w
+        thumb_h: thumb_img.h
+        main_dhash: main_dh
+        thumb_dhash: thumb_dh
+        orientation_adjusted
+        composite_score: composite
+    }
+}
+
+/// Full EXIF thumbnail analysis including IFD0 Orientation (`0x0112`) alignment
+/// and raw embedded thumbnail bytes for side-by-side preview rendering.
+pub fn analyze_exif_thumbnail_detailed(bytes: [u8]) -> ExifThumbnailDetailedReport {
+    let orientation = read_exif_orientation(bytes)
+    let extracted = extract_exif_thumbnail_internal(bytes)
+    let thumb = match extracted {
+        .Found(t) => move t
+        .NotFound(reason) => {
+            return ExifThumbnailDetailedReport {
+                report: prov_types.ExifThumbnailReport {
+                    present: false
+                    verdict: .NotPresent
+                    summary: reason
+                }
+                exif_orientation: orientation
+            }
+        }
+        .Rejected { reason, byte_length } => {
+            return ExifThumbnailDetailedReport {
+                report: prov_types.ExifThumbnailReport {
+                    present: false
+                    byte_length
+                    verdict: .Unavailable
+                    summary: reason
+                }
+                exif_orientation: orientation
+            }
+        }
+    }
+
+    let main_opt = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT)
+    let thumb_opt = decode_image_bounded(thumb.bytes.view_of(), 4_000_000u64)
+
+    let .Some(main_img) = main_opt else {
+        return ExifThumbnailDetailedReport {
+            report: prov_types.ExifThumbnailReport {
+                present: true
+                source: .Some(thumb.source)
+                width: thumb.width
+                height: thumb.height
+                byte_length: thumb.byte_length
+                verdict: .Unavailable
+                summary: "Embedded EXIF thumbnail was extracted, but the main image could not be decoded within safe bounds for pixel comparison."
+            }
+            exif_orientation: orientation
+            thumbnail_bytes: .Some(move thumb.bytes)
+        }
+    }
+    let .Some(thumb_img) = thumb_opt else {
+        return ExifThumbnailDetailedReport {
+            report: prov_types.ExifThumbnailReport {
+                present: true
+                source: .Some(thumb.source)
+                width: thumb.width
+                height: thumb.height
+                byte_length: thumb.byte_length
+                verdict: .Unavailable
+                summary: "Embedded EXIF thumbnail was found, but its JPEG bitstream could not be decoded cleanly."
+            }
+            exif_orientation: orientation
+            main_width: main_img.w
+            main_height: main_img.h
+            thumbnail_bytes: .Some(move thumb.bytes)
+        }
+    }
+
+    let best = evaluate_thumb_pair(main_img, thumb_img, false)
+
+    // When EXIF IFD0 declares an orientation transform (2..8), check alignment where
+    // either the main image was already saved upright while the sensor thumbnail was not
+    // (rotate thumbnail by EXIF orientation), OR the raw sensor main image needs EXIF
+    // orientation applied to match an already-upright thumbnail.
+    if orientation > 1u32 && orientation <= 8u32 {
+        let oriented_thumb = apply_exif_orientation(thumb_img, orientation)
+        let cand_thumb = evaluate_thumb_pair(main_img, oriented_thumb, true)
+        if cand_thumb.composite_score < best.composite_score {
+            best = move cand_thumb
+        }
+
+        let oriented_main = apply_exif_orientation(main_img, orientation)
+        let cand_main = evaluate_thumb_pair(oriented_main, thumb_img, true)
+        if cand_main.composite_score < best.composite_score {
+            best = move cand_main
+        }
+    }
+
+    let report = prov_types.ExifThumbnailReport {
         present: true
         source: .Some(thumb.source)
-        width: .Some(thumb_img.w)
-        height: .Some(thumb_img.h)
+        width: .Some(best.thumb_w)
+        height: .Some(best.thumb_h)
         byte_length: thumb.byte_length
-        verdict
-        dhash_distance: .Some(dist)
-        luma_mad: .Some(luma_mad)
-        summary
+        verdict: best.verdict
+        dhash_distance: .Some(best.dhash_dist)
+        luma_mad: .Some(best.luma_mad)
+        summary: best.summary
     }
+
+    ExifThumbnailDetailedReport {
+        report
+        exif_orientation: orientation
+        orientation_adjusted: best.orientation_adjusted
+        aspect_ratio_delta: best.ar_delta
+        main_width: best.main_w
+        main_height: best.main_h
+        main_dhash: best.main_dhash
+        thumb_dhash: best.thumb_dhash
+        thumbnail_bytes: .Some(move thumb.bytes)
+    }
+}
+
+/// Extracts an embedded EXIF IFD1 JPEG thumbnail (if present), decodes both the
+/// main image and thumbnail using bounded `image.Caps`, applies IFD0 EXIF Orientation
+/// (`0x0112`) alignment when needed, and checks for thumbnail/main mismatch using
+/// 64-bit dHash Hamming distance and 8x8 luma MAD.
+pub fn analyze_exif_thumbnail(bytes: [u8]) -> prov_types.ExifThumbnailReport {
+    let detailed = analyze_exif_thumbnail_detailed(bytes)
+    move detailed.report
 }
