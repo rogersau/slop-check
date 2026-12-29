@@ -1,0 +1,63 @@
+namespace prov_web
+
+/// Placeholder zero-JS HTML5/CSS3 page renderer and HTTP router/capabilities shell.
+pub fn render_placeholder_page() -> html.Html {
+    let title = "Image Provenance"
+    let caveat = prov_types.NEGATIVE_CAVEAT
+    html.strict"""
+        <!DOCTYPE html>
+        <html lang="en">
+        <head><meta charset="utf-8"><title>$title</title></head>
+        <body>
+            <main>
+                <h1>$title</h1>
+                <p>Drop or choose an image to inspect local provenance signals (zero JavaScript).</p>
+                <p><small>$caveat</small></p>
+            </main>
+        </body>
+        </html>
+        """ ?? html.Html.raw_trusted("<!DOCTYPE html><html><body>Image Provenance</body></html>")
+}
+
+pub fn default_capabilities() -> prov_types.RemoteCapabilities {
+    prov_types.RemoteCapabilities {
+        providers: [
+            prov_types.RemoteProviderSlot {
+                id: "openai"
+                label: "OpenAI Content Provenance"
+                available: false
+                reason_code: .Some("disabled_by_default")
+                techniques: ["c2pa", "synthid"]
+                disclosure: "Not enabled."
+            }
+            prov_types.RemoteProviderSlot {
+                id: "google"
+                label: "Google Cloud Verify AI"
+                available: false
+                reason_code: .Some("disabled_by_default")
+                techniques: ["c2pa", "statistical-ai-likelihood"]
+                disclosure: "Not enabled."
+            }
+        ]
+    }
+}
+
+pub layer PlaceholderApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", 1u32)?
+        b.add(http.Method.Get, "/api/capabilities", 2u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match req.route_id() {
+            1u32 => http.Response.html(200u16, render_placeholder_page())
+                .with_header("Content-Security-Policy", "default-src 'self'; script-src 'none'; object-src 'none'; frame-ancestors 'none'")
+                .with_header("X-Content-Type-Options", "nosniff")
+                .with_header("Referrer-Policy", "no-referrer")
+                .with_header("Cache-Control", "no-store")
+            2u32 => http.Response.json(200u16, default_capabilities())
+                .with_header("Cache-Control", "no-store")
+            _ => http.Response.status(404u16)
+        }
+    }
+}

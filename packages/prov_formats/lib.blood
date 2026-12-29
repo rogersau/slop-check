@@ -1,0 +1,23 @@
+namespace prov_formats
+
+/// Placeholder entry point for container sniffing, metadata, EXIF/XMP/IPTC,
+/// JPEG fingerprinting, container structure, and sensitive local inspection.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+pub fn validate_non_empty(bytes: [u8]) -> Result<u64, prov_types.ValidationError> {
+    if bytes.len == 0u64 {
+        return .Err(prov_types.ValidationError {
+            code: .Empty
+            message: "That file is empty."
+        })
+    }
+    if bytes.len > prov_types.MAX_BYTES {
+        return .Err(prov_types.ValidationError {
+            code: .TooLarge
+            message: "That image is larger than the 10 MiB limit."
+        })
+    }
+    .Ok(bytes.len)
+}

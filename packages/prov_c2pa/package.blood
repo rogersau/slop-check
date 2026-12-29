@@ -1,0 +1,14 @@
+/// `prov_c2pa` declares `caps: [.Fs]` solely to satisfy Blood's manifest cap ceiling for
+/// `Dep { name: "tls", caps: [.Fs] }` (which `pkg/tls` declares for `TrustStore.system()`).
+/// All `prov_c2pa` verification functions are pure (no `needs { std.sys.Fs }` or `std.sys.Net`)
+/// and parse PEM/DER bytes strictly in memory with zero network or filesystem I/O.
+Package {
+    name: "prov_c2pa"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "prov_types" }
+        Dep { name: "cbor", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,11 @@
+namespace prov_forensics
+
+/// Placeholder entry point for perceptual hashing, EXIF thumbnail comparison,
+/// local watermarks (stealth PNG + SD DWT-DCT), pixel forensics, and lossless scrubbing.
+pub fn probe_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    let caps = image.Caps { max_pixels: prov_types.MAX_PIXELS }
+    match image.probe(bytes, caps) {
+        .Some(hdr) => .Some((hdr.w, hdr.h))
+        .None => .None
+    }
+}

@@ -1,0 +1,13 @@
+namespace prov_domain
+
+/// Placeholder entry point for headline derivation, 4-layer signal fusion,
+/// credential checks, camera story, generator attribution, image journey,
+/// privacy summary, compare, and sanitised JSON reporting.
+pub fn default_no_signals_headline() -> prov_types.Headline {
+    prov_types.Headline {
+        kind: .NoSignals
+        tone: .Neutral
+        title: "No supported provenance signals found"
+        detail: "Completed local checks did not find supported provenance or metadata signals."
+    }
+}

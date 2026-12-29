@@ -1,0 +1,49 @@
+namespace prov_types
+
+test "types json roundtrip" {
+    let f = Finding {
+        kind: .Metadata
+        technique: "png-text"
+        detection: .Detected
+        validation: .NotApplicable
+        scope: .Generation
+        ai_related: true
+        field_path: .Some("png.tEXt.parameters")
+        summary: "Unsigned AI generation metadata found."
+    }
+    let encoded = std.json.encode(f)
+    let decoded = std.json.decode<Finding>(encoded)?
+    assert decoded == f
+}
+
+test "image format helpers and limits" {
+    assert ImageFormat.Jpeg.mime() == "image/jpeg"
+    assert ImageFormat.Png.as_str() == "png"
+    assert ImageFormat.Webp.mime() == "image/webp"
+    assert ImageFormat.Avif.mime() == "image/avif"
+    assert MAX_BYTES == 10_485_760u64
+    assert MAX_PIXELS == 40_000_000u64
+    assert MAX_SIDE == 16_384u32
+}
+
+test "full analysis report json encodes cleanly" {
+    let report = FullAnalysisReport {
+        scan_id: "scan-1"
+        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        headline: Headline {
+            kind: .NoSignals
+            tone: .Neutral
+            title: "No supported provenance signals found"
+            detail: "Completed local checks found no provenance signals."
+        }
+        signal_fusion: SignalFusion {
+            tier: .NoSignals
+            title: "No provenance signals"
+            subtitle: "No supported signals detected"
+            strength_label: "None"
+        }
+    }
+    let s = std.json.encode(report)
+    assert s.contains("No supported provenance signals found")
+    assert s.contains("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+}

@@ -1,0 +1,14 @@
+Package {
+    name: "prov_cli"
+    version: "0.1.0"
+    entry: "prov_cli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "prov_types" }
+        Dep { name: "prov_formats" }
+        Dep { name: "prov_c2pa", caps: [.Fs] }
+        Dep { name: "prov_forensics" }
+        Dep { name: "prov_domain" }
+        Dep { name: "prov_web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

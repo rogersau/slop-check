@@ -1,0 +1,453 @@
+namespace prov_types
+
+// Metadata & Forensic Context
+@derive(std.Json, Copy, Eq, Show)
+pub enum MetadataSource {
+    JpegExif
+    JpegIptc
+    JpegXmp
+    PngText
+    PngExif
+    PngXmp
+    WebpExif
+    WebpXmp
+    AvifExif
+    AvifXmp
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MetadataEntry {
+    pub source: MetadataSource
+    pub key: str
+    pub value: str
+    pub field_path: str
+    pub redacted: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MetadataRuleMatch {
+    pub rule_id: str
+    pub title: str
+    pub category: str
+    pub ai_signal: bool
+    pub scope: FindingScope
+    pub field_path: str
+    pub tool_name: Option<str> = .None
+    pub summary: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MetadataSummary {
+    pub entries: Vec<MetadataEntry> = []
+    pub rule_matches: Vec<MetadataRuleMatch> = []
+    pub findings: Vec<Finding> = []
+    pub redacted_prompt_count: u32 = 0u32
+    pub has_gps: bool = false
+    pub has_personal_info: bool = false
+    pub truncated: bool = false
+    pub total_bytes_read: u64 = 0u64
+    pub limitations: Vec<str> = []
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum SafeMetadataCategory {
+    File
+    Camera
+    Software
+    Iptc
+    Xmp
+    Png
+    Container
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SafeMetadataEntry {
+    pub id: str
+    pub category: SafeMetadataCategory
+    pub label: str
+    pub value: str
+    pub source: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ForensicCamera {
+    pub make: Option<str> = .None
+    pub model: Option<str> = .None
+    pub lens: Option<str> = .None
+    pub software: Option<str> = .None
+    pub captured_at: Option<str> = .None
+    pub modified_at: Option<str> = .None
+    pub focal_length: Option<str> = .None
+    pub aperture: Option<str> = .None
+    pub shutter_speed: Option<str> = .None
+    pub iso: Option<str> = .None
+    pub flash: Option<str> = .None
+    pub white_balance: Option<str> = .None
+    pub exposure_bias: Option<str> = .None
+    pub metering_mode: Option<str> = .None
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct ForensicContainerBlocks {
+    pub has_exif: bool = false
+    pub has_xmp: bool = false
+    pub has_iptc: bool = false
+    pub has_icc: bool = false
+    pub has_c2pa: bool = false
+    pub has_png_text: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ForensicDigitalSource {
+    pub code: str
+    pub label: str
+    pub is_ai: bool = false
+    pub is_capture: bool = false
+    pub source_field: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ForensicDeliveryClue {
+    pub id: str
+    pub label: str
+    pub summary: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ForensicContext {
+    pub camera: Option<ForensicCamera> = .None
+    pub blocks: ForensicContainerBlocks = ForensicContainerBlocks {}
+    pub digital_source: Option<ForensicDigitalSource> = .None
+    pub color_space: Option<str> = .None
+    pub dpi: Option<str> = .None
+    pub software_tools: Vec<str> = []
+    pub delivery_clues: Vec<ForensicDeliveryClue> = []
+    pub safe_inventory: Vec<SafeMetadataEntry> = []
+    pub has_gps: bool = false
+    pub has_pii: bool = false
+    pub redacted_prompt_count: u32 = 0u32
+}
+
+// Container Structure
+@derive(std.Json, Copy, Eq, Show)
+pub enum ContainerFormat {
+    Jpeg
+    Png
+    Webp
+    Avif
+    Unknown
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum ContainerSegmentKind {
+    Header
+    Marker
+    Metadata
+    Credentials
+    Image
+    Trailer
+    Unknown
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContainerSegment {
+    pub offset: u64
+    pub length: u64
+    pub tag: str
+    pub label: str
+    pub kind: ContainerSegmentKind
+    pub detail: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PrintableStringItem {
+    pub offset: u64
+    pub text: str
+    pub encoding: str = "ascii"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ContainerStructure {
+    pub format: ContainerFormat
+    pub total_bytes: u64 = 0u64
+    pub segments: Vec<ContainerSegment> = []
+    pub total_segment_count: u64 = 0u64
+    pub truncated: bool = false
+    pub has_c2pa_marker: bool = false
+    pub trailing_bytes: u64 = 0u64
+    pub trailing_offset: Option<u64> = .None
+    pub printable_strings: Vec<PrintableStringItem> = []
+    pub limitations: Vec<str> = []
+}
+
+// JPEG Fingerprint
+@derive(std.Json, Copy, Eq, Show)
+pub enum JpegSubsampling {
+    S444
+    S422
+    S420
+    Grayscale
+    Unknown
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum JpegEncoderHint {
+    SoftwareLibjpegPillow
+    HardwareCameraCustom
+    RecompressedLowQuality
+    Unknown
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JpegFingerprint {
+    pub estimated_quality: Option<u32> = .None
+    pub subsampling: JpegSubsampling = .Unknown
+    pub encoder_hint: JpegEncoderHint = .Unknown
+    pub is_progressive: bool = false
+    pub quant_table_count: u32 = 0u32
+    pub luma_dqt_sum: Option<u32> = .None
+    pub chroma_dqt_sum: Option<u32> = .None
+    pub notes: Vec<str> = []
+}
+
+// C2PA Content Credentials
+@derive(std.Json, Copy, Eq, Show)
+pub enum C2paTrustStatus {
+    Trusted
+    ValidUntrusted
+    Invalid
+    NotPresent
+    Incomplete
+}
+
+@derive(std.Json, Eq, Show)
+pub struct C2paAssertion {
+    pub label: str
+    pub kind: str
+    pub summary: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct C2paAction {
+    pub action: str
+    pub digital_source_type: Option<str> = .None
+    pub ai_related: bool = false
+    pub scope: FindingScope = .Unknown
+    pub software_agent: Option<str> = .None
+    pub field_path: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct C2paIngredient {
+    pub title: Option<str> = .None
+    pub relationship: Option<str> = .None
+    pub digital_source_type: Option<str> = .None
+    pub ai_related: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct C2paSignatureInfo {
+    pub issuer: Option<str> = .None
+    pub common_name: Option<str> = .None
+    pub time: Option<str> = .None
+    pub alg: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct C2paTrustSnapshot {
+    pub source: str = TRUST_SNAPSHOT_SOURCE
+    pub retrieved_at: str = TRUST_SNAPSHOT_DATE
+    pub sha256: str = TRUST_SNAPSHOT_SHA256
+    pub certificate_count: u32 = TRUST_SNAPSHOT_CERT_COUNT
+}
+
+@derive(std.Json, Eq, Show)
+pub struct C2paValidationCodes {
+    pub success: Vec<str> = []
+    pub informational: Vec<str> = []
+    pub failure: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct C2paReport {
+    pub manifest_present: bool = false
+    pub remote_manifest_referenced: bool = false
+    pub active_label: Option<str> = .None
+    pub trust_status: C2paTrustStatus = .NotPresent
+    pub validation_codes: C2paValidationCodes = C2paValidationCodes {}
+    pub signature: Option<C2paSignatureInfo> = .None
+    pub claim_generators: Vec<str> = []
+    pub assertions: Vec<C2paAssertion> = []
+    pub actions: Vec<C2paAction> = []
+    pub ingredients: Vec<C2paIngredient> = []
+    pub findings: Vec<Finding> = []
+    pub trust_snapshot: C2paTrustSnapshot = C2paTrustSnapshot {}
+    pub limitations: Vec<str> = []
+}
+
+// EXIF Thumbnail
+@derive(std.Json, Copy, Eq, Show)
+pub enum ExifThumbnailVerdict {
+    Matches
+    MinorDiff
+    Mismatch
+    NotPresent
+    Unavailable
+}
+
+@derive(std.Json, Show)
+pub struct ExifThumbnailReport {
+    pub present: bool = false
+    pub source: Option<str> = .None
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub byte_length: u64 = 0u64
+    pub verdict: ExifThumbnailVerdict = .NotPresent
+    pub dhash_distance: Option<u32> = .None
+    pub luma_mad: Option<f64> = .None
+    pub summary: str = ""
+}
+
+// Local Watermarks
+@derive(std.Json, Copy, Eq, Show)
+pub enum LocalWatermarkTechnique {
+    StealthPngInfo
+    SdDwtDct
+}
+
+@derive(std.Json, Show)
+pub struct WatermarkHit {
+    pub technique: LocalWatermarkTechnique
+    pub variant: str
+    pub ai_related: bool = true
+    pub payload_preview: Option<str> = .None
+    pub bit_accuracy: Option<f64> = .None
+    pub summary: str = ""
+}
+
+@derive(std.Json, Show)
+pub struct WatermarkReport {
+    pub checked: Vec<LocalWatermarkTechnique> = []
+    pub hits: Vec<WatermarkHit> = []
+    pub findings: Vec<Finding> = []
+    pub limitations: Vec<str> = []
+}
+
+// Perceptual Hashes
+@derive(std.Json, Eq, Show)
+pub struct PerceptualHashes {
+    pub phash: str
+    pub dhash: str
+    pub width: u32
+    pub height: u32
+}
+
+// Pixel Forensics
+@derive(std.Json, Copy, Eq, Show)
+pub enum PixelSignalStatus {
+    Elevated
+    Typical
+    Inconclusive
+}
+
+@derive(std.Json, Show)
+pub struct PixelSignalIndicator {
+    pub id: str
+    pub label: str
+    pub status: PixelSignalStatus
+    pub score: f64 = 0.0
+    pub summary: str = ""
+}
+
+@derive(std.Json, Copy, Show)
+pub struct ElaMetrics {
+    pub mean_error: f64 = 0.0
+    pub max_error: f64 = 0.0
+    pub regional_ratio: f64 = 0.0
+    pub quality_used: u32 = 90u32
+}
+
+@derive(std.Json, Copy, Show)
+pub struct NoiseMetrics {
+    pub global_std: f64 = 0.0
+    pub block_cv: f64 = 0.0
+    pub min_block_std: f64 = 0.0
+    pub max_block_std: f64 = 0.0
+}
+
+@derive(std.Json, Copy, Show)
+pub struct FftMetrics {
+    pub high_freq_ratio: f64 = 0.0
+    pub peak_ratio: f64 = 0.0
+    pub rolloff_slope: f64 = 0.0
+}
+
+@derive(std.Json, Copy, Show)
+pub struct CfaMetrics {
+    pub demosaic_score: f64 = 0.0
+    pub green_channel_corr: f64 = 0.0
+}
+
+@derive(std.Json, Show)
+pub struct PixelForensicsReport {
+    pub analyzed: bool = false
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub ela: Option<ElaMetrics> = .None
+    pub noise: Option<NoiseMetrics> = .None
+    pub fft: Option<FftMetrics> = .None
+    pub cfa: Option<CfaMetrics> = .None
+    pub indicators: Vec<PixelSignalIndicator> = []
+    pub limitations: Vec<str> = []
+}
+
+// Sensitive Local Details (opt-in reveal only; NEVER included in default JSON reports)
+@derive(std.Json, Show)
+pub struct GpsLocation {
+    pub latitude: f64
+    pub longitude: f64
+    pub altitude_m: Option<f64> = .None
+    pub source: str = "exif"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SensitivePromptItem {
+    pub id: str
+    pub source: str
+    pub label: str
+    pub text: str
+}
+
+@derive(std.Json, Show)
+pub struct SensitiveLocalDetails {
+    pub gps: Option<GpsLocation> = .None
+    pub prompts: Vec<SensitivePromptItem> = []
+    pub personal_fields: Vec<MetadataEntry> = []
+}
+
+// Lossless Scrubber
+@derive(std.Json, Eq, Show)
+pub struct RemovedMetadataBlock {
+    pub name: str
+    pub bytes_removed: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ScrubResult {
+    pub ok: bool
+    pub format: Option<ImageFormat> = .None
+    pub original_bytes: u64 = 0u64
+    pub scrubbed_bytes: u64 = 0u64
+    pub removed_blocks: Vec<RemovedMetadataBlock> = []
+    pub retained_icc: bool = false
+    pub verified_clean: bool = false
+    pub sha256_before: str = ""
+    pub sha256_after: str = ""
+    pub notes: Vec<str> = []
+    pub error: Option<str> = .None
+}
+
+pub struct ScrubOutput {
+    pub bytes: Vec<u8>
+    pub result: ScrubResult
+}

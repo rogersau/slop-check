@@ -1,0 +1,14 @@
+namespace prov_c2pa
+
+test "prov_c2pa smoke: cbor + tls in-memory DerReader & TrustStore.new" {
+    let rep = empty_report()
+    assert !rep.manifest_present
+    assert rep.trust_status == prov_types.C2paTrustStatus.NotPresent
+    let enc = cbor.Encoder.new()
+    enc.u64(42u64)
+    let raw = enc.finish()
+    let doc = cbor.Doc.parse(raw)?
+    assert doc.as_u64(doc.root()) == .Some(42u64)
+    let store = tls.TrustStore.new()
+    assert store.len() == 0u64
+}

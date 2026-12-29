@@ -1,0 +1,13 @@
+namespace prov_c2pa
+
+/// Placeholder entry point for local C2PA JUMBF, COSE_Sign1, CBOR claims,
+/// and X.509 trust-list verification (no network fetches).
+pub fn empty_report() -> prov_types.C2paReport {
+    prov_types.C2paReport {
+        manifest_present: false
+        trust_status: .NotPresent
+        limitations: [
+            "Local offline verification only: remote manifests, thumbnails, and OCSP/CRL revocation are never fetched."
+        ]
+    }
+}

@@ -1,0 +1,9 @@
+namespace prov_cli
+
+test "prov_cli smoke: banner and workspace wiring" {
+    assert banner().contains("image-provenance")
+    let h = prov_domain.default_no_signals_headline()
+    assert h.kind == prov_types.HeadlineKind.NoSignals
+    let c = prov_c2pa.empty_report()
+    assert !c.manifest_present
+}

@@ -1,0 +1,11 @@
+namespace prov_forensics
+
+test "prov_forensics smoke: image encode + probe" {
+    let img = image.Image {
+        w: 1u32
+        h: 1u32
+        pixels: [12u8, 34u8, 56u8, 255u8]
+    }
+    let png = image.png_encode(img)?
+    assert probe_dimensions(png) == .Some((1u32, 1u32))
+}

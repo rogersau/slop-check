@@ -1,0 +1,366 @@
+namespace prov_types
+
+// Domain Verdict & Headline
+@derive(std.Json, Copy, Eq, Show)
+pub enum HeadlineKind {
+    AiProvenance
+    AiRelated
+    Credentials
+    UnverifiedCredentials
+    NoSignals
+    Incomplete
+    Review
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum VerdictTone {
+    Ai
+    Verified
+    Caution
+    Neutral
+    Conflict
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CoverageSummary {
+    pub completed: Vec<str> = []
+    pub unavailable: Vec<str> = []
+    pub failed: Vec<str> = []
+    pub skipped: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Headline {
+    pub kind: HeadlineKind
+    pub tone: VerdictTone
+    pub title: str
+    pub detail: str
+    pub caveat: str = NEGATIVE_CAVEAT
+    pub coverage: CoverageSummary = CoverageSummary {}
+}
+
+// 4-Layer Signal Fusion
+@derive(std.Json, Copy, Eq, Show)
+pub enum SignalFusionTier {
+    VerifiedAi
+    StrongAiSignals
+    PossibleAiSignals
+    VerifiedCamera
+    Conflicting
+    Incomplete
+    NoSignals
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum FusionLayerId {
+    ProvenanceWatermarks
+    MetadataContainer
+    PixelForensics
+    VisualModel
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum FusionLayerStatus {
+    AiVerified
+    AiClue
+    AuthenticSignal
+    Anomaly
+    Clean
+    NotRun
+    Inconclusive
+    Error
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum FusionDetailTone {
+    Flagged
+    Ok
+    Muted
+    Info
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FusionDetailRow {
+    pub label: str
+    pub tech: Option<str> = .None
+    pub status: str
+    pub tone: FusionDetailTone
+    pub note: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FusionLayerSummary {
+    pub id: FusionLayerId
+    pub title: str
+    pub status: FusionLayerStatus
+    pub badge: str
+    pub summary: str
+    pub details: Vec<str> = []
+    pub detail_rows: Vec<FusionDetailRow> = []
+    pub caveat: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SignalFusion {
+    pub tier: SignalFusionTier
+    pub title: str
+    pub subtitle: str
+    pub strength_label: str
+    pub reasons: Vec<str> = []
+    pub caveat: str = NEGATIVE_CAVEAT
+    pub layers: Vec<FusionLayerSummary> = []
+}
+
+// Credential Checks
+@derive(std.Json, Copy, Eq, Show)
+pub enum CredentialCheckId {
+    AssetBinding
+    SignatureIntegrity
+    SignerTrust
+    Timestamp
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum CredentialCheckStatus {
+    Passed
+    Failed
+    NotEstablished
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CredentialCheck {
+    pub id: CredentialCheckId
+    pub label: str
+    pub status: CredentialCheckStatus
+    pub detail: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CredentialChecksSummary {
+    pub present: bool = false
+    pub checks: Vec<CredentialCheck> = []
+    pub summary: str = ""
+}
+
+// Camera Story
+@derive(std.Json, Eq, Show)
+pub struct CameraSpecPill {
+    pub id: str
+    pub label: str
+    pub value: str
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum CameraConsistencyCueTone {
+    Info
+    Caution
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CameraConsistencyCue {
+    pub id: str
+    pub tone: CameraConsistencyCueTone
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CameraStory {
+    pub has_camera_story: bool = false
+    pub kind: str = "none"
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub pills: Vec<CameraSpecPill> = []
+    pub consistency_cues: Vec<CameraConsistencyCue> = []
+    pub caveat: str = "Camera EXIF metadata is editable and does not by itself prove an image is an unaltered photograph."
+}
+
+// Generator Attribution
+@derive(std.Json, Copy, Eq, Show)
+pub enum GeneratorTrustLevel {
+    Verified
+    Clue
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum GeneratorAttributionStatus {
+    AttributedVerified
+    AttributedClue
+    UnknownUnmarked
+    None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GeneratorAttributionEntry {
+    pub tool_name: str
+    pub family: str
+    pub trust_level: GeneratorTrustLevel
+    pub source_field: Option<str> = .None
+    pub summary: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GeneratorAttribution {
+    pub status: GeneratorAttributionStatus = .None
+    pub primary_generator: Option<str> = .None
+    pub primary_family: Option<str> = .None
+    pub confidence: str = "none"
+    pub entries: Vec<GeneratorAttributionEntry> = []
+    pub summary: str = ""
+}
+
+// Image Journey
+@derive(std.Json, Copy, Eq, Show)
+pub enum JourneyVerificationBadge {
+    VerifiedTrusted
+    VerifiedUntrusted
+    VerificationFailed
+    VerificationIncomplete
+    UnverifiedClue
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum JourneyStepKind {
+    C2paSigner
+    C2paAction
+    C2paIngredients
+    ExifCamera
+    IptcSource
+    SoftwareClue
+    AiMetadataClue
+    JpegClue
+    DeliveryClue
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum JourneyStepTone {
+    Verified
+    Ai
+    Caution
+    Warn
+    Neutral
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JourneyStep {
+    pub id: str
+    pub kind: JourneyStepKind
+    pub tone: JourneyStepTone
+    pub badge: JourneyVerificationBadge
+    pub title: str
+    pub detail: str
+    pub timestamp: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ImageJourney {
+    pub has_any_steps: bool = false
+    pub steps: Vec<JourneyStep> = []
+    pub summary: str = ""
+}
+
+// Privacy Summary
+@derive(std.Json, Copy, Eq, Show)
+pub enum PrivacyRiskLevel {
+    High
+    Medium
+    Low
+    Clear
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PrivacyCheckItem {
+    pub id: str
+    pub label: str
+    pub present: bool
+    pub risk: PrivacyRiskLevel
+    pub summary: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PrivacySummary {
+    pub risk_level: PrivacyRiskLevel = .Clear
+    pub title: str = ""
+    pub summary: str = ""
+    pub items: Vec<PrivacyCheckItem> = []
+    pub scrub_recommended: bool = false
+}
+
+// Full Analysis Report (sanitised: no raw image bytes, GPS coordinates, or prompt text)
+@derive(std.Json, Show)
+pub struct FullAnalysisReport {
+    pub schema_version: u32 = SCHEMA_VERSION
+    pub app_version: str = APP_VERSION
+    pub scanned_at_utc: str = ""
+    pub scan_id: str = ""
+    pub input_method: str = "file"
+    pub sha256: str = ""
+    pub image_info: Option<ImageInfo> = .None
+    pub validation_error: Option<ValidationError> = .None
+    pub checks: Vec<CheckResult> = []
+    pub headline: Headline
+    pub signal_fusion: SignalFusion
+    pub credential_checks: CredentialChecksSummary = CredentialChecksSummary {}
+    pub camera_story: CameraStory = CameraStory {}
+    pub generator_attribution: GeneratorAttribution = GeneratorAttribution {}
+    pub image_journey: ImageJourney = ImageJourney {}
+    pub privacy_summary: PrivacySummary = PrivacySummary {}
+    pub metadata_summary: Option<MetadataSummary> = .None
+    pub forensic_context: Option<ForensicContext> = .None
+    pub container_structure: Option<ContainerStructure> = .None
+    pub jpeg_fingerprint: Option<JpegFingerprint> = .None
+    pub c2pa_report: Option<C2paReport> = .None
+    pub exif_thumbnail: Option<ExifThumbnailReport> = .None
+    pub watermark_report: Option<WatermarkReport> = .None
+    pub perceptual_hashes: Option<PerceptualHashes> = .None
+    pub pixel_forensics: Option<PixelForensicsReport> = .None
+    pub trust_snapshot: C2paTrustSnapshot = C2paTrustSnapshot {}
+    pub caveat: str = NEGATIVE_CAVEAT
+}
+
+// Compare & Batch
+@derive(std.Json, Copy, Eq, Show)
+pub enum CompareDiff {
+    Kept
+    Stripped
+    Changed
+    Added
+    Absent
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompareRow {
+    pub id: str
+    pub group: str
+    pub label: str
+    pub left_value: str
+    pub right_value: str
+    pub diff: CompareDiff
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompareReport {
+    pub left_sha256: str
+    pub right_sha256: str
+    pub identical_bytes: bool = false
+    pub phash_distance: Option<u32> = .None
+    pub dhash_distance: Option<u32> = .None
+    pub similarity_band: Option<str> = .None
+    pub rows: Vec<CompareRow> = []
+    pub summary: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BatchItemSummary {
+    pub item_index: u32
+    pub label: str
+    pub sha256: str
+    pub format: Option<str> = .None
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub bytes: u64 = 0u64
+    pub headline_kind: HeadlineKind
+    pub headline_title: str
+    pub fusion_tier: SignalFusionTier
+    pub privacy_risk: PrivacyRiskLevel
+    pub error: Option<str> = .None
+}

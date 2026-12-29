@@ -1,0 +1,14 @@
+namespace prov_formats
+
+test "prov_formats smoke: sha256 and xml/regex link" {
+    assert sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert validate_non_empty(b"abc").is_ok()
+    assert validate_non_empty(b"").is_err()
+    let sc = xml.Scanner.new()
+    sc.push(b"<a/>")
+    sc.finish()
+    let _ = sc.next()?
+    let pat = regex.pike_unicode("ai")?
+    let w = pat.work()
+    assert regex.captures(pat, mut w, "openai").is_some()
+}

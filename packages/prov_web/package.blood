@@ -1,0 +1,15 @@
+Package {
+    name: "prov_web"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "prov_types" }
+        Dep { name: "prov_formats" }
+        Dep { name: "prov_c2pa", caps: [.Fs] }
+        Dep { name: "prov_forensics" }
+        Dep { name: "prov_domain" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "ratelimit", source: .Blood }
+    ]
+}

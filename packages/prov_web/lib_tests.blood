@@ -1,0 +1,20 @@
+namespace prov_web
+
+test "prov_web smoke: zero-js html page and fail-closed capabilities" {
+    provide { PlaceholderApp } {
+        let r = http.call(http.Method.Get, "/")
+        assert r.status == 200u16
+        let body = std.bytes.to_str(r.body.as_bytes())?
+        assert body.contains("Image Provenance")
+        assert !body.contains("<script")
+        let caps_res = http.call(http.Method.Get, "/api/capabilities")
+        assert caps_res.status == 200u16
+        let caps_body = std.bytes.to_str(caps_res.body.as_bytes())?
+        assert caps_body.contains("disabled_by_default")
+    }
+    let lim = ratelimit.AtomicLimiter.new(ratelimit.Config {
+        rate: ratelimit.Rate.per_second(5u64)
+        burst: 5u64
+    })
+    assert lim.allow(0u64)
+}

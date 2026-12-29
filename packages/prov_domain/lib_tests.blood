@@ -1,0 +1,7 @@
+namespace prov_domain
+
+test "prov_domain smoke: default headline carries mandatory caveat" {
+    let h = default_no_signals_headline()
+    assert h.kind == prov_types.HeadlineKind.NoSignals
+    assert h.caveat == prov_types.NEGATIVE_CAVEAT
+}

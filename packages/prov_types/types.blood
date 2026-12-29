@@ -1,0 +1,165 @@
+namespace prov_types
+
+// Product & parser safety limits (MVP.md / ARCHITECTURE.md)
+pub const SCHEMA_VERSION: u32 = 1u32
+pub const APP_VERSION: str = "0.1.0-blood"
+pub const MAX_BYTES: u64 = 10_485_760u64
+pub const MAX_PIXELS: u64 = 40_000_000u64
+pub const MAX_SIDE: u32 = 16_384u32
+pub const PREVIEW_PIXEL_LIMIT: u64 = 16_000_000u64
+pub const MAX_METADATA_FIELD_BYTES: u64 = 1_048_576u64
+pub const MAX_METADATA_TOTAL_BYTES: u64 = 4_194_304u64
+pub const MAX_XMP_DEPTH: u64 = 128u64
+pub const MAX_TECH_DETAILS_BYTES: u64 = 262_144u64
+pub const MAX_MULTIPART_BODY_BYTES: u64 = 12_582_912u64
+
+pub const NEGATIVE_CAVEAT: str = "No detection does not prove an image is human-made. Images may be unmarked, altered, or made with unsupported tools."
+
+pub const TRUST_SNAPSHOT_SOURCE: str = "https://github.com/c2pa-org/conformance-public/blob/main/trust-list/C2PA-TRUST-LIST.pem"
+pub const TRUST_SNAPSHOT_DATE: str = "2026-09-15"
+pub const TRUST_SNAPSHOT_SHA256: str = "75cacc98b79ecac33713c7ecfb58d4a0ef383f3c1f886e7409f9e37e8664aea5"
+pub const TRUST_SNAPSHOT_CERT_COUNT: u32 = 30u32
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum RunStatus {
+    Queued
+    Running
+    Completed
+    Skipped
+    Unavailable
+    Error
+    Cancelled
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum EvidenceKind {
+    C2pa
+    Watermark
+    Metadata
+    Unknown
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Detection {
+    Detected
+    NotDetected
+    Inconclusive
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum CredentialValidation {
+    Trusted
+    ValidUntrusted
+    Invalid
+    NotPresent
+    Incomplete
+    NotApplicable
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum FindingScope {
+    Generation
+    Edit
+    Ingredient
+    Capture
+    Unknown
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum CheckLocation {
+    Local
+    Provider
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Finding {
+    pub kind: EvidenceKind
+    pub technique: str
+    pub detection: Detection
+    pub validation: CredentialValidation
+    pub scope: FindingScope
+    pub ai_related: bool = false
+    pub issuer: Option<str> = .None
+    pub model: Option<str> = .None
+    pub generated_at: Option<str> = .None
+    pub field_path: Option<str> = .None
+    pub summary: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CheckResult {
+    pub scan_id: str
+    pub checker_id: str
+    pub location: CheckLocation
+    pub status: RunStatus
+    pub findings: Vec<Finding> = []
+    pub reason_code: Option<str> = .None
+    pub duration_ms: u64 = 0u64
+    pub limitations: Vec<str> = []
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum ImageFormat {
+    Jpeg
+    Png
+    Webp
+    Avif
+}
+
+pub fn ImageFormat.as_str(f: ImageFormat) -> str {
+    match f {
+        .Jpeg => "jpeg"
+        .Png => "png"
+        .Webp => "webp"
+        .Avif => "avif"
+    }
+}
+
+pub fn ImageFormat.mime(f: ImageFormat) -> str {
+    match f {
+        .Jpeg => "image/jpeg"
+        .Png => "image/png"
+        .Webp => "image/webp"
+        .Avif => "image/avif"
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ImageInfo {
+    pub format: ImageFormat
+    pub mime: str
+    pub width: u32
+    pub height: u32
+    pub animated: bool = false
+    pub bytes: u64 = 0u64
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum ValidationErrorCode {
+    Empty
+    TooLarge
+    Unsupported
+    Animation
+    Dimensions
+    Malformed
+    ReadFailed
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum UnsupportedFormatKind {
+    Heic
+    Gif
+    Svg
+    Video
+    Pdf
+    Bmp
+    Tiff
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ValidationError {
+    pub code: ValidationErrorCode
+    pub message: str
+    pub detected_format: Option<UnsupportedFormatKind> = .None
+    pub tip: Option<str> = .None
+}

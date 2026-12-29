@@ -1,0 +1,10 @@
+Package {
+    name: "prov_formats"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "prov_types" }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

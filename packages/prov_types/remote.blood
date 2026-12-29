@@ -1,0 +1,33 @@
+namespace prov_types
+
+// Remote provider capabilities & fail-closed contracts (PROVIDERS.md / ARCHITECTURE.md)
+@derive(std.Json, Eq, Show)
+pub struct RemoteProviderSlot {
+    pub id: str
+    pub label: str
+    pub available: bool = false
+    pub reason_code: Option<str> = .Some("disabled_by_default")
+    pub techniques: Vec<str> = []
+    pub max_bytes: u64 = MAX_BYTES
+    pub disclosure: str = ""
+    pub terms_url: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RemoteCapabilities {
+    pub schema_version: u32 = SCHEMA_VERSION
+    pub generated_at: str = ""
+    pub documentation_reviewed_at: str = "2026-12-26"
+    pub consent_policy_version: str = "2026-09-14"
+    pub providers: Vec<RemoteProviderSlot> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RemoteCheckResponse {
+    pub schema_version: u32 = SCHEMA_VERSION
+    pub scan_id: str
+    pub accepted: bool = false
+    pub results: Vec<CheckResult> = []
+    pub error_code: Option<str> = .None
+    pub error_message: Option<str> = .None
+}

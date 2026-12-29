@@ -1,0 +1,23 @@
+namespace prov_cli
+
+pub fn banner() -> str {
+    "image-provenance (${prov_types.APP_VERSION})\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let line = if args.len() > 0u64 {
+        "image-provenance (${prov_types.APP_VERSION}): target=${args[0]}\n"
+    } else {
+        banner()
+    }
+    try {
+        std.sys.Stdio.write_out(line)?
+        0u8
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("prov_cli: $e")
+            1u8
+        }
+    }
+}
