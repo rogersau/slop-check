@@ -10,7 +10,24 @@ Package {
         symbols: [
             "prov_wasm_abi_version",
             "prov_wasm_probe_bytes",
+            "prov_wasm_inspect_json",
+            "prov_wasm_verdict_card_svg",
+            "prov_wasm_scrub_lossless",
+            "prov_wasm_last_error",
+            "prov_wasm_free",
+            "pw_buf_alloc_copy",
+            "pw_buf_free",
+            "pw_err_set",
+            "pw_err_get",
+            "pw_wasi_argc",
+            "pw_wasi_arg",
+            "pw_wasi_read_file_size",
+            "pw_wasi_read_file",
+            "pw_wasi_write_file",
         ]
+        common: Link {
+            c_sources: ["wasm_rt.c"]
+        }
     }
     deps: [
         Dep { name: "prov_types" }

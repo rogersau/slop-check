@@ -1,0 +1,397 @@
+namespace prov_wasm
+
+// Standalone WASI (`wasm32-wasip1`) CLI entrypoint for `prov_wasm`.
+//
+// Commands:
+//   inspect <file> [--json | --md | --svg | --text] [--deep] [--skip-c2pa] [--trust-pem <path>]
+//   scrub <in> <out> [--keep-color-profile]
+//   --help | --version
+
+pub const DEFAULT_WASI_TRUST_PEM: str = "assets/trust/c2pa-trust-list.pem"
+
+priv const MAX_ARG_LEN: u64 = 4096u64
+
+pub shareable extern service WasiIoSys {
+    priv fn argc() -> u32 = "pw_wasi_argc"
+    priv fn arg(idx: u32, mut out: [u8]) -> i32 = "pw_wasi_arg"
+    priv fn read_file_size(path: [u8]) -> i64 = "pw_wasi_read_file_size"
+    priv fn read_file(path: [u8], mut out: [u8]) -> i64 = "pw_wasi_read_file"
+    priv fn write_file(path: [u8], data: [u8]) -> i32 = "pw_wasi_write_file"
+}
+
+@derive(Copy, Eq, Show)
+pub enum WasiOutputFormat {
+    Text
+    Json
+    Markdown
+    Svg
+}
+
+@derive(Eq, Show)
+pub struct WasiInspectCmd {
+    pub file: str
+    pub format: WasiOutputFormat = .Text
+    pub deep: bool = false
+    pub skip_c2pa: bool = false
+    pub trust_pem: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct WasiScrubCmd {
+    pub input: str
+    pub output: str
+    pub keep_icc: bool = false
+}
+
+@derive(Eq, Show)
+pub enum WasiCommand {
+    Help
+    Version
+    Inspect(WasiInspectCmd)
+    Scrub(WasiScrubCmd)
+}
+
+pub fn wasi_usage_text() -> str {
+    """
+prov-wasm (${prov_types.APP_VERSION}, abi v${PROV_WASM_ABI_VERSION}) — pure-Blood WASI provenance CLI
+
+Usage:
+  prov-wasm inspect <file> [--json | --md | --svg | --text] [--deep] [--skip-c2pa] [--trust-pem <path>]
+  prov-wasm scrub <in> <out> [--keep-color-profile]
+  prov-wasm --help
+  prov-wasm --version
+"""
+}
+
+pub fn wasi_version_text() -> str {
+    "prov-wasm ${prov_types.APP_VERSION} (abi v${PROV_WASM_ABI_VERSION})\n"
+}
+
+priv fn strip_prefix_val(arg: str, prefix: str) -> Option<str> {
+    if arg.starts_with(prefix) {
+        let b = std.text.Builder.new()
+        b.push_str_range(arg, prefix.len(), arg.len())
+        .Some(b.finish())
+    } else {
+        .None
+    }
+}
+
+/// Parses WASI CLI arguments (excluding `argv[0]`).
+pub fn parse_wasi_args(args: [str]) -> Result<WasiCommand, str> {
+    if args.len() == 0u64 {
+        return .Ok(.Help)
+    }
+    let cmd = args[0u64]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        return .Ok(.Help)
+    }
+    if cmd == "-V" || cmd == "--version" || cmd == "version" {
+        return .Ok(.Version)
+    }
+    if cmd == "inspect" {
+        let file_opt: Option<str> = .None
+        let format = WasiOutputFormat.Text
+        let deep = false
+        let skip_c2pa = false
+        let trust_pem: Option<str> = .None
+        let i = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                return .Ok(.Help)
+            } else if a == "--json" {
+                format = .Json
+            } else if a == "--md" || a == "--markdown" {
+                format = .Markdown
+            } else if a == "--svg" || a == "--verdict-card" {
+                format = .Svg
+            } else if a == "--text" {
+                format = .Text
+            } else if a == "--deep" {
+                deep = true
+            } else if a == "--skip-c2pa" {
+                skip_c2pa = true
+            } else if a == "--trust-pem" {
+                if i + 1u64 >= args.len() {
+                    return .Err("missing path after --trust-pem")
+                }
+                i = i + 1u64
+                trust_pem = .Some(args[i].clone())
+            } else if strip_prefix_val(a, "--trust-pem=") is .Some(v) {
+                if v.is_empty() {
+                    return .Err("empty path for --trust-pem=")
+                }
+                trust_pem = .Some(move v)
+            } else if a.starts_with("-") {
+                return .Err("unknown inspect option '$a'")
+            } else if file_opt.is_none() {
+                file_opt = .Some(a.clone())
+            } else {
+                return .Err("unexpected extra argument '$a' for inspect")
+            }
+            i = i + 1u64
+        }
+        let .Some(file) = file_opt else {
+            return .Err("missing <file> argument for inspect")
+        }
+        return .Ok(.Inspect(WasiInspectCmd {
+            file: move file
+            format
+            deep
+            skip_c2pa
+            trust_pem: move trust_pem
+        }))
+    }
+    if cmd == "scrub" {
+        let pos: Vec<str> = []
+        let keep_icc = false
+        let i = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                return .Ok(.Help)
+            } else if a == "--keep-color-profile" || a == "--keep-icc" {
+                keep_icc = true
+            } else if a.starts_with("-") {
+                return .Err("unknown scrub option '$a'")
+            } else {
+                pos.push(a.clone())
+            }
+            i = i + 1u64
+        }
+        if pos.len() != 2u64 {
+            return .Err("scrub requires exactly <in> <out> file paths")
+        }
+        return .Ok(.Scrub(WasiScrubCmd {
+            input: pos[0u64].clone()
+            output: pos[1u64].clone()
+            keep_icc
+        }))
+    }
+    .Err("unknown subcommand '$cmd' (expected inspect or scrub)")
+}
+
+priv fn read_file_io(path: str) -> Result<Vec<u8>, str> needs { WasiIoSys } {
+    let path_bytes = std.bytes.of_str(path)
+    let sz = WasiIoSys.read_file_size(path_bytes.view_of())
+    if sz < 0i64 {
+        return .Err("failed to open or read '$path' (code $sz)")
+    }
+    if sz == 0i64 {
+        return .Ok([])
+    }
+    let buf = std.Vec.zeroed_u8(sz.to_u64())
+    let nr = WasiIoSys.read_file(path_bytes.view_of(), mut buf)
+    if nr < 0i64 {
+        return .Err("failed to read '$path' (code $nr)")
+    }
+    if nr.to_u64() < buf.len() {
+        buf.truncate(nr.to_u64())
+    }
+    .Ok(move buf)
+}
+
+priv fn write_file_io(path: str, data: [u8]) -> Result<(), str> needs { WasiIoSys } {
+    let path_bytes = std.bytes.of_str(path)
+    let rc = WasiIoSys.write_file(path_bytes.view_of(), data)
+    if rc != 0i32 {
+        return .Err("failed to write '$path' (code $rc)")
+    }
+    .Ok(())
+}
+
+priv fn write_stdout_text(text: str) -> Result<(), str> needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err("stdout write error ($kind) on $path")
+    }
+}
+
+priv fn read_wasi_cli_args() -> Result<Vec<str>, str> needs { WasiIoSys } {
+    let out: Vec<str> = []
+    let count = WasiIoSys.argc()
+    if count <= 1u32 {
+        return .Ok(move out)
+    }
+    let buf: Vec<u8> = std.Vec.zeroed_u8(MAX_ARG_LEN)
+    for idx in 1u32..count {
+        let n = WasiIoSys.arg(idx, mut buf)
+        if n >= 0i32 {
+            let nu = n.to_u64()
+            let bounded = if nu > MAX_ARG_LEN { MAX_ARG_LEN } else { nu }
+            let arg_s = try {
+                std.text.from_utf8_slice(buf.view_of()[0u64..bounded])?
+            } catch {
+                std.Malformed { .. } => return .Err("argument $idx is not valid UTF-8")
+            }
+            out.push(move arg_s)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn cmd_wasi_inspect(cmd: WasiInspectCmd) -> u8 needs { std.sys.Stdio, WasiIoSys } {
+    let img_bytes = match read_file_io(cmd.file) {
+        .Ok(b) => b
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+
+    let trust_pem: Vec<u8> = match cmd.trust_pem {
+        .Some(pem_path) => match read_file_io(pem_path) {
+            .Ok(pb) => {
+                if prov_c2pa.parse_pem_certificate_count(pb.view_of()) == 0u32 {
+                    std.sys.Stdio.eprintln("error: trust PEM '$pem_path' contains 0 valid X.509 certificates")
+                    return 1u8
+                }
+                pb
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            }
+        }
+        .None => match read_file_io(DEFAULT_WASI_TRUST_PEM) {
+            .Ok(pb) => pb
+            .Err(_) => []
+        }
+    }
+
+    let flags = PROV_WASM_FLAG_NONE
+    if cmd.skip_c2pa {
+        flags = flags | PROV_WASM_FLAG_SKIP_C2PA
+    }
+    if cmd.deep {
+        flags = flags | PROV_WASM_FLAG_DEEP_FORENSICS
+    }
+
+    let rendered = match cmd.format {
+        .Json => match inspect_to_json(img_bytes.view_of(), trust_pem.view_of(), flags) {
+            .Ok(s) => "$s\n"
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            }
+        }
+        .Markdown => match inspect_to_markdown(img_bytes.view_of(), trust_pem.view_of(), flags) {
+            .Ok(s) => "$s\n"
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            }
+        }
+        .Svg => match inspect_to_verdict_card_svg(img_bytes.view_of(), trust_pem.view_of()) {
+            .Ok(s) => s
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            }
+        }
+        .Text => match inspect_to_text(img_bytes.view_of(), trust_pem.view_of(), flags) {
+            .Ok(s) => "$s\n"
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            }
+        }
+    }
+
+    match write_stdout_text(rendered) {
+        .Ok(()) => 0u8
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_wasi_scrub(cmd: WasiScrubCmd) -> u8 needs { std.sys.Stdio, WasiIoSys } {
+    let img_bytes = match read_file_io(cmd.input) {
+        .Ok(b) => b
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+
+    let scrubbed = match scrub_lossless_bytes(img_bytes.view_of(), cmd.keep_icc) {
+        .Ok(out) => out
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+
+    match write_file_io(cmd.output, scrubbed.bytes.view_of()) {
+        .Ok(()) => {}
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+
+    let res = scrubbed.result
+    let lines: Vec<str> = [
+        "Scrubbed image written to: ${cmd.output}"
+        "Bytes: ${res.original_bytes} B -> ${res.scrubbed_bytes} B"
+        "Verified clean: ${if res.verified_clean { "yes" } else { "no" }}"
+        "SHA-256 before: ${res.sha256_before}"
+        "SHA-256 after:  ${res.sha256_after}"
+    ]
+    match write_stdout_text("${std.text.join(lines, "\n")}\n") {
+        .Ok(()) => 0u8
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1u8
+        }
+    }
+}
+
+/// Runs the standalone WASI CLI command dispatcher (also directly testable natively).
+pub fn run_wasi_cli(args: [str]) -> u8 needs { std.sys.Stdio, WasiIoSys } {
+    let parsed = match parse_wasi_args(args) {
+        .Ok(c) => c
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            std.sys.Stdio.eprintln("Run with --help for usage.")
+            return 2u8
+        }
+    }
+
+    match parsed {
+        .Help => match write_stdout_text(wasi_usage_text()) {
+            .Ok(()) => 0u8
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                1u8
+            }
+        }
+        .Version => match write_stdout_text(wasi_version_text()) {
+            .Ok(()) => 0u8
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                1u8
+            }
+        }
+        .Inspect(c) => cmd_wasi_inspect(c)
+        .Scrub(c) => cmd_wasi_scrub(c)
+    }
+}
+
+/// WASI (`wasm32-wasip1`) binary entrypoint.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { WasiIoSys } {
+        match read_wasi_cli_args() {
+            .Ok(args) => run_wasi_cli(args.view_of())
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                2u8
+            }
+        }
+    }
+}

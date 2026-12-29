@@ -3,7 +3,57 @@ namespace prov_wasm
 /// Stable ABI version constant for the freestanding `prov_wasm` C/Wasm export surface.
 pub const PROV_WASM_ABI_VERSION: u32 = 1u32
 
-/// Pure probe helper shared by `@export("prov_wasm_probe_bytes")`, WASI `main`, and native tests.
+/// Default inspect flags: formats + C2PA + perceptual hashes + watermarks + EXIF thumbnail.
+pub const PROV_WASM_FLAG_NONE: u32 = 0u32
+/// Skip C2PA verification (fast format + metadata inspection).
+pub const PROV_WASM_FLAG_SKIP_C2PA: u32 = 1u32
+/// Enable deep pixel forensics (ELA, SRM noise, 2D FFT, Bayer CFA) inside Wasm.
+pub const PROV_WASM_FLAG_DEEP_FORENSICS: u32 = 2u32
+/// Skip pixel-decoding forensics (perceptual hashes, watermarks, pixel forensics).
+pub const PROV_WASM_FLAG_SKIP_FORENSICS: u32 = 4u32
+
+priv const MAX_WASM_ERROR_LEN: u64 = 1024u64
+
+pub shareable extern service WasmBufSys {
+    priv fn alloc_copy(src: [u8]) -> Option<std.ffi.Ptr<u8>> = "pw_buf_alloc_copy"
+    priv fn free_buf(ptr: std.ffi.MutPtr<u8>, len: std.ffi.CSize) = "pw_buf_free"
+    priv fn err_set(msg: [u8]) = "pw_err_set"
+    priv fn err_get(mut out: [u8]) -> u32 = "pw_err_get"
+}
+
+priv fn set_last_error(msg: str) needs { WasmBufSys } {
+    let raw = std.bytes.of_str(msg)
+    WasmBufSys.err_set(raw.view_of())
+}
+
+priv fn clear_last_error() needs { WasmBufSys } {
+    WasmBufSys.err_set([])
+}
+
+priv fn export_bytes_result(bytes: [u8], mut out_len: u32) -> Option<std.ffi.Ptr<u8>> needs { WasmBufSys } {
+    let n = bytes.len()
+    if n == 0u64 || n > 0x7FFF_FFFFu64 {
+        set_last_error("output buffer length out of Wasm bounds")
+        out_len = 0u32
+        return .None
+    }
+    let ptr = WasmBufSys.alloc_copy(bytes)
+    if ptr.is_none() {
+        set_last_error("failed to allocate Wasm output buffer")
+        out_len = 0u32
+        return .None
+    }
+    clear_last_error()
+    out_len = n.to_u32()
+    ptr
+}
+
+priv fn export_str_result(text: str, mut out_len: u32) -> Option<std.ffi.Ptr<u8>> needs { WasmBufSys } {
+    let raw = std.bytes.of_str(text)
+    export_bytes_result(raw.view_of(), mut out_len)
+}
+
+/// Pure probe helper shared by `@export("prov_wasm_probe_bytes")`, WASI CLI, and native tests.
 /// Bitmask: bit 0 = valid image container, bit 1 = C2PA manifest present, bit 2 = decodable dims.
 pub fn probe_bytes_mask(data: [u8]) -> u32 {
     let fmt = prov_formats.analyze_formats(data, .None)
@@ -23,6 +73,182 @@ pub fn probe_bytes_mask(data: [u8]) -> u32 {
     mask
 }
 
+/// Builds a `C2paTrustSnapshot` from caller-supplied PEM bytes (fail-closed on empty PEM).
+pub fn trust_snapshot_from_pem(trust_pem_bytes: [u8]) -> prov_types.C2paTrustSnapshot {
+    if trust_pem_bytes.len() == 0u64 {
+        return prov_types.C2paTrustSnapshot {
+            source: "none-provided"
+            retrieved_at: "none"
+            sha256: ""
+            certificate_count: 0u32
+        }
+    }
+    let sha = prov_formats.sha256_hex(trust_pem_bytes)
+    let count = prov_c2pa.parse_pem_certificate_count(trust_pem_bytes)
+    if sha == prov_types.TRUST_SNAPSHOT_SHA256 && count == prov_types.TRUST_SNAPSHOT_CERT_COUNT {
+        return prov_types.C2paTrustSnapshot {}
+    }
+    prov_types.C2paTrustSnapshot {
+        source: "caller-pem"
+        retrieved_at: "custom"
+        sha256: move sha
+        certificate_count: count
+    }
+}
+
+/// Runs the pure in-memory inspection pipeline over exact received bytes.
+/// Guarantees zero external network egress and strictly sanitised report assembly
+/// (never leaks raw GPS coordinates, prompts, personal PII, or filenames).
+pub fn inspect_to_report(
+    img_bytes: [u8],
+    trust_pem_bytes: [u8],
+    flags: u32,
+) -> Result<prov_types.FullAnalysisReport, str> {
+    let image_info = match prov_formats.validate_image_bytes(img_bytes) {
+        .Ok(info) => info
+        .Err(ve) => return .Err(ve.message)
+    }
+
+    let skip_c2pa = (flags & PROV_WASM_FLAG_SKIP_C2PA) != 0u32
+    let skip_forensics = (flags & PROV_WASM_FLAG_SKIP_FORENSICS) != 0u32
+    let deep_forensics = (flags & PROV_WASM_FLAG_DEEP_FORENSICS) != 0u32
+
+    if !skip_c2pa && trust_pem_bytes.len() > 0u64 {
+        if prov_c2pa.parse_pem_certificate_count(trust_pem_bytes) == 0u32 {
+            return .Err("trust PEM contains 0 valid X.509 certificates")
+        }
+    }
+
+    let sha256 = prov_formats.sha256_hex(img_bytes)
+    let metadata = prov_formats.parse_metadata(img_bytes)
+    let meta_check = prov_formats.build_metadata_check_result("wasm-local", metadata, 0u64)
+
+    let checks: Vec<prov_types.CheckResult> = []
+    let c2pa_opt: Option<prov_types.C2paReport> = if skip_c2pa {
+        checks.push(move meta_check)
+        .None
+    } else {
+        let snap = trust_snapshot_from_pem(trust_pem_bytes)
+        let (c2pa_rep, c2pa_chk) = prov_c2pa.check_c2pa_with_snapshot(
+            "wasm-local",
+            img_bytes,
+            trust_pem_bytes,
+            snap,
+        )
+        checks.push(move c2pa_chk)
+        checks.push(move meta_check)
+        .Some(move c2pa_rep)
+    }
+
+    let forensic_context = prov_formats.inspect_forensic_context(
+        img_bytes,
+        image_info,
+        metadata,
+        c2pa_opt,
+    )
+    let container_structure = prov_formats.inspect_container_structure(img_bytes)
+    let jpeg_fingerprint = prov_formats.inspect_jpeg_fingerprint(img_bytes)
+    let exif_thumbnail = prov_forensics.analyze_exif_thumbnail(img_bytes)
+
+    let phash_opt: Option<prov_types.PerceptualHashes> = if skip_forensics {
+        .None
+    } else {
+        prov_forensics.compute_perceptual_hashes(img_bytes)
+    }
+
+    let watermark_opt: Option<prov_types.WatermarkReport> = if skip_forensics {
+        .None
+    } else {
+        .Some(prov_forensics.detect_watermarks(img_bytes))
+    }
+
+    let pixel_opt: Option<prov_types.PixelForensicsReport> = if !skip_forensics && deep_forensics {
+        .Some(prov_forensics.analyze_pixel_forensics(img_bytes))
+    } else {
+        .None
+    }
+
+    let report = prov_domain.assemble_report(prov_domain.AssembleReportInput {
+        scan_id: "wasm-local"
+        scanned_at_utc: ""
+        input_method: "wasm"
+        sha256: move sha256
+        image_info: .Some(move image_info)
+        validation_error: .None
+        checks: move checks
+        metadata_summary: .Some(move metadata)
+        forensic_context: .Some(move forensic_context)
+        container_structure: .Some(move container_structure)
+        jpeg_fingerprint: move jpeg_fingerprint
+        c2pa_report: move c2pa_opt
+        exif_thumbnail: .Some(move exif_thumbnail)
+        watermark_report: move watermark_opt
+        perceptual_hashes: move phash_opt
+        pixel_forensics: move pixel_opt
+    })
+
+    .Ok(move report)
+}
+
+/// Runs pure in-memory inspection and returns strictly sanitised JSON.
+pub fn inspect_to_json(
+    img_bytes: [u8],
+    trust_pem_bytes: [u8],
+    flags: u32,
+) -> Result<str, str> {
+    let report = inspect_to_report(img_bytes, trust_pem_bytes, flags)?
+    .Ok(prov_domain.export_json(report))
+}
+
+/// Runs pure in-memory inspection and returns a sanitised Markdown report.
+pub fn inspect_to_markdown(
+    img_bytes: [u8],
+    trust_pem_bytes: [u8],
+    flags: u32,
+) -> Result<str, str> {
+    let report = inspect_to_report(img_bytes, trust_pem_bytes, flags)?
+    .Ok(prov_domain.export_markdown(report))
+}
+
+/// Runs pure in-memory inspection and returns a sanitised plain-text report.
+pub fn inspect_to_text(
+    img_bytes: [u8],
+    trust_pem_bytes: [u8],
+    flags: u32,
+) -> Result<str, str> {
+    let report = inspect_to_report(img_bytes, trust_pem_bytes, flags)?
+    .Ok(prov_domain.export_text(report))
+}
+
+/// Runs pure in-memory inspection and renders the 1200x630 Swiss Verdict Card SVG.
+pub fn inspect_to_verdict_card_svg(
+    img_bytes: [u8],
+    trust_pem_bytes: [u8],
+) -> Result<str, str> {
+    let report = inspect_to_report(img_bytes, trust_pem_bytes, PROV_WASM_FLAG_NONE)?
+    .Ok(prov_domain.render_verdict_card_svg(report))
+}
+
+/// Losslessly strips metadata from JPEG/PNG/WebP bytes (honestly rejecting AVIF/invalid inputs).
+pub fn scrub_lossless_bytes(
+    img_bytes: [u8],
+    keep_icc: bool,
+) -> Result<prov_types.ScrubOutput, str> {
+    let out = prov_forensics.scrub_lossless_with(img_bytes, keep_icc)
+    if !out.result.ok || out.bytes.is_empty() {
+        let msg = match out.result.error {
+            .Some(e) => e
+            .None => "lossless metadata scrub failed"
+        }
+        return .Err(move msg)
+    }
+    .Ok(move out)
+}
+
+// ============================================================================
+// Exported Zero-Host-Import WebAssembly C-ABI (`wasm32-unknown-unknown --emit cdylib`)
+// ============================================================================
+
 @export("prov_wasm_abi_version")
 pub fn prov_wasm_abi_version() -> u32 {
     PROV_WASM_ABI_VERSION
@@ -33,15 +259,89 @@ pub fn prov_wasm_probe_bytes(data: [u8]) -> u32 {
     probe_bytes_mask(data)
 }
 
-/// WASI (`wasm32-wasip1`) smoke entrypoint.
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    let png_sig: [u8] = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
-    let sha = prov_formats.sha256_hex(png_sig)
-    let mask = probe_bytes_mask(png_sig)
-    try {
-        std.sys.Stdio.write_out("prov_wasm v${PROV_WASM_ABI_VERSION} mask=${mask} sha=${sha}\n")?
-        0u8
-    } catch {
-        std.sys.IoError { .. } => 1u8
+@export("prov_wasm_inspect_json")
+pub fn prov_wasm_inspect_json(
+    img: [u8],
+    pem: [u8],
+    flags: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        match inspect_to_json(img, pem, flags) {
+            .Ok(json) => export_str_result(json, mut out_len)
+            .Err(msg) => {
+                set_last_error(msg)
+                out_len = 0u32
+                .None
+            }
+        }
+    }
+}
+
+@export("prov_wasm_verdict_card_svg")
+pub fn prov_wasm_verdict_card_svg(
+    img: [u8],
+    pem: [u8],
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        match inspect_to_verdict_card_svg(img, pem) {
+            .Ok(svg) => export_str_result(svg, mut out_len)
+            .Err(msg) => {
+                set_last_error(msg)
+                out_len = 0u32
+                .None
+            }
+        }
+    }
+}
+
+@export("prov_wasm_scrub_lossless")
+pub fn prov_wasm_scrub_lossless(
+    img: [u8],
+    keep_icc: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    let keep = keep_icc != 0u32
+    provide { WasmBufSys } {
+        match scrub_lossless_bytes(img, keep) {
+            .Ok(out) => export_bytes_result(out.bytes.view_of(), mut out_len)
+            .Err(msg) => {
+                set_last_error(msg)
+                out_len = 0u32
+                .None
+            }
+        }
+    }
+}
+
+@export("prov_wasm_last_error")
+pub fn prov_wasm_last_error(mut out_len: u32) -> Option<std.ffi.Ptr<u8>> {
+    let buf: Vec<u8> = std.Vec.zeroed_u8(MAX_WASM_ERROR_LEN)
+    provide { WasmBufSys } {
+        let n = WasmBufSys.err_get(mut buf)
+        if n == 0u32 {
+            out_len = 0u32
+            return .None
+        }
+        let nu = n.to_u64()
+        let ptr = WasmBufSys.alloc_copy(buf.view_of()[0u64..nu])
+        if ptr.is_none() {
+            out_len = 0u32
+            return .None
+        }
+        out_len = n
+        ptr
+    }
+}
+
+@export("prov_wasm_free")
+pub fn prov_wasm_free(ptr: Option<std.ffi.MutPtr<u8>>, len: std.ffi.CSize) {
+    let .Some(p) = ptr else { return }
+    if p.is_null() {
+        return
+    }
+    provide { WasmBufSys } {
+        WasmBufSys.free_buf(p, len)
     }
 }
