@@ -1,0 +1,928 @@
+namespace prov_visual
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn clamp_byte_test(v: f64) -> u8 {
+    if v <= 0.0 {
+        return 0u8
+    }
+    if v >= 255.0 {
+        return 255u8
+    }
+    std.f64.floor(v + 0.5).to_u32().to_u8()
+}
+
+priv fn make_solid_rgba(w: u32, h: u32, r: u8, g: u8, b: u8) -> image.Image {
+    let total = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(total * 4u64)
+    for _i in 0u64..total {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255u8)
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+priv fn make_textured_rgba(w: u32, h: u32) -> image.Image {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(wu * hu * 4u64)
+    for y in 0u64..hu {
+        for x in 0u64..wu {
+            let xf = x.to_f64() / wu.to_f64()
+            let yf = y.to_f64() / hu.to_f64()
+            let wave1 = std.f64.sin(xf * 6.28318 * 45.0 + yf * 3.14159 * 17.0)
+            let wave2 = std.f64.cos(yf * 6.28318 * 37.0 - xf * 2.5 * 19.0)
+            let r = clamp_byte_test(127.5 + 110.0 * wave1 + 15.0 * wave2)
+            let g = clamp_byte_test(127.5 + 100.0 * wave2 - 20.0 * wave1)
+            let b = clamp_byte_test(127.5 + 80.0 * (wave1 * wave2))
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+priv fn make_gradient_rgba(w: u32, h: u32) -> image.Image {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(wu * hu * 4u64)
+    for y in 0u64..hu {
+        for x in 0u64..wu {
+            pixels.push(((x * 255u64) / wu).to_u8())
+            pixels.push(((y * 255u64) / hu).to_u8())
+            pixels.push(77u8)
+            pixels.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+priv fn ok_f64(r: Result<f64, str>) -> f64 {
+    match r.clone() {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0.0
+        }
+    }
+}
+
+priv fn ok_band(r: Result<VisualBand, str>) -> VisualBand {
+    match r.clone() {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            .NoStrongSignal
+        }
+    }
+}
+
+priv fn ok_interpreted(r: Result<InterpretedScore, str>) -> InterpretedScore {
+    match r.clone() {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            InterpretedScore {
+                band: .NoStrongSignal
+                band_key: "no_strong_signal"
+                verdict_label: ""
+                summary: ""
+            }
+        }
+    }
+}
+
+priv fn ok_preprocessed(r: Result<PreprocessedTensor, str>) -> PreprocessedTensor {
+    match r.clone() {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            PreprocessedTensor {
+                data: Vec.with_capacity(0u64)
+                resized_width: 0u32
+                resized_height: 0u32
+                output_width: 0u32
+                output_height: 0u32
+            }
+        }
+    }
+}
+
+priv fn ok_vec_u8(r: Result<Vec<u8>, str>) -> Vec<u8> {
+    match r.clone() {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            Vec.with_capacity(0u64)
+        }
+    }
+}
+
+priv fn ok_patches(r: Result<Vec<NativePatchCrop>, str>) -> Vec<NativePatchCrop> {
+    match r.clone() {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            Vec.with_capacity(0u64)
+        }
+    }
+}
+
+priv fn ok_agg(r: Result<MultiViewAggregate, str>) -> MultiViewAggregate {
+    match r.clone() {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            MultiViewAggregate { score: 0.0, raw_logit: .None, summary: .None }
+        }
+    }
+}
+
+priv fn ok_image(r: Result<image.Image, str>) -> image.Image {
+    match r.clone() {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            image.Image { w: 0u32, h: 0u32, pixels: Vec.with_capacity(0u64) }
+        }
+    }
+}
+
+priv fn ok_vec_image(r: Result<Vec<image.Image>, str>) -> Vec<image.Image> {
+    match r.clone() {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            Vec.with_capacity(0u64)
+        }
+    }
+}
+
+priv fn ok_poster(r: Result<PosterMultiViewResult, str>) -> PosterMultiViewResult {
+    match r.clone() {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            PosterMultiViewResult { score: 0.0, c75_score: 0.0, top2_tile_score: .None, view_count: 0u32 }
+        }
+    }
+}
+
+priv fn ok_grid(r: Result<Vec<HotspotTileRect>, str>) -> Vec<HotspotTileRect> {
+    match r.clone() {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            Vec.with_capacity(0u64)
+        }
+    }
+}
+
+priv fn ok_peak(r: Result<HotspotPeakSummary, str>) -> HotspotPeakSummary {
+    match r.clone() {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            HotspotPeakSummary {
+                peak_regions: Vec.with_capacity(0u64)
+                description: ""
+                max_score: 0.0
+                min_score: 0.0
+                mean_score: 0.0
+                spread: 0.0
+                uniform: false
+            }
+        }
+    }
+}
+
+priv fn ok_color(r: Result<[u8; 4], str>) -> [u8; 4] {
+    match r.clone() {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            [0u8, 0u8, 0u8, 0u8]
+        }
+    }
+}
+
+priv fn make_hotspot_tiles(
+    width: u32,
+    height: u32,
+    scores: [f64; 9],
+) -> Vec<HotspotTileScore> {
+    let grid = ok_grid(build_hotspot_grid_3x3(width, height))
+    let tiles: Vec<HotspotTileScore> = Vec.with_capacity(9u64)
+    let idx = 0u64
+    for tile in move grid {
+        tiles.push(HotspotTileScore {
+            tile
+            score: scores[idx]
+            raw_logit: .None
+        })
+        idx = idx + 1u64
+    }
+    move tiles
+}
+
+priv fn logit_ref(score: f64) -> f64 {
+    let p = if score < 1e-6 {
+        1e-6
+    } else if score > 1.0 - 1e-6 {
+        1.0 - 1e-6
+    } else {
+        score
+    }
+    std.f64.ln(p / (1.0 - p))
+}
+
+priv fn sigmoid_ref(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + std.f64.exp(-x))
+    } else {
+        let z = std.f64.exp(x)
+        z / (1.0 + z)
+    }
+}
+
+test "prov_visual: pinned specs, thresholds, benchmarks, weights, and honest caveats" {
+    let vit = ACTIVE_VIT384_V10
+    assert vit.id == "slop-check-vit384-v10-fp16"
+    assert vit.local_slug == "slop-check-vit384-v10-fp16"
+    assert vit.model_file_name == "slop_check_vit384_v10_fp16"
+    assert vit.onnx_path == "slop_check_vit384_v10_fp16.onnx"
+    assert vit.shard_count == 2u32
+    assert vit.multi_crop_max_patches == 3u32
+    assert vit.size_bytes == 43_772_290u64
+    assert vit.sha256 == "6bb662ca1ff2c6c1675cb8d643af34ce214dc0c314ea4aede871578d88ead45a"
+    assert vit.slope == 2.362236
+    assert vit.intercept == -0.8886
+    assert vit.license == "CC-BY-NC-4.0"
+    assert vit.weight == 1.0
+
+    let sig = DEEP_SIGLIP2_SRM_V7
+    assert sig.id == "slop-check-siglip2-srm-v7-q4"
+    assert sig.local_slug == "slop-check-siglip2-srm-v7-q4"
+    assert sig.model_file_name == "slop_check_siglip2_srm_v7_q4"
+    assert sig.onnx_path == "slop_check_siglip2_srm_v7_q4.onnx"
+    assert sig.shard_count == 3u32
+    assert sig.multi_crop_max_patches == 0u32
+    assert sig.size_bytes == 67_328_955u64
+    assert sig.sha256 == "97ecaecc676c487d17eefd9b3489282b1751e000b8e093003769531014291624"
+    assert sig.slope == 1.111234
+    assert sig.intercept == -0.706858
+    assert sig.license == "CC-BY-NC-4.0"
+    assert sig.weight == 0.45
+    assert sig.poster_weight == 0.70
+
+    assert DEEP_VIT384_V10.weight == 0.55
+    assert DEEP_VIT384_V10.poster_weight == 0.30
+    assert ENSEMBLE_STANDARD_VIT_WEIGHT == 0.55
+    assert ENSEMBLE_STANDARD_SIGLIP_WEIGHT == 0.45
+    assert ENSEMBLE_POSTER_VIT_WEIGHT == 0.30
+    assert ENSEMBLE_POSTER_SIGLIP_WEIGHT == 0.70
+    assert ENSEMBLE_LOG_ODDS_CAP == 6.0
+
+    assert STANDARD_THRESHOLDS.no_strong_max == 0.35
+    assert STANDARD_THRESHOLDS.moderate_min == 0.78
+    assert STANDARD_THRESHOLDS.strong_min == 0.85
+    assert PRINT_POSTER_THRESHOLDS.no_strong_max == 0.35
+    assert PRINT_POSTER_THRESHOLDS.moderate_min == 0.88
+    assert PRINT_POSTER_THRESHOLDS.strong_min == 0.94
+
+    assert ACTIVE_BENCHMARK_SUMMARY.corpus_size == 58u32
+    assert ACTIVE_BENCHMARK_SUMMARY.ai_recall == 0.875
+    assert ACTIVE_BENCHMARK_SUMMARY.non_ai_fpr == 0.0714
+    let .Some(active_auc) = ACTIVE_BENCHMARK_SUMMARY.roc_auc else { assert false; return }
+    assert approx(active_auc, 0.9896, 1e-9)
+    assert DEEP_BENCHMARK_SUMMARY.corpus_size == 58u32
+    assert DEEP_BENCHMARK_SUMMARY.non_ai_fpr == 0.0476
+    let .Some(deep_auc) = DEEP_BENCHMARK_SUMMARY.roc_auc else { assert false; return }
+    assert approx(deep_auc, 0.9911, 1e-9)
+    assert PRINT_POSTER_BENCHMARK_SUMMARY.corpus_size == 51u32
+    assert PRINT_POSTER_BENCHMARK_SUMMARY.ai_recall == 0.2857
+    assert PRINT_POSTER_BENCHMARK_SUMMARY.non_ai_fpr == 0.0
+
+    assert ACTIVE_VISUAL_PROFILE.id == "slop-check-vit384-v10-fp16"
+    assert DEEP_VISUAL_PROFILE.id == "slop-check-deep-ensemble-v4"
+    assert DEEP_VISUAL_PROFILE.ensemble_method == "log-odds"
+    assert DEEP_VISUAL_PROFILE.total_size_bytes == 43_772_290u64 + 67_328_955u64
+    assert models_for_tier(.Deep).len() == 2u64
+    assert models_for_tier(.Standard).len() == 1u64
+
+    assert VISUAL_HONESTY_NOTE.contains("learned pattern indicators")
+    assert VISUAL_HONESTY_NOTE.contains("not calibrated probabilities")
+    assert NEVER_OVERRIDES_C2PA_CAVEAT.contains("never override cryptographic C2PA provenance")
+    assert NO_STRONG_SIGNAL_CAVEAT.contains("does not prove an image is human-made")
+    assert PRINT_POSTER_ANALOG_HOLE_CAVEAT.contains("substantially lower on photographed prints")
+
+    let std_lims = limitations_for_mode(.Standard, .Standard)
+    assert std_lims.len() == 4u64
+    assert std_lims[0u64].contains("not calibrated probabilities")
+    let poster_lims = limitations_for_mode(.PrintedPoster, .Deep)
+    assert poster_lims.len() == 5u64
+    assert poster_lims[1u64].contains("51 real held-out")
+
+    let caveats = honesty_caveats(.Deep, .PrintedPoster)
+    assert caveats.len() == 4u64
+    assert caveats[1u64].contains("C2PA")
+}
+
+test "prov_visual: bicubic shortest-edge 440 preprocess produces exact NCHW tensor" {
+    assert compute_shortest_edge_dimensions(1024u32, 683u32, 440u32) == .Ok((659u32, 440u32))
+    assert compute_shortest_edge_dimensions(880u32, 440u32, 440u32) == .Ok((880u32, 440u32))
+    assert compute_shortest_edge_dimensions(880u32, 880u32, 440u32) == .Ok((440u32, 440u32))
+    assert compute_shortest_edge_dimensions(0u32, 10u32, 440u32).is_err()
+
+    let solid = make_solid_rgba(440u32, 440u32, 255u8, 0u8, 0u8)
+    let tensor = ok_preprocessed(preprocess_rgba_to_nchw(solid.pixels.view_of(), solid.w, solid.h))
+    assert tensor.resized_width == 440u32
+    assert tensor.resized_height == 440u32
+    assert tensor.output_width == 384u32
+    assert tensor.output_height == 384u32
+    assert tensor.data.len() == PREPROCESS_TENSOR_LEN
+    assert tensor.data.len() == 442_368u64
+
+    let plane = PREPROCESS_TENSOR_PLANE
+    let exp_r = (1.0 - 0.485) / 0.229
+    let exp_g = (0.0 - 0.456) / 0.224
+    let exp_b = (0.0 - 0.406) / 0.225
+    assert approx(tensor.data[0u64].to_f64(), exp_r, 1e-4)
+    assert approx(tensor.data[1u64].to_f64(), exp_r, 1e-4)
+    assert approx(tensor.data[plane - 1u64].to_f64(), exp_r, 1e-4)
+    assert approx(tensor.data[plane].to_f64(), exp_g, 1e-4)
+    assert approx(tensor.data[2u64 * plane].to_f64(), exp_b, 1e-4)
+    assert approx(tensor.data[2u64 * plane + plane - 1u64].to_f64(), exp_b, 1e-4)
+
+    // Values from a non-solid source preserve spatial variation and stay finite.
+    let gradient = make_gradient_rgba(800u32, 600u32)
+    let gtensor = ok_preprocessed(preprocess_rgba_to_nchw(gradient.pixels.view_of(), gradient.w, gradient.h))
+    assert gtensor.resized_width == 586u32
+    assert gtensor.resized_height == 440u32
+    assert gtensor.data.len() == PREPROCESS_TENSOR_LEN
+    assert std.f64.is_finite(gtensor.data[0u64].to_f64())
+    assert std.f64.is_finite(gtensor.data[PREPROCESS_TENSOR_LEN - 1u64].to_f64())
+    assert gtensor.data[0u64] != gtensor.data[plane] || gtensor.data[0u64] != gtensor.data[2u64 * plane]
+
+    let via_image = ok_preprocessed(preprocess_image_to_nchw(solid))
+    assert via_image.data.len() == PREPROCESS_TENSOR_LEN
+    assert approx(via_image.data[0u64].to_f64(), exp_r, 1e-4)
+
+    // Center crop zero-pads when the source is smaller than the 384 target.
+    let tiny_rgb: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let padded = ok_vec_u8(center_crop_rgb(tiny_rgb.view_of(), 2u32, 2u32, 4u32, 4u32))
+    assert padded.len() == 48u64
+    // Source (0, 0) lands at cropped (1, 1).
+    let idx = (1u64 * 4u64 + 1u64) * 3u64
+    assert padded[idx] == 1u8
+    assert padded[idx + 1u64] == 2u8
+    assert padded[idx + 2u64] == 3u8
+    assert padded[0u64] == 0u8
+
+    // RGBA -> RGB bicubic constant preserves exact byte values; 440->220 downscale works.
+    let down = ok_vec_u8(resample_rgba_to_rgb_bicubic(solid.pixels.view_of(), 440u32, 440u32, 220u32, 220u32))
+    assert down.len() == 220u64 * 220u64 * 3u64
+    assert down[0u64] == 255u8
+    assert down[1u64] == 0u8
+    assert down[2u64] == 0u8
+    assert resample_rgba_to_rgb_bicubic([1u8, 2u8, 3u8], 2u32, 2u32, 2u32, 2u32).is_err()
+    assert rgb_to_nchw_f32([1u8, 2u8, 3u8], 2u32, 2u32).is_err()
+}
+
+test "prov_visual: NaN and Inf fail closed across scoring, ensembles, poster, and hotspots" {
+    assert sigmoid(std.f64.NAN).is_err()
+    assert sigmoid(std.f64.INFINITY).is_err()
+    assert sigmoid(std.f64.NEG_INFINITY).is_err()
+    assert score_from_logit(std.f64.NAN, ACTIVE_VIT384_V10).is_err()
+    assert score_from_logit(std.f64.INFINITY, ACTIVE_VIT384_V10).is_err()
+    assert score_from_logit(0.0, DEEP_SIGLIP2_SRM_V7).is_ok()
+
+    assert combine_ensemble_scores([]).is_err()
+    let nan_entries: [WeightedScore; 1] = [WeightedScore { score: std.f64.NAN, weight: 1.0 }]
+    assert combine_ensemble_scores(nan_entries).is_err()
+    assert combine_ensemble_log_odds(nan_entries).is_err()
+    let bad_weight: [WeightedScore; 1] = [WeightedScore { score: 0.5, weight: 0.0 }]
+    assert combine_ensemble_log_odds(bad_weight).is_err()
+    let bad_score: [WeightedScore; 1] = [WeightedScore { score: 1.5, weight: 1.0 }]
+    assert combine_ensemble_scores(bad_score).is_err()
+    let ok_entries: [WeightedScore; 1] = [WeightedScore { score: 0.5, weight: 1.0 }]
+    assert combine_ensemble_log_odds_with_cap(ok_entries, 0.0).is_err()
+    assert combine_ensemble_log_odds_with_cap(ok_entries, std.f64.INFINITY).is_err()
+
+    assert classify_band(std.f64.NAN, .Standard).is_err()
+    assert classify_band(std.f64.INFINITY, .PrintedPoster).is_err()
+    assert classify_band(-0.01, .Standard).is_err()
+    assert classify_band(1.01, .Standard).is_err()
+    let bad_thresholds = VisualThresholds { no_strong_max: 0.9, moderate_min: 0.2, strong_min: 0.95 }
+    assert classify_score(0.5, bad_thresholds).is_err()
+
+    let bad_sample = MultiViewScoreSample { score: 0.5, raw_logit: .Some(std.f64.INFINITY), rect: .None }
+    assert aggregate_multi_view_scores(bad_sample, [], ACTIVE_VIT384_V10, 0.78).is_err()
+    let good_sample = MultiViewScoreSample { score: 0.5, raw_logit: .Some(0.0), rect: .None }
+    let bad_patch = MultiViewScoreSample { score: std.f64.NAN, raw_logit: .Some(0.0), rect: .None }
+    assert aggregate_multi_view_scores(good_sample, [bad_patch], ACTIVE_VIT384_V10, 0.78).is_err()
+
+    assert combine_poster_multi_view_scores(std.f64.NAN, 0.5, []).is_err()
+    assert combine_poster_multi_view_scores(0.5, 1.5, []).is_err()
+    assert combine_poster_multi_view_scores(0.5, 0.5, [0.2, std.f64.NAN]).is_err()
+    let solid = make_solid_rgba(16u32, 16u32, 10u8, 20u8, 30u8)
+    assert extract_poster_center_crop(solid, std.f64.NAN).is_err()
+    assert extract_poster_center_crop(solid, 0.0).is_err()
+    assert extract_poster_interior_tiles(solid, 640u32, std.f64.NAN, 0.05).is_err()
+
+    assert score_to_hotspot_rgba(std.f64.NAN).is_err()
+    assert score_to_hotspot_rgba(std.f64.INFINITY).is_err()
+    assert sample_bilinear_hotspot_score([std.f64.NAN, 0.5, 0.5, 0.5], 2u32, 2u32, 0.5, 0.5, .None).is_err()
+    let bad_tiles = make_hotspot_tiles(100u32, 100u32, [
+        0.5, std.f64.NAN, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
+    ])
+    assert summarize_hotspot_peak(bad_tiles.view_of()).is_err()
+    assert summarize_hotspot_peak([]).is_err()
+}
+
+test "prov_visual: sigmoid and ensemble math match reference formulas" {
+    let half = ok_f64(sigmoid(0.0))
+    assert approx(half, 0.5, 1e-15)
+    let hi = ok_f64(sigmoid(1000.0))
+    let lo = ok_f64(sigmoid(-1000.0))
+    assert std.f64.is_finite(hi) && std.f64.is_finite(lo)
+    assert hi > 0.9999999999
+    assert lo < 0.0000000001
+    let x = 1.2345
+    assert approx(ok_f64(sigmoid(x)), 1.0 / (1.0 + std.f64.exp(-x)), 1e-15)
+
+    let score0 = ok_f64(score_from_logit(0.0, ACTIVE_VIT384_V10))
+    assert approx(score0, ok_f64(sigmoid(ACTIVE_VIT384_V10.intercept)), 1e-15)
+    let score2 = ok_f64(score_from_logit(2.0, ACTIVE_VIT384_V10))
+    let expected2 = ok_f64(sigmoid(ACTIVE_VIT384_V10.slope * 2.0 + ACTIVE_VIT384_V10.intercept))
+    assert approx(score2, expected2, 1e-15)
+
+    let linear: [WeightedScore; 2] = [
+        WeightedScore { score: 0.8, weight: 1.0 },
+        WeightedScore { score: 0.2, weight: 3.0 },
+    ]
+    let linear_result = ok_f64(combine_ensemble_scores(linear))
+    assert approx(linear_result, 0.35, 1e-15)
+
+    let symmetric: [WeightedScore; 2] = [
+        WeightedScore { score: 0.8, weight: 1.0 },
+        WeightedScore { score: 0.2, weight: 1.0 },
+    ]
+    let symmetric_result = ok_f64(combine_ensemble_log_odds(symmetric))
+    assert approx(symmetric_result, 0.5, 1e-12)
+
+    let weighted: [WeightedScore; 2] = [
+        WeightedScore { score: 0.8, weight: 0.55 },
+        WeightedScore { score: 0.2, weight: 0.45 },
+    ]
+    let weighted_expected = sigmoid_ref(
+        (0.55 * logit_ref(0.8) + 0.45 * logit_ref(0.2)) / 1.0,
+    )
+    let weighted_result = ok_f64(combine_ensemble_log_odds(weighted))
+    assert approx(weighted_result, weighted_expected, 1e-12)
+
+    // Log-odds magnitude cap of 6.0 prevents saturation to 1.0.
+    let extreme: [WeightedScore; 2] = [
+        WeightedScore { score: 1.0, weight: 1.0 },
+        WeightedScore { score: 1.0, weight: 1.0 },
+    ]
+    let capped = ok_f64(combine_ensemble_log_odds(extreme))
+    assert approx(capped, sigmoid_ref(6.0), 1e-12)
+    assert capped < 1.0
+    let uncapped = ok_f64(combine_ensemble_log_odds_with_cap(extreme, 20.0))
+    assert uncapped > capped
+
+    let single: [WeightedScore; 1] = [WeightedScore { score: 0.3, weight: 7.0 }]
+    assert ok_f64(combine_ensemble_log_odds(single)) == 0.3
+    assert ok_f64(clamped_log_odds(0.0, 6.0)) == -6.0
+    assert ok_f64(clamped_log_odds(1.0, 6.0)) == 6.0
+
+    // Deep ensemble weighting: 55/45 favors ViT on digital, 30/70 favors SigLIP on poster.
+    let standard_entries: [WeightedScore; 2] = [
+        WeightedScore { score: 0.9, weight: ENSEMBLE_STANDARD_VIT_WEIGHT },
+        WeightedScore { score: 0.1, weight: ENSEMBLE_STANDARD_SIGLIP_WEIGHT },
+    ]
+    let poster_entries: [WeightedScore; 2] = [
+        WeightedScore { score: 0.9, weight: ENSEMBLE_POSTER_VIT_WEIGHT },
+        WeightedScore { score: 0.1, weight: ENSEMBLE_POSTER_SIGLIP_WEIGHT },
+    ]
+    let std_score = ok_f64(combine_ensemble_log_odds(standard_entries))
+    let poster_score = ok_f64(combine_ensemble_log_odds(poster_entries))
+    assert std_score > poster_score
+    assert std_score > 0.0 && std_score < 1.0
+    assert poster_score > 0.0 && poster_score < 1.0
+}
+
+test "prov_visual: standard and printed-poster threshold bands" {
+    assert ok_band(classify_band(0.0, .Standard)) == .NoStrongSignal
+    assert ok_band(classify_band(0.35, .Standard)) == .NoStrongSignal
+    assert ok_band(classify_band(0.3501, .Standard)) == .Inconclusive
+    assert ok_band(classify_band(0.7799, .Standard)) == .Inconclusive
+    assert ok_band(classify_band(0.78, .Standard)) == .ModerateAiClue
+    assert ok_band(classify_band(0.8499, .Standard)) == .ModerateAiClue
+    assert ok_band(classify_band(0.85, .Standard)) == .StrongAiClue
+    assert ok_band(classify_band(1.0, .Standard)) == .StrongAiClue
+
+    assert ok_band(classify_band(0.35, .PrintedPoster)) == .NoStrongSignal
+    assert ok_band(classify_band(0.5, .PrintedPoster)) == .Inconclusive
+    assert ok_band(classify_band(0.8799, .PrintedPoster)) == .Inconclusive
+    assert ok_band(classify_band(0.88, .PrintedPoster)) == .ModerateAiClue
+    assert ok_band(classify_band(0.9399, .PrintedPoster)) == .ModerateAiClue
+    assert ok_band(classify_band(0.94, .PrintedPoster)) == .StrongAiClue
+
+    assert VisualBand.NoStrongSignal.as_str() == "no_strong_signal"
+    assert VisualBand.Inconclusive.as_str() == "inconclusive"
+    assert VisualBand.ModerateAiClue.as_str() == "moderate_ai_clue"
+    assert VisualBand.StrongAiClue.as_str() == "strong_ai_clue"
+
+    let std_strong = ok_interpreted(interpret_visual_score(0.9, STANDARD_THRESHOLDS, .Standard))
+    assert std_strong.band == .StrongAiClue
+    assert std_strong.band_key == "strong_ai_clue"
+    assert std_strong.verdict_label == "Strong visual AI pattern"
+    assert std_strong.summary.contains("Heuristic signal — not proof.")
+
+    let poster_mod = ok_interpreted(interpret_visual_score(0.9, PRINT_POSTER_THRESHOLDS, .PrintedPoster))
+    assert poster_mod.band == .ModerateAiClue
+    assert poster_mod.verdict_label.contains("poster scan")
+    assert poster_mod.summary.contains("lower on photographed prints")
+
+    let poster_none = ok_interpreted(interpret_visual_score(0.2, PRINT_POSTER_THRESHOLDS, .PrintedPoster))
+    assert poster_none.band == .NoStrongSignal
+    assert poster_none.summary.contains("does not prove human authorship")
+}
+
+test "prov_visual: native multi-crop selection and logit aggregation with localized peak" {
+    let small = make_textured_rgba(500u32, 400u32)
+    let no_patches = ok_patches(extract_native_detail_patches(small, DEFAULT_NATIVE_PATCH_SIZE, 3u32))
+    assert no_patches.len() == 0u64
+    let zero_max = ok_patches(extract_native_detail_patches(small, DEFAULT_NATIVE_PATCH_SIZE, 0u32))
+    assert zero_max.len() == 0u64
+
+    let big = make_textured_rgba(1000u32, 800u32)
+    let patches = ok_patches(extract_native_detail_patches(big, DEFAULT_NATIVE_PATCH_SIZE, 3u32))
+    assert patches.len() >= 1u64
+    assert patches.len() <= 3u64
+    let i = 0u64
+    while i < patches.len() {
+        let p = patches[i]
+        assert p.width == 440u32
+        assert p.height == 440u32
+        assert p.detail_score >= MIN_PATCH_DETAIL_SCORE
+        assert p.image.w == 440u32 && p.image.h == 440u32
+        assert p.image.pixels.len() == 440u64 * 440u64 * 4u64
+        assert p.rect.x >= 0.0 && p.rect.y >= 0.0
+        assert p.rect.x + p.rect.width <= 1.000001
+        assert p.rect.y + p.rect.height <= 1.000001
+        let j = i + 1u64
+        while j < patches.len() {
+            let q = patches[j]
+            let min_sep = 440.0 * 0.45
+            let too_close = std.f64.abs(p.x.to_f64() - q.x.to_f64()) < min_sep
+                && std.f64.abs(p.y.to_f64() - q.y.to_f64()) < min_sep
+            assert !too_close
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+
+    let global_sample = MultiViewScoreSample {
+        score: ok_f64(score_from_logit(-1.0, ACTIVE_VIT384_V10))
+        raw_logit: .Some(-1.0)
+        rect: .None
+    }
+    let rect_a = NormalizedCropRect { x: 0.1, y: 0.1, width: 0.4, height: 0.4 }
+    let rect_b = NormalizedCropRect { x: 0.5, y: 0.1, width: 0.4, height: 0.4 }
+    let rect_c = NormalizedCropRect { x: 0.1, y: 0.5, width: 0.4, height: 0.4 }
+    let patch_samples: [MultiViewScoreSample; 3] = [
+        MultiViewScoreSample {
+            score: ok_f64(score_from_logit(1.0, ACTIVE_VIT384_V10))
+            raw_logit: .Some(1.0)
+            rect: .Some(rect_a)
+        },
+        MultiViewScoreSample {
+            score: ok_f64(score_from_logit(-2.0, ACTIVE_VIT384_V10))
+            raw_logit: .Some(-2.0)
+            rect: .Some(rect_b)
+        },
+        MultiViewScoreSample {
+            score: ok_f64(score_from_logit(0.5, ACTIVE_VIT384_V10))
+            raw_logit: .Some(0.5)
+            rect: .Some(rect_c)
+        },
+    ]
+    let agg = ok_agg(aggregate_multi_view_scores(
+        global_sample,
+        patch_samples,
+        ACTIVE_VIT384_V10,
+        0.78,
+    ))
+    // Median of [-2.0, 0.5, 2.0] is 0.5 -> combined logit = 0.55 * -1.0 + 0.45 * 0.5 = -0.325
+    let expected_logit = 0.55 * -1.0 + 0.45 * 0.5
+    let expected_score = ok_f64(score_from_logit(expected_logit, ACTIVE_VIT384_V10))
+    assert approx(agg.score, expected_score, 1e-12)
+    let .Some(raw) = agg.raw_logit else { assert false; return }
+    assert approx(raw, expected_logit, 1e-12)
+    let .Some(summary) = agg.summary else { assert false; return }
+    assert summary.view_count == 4u32
+    assert summary.patch_count == 3u32
+    assert approx(summary.native_median_score, ok_f64(score_from_logit(0.5, ACTIVE_VIT384_V10)), 1e-12)
+    assert approx(summary.native_max_score, ok_f64(score_from_logit(1.0, ACTIVE_VIT384_V10)), 1e-12)
+    assert summary.localized_peak is .None
+
+    // Localized peak: one very high native patch inside an otherwise low whole image.
+    let low_global = MultiViewScoreSample {
+        score: ok_f64(score_from_logit(-5.0, ACTIVE_VIT384_V10))
+        raw_logit: .Some(-5.0)
+        rect: .None
+    }
+    let peak_samples: [MultiViewScoreSample; 3] = [
+        MultiViewScoreSample {
+            score: ok_f64(score_from_logit(10.0, ACTIVE_VIT384_V10))
+            raw_logit: .Some(10.0)
+            rect: .Some(rect_a)
+        },
+        MultiViewScoreSample {
+            score: ok_f64(score_from_logit(-10.0, ACTIVE_VIT384_V10))
+            raw_logit: .Some(-10.0)
+            rect: .Some(rect_b)
+        },
+        MultiViewScoreSample {
+            score: ok_f64(score_from_logit(-10.0, ACTIVE_VIT384_V10))
+            raw_logit: .Some(-10.0)
+            rect: .Some(rect_c)
+        },
+    ]
+    let peak_agg = ok_agg(aggregate_multi_view_scores(
+        low_global,
+        peak_samples,
+        ACTIVE_VIT384_V10,
+        0.78,
+    ))
+    assert peak_agg.score < 0.78
+    let .Some(peak_summary) = peak_agg.summary else { assert false; return }
+    let .Some(peak) = peak_summary.localized_peak else { assert false; return }
+    assert peak.score >= LOCALIZED_PEAK_MIN_SCORE
+    assert approx(peak.rect.x, rect_a.x, 1e-15)
+
+    // Linear fallback when raw logits are absent.
+    let no_logit_global = MultiViewScoreSample { score: 0.4, raw_logit: .None, rect: .None }
+    let no_logit_patches: [MultiViewScoreSample; 1] = [
+        MultiViewScoreSample { score: 0.8, raw_logit: .None, rect: .None },
+    ]
+    let linear_agg = ok_agg(aggregate_multi_view_scores(
+        no_logit_global,
+        no_logit_patches,
+        ACTIVE_VIT384_V10,
+        0.78,
+    ))
+    assert approx(linear_agg.score, 0.55 * 0.4 + 0.45 * 0.8, 1e-15)
+    assert linear_agg.raw_logit is .None
+
+    // No patches returns the global score unchanged with no summary.
+    let no_patches_arr: [MultiViewScoreSample; 0] = []
+    let passthrough = ok_agg(aggregate_multi_view_scores(
+        no_logit_global,
+        no_patches_arr,
+        ACTIVE_VIT384_V10,
+        0.78,
+    ))
+    assert passthrough.score == 0.4
+    assert passthrough.summary is .None
+}
+
+test "prov_visual: poster multi-view crops and log-odds aggregation" {
+    let poster = make_gradient_rgba(1000u32, 800u32)
+    let center = ok_image(extract_poster_center_crop_default(poster))
+    assert center.w == 750u32
+    assert center.h == 600u32
+    assert center.pixels.len() == 750u64 * 600u64 * 4u64
+    // Center crop origin is (125, 100); first pixel matches source there.
+    let src_idx = (100u64 * 1000u64 + 125u64) * 4u64
+    assert center.pixels[0u64] == poster.pixels[src_idx]
+    assert center.pixels[1u64] == poster.pixels[src_idx + 1u64]
+    assert center.pixels[2u64] == poster.pixels[src_idx + 2u64]
+
+    let tiles = ok_vec_image(extract_poster_interior_tiles_default(poster))
+    assert tiles.len() == 4u64
+    let t = 0u64
+    while t < tiles.len() {
+        assert tiles[t].w == 550u32
+        assert tiles[t].h == 440u32
+        t = t + 1u64
+    }
+    // Top-left interior tile starts at margin (50, 40).
+    let tl_idx = (40u64 * 1000u64 + 50u64) * 4u64
+    assert tiles[0u64].pixels[0u64] == poster.pixels[tl_idx]
+
+    let small = make_gradient_rgba(600u32, 600u32)
+    let no_tiles = ok_vec_image(extract_poster_interior_tiles_default(small))
+    assert no_tiles.len() == 0u64
+
+    let c75_only = ok_poster(combine_poster_multi_view_scores(0.5, 0.9, []))
+    assert c75_only.view_count == 2u32
+    assert c75_only.top2_tile_score is .None
+    assert approx(c75_only.score, c75_only.c75_score, 1e-15)
+    let expected_c75 = sigmoid_ref(0.5 * (logit_ref(0.5) + logit_ref(0.9)))
+    assert approx(c75_only.c75_score, expected_c75, 1e-12)
+
+    let tile_scores: [f64; 4] = [0.98, 0.94, 0.2, 0.15]
+    let with_tiles = ok_poster(combine_poster_multi_view_scores(0.6, 0.85, tile_scores))
+    assert with_tiles.view_count == 6u32
+    let .Some(top2) = with_tiles.top2_tile_score else { assert false; return }
+    let expected_top2 = sigmoid_ref(0.65 * logit_ref(0.98) + 0.35 * logit_ref(0.94))
+    assert approx(top2, expected_top2, 1e-12)
+    let expected_final = sigmoid_ref(
+        0.5 * (0.5 * (logit_ref(0.6) + logit_ref(0.85)) + 0.65 * logit_ref(0.98) + 0.35 * logit_ref(0.94)),
+    )
+    assert approx(with_tiles.score, expected_final, 1e-12)
+
+    let one_tile: [f64; 1] = [0.9]
+    let spiky = ok_poster(combine_poster_multi_view_scores(0.3, 0.3, one_tile))
+    assert spiky.view_count == 3u32
+    assert spiky.top2_tile_score.is_some()
+}
+
+test "prov_visual: 3x3 hotspot grid, bilinear sampling, peak summary, and RGBA PNG rendering" {
+    let grid = ok_grid(build_hotspot_grid_3x3(1000u32, 800u32))
+    assert grid.len() == 9u64
+    assert grid[0u64].index == 0u32
+    assert grid[8u64].index == 8u32
+    let i = 0u64
+    while i < 9u64 {
+        assert grid[i].region_label == HOTSPOT_REGION_LABELS[i]
+        i = i + 1u64
+    }
+    assert grid[0u64].x == 0u32 && grid[0u64].y == 0u32
+    assert grid[0u64].width == 500u32 && grid[0u64].height == 400u32
+    assert approx(grid[0u64].center_x, 0.25, 1e-15)
+    assert approx(grid[0u64].center_y, 0.25, 1e-15)
+    assert grid[4u64].x == 250u32 && grid[4u64].y == 200u32
+    assert grid[4u64].region_label == "Center"
+    assert grid[8u64].x == 500u32 && grid[8u64].y == 400u32
+    assert approx(grid[8u64].center_x, 0.75, 1e-15)
+    assert approx(grid[8u64].center_y, 0.75, 1e-15)
+    assert grid[2u64].x + grid[2u64].width == 1000u32
+    assert grid[6u64].y + grid[6u64].height == 800u32
+
+    assert build_hotspot_grid(1u32, 100u32, 3u32, 3u32, 0.5).is_err()
+    assert build_hotspot_grid(100u32, 0u32, 3u32, 3u32, 0.5).is_err()
+    assert build_hotspot_grid(100u32, 100u32, 3u32, 3u32, 0.1).is_err()
+    assert build_hotspot_grid(100u32, 100u32, 6u32, 3u32, 0.5).is_err()
+
+    let portrait = ok_grid(build_hotspot_grid_3x3(400u32, 1200u32))
+    assert portrait[0u64].width == 200u32 && portrait[0u64].height == 600u32
+    assert portrait[8u64].x == 200u32 && portrait[8u64].y == 600u32
+
+    // Slicing yields an independent contiguous copy without mutating source.
+    let source = make_gradient_rgba(8u32, 6u32)
+    let src_snapshot = source.pixels.clone()
+    let tile_rect = HotspotTileRect {
+        index: 0u32
+        row: 0u32
+        col: 0u32
+        region_label: "Upper-left"
+        x: 2u32
+        y: 1u32
+        width: 4u32
+        height: 3u32
+        rect: NormalizedCropRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+        center_x: 0.5
+        center_y: 0.5
+    }
+    let sliced = ok_image(slice_hotspot_tile(source, tile_rect))
+    assert sliced.w == 4u32 && sliced.h == 3u32
+    let src_idx = (1u64 * 8u64 + 2u64) * 4u64
+    assert sliced.pixels[0u64] == source.pixels[src_idx]
+    assert sliced.pixels[1u64] == source.pixels[src_idx + 1u64]
+    assert source.pixels[0u64] == src_snapshot[0u64]
+
+    // Bilinear interpolation reproduces exact tile centers and midpoints.
+    let scores: [f64; 9] = [0.9, 0.5, 0.1, 0.6, 0.4, 0.2, 0.3, 0.7, 0.8]
+    let centers: [f64; 3] = [0.25, 0.5, 0.75]
+    let r = 0u32
+    while r < 3u32 {
+        let c = 0u32
+        while c < 3u32 {
+            let sampled = ok_f64(sample_bilinear_hotspot_score(
+                scores,
+                3u32,
+                3u32,
+                centers[c.to_u64()],
+                centers[r.to_u64()],
+                .None,
+            ))
+            assert approx(sampled, scores[(r * 3u32 + c).to_u64()], 1e-9)
+            c = c + 1u32
+        }
+        r = r + 1u32
+    }
+    assert approx(ok_f64(sample_bilinear_hotspot_score(scores, 3u32, 3u32, 0.375, 0.25, .None)), 0.7, 1e-9)
+    assert approx(ok_f64(sample_bilinear_hotspot_score(scores, 3u32, 3u32, 0.375, 0.375, .None)), 0.6, 1e-9)
+    assert sample_bilinear_hotspot_score(scores, 2u32, 2u32, 0.5, 0.5, .None).is_err()
+
+    let low_color = ok_color(score_to_hotspot_rgba(0.05))
+    let high_color = ok_color(score_to_hotspot_rgba(0.96))
+    assert low_color[2u8] > low_color[0u8]
+    assert high_color[0u8] > high_color[2u8]
+    assert high_color[3u8] > low_color[3u8]
+
+    let tiles = make_hotspot_tiles(1000u32, 800u32, [
+        0.94, 0.55, 0.2, 0.45, 0.91, 0.25, 0.18, 0.22, 0.15,
+    ])
+    let summary = ok_peak(summarize_hotspot_peak(tiles.view_of()))
+    assert !summary.uniform
+    assert summary.peak_regions.len() == 2u64
+    assert summary.peak_regions[0u64] == "Upper-left"
+    assert summary.peak_regions[1u64] == "Center"
+    assert summary.description == "Upper-left & center regions scored highest"
+    assert approx(summary.max_score, 0.94, 1e-12)
+    assert approx(summary.min_score, 0.15, 1e-12)
+    assert approx(summary.spread, 0.79, 1e-12)
+
+    let uniform_tiles = make_hotspot_tiles(1000u32, 800u32, [
+        0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
+    ])
+    let uniform_summary = ok_peak(summarize_hotspot_peak(uniform_tiles.view_of()))
+    assert uniform_summary.uniform
+    assert uniform_summary.description.contains("relatively even")
+
+    let low_uniform = make_hotspot_tiles(1000u32, 800u32, [
+        0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1,
+    ])
+    let low_summary = ok_peak(summarize_hotspot_peak(low_uniform.view_of()))
+    assert low_summary.description.contains("similarly low")
+
+    let rendered = ok_image(render_hotspot_heatmap_rgba(tiles.view_of(), 3u32, 3u32, 1600u32, 800u32, 128u32))
+    assert rendered.w == 128u32 && rendered.h == 64u32
+    assert rendered.pixels.len() == 128u64 * 64u64 * 4u64
+    let tl = 0u64
+    let br = (63u64 * 128u64 + 127u64) * 4u64
+    assert rendered.pixels[tl] > rendered.pixels[tl + 2u64]
+    assert rendered.pixels[br + 2u64] > rendered.pixels[br]
+
+    let png = ok_vec_u8(render_hotspot_heatmap_png(tiles.view_of(), 3u32, 3u32, 1600u32, 800u32, 128u32))
+    assert png.len() > 32u64
+    assert png[0u64] == 0x89u8 && png[1u64] == 0x50u8 && png[2u64] == 0x4Eu8 && png[3u64] == 0x47u8
+    assert HOTSPOT_HONESTY_NOTE.contains("not proof of tampering")
+}
+
+test "prov_visual: sharded model assembly verifies exact byte count and SHA-256" {
+    let abc_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let abc_vec = std.bytes.of_str("abc")
+    assert sha256_hex(abc_vec.view_of()) == abc_sha
+
+    let a: Vec<u8> = std.bytes.of_str("a")
+    let bc: Vec<u8> = std.bytes.of_str("bc")
+    let shards: Vec<Vec<u8>> = Vec.with_capacity(2u64)
+    shards.push(a.clone())
+    shards.push(bc.clone())
+    let merged = ok_vec_u8(assemble_sharded_model_parts(shards.view_of(), 3u64, abc_sha))
+    assert std.bytes.eq(merged.view_of(), abc_vec.view_of())
+
+    let bad_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert assemble_sharded_model_parts(shards.view_of(), 3u64, bad_sha).is_err()
+    assert assemble_sharded_model_parts(shards.view_of(), 4u64, abc_sha).is_err()
+    assert assemble_sharded_model_parts(shards.view_of(), 3u64, "short").is_err()
+    let empty_shards: Vec<Vec<u8>> = Vec.with_capacity(0u64)
+    assert assemble_sharded_model_parts(empty_shards.view_of(), 3u64, abc_sha).is_err()
+    let empty_part: Vec<u8> = Vec.with_capacity(0u64)
+    let bad_parts: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+    bad_parts.push(empty_part)
+    assert assemble_sharded_model_parts(bad_parts.view_of(), 3u64, abc_sha).is_err()
+
+    // Spec shard count and size checks fail closed.
+    let one_shard: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+    one_shard.push(std.bytes.of_str("a"))
+    assert assemble_sharded_model_verified(one_shard.view_of(), ACTIVE_VIT384_V10).is_err()
+    assert assemble_sharded_model_verified(shards.view_of(), ACTIVE_VIT384_V10).is_err()
+
+    // verify_model_bytes checks both exact length and digest.
+    let tiny_spec = VisualModelSpec {
+        id: "tiny"
+        label: "Tiny"
+        repo_id: "test"
+        revision: "test"
+        license: "CC-BY-NC-4.0"
+        local_slug: "tiny"
+        model_file_name: "tiny"
+        onnx_path: "tiny.onnx"
+        shard_count: 1u32
+        multi_crop_max_patches: 0u32
+        size_bytes: 3u64
+        sha256: abc_sha
+        weight: 1.0
+        poster_weight: 1.0
+        slope: 1.0
+        intercept: 0.0
+    }
+    assert verify_model_bytes(abc_vec.view_of(), tiny_spec)
+    assert !verify_model_bytes(a.view_of(), tiny_spec)
+    let single = ok_vec_u8(assemble_single_model_verified(abc_vec, tiny_spec))
+    assert std.bytes.eq(single.view_of(), abc_vec.view_of())
+}

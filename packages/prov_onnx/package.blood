@@ -1,0 +1,36 @@
+/// Optional native ONNX Runtime (C API v30 / ONNX Runtime 1.30.0) inference shim
+/// loaded at runtime via `dlopen` from a C11 bridge (`caps: []`, zero `std.Unsafe`).
+/// Gracefully reports unavailable when `libonnxruntime.so` or model weights are absent.
+Package {
+    name: "prov_onnx"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "prov_visual" }
+        Dep { name: "prov_types" }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_onnx_init",
+            "blood_onnx_probe_library_path",
+            "blood_onnx_is_available",
+            "blood_onnx_version_string",
+            "blood_onnx_last_error",
+            "blood_onnx_create_session",
+            "blood_onnx_session_counts",
+            "blood_onnx_session_input_name",
+            "blood_onnx_session_output_name",
+            "blood_onnx_session_input_shape",
+            "blood_onnx_session_output_shape",
+            "blood_onnx_run_logit",
+            "blood_onnx_release_session",
+        ]
+        linux: Link {
+            c_sources: ["onnx_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["dl", "pthread"]
+        }
+    }
+}

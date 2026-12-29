@@ -1,0 +1,333 @@
+namespace prov_visual
+
+/// Visual scan mode. `PrintedPoster` uses empirically validated wider thresholds
+/// and multi-view poster aggregation for photographed prints.
+@derive(Copy, Eq, Show)
+pub enum VisualScanMode {
+    Standard
+    PrintedPoster
+}
+
+/// Visual scan tier. `Deep` runs the orthogonal ViT-384 + SigLIP2-SRM ensemble.
+@derive(Copy, Eq, Show)
+pub enum VisualScanTier {
+    Standard
+    Deep
+}
+
+/// Pinned, SHA-256-verified ONNX model specification.
+/// Every weight artifact is licensed CC-BY-NC-4.0 and is never committed to the repo.
+@derive(Show)
+pub struct VisualModelSpec {
+    pub id: str
+    pub label: str
+    pub repo_id: str
+    pub revision: str
+    pub license: str
+    pub local_slug: str
+    pub model_file_name: str
+    pub onnx_path: str
+    pub shard_count: u32
+    pub multi_crop_max_patches: u32
+    pub size_bytes: u64
+    pub sha256: str
+    pub weight: f64
+    pub poster_weight: f64
+    pub slope: f64
+    pub intercept: f64
+}
+
+/// Thresholds in [0, 1] with `no_strong_max <= moderate_min <= strong_min`.
+@derive(Copy, Show)
+pub struct VisualThresholds {
+    pub no_strong_max: f64
+    pub moderate_min: f64
+    pub strong_min: f64
+}
+
+/// Empirically measured benchmark summary; never presented as a probability guarantee.
+@derive(Show)
+pub struct VisualBenchmarkSummary {
+    pub corpus_size: u32
+    pub ai_recall: f64
+    pub non_ai_fpr: f64
+    pub evaluated_at: str
+    pub roc_auc: Option<f64>
+    pub tpr_at_5_fpr: Option<f64>
+}
+
+/// Detector profile metadata.
+@derive(Show)
+pub struct VisualDetectorProfile {
+    pub id: str
+    pub label: str
+    pub revision: str
+    pub license: str
+    pub ensemble_method: str
+    pub total_size_bytes: u64
+    pub thresholds: VisualThresholds
+    pub benchmark_summary: VisualBenchmarkSummary
+}
+
+/// Standard spatial-distilled ViT-Small/384 v10 (FP16, 43,772,290 bytes, 2 shards).
+/// This is the primary model of the default browser profile.
+pub const ACTIVE_VIT384_V10: VisualModelSpec = VisualModelSpec {
+    id: "slop-check-vit384-v10-fp16"
+    label: "Slop Check ViT-384 v10 (Spatial-Distilled · FP16)"
+    repo_id: "rogersau/slop-check"
+    revision: "6bb662ca1ff2c6c1675cb8d643af34ce214dc0c3"
+    license: "CC-BY-NC-4.0"
+    local_slug: "slop-check-vit384-v10-fp16"
+    model_file_name: "slop_check_vit384_v10_fp16"
+    onnx_path: "slop_check_vit384_v10_fp16.onnx"
+    shard_count: 2
+    multi_crop_max_patches: 3
+    size_bytes: 43_772_290
+    sha256: "6bb662ca1ff2c6c1675cb8d643af34ce214dc0c314ea4aede871578d88ead45a"
+    weight: 1.0
+    poster_weight: 1.0
+    slope: 2.362236
+    intercept: -0.8886
+}
+
+/// Deep Scan copy of ViT-384 with the ensemble's 55/30 weights.
+pub const DEEP_VIT384_V10: VisualModelSpec = VisualModelSpec {
+    id: "slop-check-vit384-v10-fp16"
+    label: "Slop Check ViT-384 v10 (Spatial-Distilled · FP16)"
+    repo_id: "rogersau/slop-check"
+    revision: "6bb662ca1ff2c6c1675cb8d643af34ce214dc0c3"
+    license: "CC-BY-NC-4.0"
+    local_slug: "slop-check-vit384-v10-fp16"
+    model_file_name: "slop_check_vit384_v10_fp16"
+    onnx_path: "slop_check_vit384_v10_fp16.onnx"
+    shard_count: 2
+    multi_crop_max_patches: 3
+    size_bytes: 43_772_290
+    sha256: "6bb662ca1ff2c6c1675cb8d643af34ce214dc0c314ea4aede871578d88ead45a"
+    weight: 0.55
+    poster_weight: 0.30
+    slope: 2.362236
+    intercept: -0.8886
+}
+
+/// Dual-stream SigLIP2-SRM Base/384 v7 (Q4, 67,328,955 bytes, 3 shards).
+pub const DEEP_SIGLIP2_SRM_V7: VisualModelSpec = VisualModelSpec {
+    id: "slop-check-siglip2-srm-v7-q4"
+    label: "Slop Check SigLIP2-SRM 384 v7 (High-Pass Forensic · Q4)"
+    repo_id: "rogersau/slop-check"
+    revision: "97ecaecc676c487d17eefd9b3489282b1751e000"
+    license: "CC-BY-NC-4.0"
+    local_slug: "slop-check-siglip2-srm-v7-q4"
+    model_file_name: "slop_check_siglip2_srm_v7_q4"
+    onnx_path: "slop_check_siglip2_srm_v7_q4.onnx"
+    shard_count: 3
+    multi_crop_max_patches: 0
+    size_bytes: 67_328_955
+    sha256: "97ecaecc676c487d17eefd9b3489282b1751e000b8e093003769531014291624"
+    weight: 0.45
+    poster_weight: 0.70
+    slope: 1.111234
+    intercept: -0.706858
+}
+
+/// Standard-mode thresholds (used by both Standard and Deep tiers).
+pub const STANDARD_THRESHOLDS: VisualThresholds = VisualThresholds {
+    no_strong_max: 0.35
+    moderate_min: 0.78
+    strong_min: 0.85
+}
+
+/// Empirically validated printed-poster thresholds with a wide abstention band.
+pub const PRINT_POSTER_THRESHOLDS: VisualThresholds = VisualThresholds {
+    no_strong_max: 0.35
+    moderate_min: 0.88
+    strong_min: 0.94
+}
+
+/// Standard ViT-384 benchmark summary (58 paired held-out cases).
+pub const ACTIVE_BENCHMARK_SUMMARY: VisualBenchmarkSummary = VisualBenchmarkSummary {
+    corpus_size: 58
+    ai_recall: 0.875
+    non_ai_fpr: 0.0714
+    evaluated_at: "2026-12-29T05:00:00.000Z"
+    roc_auc: .Some(0.9896)
+    tpr_at_5_fpr: .Some(0.875)
+}
+
+/// Deep 2-model ensemble benchmark summary (58 paired held-out cases).
+pub const DEEP_BENCHMARK_SUMMARY: VisualBenchmarkSummary = VisualBenchmarkSummary {
+    corpus_size: 58
+    ai_recall: 0.875
+    non_ai_fpr: 0.0476
+    evaluated_at: "2026-12-29T05:00:00.000Z"
+    roc_auc: .Some(0.9911)
+    tpr_at_5_fpr: .Some(0.9375)
+}
+
+/// Printed-poster benchmark summary (51 untouched photographs of printed materials).
+pub const PRINT_POSTER_BENCHMARK_SUMMARY: VisualBenchmarkSummary = VisualBenchmarkSummary {
+    corpus_size: 51
+    ai_recall: 0.2857
+    non_ai_fpr: 0.0
+    evaluated_at: "2026-12-29T05:00:00.000Z"
+    roc_auc: .Some(0.8238)
+    tpr_at_5_fpr: .Some(0.381)
+}
+
+pub const ENSEMBLE_STANDARD_VIT_WEIGHT: f64 = 0.55
+pub const ENSEMBLE_STANDARD_SIGLIP_WEIGHT: f64 = 0.45
+pub const ENSEMBLE_POSTER_VIT_WEIGHT: f64 = 0.30
+pub const ENSEMBLE_POSTER_SIGLIP_WEIGHT: f64 = 0.70
+pub const ENSEMBLE_LOG_ODDS_CAP: f64 = 6.0
+
+/// Honest core caveat repeated across profiles and UI.
+pub const VISUAL_HONESTY_NOTE: str =
+    "Visual model scores are learned pattern indicators, not calibrated probabilities or cryptographic proof of authorship."
+
+/// Explicit C2PA primacy policy: visual clues never override cryptographic provenance.
+pub const NEVER_OVERRIDES_C2PA_CAVEAT: str =
+    "Visual clues are independent screening evidence and never override cryptographic C2PA provenance."
+
+/// Explicit no-strong-signal caveat: absence of a visual signal is not proof of human authorship.
+pub const NO_STRONG_SIGNAL_CAVEAT: str =
+    "No strong visual AI signal does not prove an image is human-made."
+
+/// Printed-poster analog-hole caveat from the browser profile.
+pub const PRINT_POSTER_ANALOG_HOLE_CAVEAT: str =
+    "Visual AI accuracy is substantially lower on photographed prints than on original digital files — treat this as a screening clue, not proof."
+
+/// Standard profile limitations (exact browser copy).
+pub const ACTIVE_LIMITATIONS: [str; 4] = [
+    VISUAL_HONESTY_NOTE,
+    "Severe downscaling (e.g., <=128px), multi-hop social-media re-encoding, small partial AI edits, or unseen future generators can reduce recall.",
+    "Heavily processed photographs, classical fine-art paintings, stylized digital illustrations, and screenshots can still occasionally trigger false positives.",
+    "No strong visual AI signal does not prove an image is human-made.",
+]
+
+/// Deep ensemble profile limitations (exact browser copy).
+pub const DEEP_LIMITATIONS: [str; 4] = [
+    VISUAL_HONESTY_NOTE,
+    "Combining two distinct architectures (ViT-384 + SigLIP-2 with a high-pass SRM forensic branch) improves wild-social and photographed-print robustness and reduces fine-art false positives, but heavy downscaling, partial edits, or unseen generators can still reduce accuracy.",
+    "Stylized digital illustrations and heavily processed photographs can occasionally trigger false positives even across two architectures.",
+    "No strong visual AI signal does not prove an image is human-made.",
+]
+
+/// Printed-poster limitations (exact browser copy).
+pub const PRINT_POSTER_LIMITATIONS: [str; 5] = [
+    PRINT_POSTER_ANALOG_HOLE_CAVEAT,
+    "Measured on 51 real held-out camera/smartphone photos of physically printed posters, signs, banners, and menus (21 printed-AI vs. 30 pre-2022 printed-real): 29% recall at 0% FPR (>=0.88), ROC-AUC 0.824 (Deep Scan 0.875 overall / 0.853 auto-rectified, 29% strong recall at >=0.94 with 0% FPR, 62% TPR@5%FPR).",
+    "Crisp poster borders and vector typography can raise false positives — framing the artwork interior improves reliability.",
+    "Visual model scores are learned pattern indicators, not calibrated probabilities or cryptographic proof of authorship.",
+    "Many distant, weathered, backlit, or painterly printed AI posters score low or inconclusive — no strong signal never proves a print is human-made.",
+]
+
+/// Standard profile metadata.
+pub const ACTIVE_VISUAL_PROFILE: VisualDetectorProfile = VisualDetectorProfile {
+    id: "slop-check-vit384-v10-fp16"
+    label: "Slop Check ViT-384 v10 (Spatial-Distilled · FP16)"
+    revision: "6bb662ca1ff2c6c1675cb8d643af34ce214dc0c3"
+    license: "CC-BY-NC-4.0 (fine-tuned from MIT CommunityForensics-2026 base)"
+    ensemble_method: "linear"
+    total_size_bytes: 43_772_290
+    thresholds: STANDARD_THRESHOLDS
+    benchmark_summary: ACTIVE_BENCHMARK_SUMMARY
+}
+
+/// Deep 2-model ensemble profile metadata.
+pub const DEEP_VISUAL_PROFILE: VisualDetectorProfile = VisualDetectorProfile {
+    id: "slop-check-deep-ensemble-v4"
+    label: "Slop Check Deep Scan (ViT-384 v10 + SigLIP2-SRM 384 v7 · 2-Model Ensemble)"
+    revision: "97ecaecc676c487d17eefd9b3489282b1751e000"
+    license: "CC-BY-NC-4.0 (ViT-384 v10 + Apache-2.0 SigLIP-2 Base/384 SRM fine-tune)"
+    ensemble_method: "log-odds"
+    total_size_bytes: 43_772_290 + 67_328_955
+    thresholds: STANDARD_THRESHOLDS
+    benchmark_summary: DEEP_BENCHMARK_SUMMARY
+}
+
+/// Returns the profile for a scan tier (`Deep` falls back to Standard only if unavailable;
+/// both profiles are available here).
+pub fn profile_for_tier(tier: VisualScanTier) -> VisualDetectorProfile {
+    match tier {
+        .Standard => ACTIVE_VISUAL_PROFILE.clone()
+        .Deep => DEEP_VISUAL_PROFILE.clone()
+    }
+}
+
+/// Returns the ordered model specs for the requested tier.
+pub fn models_for_tier(tier: VisualScanTier) -> Vec<VisualModelSpec> {
+    let out: Vec<VisualModelSpec> = Vec.with_capacity(2u64)
+    match tier {
+        .Standard => {
+            out.push(ACTIVE_VIT384_V10.clone())
+        }
+        .Deep => {
+            out.push(DEEP_VIT384_V10.clone())
+            out.push(DEEP_SIGLIP2_SRM_V7.clone())
+        }
+    }
+    move out
+}
+
+pub fn thresholds_for_mode(scan_mode: VisualScanMode, tier: VisualScanTier) -> VisualThresholds {
+    match scan_mode {
+        .Standard => STANDARD_THRESHOLDS
+        .PrintedPoster => PRINT_POSTER_THRESHOLDS
+    }
+}
+
+pub fn benchmark_for_mode(scan_mode: VisualScanMode, tier: VisualScanTier) -> VisualBenchmarkSummary {
+    match scan_mode {
+        .Standard => {
+            match tier {
+                .Standard => ACTIVE_BENCHMARK_SUMMARY.clone()
+                .Deep => DEEP_BENCHMARK_SUMMARY.clone()
+            }
+        }
+        .PrintedPoster => PRINT_POSTER_BENCHMARK_SUMMARY.clone()
+    }
+}
+
+pub fn limitations_for_mode(scan_mode: VisualScanMode, tier: VisualScanTier) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(5u64)
+    match scan_mode {
+        .PrintedPoster => {
+            for s in PRINT_POSTER_LIMITATIONS {
+                out.push(s.clone())
+            }
+        }
+        .Standard => {
+            match tier {
+                .Standard => {
+                    for s in ACTIVE_LIMITATIONS {
+                        out.push(s.clone())
+                    }
+                }
+                .Deep => {
+                    for s in DEEP_LIMITATIONS {
+                        out.push(s.clone())
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Combined honest caveats returned alongside every visual inference result.
+pub fn honesty_caveats(tier: VisualScanTier, scan_mode: VisualScanMode) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(4u64)
+    out.push(VISUAL_HONESTY_NOTE.clone())
+    out.push(NEVER_OVERRIDES_C2PA_CAVEAT.clone())
+    out.push(NO_STRONG_SIGNAL_CAVEAT.clone())
+    match scan_mode {
+        .PrintedPoster => out.push(PRINT_POSTER_ANALOG_HOLE_CAVEAT.clone())
+        .Standard => {
+            match tier {
+                .Standard => {}
+                .Deep => {}
+            }
+        }
+    }
+    move out
+}
