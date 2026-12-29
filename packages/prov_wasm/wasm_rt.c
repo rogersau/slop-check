@@ -62,6 +62,13 @@ static void pw_raw_free(void *ptr, pw_usize size) {
 static pw_u8 g_err_buf[PW_ERR_CAP];
 static pw_u32 g_err_len = 0;
 
+pw_u8 *pw_buf_alloc(pw_usize len) {
+    if (len == 0 || len > 0x7FFFFFFFU) {
+        return 0;
+    }
+    return (pw_u8 *)pw_raw_alloc(len);
+}
+
 pw_u8 *pw_buf_alloc_copy(const pw_u8 *src, pw_usize len) {
     if (src == 0 || len == 0 || len > 0x7FFFFFFFU) {
         return 0;

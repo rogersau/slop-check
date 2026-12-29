@@ -1,21 +1,75 @@
 namespace prov_wasm
 
+// ============================================================================
+// JS / WebAssembly Calling Convention (ABI v2, wasm32-unknown-unknown cdylib)
+// ============================================================================
+//
+// Zero host imports (`WebAssembly.Module.imports(mod).length === 0`).
+//
+// Memory model:
+//   - JS writes input bytes into Wasm linear memory using:
+//       ptr = prov_wasm_alloc(len)   // returns i32 pointer, 0/null on failure
+//       new Uint8Array(memory.buffer, ptr, len).set(inputBytes)
+//   - Every `[u8]` Blood parameter expands to TWO Wasm i32 parameters: `(ptr, len)`.
+//   - Every `mut out_len: u32` Blood parameter expands to ONE trailing i32 parameter:
+//       `out_len_ptr` = pointer to a 4-byte little-endian u32 slot in Wasm memory.
+//     On success the function writes the output byte length into that slot; on failure
+//     it writes 0 and returns 0 (null), with details via `prov_wasm_last_error`.
+//   - Every function returning `Option<std.ffi.Ptr<u8>>` returns an i32 pointer (0 = None).
+//     The returned buffer must be released with `prov_wasm_free(ptr, len)`.
+//   - `prov_wasm_alloc` takes `len` (i32, `std.ffi.CSize` on wasm32) -> i32 pointer.
+//     Release allocated input buffers with `prov_wasm_free(ptr, len)` as well.
+//   - `std.u32` / `u32` / `bool` flags and sizes are i32; `std.ffi.CSize` is i32 on wasm32.
+//
+// Exact exported signatures (Wasm JS side):
+//   prov_wasm_abi_version() -> i32
+//   prov_wasm_alloc(len: i32) -> i32 ptr
+//   prov_wasm_probe_bytes(data_ptr: i32, data_len: i32) -> i32 bitmask
+//   prov_wasm_inspect_json(img_ptr, img_len, pem_ptr, pem_len, flags, out_len_ptr) -> i32 ptr
+//   prov_wasm_inspect_sensitive_json(img_ptr, img_len, out_len_ptr) -> i32 ptr
+//   prov_wasm_forensic_maps_json(img_ptr, img_len, ela_quality, out_len_ptr) -> i32 ptr
+//   prov_wasm_ela_png(img_ptr, img_len, quality, out_len_ptr) -> i32 ptr
+//   prov_wasm_level_sweep_png(img_ptr, img_len, low_pct, high_pct, out_len_ptr) -> i32 ptr
+//   prov_wasm_compare_json(a_ptr, a_len, b_ptr, b_len, pem_ptr, pem_len, gain, out_len_ptr) -> i32 ptr
+//   prov_wasm_scrub_reencode(img_ptr, img_len, target_fmt, quality, out_len_ptr) -> i32 ptr
+//   prov_wasm_detect_screenshot_crop_json(img_ptr, img_len, out_len_ptr) -> i32 ptr
+//   prov_wasm_crop_rect_png(img_ptr, img_len, x, y, w, h, out_len_ptr) -> i32 ptr
+//   prov_wasm_detect_poster_quad_json(img_ptr, img_len, weights_ptr, weights_len, out_len_ptr) -> i32 ptr
+//   prov_wasm_rectify_poster_png(img_ptr, img_len, coords_ptr, coords_len, descreen_mode, out_len_ptr) -> i32 ptr
+//   prov_wasm_export_markdown(img_ptr, img_len, pem_ptr, pem_len, flags, out_len_ptr) -> i32 ptr
+//   prov_wasm_export_printable_html(img_ptr, img_len, pem_ptr, pem_len, flags, out_len_ptr) -> i32 ptr
+//   prov_wasm_validate_url_json(url_ptr, url_len, out_len_ptr) -> i32 ptr
+//   prov_wasm_batch_csv_from_json(items_ptr, items_len, out_len_ptr) -> i32 ptr
+//   prov_wasm_quick_inspect_json(img_ptr, img_len, pem_ptr, pem_len, out_len_ptr) -> i32 ptr
+//   prov_wasm_verdict_card_svg(img_ptr, img_len, pem_ptr, pem_len, out_len_ptr) -> i32 ptr
+//   prov_wasm_scrub_lossless(img_ptr, img_len, keep_icc, out_len_ptr) -> i32 ptr
+//   prov_wasm_last_error(out_len_ptr) -> i32 ptr
+//   prov_wasm_free(ptr: i32, len: i32) -> void
+// ============================================================================
+
 /// Stable ABI version constant for the freestanding `prov_wasm` C/Wasm export surface.
-pub const PROV_WASM_ABI_VERSION: u32 = 1u32
+/// v2 adds client-side parity exports (maps, compare, scrub re-encode, crop, poster
+/// detection/rectification, exports, URL validation, batch CSV, sensitive opt-in, quick inspect).
+pub const PROV_WASM_ABI_VERSION: u32 = 2u32
 
 /// Default inspect flags: formats + C2PA + perceptual hashes + watermarks + EXIF thumbnail.
 pub const PROV_WASM_FLAG_NONE: u32 = 0u32
-/// Skip C2PA verification (fast format + metadata inspection).
-pub const PROV_WASM_FLAG_SKIP_C2PA: u32 = 1u32
-/// Enable deep pixel forensics (ELA, SRM noise, 2D FFT, Bayer CFA) inside Wasm.
-pub const PROV_WASM_FLAG_DEEP_FORENSICS: u32 = 2u32
+/// Enable deep pixel forensics (ELA, SRM noise, 2D FFT, Bayer CFA, recapture, screenshot crop)
+/// and assemble the complete `FullAnalysisReport` matching `prov_web/pipeline.blood`.
+pub const PROV_WASM_FLAG_DEEP_FORENSICS: u32 = 1u32
+/// Legacy deep-forensics bit (ABI v1 value `2u32`); also accepted for backwards compatibility.
+pub const PROV_WASM_FLAG_LEGACY_DEEP_FORENSICS: u32 = 2u32
 /// Skip pixel-decoding forensics (perceptual hashes, watermarks, pixel forensics).
 pub const PROV_WASM_FLAG_SKIP_FORENSICS: u32 = 4u32
+/// Skip C2PA verification (fast format + metadata inspection).
+pub const PROV_WASM_FLAG_SKIP_C2PA: u32 = 8u32
 
 priv const MAX_WASM_ERROR_LEN: u64 = 1024u64
+priv const LOCAL_ONLY_WARNING: str = "Local-only sensitive metadata reveal. Contains raw GPS, prompts, personal fields, and printable strings; never include in default reports or send to external services."
 
 pub shareable extern service WasmBufSys {
     priv fn alloc_copy(src: [u8]) -> Option<std.ffi.Ptr<u8>> = "pw_buf_alloc_copy"
+    priv fn alloc(len: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "pw_buf_alloc"
     priv fn free_buf(ptr: std.ffi.MutPtr<u8>, len: std.ffi.CSize) = "pw_buf_free"
     priv fn err_set(msg: [u8]) = "pw_err_set"
     priv fn err_get(mut out: [u8]) -> u32 = "pw_err_get"
@@ -51,6 +105,124 @@ priv fn export_bytes_result(bytes: [u8], mut out_len: u32) -> Option<std.ffi.Ptr
 priv fn export_str_result(text: str, mut out_len: u32) -> Option<std.ffi.Ptr<u8>> needs { WasmBufSys } {
     let raw = std.bytes.of_str(text)
     export_bytes_result(raw.view_of(), mut out_len)
+}
+
+priv fn export_result_str(res: Result<str, str>, mut out_len: u32) -> Option<std.ffi.Ptr<u8>> needs { WasmBufSys } {
+    match res {
+        .Ok(text) => export_str_result(text, mut out_len)
+        .Err(msg) => {
+            set_last_error(msg)
+            out_len = 0u32
+            .None
+        }
+    }
+}
+
+priv fn export_result_bytes(res: Result<Vec<u8>, str>, mut out_len: u32) -> Option<std.ffi.Ptr<u8>> needs { WasmBufSys } {
+    match res {
+        .Ok(bytes) => export_bytes_result(bytes.view_of(), mut out_len)
+        .Err(msg) => {
+            set_last_error(msg)
+            out_len = 0u32
+            .None
+        }
+    }
+}
+
+priv fn b64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+priv fn png_data_url(bytes: [u8]) -> str {
+    "data:image/png;base64,${b64(bytes)}"
+}
+
+priv fn jpeg_data_url(bytes: [u8]) -> str {
+    "data:image/jpeg;base64,${b64(bytes)}"
+}
+
+priv fn opt_b64(opt: Option<Vec<u8>>) -> Option<str> {
+    match opt {
+        .Some(b) => .Some(b64(b.view_of()))
+        .None => .None
+    }
+}
+
+priv fn opt_png_data_url(opt: Option<Vec<u8>>) -> Option<str> {
+    match opt {
+        .Some(b) => .Some(png_data_url(b.view_of()))
+        .None => .None
+    }
+}
+
+/// Clamps caller ELA quality to the documented 45..98 range (note: `prov_forensics`
+/// further clamps `render_ela_map` internally to 50..100).
+priv fn clamp_ela_quality(q: u32) -> u32 {
+    if q < 45u32 {
+        45u32
+    } else if q > 98u32 {
+        98u32
+    } else {
+        q
+    }
+}
+
+priv fn has_screenshot_delivery_clue(fc: prov_types.ForensicContext) -> bool {
+    for clue in fc.delivery_clues {
+        if clue.id == "retina-screenshot" || clue.id == "screenshot" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn map_recapture_context(rc: prov_forensics.RecaptureDetailedReport) -> Option<prov_domain.RecaptureContext> {
+    let likelihood = if rc.likelihood_tier == "likely-print-recapture" {
+        prov_domain.RecaptureLikelihood.LikelyPrintRecapture
+    } else if rc.likelihood_tier == "possible-print-or-screen" {
+        prov_domain.RecaptureLikelihood.PossiblePrintOrScreen
+    } else {
+        prov_domain.RecaptureLikelihood.None
+    }
+    if likelihood == .None {
+        return .None
+    }
+    let surface = if rc.surface_classification == "likely-print" {
+        prov_domain.RecaptureSurface.LikelyPrint
+    } else if rc.surface_classification == "likely-screen" {
+        prov_domain.RecaptureSurface.LikelyScreen
+    } else if rc.surface_classification == "ambiguous-print-or-screen" {
+        prov_domain.RecaptureSurface.AmbiguousPrintOrScreen
+    } else {
+        prov_domain.RecaptureSurface.None
+    }
+    .Some(prov_domain.RecaptureContext {
+        likelihood
+        surface
+        summary: rc.summary.clone()
+        screen_vs_print_note: rc.screen_vs_print_note.clone()
+    })
+}
+
+priv fn map_screenshot_context(sc: prov_forensics.ScreenshotCropResult) -> Option<prov_domain.ScreenshotContext> {
+    if !sc.detected {
+        return .None
+    }
+    let layout_kind = if sc.kind == "letterbox" {
+        prov_domain.ScreenshotLayoutKind.Letterbox
+    } else if sc.kind == "social-feed" {
+        prov_domain.ScreenshotLayoutKind.SocialFeed
+    } else if sc.kind == "mixed-chrome" {
+        prov_domain.ScreenshotLayoutKind.MixedChrome
+    } else {
+        prov_domain.ScreenshotLayoutKind.None
+    }
+    .Some(prov_domain.ScreenshotContext {
+        detected: true
+        layout_kind
+        removed_area_fraction: sc.removed_area_fraction
+        summary: sc.summary.clone()
+    })
 }
 
 /// Pure probe helper shared by `@export("prov_wasm_probe_bytes")`, WASI CLI, and native tests.
@@ -99,6 +271,9 @@ pub fn trust_snapshot_from_pem(trust_pem_bytes: [u8]) -> prov_types.C2paTrustSna
 /// Runs the pure in-memory inspection pipeline over exact received bytes.
 /// Guarantees zero external network egress and strictly sanitised report assembly
 /// (never leaks raw GPS coordinates, prompts, personal PII, or filenames).
+/// With `PROV_WASM_FLAG_DEEP_FORENSICS` (bit 0 = 1u32, or legacy bit 1 = 2u32), runs
+/// deep pixel forensics (ELA, SRM noise, 2D FFT, Bayer CFA) plus recapture / screenshot
+/// crop context and produces a complete `FullAnalysisReport` matching `prov_web/pipeline.blood`.
 pub fn inspect_to_report(
     img_bytes: [u8],
     trust_pem_bytes: [u8],
@@ -112,6 +287,7 @@ pub fn inspect_to_report(
     let skip_c2pa = (flags & PROV_WASM_FLAG_SKIP_C2PA) != 0u32
     let skip_forensics = (flags & PROV_WASM_FLAG_SKIP_FORENSICS) != 0u32
     let deep_forensics = (flags & PROV_WASM_FLAG_DEEP_FORENSICS) != 0u32
+        || (flags & PROV_WASM_FLAG_LEGACY_DEEP_FORENSICS) != 0u32
 
     if !skip_c2pa && trust_pem_bytes.len() > 0u64 {
         if prov_c2pa.parse_pem_certificate_count(trust_pem_bytes) == 0u32 {
@@ -148,7 +324,12 @@ pub fn inspect_to_report(
     )
     let container_structure = prov_formats.inspect_container_structure(img_bytes)
     let jpeg_fingerprint = prov_formats.inspect_jpeg_fingerprint(img_bytes)
-    let exif_thumbnail = prov_forensics.analyze_exif_thumbnail(img_bytes)
+    let exif_thumbnail_detail = prov_forensics.analyze_exif_thumbnail_detailed(img_bytes)
+
+    let img_width = image_info.width
+    let img_height = image_info.height
+    let has_camera_exif = forensic_context.camera.is_some()
+    let has_screenshot_clue = has_screenshot_delivery_clue(forensic_context)
 
     let phash_opt: Option<prov_types.PerceptualHashes> = if skip_forensics {
         .None
@@ -167,6 +348,29 @@ pub fn inspect_to_report(
     } else {
         .None
     }
+    let recapture_ctx: Option<prov_domain.RecaptureContext> = if !skip_forensics && deep_forensics {
+        match prov_forensics.analyze_recapture_detailed_bytes(img_bytes, .None) {
+            .Some(rd) => map_recapture_context(rd)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let screenshot_ctx: Option<prov_domain.ScreenshotContext> = if !skip_forensics && deep_forensics {
+        let sc_opts = prov_forensics.ScreenshotCropOptions {
+            source_width: .Some(img_width)
+            source_height: .Some(img_height)
+            has_camera_exif
+            has_screenshot_profile: has_screenshot_clue
+            recapture_likely_print: false
+        }
+        match prov_forensics.detect_screenshot_crop(img_bytes, sc_opts) {
+            .Some(sc) => map_screenshot_context(sc)
+            .None => .None
+        }
+    } else {
+        .None
+    }
 
     let report = prov_domain.assemble_report(prov_domain.AssembleReportInput {
         scan_id: "wasm-local"
@@ -181,10 +385,12 @@ pub fn inspect_to_report(
         container_structure: .Some(move container_structure)
         jpeg_fingerprint: move jpeg_fingerprint
         c2pa_report: move c2pa_opt
-        exif_thumbnail: .Some(move exif_thumbnail)
+        exif_thumbnail: .Some(exif_thumbnail_detail.report)
         watermark_report: move watermark_opt
         perceptual_hashes: move phash_opt
         pixel_forensics: move pixel_opt
+        recapture: move recapture_ctx
+        screenshot_context: move screenshot_ctx
     })
 
     .Ok(move report)
@@ -220,6 +426,16 @@ pub fn inspect_to_text(
     .Ok(prov_domain.export_text(report))
 }
 
+/// Runs pure in-memory inspection and returns a zero-JS printable HTML report.
+pub fn inspect_to_printable_html(
+    img_bytes: [u8],
+    trust_pem_bytes: [u8],
+    flags: u32,
+) -> Result<str, str> {
+    let report = inspect_to_report(img_bytes, trust_pem_bytes, flags)?
+    .Ok(prov_domain.export_printable_html(report))
+}
+
 /// Runs pure in-memory inspection and renders the 1200x630 Swiss Verdict Card SVG.
 pub fn inspect_to_verdict_card_svg(
     img_bytes: [u8],
@@ -246,12 +462,1119 @@ pub fn scrub_lossless_bytes(
 }
 
 // ============================================================================
+// Opt-in Local-Only Sensitive Reveal JSON
+// ============================================================================
+
+@derive(std.Json)
+pub struct SensitiveExportJson {
+    pub local_only: bool
+    pub warning: str
+    pub sensitive_details: prov_types.SensitiveLocalDetails
+    pub printable_strings: Vec<prov_types.PrintableStringItem>
+    pub metadata_summary: prov_types.MetadataSummary
+}
+
+/// Local-only opt-in reveal of raw GPS, prompts, personal metadata fields, and printable strings.
+/// Never called automatically by any default inspection/export path.
+pub fn inspect_sensitive_to_json(img_bytes: [u8]) -> Result<str, str> {
+    if img_bytes.len() == 0u64 {
+        return .Err("input image is empty")
+    }
+    let details = prov_forensics.inspect_sensitive_local(img_bytes)
+    let strings = prov_formats.extract_printable_strings(
+        img_bytes,
+        6u64,
+        120u64,
+        262_144u64,
+        200u64,
+        true,
+    )
+    let metadata = prov_formats.parse_metadata(img_bytes)
+    let out = SensitiveExportJson {
+        local_only: true
+        warning: LOCAL_ONLY_WARNING.clone()
+        sensitive_details: move details
+        printable_strings: move strings
+        metadata_summary: move metadata
+    }
+    .Ok(std.json.encode(out))
+}
+
+// ============================================================================
+// Forensic Visual Maps Bundle JSON
+// ============================================================================
+
+@derive(std.Json)
+pub struct ElaMapJson {
+    pub width: u32
+    pub height: u32
+    pub quality_used: u32
+    pub mean_diff: f64
+    pub p95_diff: f64
+    pub max_diff: f64
+    pub regional_ratio: f64
+    pub hotspot_fraction: f64
+    pub status: prov_types.PixelSignalStatus
+    pub score: f64
+    pub summary: str
+    pub png_base64: str
+    pub data_url: str
+}
+
+priv fn ela_map_json(m: prov_forensics.ElaVisualMap) -> ElaMapJson {
+    ElaMapJson {
+        width: m.width
+        height: m.height
+        quality_used: m.quality_used
+        mean_diff: m.mean_diff
+        p95_diff: m.p95_diff
+        max_diff: m.max_diff
+        regional_ratio: m.regional_ratio
+        hotspot_fraction: m.hotspot_fraction
+        status: m.status
+        score: m.score
+        summary: m.summary.clone()
+        png_base64: b64(m.png.view_of())
+        data_url: png_data_url(m.png.view_of())
+    }
+}
+
+@derive(std.Json)
+pub struct NoiseMapJson {
+    pub width: u32
+    pub height: u32
+    pub global_std: f64
+    pub grid_min_std: f64
+    pub grid_max_std: f64
+    pub variance_ratio: f64
+    pub block_cv: f64
+    pub chroma_luma_ratio: f64
+    pub status: prov_types.PixelSignalStatus
+    pub score: f64
+    pub summary: str
+    pub png_base64: str
+    pub data_url: str
+}
+
+priv fn noise_map_json(m: prov_forensics.NoiseVisualMap) -> NoiseMapJson {
+    NoiseMapJson {
+        width: m.width
+        height: m.height
+        global_std: m.global_std
+        grid_min_std: m.grid_min_std
+        grid_max_std: m.grid_max_std
+        variance_ratio: m.variance_ratio
+        block_cv: m.block_cv
+        chroma_luma_ratio: m.chroma_luma_ratio
+        status: m.status
+        score: m.score
+        summary: m.summary.clone()
+        png_base64: b64(m.png.view_of())
+        data_url: png_data_url(m.png.view_of())
+    }
+}
+
+@derive(std.Json)
+pub struct FftMapJson {
+    pub width: u32
+    pub height: u32
+    pub high_freq_slope: f64
+    pub periodic_spike_ratio: f64
+    pub mid_high_energy_ratio: f64
+    pub periodic_status: prov_types.PixelSignalStatus
+    pub periodic_summary: str
+    pub rolloff_status: prov_types.PixelSignalStatus
+    pub rolloff_summary: str
+    pub png_base64: str
+    pub data_url: str
+}
+
+priv fn fft_map_json(m: prov_forensics.FftVisualMap) -> FftMapJson {
+    FftMapJson {
+        width: m.width
+        height: m.height
+        high_freq_slope: m.high_freq_slope
+        periodic_spike_ratio: m.periodic_spike_ratio
+        mid_high_energy_ratio: m.mid_high_energy_ratio
+        periodic_status: m.periodic_status
+        periodic_summary: m.periodic_summary.clone()
+        rolloff_status: m.rolloff_status
+        rolloff_summary: m.rolloff_summary.clone()
+        png_base64: b64(m.png.view_of())
+        data_url: png_data_url(m.png.view_of())
+    }
+}
+
+@derive(std.Json)
+pub struct BitPlaneJson {
+    pub bit: u8
+    pub channel: prov_forensics.BitPlaneChannel
+    pub ones_fraction: f64
+    pub transition_rate: f64
+    pub png_base64: str
+    pub data_url: str
+}
+
+@derive(std.Json)
+pub struct SobelMapJson {
+    pub width: u32
+    pub height: u32
+    pub mean_magnitude: f64
+    pub max_magnitude: f64
+    pub strong_edge_fraction: f64
+    pub png_base64: str
+    pub data_url: str
+}
+
+@derive(std.Json)
+pub struct CopyMoveJson {
+    pub analyzed_width: u32
+    pub analyzed_height: u32
+    pub sensitivity: prov_forensics.CopyMoveSensitivity
+    pub textured_blocks: u32
+    pub matched_block_pairs: u32
+    pub cluster_count: u32
+    pub largest_cluster_pairs: u32
+    pub suspicious: bool
+    pub clusters: Vec<prov_forensics.CloneCluster>
+    pub summary: str
+    pub overlay_png_base64: str
+    pub overlay_data_url: str
+}
+
+@derive(std.Json)
+pub struct JpegGhostFrameJson {
+    pub quality: u32
+    pub mean_diff: f64
+    pub regional_variance: f64
+    pub png_base64: str
+    pub data_url: str
+}
+
+@derive(std.Json)
+pub struct JpegGhostJson {
+    pub is_jpeg: bool
+    pub width: u32
+    pub height: u32
+    pub frames: Vec<JpegGhostFrameJson>
+    pub most_uneven_quality: Option<u32>
+    pub heatmap_png_base64: Option<str>
+    pub heatmap_data_url: Option<str>
+    pub summary: str
+}
+
+@derive(std.Json)
+pub struct LevelSweepJson {
+    pub width: u32
+    pub height: u32
+    pub shadows_png_base64: str
+    pub shadows_data_url: str
+    pub midtones_png_base64: str
+    pub midtones_data_url: str
+    pub highlights_png_base64: str
+    pub highlights_data_url: str
+}
+
+@derive(std.Json)
+pub struct ExifThumbnailJson {
+    pub present: bool
+    pub report: prov_types.ExifThumbnailReport
+    pub exif_orientation: u32
+    pub orientation_adjusted: bool
+    pub aspect_ratio_delta: f64
+    pub main_width: u32
+    pub main_height: u32
+    pub main_dhash: str
+    pub thumb_dhash: str
+    pub thumbnail_mime: Option<str>
+    pub thumbnail_base64: Option<str>
+    pub thumbnail_data_url: Option<str>
+}
+
+@derive(std.Json)
+pub struct ForensicMapsJson {
+    pub width: u32
+    pub height: u32
+    pub ela_quality: u32
+    pub ela: Option<ElaMapJson>
+    pub noise: NoiseMapJson
+    pub fft: FftMapJson
+    pub histogram: prov_forensics.ChannelHistogram256
+    pub channel_r_png_base64: str
+    pub channel_r_data_url: str
+    pub channel_g_png_base64: str
+    pub channel_g_data_url: str
+    pub channel_b_png_base64: str
+    pub channel_b_data_url: str
+    pub channel_y_png_base64: str
+    pub channel_y_data_url: str
+    pub channel_cb_png_base64: str
+    pub channel_cb_data_url: str
+    pub channel_cr_png_base64: str
+    pub channel_cr_data_url: str
+    pub bit_planes: Vec<BitPlaneJson>
+    pub sobel: SobelMapJson
+    pub luminance_gradient_png_base64: str
+    pub luminance_gradient_data_url: str
+    pub copy_move: CopyMoveJson
+    pub jpeg_ghost: JpegGhostJson
+    pub level_sweep: LevelSweepJson
+    pub exif_thumbnail: ExifThumbnailJson
+}
+
+priv fn exif_thumbnail_json(det: prov_forensics.ExifThumbnailDetailedReport) -> ExifThumbnailJson {
+    let present = det.report.present
+    let thumb_b64: Option<str> = match det.thumbnail_bytes {
+        .Some(tb) => .Some(b64(tb.view_of()))
+        .None => .None
+    }
+    let thumb_url: Option<str> = match det.thumbnail_bytes {
+        .Some(tb) => .Some(jpeg_data_url(tb.view_of()))
+        .None => .None
+    }
+    ExifThumbnailJson {
+        present
+        report: det.report.clone()
+        exif_orientation: det.exif_orientation
+        orientation_adjusted: det.orientation_adjusted
+        aspect_ratio_delta: det.aspect_ratio_delta
+        main_width: det.main_width
+        main_height: det.main_height
+        main_dhash: det.main_dhash.clone()
+        thumb_dhash: det.thumb_dhash.clone()
+        thumbnail_mime: if thumb_b64 is .Some(_) { .Some("image/jpeg") } else { .None }
+        thumbnail_base64: move thumb_b64
+        thumbnail_data_url: move thumb_url
+    }
+}
+
+/// Renders the full forensic visual bundle as JSON with base64-encoded PNGs (ELA,
+/// SRM noise, 2D FFT, Sobel edges, luminance gradient, RGB/YCbCr channels, bit planes
+/// 0..7, copy-move overlay PNG, JPEG ghost sweep, level sweep, EXIF thumbnail) plus
+/// the 256-bin channel histogram JSON.
+pub fn forensic_maps_to_json(img_bytes: [u8], ela_quality: u32) -> Result<str, str> {
+    let .Some(bundle) = prov_forensics.render_forensic_visual_bundle(img_bytes) else {
+        return .Err("could not decode image pixels within safety bounds to render forensic visual maps")
+    }
+    let q = clamp_ela_quality(ela_quality)
+    let ela_json: Option<ElaMapJson> = if q == prov_forensics.ELA_JPEG_QUALITY {
+        match bundle.ela {
+            .Some(m) => .Some(ela_map_json(m))
+            .None => .None
+        }
+    } else {
+        match prov_forensics.render_ela_map(img_bytes, q) {
+            .Some(m) => .Some(ela_map_json(m))
+            .None => .None
+        }
+    }
+
+    let bit_planes: Vec<BitPlaneJson> = Vec.with_capacity(bundle.bit_planes.len())
+    for bp in bundle.bit_planes {
+        bit_planes.push(BitPlaneJson {
+            bit: bp.bit
+            channel: bp.channel
+            ones_fraction: bp.ones_fraction
+            transition_rate: bp.transition_rate
+            png_base64: b64(bp.png.view_of())
+            data_url: png_data_url(bp.png.view_of())
+        })
+    }
+
+    let sobel_json = SobelMapJson {
+        width: bundle.sobel.width
+        height: bundle.sobel.height
+        mean_magnitude: bundle.sobel.mean_magnitude
+        max_magnitude: bundle.sobel.max_magnitude
+        strong_edge_fraction: bundle.sobel.strong_edge_fraction
+        png_base64: b64(bundle.sobel.png.view_of())
+        data_url: png_data_url(bundle.sobel.png.view_of())
+    }
+
+    let cm = bundle.copy_move
+    let copy_move_json: CopyMoveJson = match cm {
+        .Some(m) => CopyMoveJson {
+            analyzed_width: m.analyzed_width
+            analyzed_height: m.analyzed_height
+            sensitivity: m.sensitivity
+            textured_blocks: m.textured_blocks
+            matched_block_pairs: m.matched_block_pairs
+            cluster_count: m.cluster_count
+            largest_cluster_pairs: m.largest_cluster_pairs
+            suspicious: m.suspicious
+            clusters: m.clusters
+            summary: m.summary
+            overlay_png_base64: b64(m.overlay_png.view_of())
+            overlay_data_url: png_data_url(m.overlay_png.view_of())
+        }
+        .None => CopyMoveJson {
+            analyzed_width: bundle.width
+            analyzed_height: bundle.height
+            sensitivity: .Medium
+            textured_blocks: 0u32
+            matched_block_pairs: 0u32
+            cluster_count: 0u32
+            largest_cluster_pairs: 0u32
+            suspicious: false
+            clusters: []
+            summary: "Copy-move analysis did not produce a result for this image."
+            overlay_png_base64: ""
+            overlay_data_url: ""
+        }
+    }
+
+    let ghost_frames: Vec<JpegGhostFrameJson> = Vec.with_capacity(bundle.jpeg_ghost.frames.len())
+    for fr in bundle.jpeg_ghost.frames {
+        ghost_frames.push(JpegGhostFrameJson {
+            quality: fr.quality
+            mean_diff: fr.mean_diff
+            regional_variance: fr.regional_variance
+            png_base64: b64(fr.png.view_of())
+            data_url: png_data_url(fr.png.view_of())
+        })
+    }
+    let ghost_b64 = opt_b64(bundle.jpeg_ghost.heatmap_png)
+    let ghost_url = opt_png_data_url(bundle.jpeg_ghost.heatmap_png)
+    let jpeg_ghost_json = JpegGhostJson {
+        is_jpeg: bundle.jpeg_ghost.is_jpeg
+        width: bundle.jpeg_ghost.width
+        height: bundle.jpeg_ghost.height
+        frames: move ghost_frames
+        most_uneven_quality: bundle.jpeg_ghost.most_uneven_quality
+        heatmap_png_base64: move ghost_b64
+        heatmap_data_url: move ghost_url
+        summary: bundle.jpeg_ghost.summary
+    }
+
+    let sweep = bundle.level_sweep
+    let level_sweep_json = LevelSweepJson {
+        width: sweep.width
+        height: sweep.height
+        shadows_png_base64: b64(sweep.shadows_png.view_of())
+        shadows_data_url: png_data_url(sweep.shadows_png.view_of())
+        midtones_png_base64: b64(sweep.midtones_png.view_of())
+        midtones_data_url: png_data_url(sweep.midtones_png.view_of())
+        highlights_png_base64: b64(sweep.highlights_png.view_of())
+        highlights_data_url: png_data_url(sweep.highlights_png.view_of())
+    }
+
+    let exif_detail = prov_forensics.analyze_exif_thumbnail_detailed(img_bytes)
+    let out = ForensicMapsJson {
+        width: bundle.width
+        height: bundle.height
+        ela_quality: q
+        ela: move ela_json
+        noise: noise_map_json(bundle.noise)
+        fft: fft_map_json(bundle.fft)
+        histogram: bundle.histogram
+        channel_r_png_base64: b64(bundle.channel_r_png.view_of())
+        channel_r_data_url: png_data_url(bundle.channel_r_png.view_of())
+        channel_g_png_base64: b64(bundle.channel_g_png.view_of())
+        channel_g_data_url: png_data_url(bundle.channel_g_png.view_of())
+        channel_b_png_base64: b64(bundle.channel_b_png.view_of())
+        channel_b_data_url: png_data_url(bundle.channel_b_png.view_of())
+        channel_y_png_base64: b64(bundle.channel_y_png.view_of())
+        channel_y_data_url: png_data_url(bundle.channel_y_png.view_of())
+        channel_cb_png_base64: b64(bundle.channel_cb_png.view_of())
+        channel_cb_data_url: png_data_url(bundle.channel_cb_png.view_of())
+        channel_cr_png_base64: b64(bundle.channel_cr_png.view_of())
+        channel_cr_data_url: png_data_url(bundle.channel_cr_png.view_of())
+        bit_planes: move bit_planes
+        sobel: move sobel_json
+        luminance_gradient_png_base64: b64(bundle.luminance_gradient_png.view_of())
+        luminance_gradient_data_url: png_data_url(bundle.luminance_gradient_png.view_of())
+        copy_move: move copy_move_json
+        jpeg_ghost: move jpeg_ghost_json
+        level_sweep: move level_sweep_json
+        exif_thumbnail: exif_thumbnail_json(exif_detail)
+    }
+    .Ok(std.json.encode(out))
+}
+
+/// Renders a single live ELA PNG at `quality` (clamped 45..98; prov_forensics clamps
+/// minimum 50 internally). Returns PNG bytes.
+pub fn ela_png_bytes(img_bytes: [u8], quality: u32) -> Result<Vec<u8>, str> {
+    let q = clamp_ela_quality(quality)
+    match prov_forensics.render_ela_map(img_bytes, q) {
+        .Some(m) => if m.png.is_empty() {
+            .Err("could not encode ELA PNG")
+        } else {
+            .Ok(m.png)
+        }
+        .None => .Err("could not decode image pixels within safety bounds for ELA")
+    }
+}
+
+/// Renders a single level-sweep PNG. `prov_forensics.render_level_sweep` exposes three
+/// fixed luminance bands: Shadows centered at 42.5 (width 85, 0..85), Midtones centered
+/// at 127.5 (width 85, 85..170), and Highlights centered at 212.5 (width 85, 170..255),
+/// i.e. low_pct/high_pct ranges 0..33%, 33..67%, and 67..100%. This export accepts
+/// `low_pct`/`high_pct` as percentages 0..100 and selects the band containing their midpoint.
+pub fn level_sweep_png_bytes(img_bytes: [u8], low_pct: u32, high_pct: u32) -> Result<Vec<u8>, str> {
+    let .Some(sweep) = prov_forensics.render_level_sweep(img_bytes) else {
+        return .Err("could not decode image pixels within safety bounds for level sweep")
+    }
+    let lo = if low_pct > 100u32 { 100u32 } else { low_pct }
+    let hi = if high_pct > 100u32 { 100u32 } else { high_pct }
+    let mid = (lo + hi) / 2u32
+    if mid < 34u32 {
+        .Ok(sweep.shadows_png)
+    } else if mid < 67u32 {
+        .Ok(sweep.midtones_png)
+    } else {
+        .Ok(sweep.highlights_png)
+    }
+}
+
+// ============================================================================
+// Compare JSON + Pixel Diff Heatmap
+// ============================================================================
+
+@derive(std.Json)
+pub struct CompareExportJson {
+    pub left: prov_types.FullAnalysisReport
+    pub right: prov_types.FullAnalysisReport
+    pub compare: prov_types.CompareReport
+    pub pixel_diff: Option<prov_forensics.PixelDiffReport>
+    pub pixel_diff_gain: u32
+    pub pixel_diff_threshold: u8
+    pub diff_heatmap_png_base64: Option<str>
+    pub diff_heatmap_data_url: Option<str>
+}
+
+/// Compares two images locally (sanitised reports + `compare_reports` + pixel-diff
+/// report) and includes the amplified diff heatmap PNG as base64 + data URL.
+/// `gain` accepts 1, 5, or 15; any other value falls back to 5.
+pub fn compare_to_json(
+    img_a: [u8],
+    img_b: [u8],
+    trust_pem_bytes: [u8],
+    gain: u32,
+) -> Result<str, str> {
+    let report_a = inspect_to_report(img_a, trust_pem_bytes, PROV_WASM_FLAG_NONE)?
+    let report_b = inspect_to_report(img_b, trust_pem_bytes, PROV_WASM_FLAG_NONE)?
+    let eff_gain = if gain == 1u32 || gain == 5u32 || gain == 15u32 { gain } else { 5u32 }
+    let threshold = 1u8
+
+    let pd_opt: Option<prov_forensics.PixelDiffReport> = .None
+    let heat_b64: Option<str> = .None
+    let heat_url: Option<str> = .None
+    match prov_forensics.diff_images_detailed(img_a, img_b, eff_gain, threshold) {
+        .Some(det) => {
+            pd_opt = .Some(det.report)
+            if !det.heatmap_png.is_empty() {
+                heat_b64 = .Some(b64(det.heatmap_png.view_of()))
+                heat_url = .Some(png_data_url(det.heatmap_png.view_of()))
+            }
+        }
+        .None => {
+            pd_opt = prov_forensics.diff_images(img_a, img_b)
+        }
+    }
+
+    let pd_input: Option<prov_domain.PixelDiffInput> = match pd_opt {
+        .Some(pd) => .Some(prov_domain.PixelDiffInput {
+            mean_abs_diff: pd.mean_delta
+            max_abs_diff: pd.max_delta.to_f64()
+            changed_pixel_ratio: pd.changed_pixels_pct / 100.0
+        })
+        .None => .None
+    }
+    let cmp = prov_domain.compare_reports(report_a, report_b, pd_input)
+    let out = CompareExportJson {
+        left: move report_a
+        right: move report_b
+        compare: move cmp
+        pixel_diff: move pd_opt
+        pixel_diff_gain: eff_gain
+        pixel_diff_threshold: threshold
+        diff_heatmap_png_base64: move heat_b64
+        diff_heatmap_data_url: move heat_url
+    }
+    .Ok(std.json.encode(out))
+}
+
+// ============================================================================
+// Re-encode Scrub, Screenshot Crop, Rectangle Crop, Poster Detect/Rectify
+// ============================================================================
+
+/// Clean pixel re-encode scrubber: `target_fmt` `0u32` = PNG, `1u32` = JPEG.
+pub fn scrub_reencode_bytes(
+    img_bytes: [u8],
+    target_fmt: u32,
+    quality: u32,
+) -> Result<Vec<u8>, str> {
+    let target = if target_fmt == 0u32 {
+        prov_types.ImageFormat.Png
+    } else if target_fmt == 1u32 {
+        prov_types.ImageFormat.Jpeg
+    } else {
+        return .Err("target_fmt must be 0 (PNG) or 1 (JPEG)")
+    }
+    let out = prov_forensics.scrub_reencode(img_bytes, target, quality)
+    if !out.result.ok || out.bytes.is_empty() {
+        let msg = match out.result.error {
+            .Some(e) => e
+            .None => "metadata re-encode scrub failed"
+        }
+        return .Err(move msg)
+    }
+    .Ok(out.bytes)
+}
+
+@derive(std.Json)
+pub struct ScreenshotCropJson {
+    pub detected: bool
+    pub crop_x: u32
+    pub crop_y: u32
+    pub crop_w: u32
+    pub crop_h: u32
+    pub confidence: f64
+    pub kind: str
+    pub chrome_theme: str
+    pub crop_rect: prov_forensics.NormalizedCropRect
+    pub removed_area_fraction: f64
+    pub cues: prov_forensics.ScreenshotCropCues
+    pub reason: str
+    pub summary: str
+    pub cropped_png_base64: Option<str>
+    pub cropped_png_data_url: Option<str>
+}
+
+/// Detects deterministic phone/social screenshot chrome/letterbox and returns JSON
+/// mirroring `prov_forensics.detect_screenshot_crop` plus optional base64 cropped PNG.
+pub fn detect_screenshot_crop_to_json(img_bytes: [u8]) -> Result<str, str> {
+    let info = match prov_formats.validate_image_bytes(img_bytes) {
+        .Ok(i) => i
+        .Err(ve) => return .Err(ve.message)
+    }
+    let metadata = prov_formats.parse_metadata(img_bytes)
+    let fc = prov_formats.inspect_forensic_context(img_bytes, info, metadata, .None)
+    let has_camera = fc.camera.is_some()
+    let has_screenshot = has_screenshot_delivery_clue(fc)
+    let opts = prov_forensics.ScreenshotCropOptions {
+        source_width: .Some(info.width)
+        source_height: .Some(info.height)
+        has_camera_exif: has_camera
+        has_screenshot_profile: has_screenshot
+        recapture_likely_print: false
+    }
+    let .Some(sc) = prov_forensics.detect_screenshot_crop(img_bytes, opts) else {
+        return .Err("could not decode image pixels within safety bounds for screenshot crop detection")
+    }
+    let crop_b64 = opt_b64(sc.cropped_png)
+    let crop_url = opt_png_data_url(sc.cropped_png)
+    let out = ScreenshotCropJson {
+        detected: sc.detected
+        crop_x: sc.crop_x
+        crop_y: sc.crop_y
+        crop_w: sc.crop_w
+        crop_h: sc.crop_h
+        confidence: sc.confidence
+        kind: sc.kind
+        chrome_theme: sc.chrome_theme
+        crop_rect: sc.crop_rect
+        removed_area_fraction: sc.removed_area_fraction
+        cues: sc.cues
+        reason: sc.reason
+        summary: sc.summary
+        cropped_png_base64: move crop_b64
+        cropped_png_data_url: move crop_url
+    }
+    .Ok(std.json.encode(out))
+}
+
+/// Bounds-checked PNG crop to integer pixel rect `(x, y, w, h)`. Fails cleanly via
+/// `last_error` on out-of-bounds, empty, or <2x2 rects (PNG re-encode minimum).
+pub fn crop_rect_png_bytes(
+    img_bytes: [u8],
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u8>, str> {
+    let info = match prov_formats.validate_image_bytes(img_bytes) {
+        .Ok(i) => i
+        .Err(ve) => return .Err(ve.message)
+    }
+    let img_w = info.width.to_u64()
+    let img_h = info.height.to_u64()
+    let x64 = x.to_u64()
+    let y64 = y.to_u64()
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    if w64 == 0u64 || h64 == 0u64 {
+        return .Err("crop rectangle width and height must be greater than 0")
+    }
+    if x64 >= img_w || y64 >= img_h || x64 + w64 > img_w || y64 + h64 > img_h {
+        return .Err("crop rectangle is out of image bounds")
+    }
+    if w < 2u32 || h < 2u32 {
+        return .Err("crop rectangle must be at least 2x2 pixels for PNG re-encoding")
+    }
+    let x0 = x64.to_f64()
+    let y0 = y64.to_f64()
+    let x1 = (x64 + w64 - 1u64).to_f64()
+    let y1 = (y64 + h64 - 1u64).to_f64()
+    let quad = prov_forensics.PosterQuad {
+        tl: prov_forensics.Point2D { x: x0, y: y0 }
+        tr: prov_forensics.Point2D { x: x1, y: y0 }
+        br: prov_forensics.Point2D { x: x1, y: y1 }
+        bl: prov_forensics.Point2D { x: x0, y: y1 }
+    }
+    let opts = prov_forensics.RectifyOptions {
+        output_width: .Some(w)
+        output_height: .Some(h)
+        max_dimension: .None
+        coordinate_mode: .Pixels
+        interpolation: .Bilinear
+        fill_out_of_bounds: false
+    }
+    match prov_forensics.rectify_poster_bytes(img_bytes, quad, opts) {
+        .Some(rect) => if rect.png.is_empty() {
+            .Err("crop produced no PNG bytes")
+        } else {
+            .Ok(rect.png)
+        }
+        .None => .Err("could not decode image pixels within safety bounds to crop rectangle")
+    }
+}
+
+@derive(std.Json)
+pub struct PosterQuadDetectionJson {
+    pub detected: bool
+    pub method: str
+    pub score: f64
+    pub confidence: f64
+    pub area_fraction: f64
+    pub presence_prob: f64
+    pub mask_consistency: f64
+    pub snapped_sides: u32
+    pub fallback_reason: Option<str>
+    pub tl: Vec<f64>
+    pub tr: Vec<f64>
+    pub br: Vec<f64>
+    pub bl: Vec<f64>
+}
+
+priv fn point_to_vec(p: prov_forensics.Point2D) -> Vec<f64> {
+    let arr: Vec<f64> = []
+    arr.push(p.x)
+    arr.push(p.y)
+    arr
+}
+
+/// Detects a normalized `[0..1]` poster quadrilateral. Uses PosterQuadNet (`method: "cnn"`)
+/// when `weights` is non-empty (valid PQNT v1 bytes), otherwise falls back to Edge/Hough
+/// (`method: "hough"`), then full-frame fallback (`method: "fallback"`).
+pub fn detect_poster_quad_to_json(img_bytes: [u8], weights: [u8]) -> Result<str, str> {
+    if weights.len() > 0u64 {
+        if !prov_forensics.verify_poster_quad_weights_bytes(weights) {
+            return .Err("PosterQuadNet weights are invalid or incompatible (expected verified PQNT v1 bytes)")
+        }
+        match prov_forensics.infer_poster_quad_from_bytes(img_bytes, weights) {
+            .Some(hq) => {
+                if hq.detected {
+                    let out = PosterQuadDetectionJson {
+                        detected: true
+                        method: "cnn"
+                        score: hq.confidence
+                        confidence: hq.confidence
+                        area_fraction: hq.area_fraction
+                        presence_prob: hq.presence_prob
+                        mask_consistency: hq.mask_consistency
+                        snapped_sides: hq.snapped_sides
+                        fallback_reason: .None
+                        tl: point_to_vec(hq.quad.tl)
+                        tr: point_to_vec(hq.quad.tr)
+                        br: point_to_vec(hq.quad.br)
+                        bl: point_to_vec(hq.quad.bl)
+                    }
+                    return .Ok(std.json.encode(out))
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let .Some(hough) = prov_forensics.detect_poster_quad_bytes(img_bytes) else {
+        return .Err("could not decode image pixels within safety bounds for poster quad detection")
+    }
+    let method = if hough.detected { "hough" } else { "fallback" }
+    let out = PosterQuadDetectionJson {
+        detected: hough.detected
+        method
+        score: hough.confidence
+        confidence: hough.confidence
+        area_fraction: hough.area_fraction
+        presence_prob: hough.confidence
+        mask_consistency: hough.confidence
+        snapped_sides: if hough.detected { 4u32 } else { 0u32 }
+        fallback_reason: hough.fallback_reason
+        tl: point_to_vec(hough.quad.tl)
+        tr: point_to_vec(hough.quad.tr)
+        br: point_to_vec(hough.quad.br)
+        bl: point_to_vec(hough.quad.bl)
+    }
+    .Ok(std.json.encode(out))
+}
+
+@derive(std.Json)
+pub struct RectCoordsInput {
+    pub tl: Vec<f64>
+    pub tr: Vec<f64>
+    pub br: Vec<f64>
+    pub bl: Vec<f64>
+}
+
+priv fn coords_point(v: Vec<f64>, label: str) -> Result<prov_forensics.Point2D, str> {
+    if v.len() != 2u64 {
+        return .Err("coords_json.$label must be a [x, y] numeric pair")
+    }
+    let x = v[0u64]
+    let y = v[1u64]
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        return .Err("coords_json.$label contains non-finite coordinates")
+    }
+    .Ok(prov_forensics.Point2D { x, y })
+}
+
+priv fn parse_rect_coords(coords_json: [u8]) -> Result<prov_forensics.PosterQuad, str> {
+    let text = try {
+        std.text.from_utf8_slice(coords_json)?
+    } catch {
+        std.Malformed { .. } => return .Err("coords_json is not valid UTF-8")
+    }
+    let parsed: RectCoordsInput = try {
+        std.json.decode<RectCoordsInput>(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("coords_json must be JSON with tl, tr, br, bl [x, y] arrays")
+    }
+    let tl = coords_point(parsed.tl, "tl")?
+    let tr = coords_point(parsed.tr, "tr")?
+    let br = coords_point(parsed.br, "br")?
+    let bl = coords_point(parsed.bl, "bl")?
+    .Ok(prov_forensics.PosterQuad { tl, tr, br, bl })
+}
+
+/// Perspective-rectifies poster bytes via Hartley-normalized DLT homography.
+/// `coords_json` is e.g. `{"tl":[x,y],"tr":[x,y],"br":[x,y],"bl":[x,y]}` and may be
+/// normalized `[0,1]` or pixel coordinates (auto-detected by `prov_forensics`).
+/// `descreen_mode`: `0` = none, `1` = FFT notch (WOLA selective notch via prov_forensics;
+/// falls back to lowpass internally for images whose shortest side is < 64 px).
+pub fn rectify_poster_png_bytes(
+    img_bytes: [u8],
+    coords_json: [u8],
+    descreen_mode: u32,
+) -> Result<Vec<u8>, str> {
+    let quad = parse_rect_coords(coords_json)?
+    let do_descreen = descreen_mode == 1u32
+    let opts = prov_forensics.RectifyPipelineOptions {
+        descreen: do_descreen
+        crop_artwork: false
+    }
+    match prov_forensics.rectify_and_descreen_poster(img_bytes, quad, opts) {
+        .Some(out) => if out.rectified_png.is_empty() {
+            .Err("rectification produced no PNG bytes")
+        } else {
+            .Ok(out.rectified_png)
+        }
+        .None => .Err("could not decode image pixels or rectifying quadrilateral is invalid")
+    }
+}
+
+// ============================================================================
+// URL Validation JSON, Batch CSV from JSON, Quick Inspect JSON
+// ============================================================================
+
+@derive(std.Json)
+pub struct UrlCheckJson {
+    pub ok: bool
+    pub offline_only: bool
+    pub normalized_url: Option<str>
+    pub host: Option<str>
+    pub path: Option<str>
+    pub error_code: Option<prov_formats.UrlValidationErrorCode>
+    pub error_message: Option<str>
+    pub social_guidance: Option<prov_formats.SocialUrlGuidance>
+    pub note: str
+}
+
+/// Strict offline image URL validation plus social-platform download guidance JSON.
+pub fn validate_url_to_json(url_bytes: [u8]) -> Result<str, str> {
+    let raw_url = try {
+        std.text.from_utf8_slice(url_bytes)?
+    } catch {
+        std.Malformed { .. } => return .Err("url_bytes is not valid UTF-8")
+    }
+    let out = match prov_formats.validate_image_url(raw_url) {
+        .Ok(v) => {
+            let guidance: Option<prov_formats.SocialUrlGuidance> = match v.guidance {
+                .Some(g) => .Some(g)
+                .None => prov_formats.get_social_url_guidance(raw_url)
+            }
+            UrlCheckJson {
+                ok: true
+                offline_only: true
+                normalized_url: .Some(v.normalized)
+                host: .Some(v.host)
+                path: .Some(v.path)
+                error_code: .None
+                error_message: .None
+                social_guidance: move guidance
+                note: "Offline validation only — no network request was made."
+            }
+        }
+        .Err(err) => {
+            let guidance = prov_formats.get_social_url_guidance(raw_url)
+            UrlCheckJson {
+                ok: false
+                offline_only: true
+                normalized_url: .None
+                host: .None
+                path: .None
+                error_code: .Some(err.code)
+                error_message: .Some(err.message)
+                social_guidance: move guidance
+                note: "Offline validation only — no network request was made."
+            }
+        }
+    }
+    .Ok(std.json.encode(out))
+}
+
+priv fn decode_batch_items(items_text: str) -> Result<Vec<prov_types.BatchItemSummary>, str> {
+    let items_opt: Option<Vec<prov_types.BatchItemSummary>> = try {
+        Option.Some(std.json.decode<Vec<prov_types.BatchItemSummary>>(items_text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    if items_opt is .Some(items) {
+        return .Ok(items)
+    }
+    let env_opt: Option<prov_domain.BatchExportEnvelope> = try {
+        Option.Some(std.json.decode<prov_domain.BatchExportEnvelope>(items_text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    if env_opt is .Some(env) {
+        return .Ok(env.items)
+    }
+    let reports_opt: Option<Vec<prov_types.FullAnalysisReport>> = try {
+        Option.Some(std.json.decode<Vec<prov_types.FullAnalysisReport>>(items_text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    if reports_opt is .Some(reports) {
+        let out: Vec<prov_types.BatchItemSummary> = Vec.with_capacity(reports.len())
+        let idx = 1u32
+        for report in reports {
+            out.push(prov_domain.summarize_batch_item(idx, report))
+            idx = idx + 1u32
+        }
+        return .Ok(move out)
+    }
+    .Err("items_json must be a JSON array of BatchItemSummary, a BatchExportEnvelope object, or a JSON array of FullAnalysisReport")
+}
+
+/// Converts batch item JSON into formula-safe sanitised CSV via `prov_domain.export_batch_csv`.
+pub fn batch_csv_from_json(items_json: [u8]) -> Result<str, str> {
+    let text = try {
+        std.text.from_utf8_slice(items_json)?
+    } catch {
+        std.Malformed { .. } => return .Err("items_json is not valid UTF-8")
+    }
+    let items = decode_batch_items(text)?
+    .Ok(prov_domain.export_batch_csv(items))
+}
+
+@derive(std.Json)
+pub struct QuickSignerJson {
+    pub signer: Option<str>
+    pub common_name: Option<str>
+    pub issuer: Option<str>
+    pub time: Option<str>
+    pub alg: Option<str>
+}
+
+@derive(std.Json)
+pub struct QuickInspectJson {
+    pub schema_version: u32
+    pub abi_version: u32
+    pub format: str
+    pub mime: str
+    pub width: u32
+    pub height: u32
+    pub dimensions: str
+    pub bytes: u64
+    pub sha256: str
+    pub c2pa_manifest_present: bool
+    pub c2pa_status: prov_types.C2paTrustStatus
+    pub c2pa_status_label: str
+    pub c2pa_signer: Option<QuickSignerJson>
+    pub c2pa_signer_name: Option<str>
+    pub c2pa_signer_issuer: Option<str>
+    pub c2pa_claim_generator: Option<str>
+    pub ai_generator_signal: bool
+    pub ai_generator: Option<str>
+    pub ai_generator_family: Option<str>
+    pub ai_generator_status: prov_types.GeneratorAttributionStatus
+    pub ai_generator_summary: str
+    pub headline: prov_types.Headline
+    pub headline_kind: str
+    pub headline_title: str
+    pub headline_detail: str
+    pub headline_tone: prov_types.VerdictTone
+    pub fusion_tier: str
+    pub privacy_risk: str
+    pub caveat: str
+    pub negative_caveat: str
+}
+
+/// Compact fast JSON for MV3 browser-extension badge & popup: format, dimensions,
+/// sha256, C2PA status/signer, AI-generator signal, headline verdict, and mandatory
+/// negative caveat. Runs metadata + C2PA only (skips pixel/watermark forensics) and
+/// never includes raw GPS, prompts, filenames, or personal metadata.
+pub fn quick_inspect_to_json(img_bytes: [u8], trust_pem_bytes: [u8]) -> Result<str, str> {
+    let report = inspect_to_report(
+        img_bytes,
+        trust_pem_bytes,
+        PROV_WASM_FLAG_SKIP_FORENSICS,
+    )?
+
+    let fmt_str = match report.image_info {
+        .Some(ii) => prov_types.ImageFormat.as_str(ii.format).clone()
+        .None => "unknown"
+    }
+    let mime_str = match report.image_info {
+        .Some(ii) => ii.mime.clone()
+        .None => "application/octet-stream"
+    }
+    let width = match report.image_info {
+        .Some(ii) => ii.width
+        .None => 0u32
+    }
+    let height = match report.image_info {
+        .Some(ii) => ii.height
+        .None => 0u32
+    }
+    let bytes_len = match report.image_info {
+        .Some(ii) => ii.bytes
+        .None => img_bytes.len()
+    }
+
+    let c2pa_present = match report.c2pa_report {
+        .Some(c) => c.manifest_present
+        .None => false
+    }
+    let c2pa_status = match report.c2pa_report {
+        .Some(c) => c.trust_status
+        .None => prov_types.C2paTrustStatus.NotPresent
+    }
+    let c2pa_status_label = prov_domain.c2pa_trust_str(c2pa_status)
+    let signer_json: Option<QuickSignerJson> = .None
+    let signer_name: Option<str> = .None
+    let signer_issuer: Option<str> = .None
+    let claim_gen: Option<str> = .None
+    match report.c2pa_report {
+        .Some(c) => {
+            if c.claim_generators.len() > 0u64 {
+                claim_gen = .Some(c.claim_generators[0u64].clone())
+            }
+            match c.signature {
+                .Some(sig) => {
+                    let cn_opt = sig.common_name
+                    let iss_opt = sig.issuer
+                    let time_opt = sig.time
+                    let alg_opt = sig.alg
+                    let disp_opt: Option<str> = match cn_opt {
+                        .Some(cn) => if cn.is_empty() { .None } else { .Some(cn.clone()) }
+                        .None => .None
+                    }
+                    let resolved: Option<str> = match disp_opt {
+                        .Some(cn) => .Some(cn)
+                        .None => match iss_opt {
+                            .Some(iss) => if iss.is_empty() { .None } else { .Some(iss.clone()) }
+                            .None => .None
+                        }
+                    }
+                    signer_name = resolved.clone()
+                    signer_issuer = iss_opt.clone()
+                    signer_json = .Some(QuickSignerJson {
+                        signer: resolved
+                        common_name: cn_opt
+                        issuer: iss_opt
+                        time: time_opt
+                        alg: alg_opt
+                    })
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+
+    let ga = report.generator_attribution
+    let ai_signal = ga.primary_generator.is_some()
+        || ga.status == .AttributedVerified
+        || ga.status == .AttributedClue
+        || report.headline.kind == .AiProvenance
+        || report.headline.kind == .AiRelated
+
+    let caveat_text = report.headline.caveat.clone()
+    let negative = prov_types.NEGATIVE_CAVEAT.clone()
+    let headline_kind_s = prov_domain.headline_kind_str(report.headline.kind)
+    let fusion_tier_s = prov_domain.fusion_tier_str(report.signal_fusion.tier)
+    let privacy_risk_s = prov_domain.privacy_risk_str(report.privacy_summary.risk_level)
+    let out = QuickInspectJson {
+        schema_version: prov_types.SCHEMA_VERSION
+        abi_version: PROV_WASM_ABI_VERSION
+        format: fmt_str
+        mime: mime_str
+        width
+        height
+        dimensions: "${width}x${height}"
+        bytes: bytes_len
+        sha256: report.sha256.clone()
+        c2pa_manifest_present: c2pa_present
+        c2pa_status
+        c2pa_status_label
+        c2pa_signer: move signer_json
+        c2pa_signer_name: move signer_name
+        c2pa_signer_issuer: move signer_issuer
+        c2pa_claim_generator: move claim_gen
+        ai_generator_signal: ai_signal
+        ai_generator: ga.primary_generator.clone()
+        ai_generator_family: ga.primary_family.clone()
+        ai_generator_status: ga.status
+        ai_generator_summary: ga.summary.clone()
+        headline_kind: headline_kind_s
+        headline_title: report.headline.title.clone()
+        headline_detail: report.headline.detail.clone()
+        headline_tone: report.headline.tone
+        fusion_tier: fusion_tier_s
+        privacy_risk: privacy_risk_s
+        caveat: caveat_text
+        negative_caveat: negative
+        headline: report.headline.clone()
+    }
+    .Ok(std.json.encode(out))
+}
+
+// ============================================================================
 // Exported Zero-Host-Import WebAssembly C-ABI (`wasm32-unknown-unknown --emit cdylib`)
 // ============================================================================
 
 @export("prov_wasm_abi_version")
 pub fn prov_wasm_abi_version() -> u32 {
     PROV_WASM_ABI_VERSION
+}
+
+@export("prov_wasm_alloc")
+pub fn prov_wasm_alloc(len: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> {
+    provide { WasmBufSys } {
+        WasmBufSys.alloc(len)
+    }
 }
 
 @export("prov_wasm_probe_bytes")
@@ -267,14 +1590,178 @@ pub fn prov_wasm_inspect_json(
     mut out_len: u32,
 ) -> Option<std.ffi.Ptr<u8>> {
     provide { WasmBufSys } {
-        match inspect_to_json(img, pem, flags) {
-            .Ok(json) => export_str_result(json, mut out_len)
-            .Err(msg) => {
-                set_last_error(msg)
-                out_len = 0u32
-                .None
-            }
-        }
+        export_result_str(inspect_to_json(img, pem, flags), mut out_len)
+    }
+}
+
+@export("prov_wasm_inspect_sensitive_json")
+pub fn prov_wasm_inspect_sensitive_json(
+    img: [u8],
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(inspect_sensitive_to_json(img), mut out_len)
+    }
+}
+
+@export("prov_wasm_forensic_maps_json")
+pub fn prov_wasm_forensic_maps_json(
+    img: [u8],
+    ela_quality: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(forensic_maps_to_json(img, ela_quality), mut out_len)
+    }
+}
+
+@export("prov_wasm_ela_png")
+pub fn prov_wasm_ela_png(
+    img: [u8],
+    quality: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_bytes(ela_png_bytes(img, quality), mut out_len)
+    }
+}
+
+@export("prov_wasm_level_sweep_png")
+pub fn prov_wasm_level_sweep_png(
+    img: [u8],
+    low_pct: u32,
+    high_pct: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_bytes(level_sweep_png_bytes(img, low_pct, high_pct), mut out_len)
+    }
+}
+
+@export("prov_wasm_compare_json")
+pub fn prov_wasm_compare_json(
+    img_a: [u8],
+    img_b: [u8],
+    pem: [u8],
+    gain: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(compare_to_json(img_a, img_b, pem, gain), mut out_len)
+    }
+}
+
+@export("prov_wasm_scrub_reencode")
+pub fn prov_wasm_scrub_reencode(
+    img: [u8],
+    target_fmt: u32,
+    quality: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_bytes(scrub_reencode_bytes(img, target_fmt, quality), mut out_len)
+    }
+}
+
+@export("prov_wasm_detect_screenshot_crop_json")
+pub fn prov_wasm_detect_screenshot_crop_json(
+    img: [u8],
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(detect_screenshot_crop_to_json(img), mut out_len)
+    }
+}
+
+@export("prov_wasm_crop_rect_png")
+pub fn prov_wasm_crop_rect_png(
+    img: [u8],
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_bytes(crop_rect_png_bytes(img, x, y, w, h), mut out_len)
+    }
+}
+
+@export("prov_wasm_detect_poster_quad_json")
+pub fn prov_wasm_detect_poster_quad_json(
+    img: [u8],
+    weights: [u8],
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(detect_poster_quad_to_json(img, weights), mut out_len)
+    }
+}
+
+@export("prov_wasm_rectify_poster_png")
+pub fn prov_wasm_rectify_poster_png(
+    img: [u8],
+    coords_json: [u8],
+    descreen_mode: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_bytes(rectify_poster_png_bytes(img, coords_json, descreen_mode), mut out_len)
+    }
+}
+
+@export("prov_wasm_export_markdown")
+pub fn prov_wasm_export_markdown(
+    img: [u8],
+    pem: [u8],
+    flags: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(inspect_to_markdown(img, pem, flags), mut out_len)
+    }
+}
+
+@export("prov_wasm_export_printable_html")
+pub fn prov_wasm_export_printable_html(
+    img: [u8],
+    pem: [u8],
+    flags: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(inspect_to_printable_html(img, pem, flags), mut out_len)
+    }
+}
+
+@export("prov_wasm_validate_url_json")
+pub fn prov_wasm_validate_url_json(
+    url_bytes: [u8],
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(validate_url_to_json(url_bytes), mut out_len)
+    }
+}
+
+@export("prov_wasm_batch_csv_from_json")
+pub fn prov_wasm_batch_csv_from_json(
+    items_json: [u8],
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(batch_csv_from_json(items_json), mut out_len)
+    }
+}
+
+@export("prov_wasm_quick_inspect_json")
+pub fn prov_wasm_quick_inspect_json(
+    img: [u8],
+    pem: [u8],
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(quick_inspect_to_json(img, pem), mut out_len)
     }
 }
 
@@ -285,14 +1772,7 @@ pub fn prov_wasm_verdict_card_svg(
     mut out_len: u32,
 ) -> Option<std.ffi.Ptr<u8>> {
     provide { WasmBufSys } {
-        match inspect_to_verdict_card_svg(img, pem) {
-            .Ok(svg) => export_str_result(svg, mut out_len)
-            .Err(msg) => {
-                set_last_error(msg)
-                out_len = 0u32
-                .None
-            }
-        }
+        export_result_str(inspect_to_verdict_card_svg(img, pem), mut out_len)
     }
 }
 

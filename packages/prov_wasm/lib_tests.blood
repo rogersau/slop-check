@@ -45,7 +45,7 @@ priv fn read_exported_str(
 }
 
 test "prov_wasm ABI version and probe bitmask" {
-    assert prov_wasm_abi_version() == 1u32
+    assert prov_wasm_abi_version() == 2u32
     assert prov_wasm_probe_bytes([]) == 0u32
     assert probe_bytes_mask([]) == 0u32
 
@@ -387,6 +387,264 @@ test "WASI CLI argument parser and live inspect/scrub commands" {
                         assert false
                     }
                 }
+            }
+        }
+    }
+}
+
+test "prov_wasm_alloc and free helper" {
+    provide { WasmBufSys } {
+        let p = prov_wasm_alloc(std.ffi.CSize.from_u64(16u64))
+        assert p.is_some()
+        let .Some(mp) = p else { assert false; return }
+        assert !mp.is_null()
+        prov_wasm_free(.Some(mp), std.ffi.CSize.from_u64(16u64))
+        assert prov_wasm_alloc(std.ffi.CSize.from_u64(0u64)).is_none()
+    }
+}
+
+test "prov_wasm deep inspect flags (bit 1u32 and legacy 2u32) and privacy" {
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let pem = read_fixture("assets/trust/c2pa-trust-list.pem")
+                let signed = read_fixture("public/examples/signed-photo.jpg")
+                assert PROV_WASM_FLAG_DEEP_FORENSICS == 1u32
+                assert PROV_WASM_FLAG_LEGACY_DEEP_FORENSICS == 2u32
+
+                for flags in [1u32, 2u32] {
+                    let out_len = 0u32
+                    let ptr = prov_wasm_inspect_json(
+                        signed.view_of(),
+                        pem.view_of(),
+                        flags,
+                        mut out_len,
+                    )
+                    let json = read_exported_str(ptr, out_len)
+                    assert json.contains("\"ValidUntrusted\"")
+                    assert json.contains("\"pixel_forensics\"")
+                    assert json.contains("\"ela\"")
+                    assert json.contains("\"noise\"")
+                    assert json.contains("\"fft\"")
+                }
+            }
+        }
+    }
+}
+
+test "prov_wasm inspect_sensitive_json reveals local GPS and prompts" {
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let gps_jpg = read_fixture("tests/fixtures/images/jpeg-camera-leica-gps.jpg")
+                let out_len = 0u32
+                let ptr = prov_wasm_inspect_sensitive_json(gps_jpg.view_of(), mut out_len)
+                let json = read_exported_str(ptr, out_len)
+                assert json.contains("\"local_only\":true")
+                assert json.contains("\"sensitive_details\"")
+                assert json.contains("\"gps\"")
+                assert json.contains("-33.868")
+                assert json.contains("\"printable_strings\"")
+                assert json.contains("\"metadata_summary\"")
+
+                let prompt_png = read_fixture("tests/fixtures/images/png-invokeai-metadata.png")
+                let p_len = 0u32
+                let p_ptr = prov_wasm_inspect_sensitive_json(prompt_png.view_of(), mut p_len)
+                let p_json = read_exported_str(p_ptr, p_len)
+                assert p_json.contains("\"prompts\"")
+            }
+        }
+    }
+}
+
+test "prov_wasm forensic maps, ELA, level sweep produce PNGs and histogram JSON" {
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let img = read_fixture("tests/fixtures/images/ai-claim-test-root.png")
+
+                let maps_len = 0u32
+                let maps_ptr = prov_wasm_forensic_maps_json(img.view_of(), 85u32, mut maps_len)
+                let maps_json = read_exported_str(maps_ptr, maps_len)
+                assert maps_json.contains("\"ela\"")
+                assert maps_json.contains("\"noise\"")
+                assert maps_json.contains("\"fft\"")
+                assert maps_json.contains("\"histogram\"")
+                assert maps_json.contains("\"bins_r\"")
+                assert maps_json.contains("\"channel_r_png_base64\"")
+                assert maps_json.contains("\"channel_cb_png_base64\"")
+                assert maps_json.contains("\"bit_planes\"")
+                assert maps_json.contains("\"sobel\"")
+                assert maps_json.contains("\"luminance_gradient_png_base64\"")
+                assert maps_json.contains("\"copy_move\"")
+                assert maps_json.contains("\"jpeg_ghost\"")
+                assert maps_json.contains("\"level_sweep\"")
+                assert maps_json.contains("\"exif_thumbnail\"")
+
+                let ela_len = 0u32
+                let ela_ptr = prov_wasm_ela_png(img.view_of(), 200u32, mut ela_len)
+                let ela = read_exported_bytes(ela_ptr, ela_len)
+                assert ela.len() > 8u64
+                assert ela[0u64] == 0x89u8
+                assert ela[1u64] == 0x50u8
+
+                let sw_len = 0u32
+                let sw_ptr = prov_wasm_level_sweep_png(img.view_of(), 0u32, 30u32, mut sw_len)
+                let sw = read_exported_bytes(sw_ptr, sw_len)
+                assert sw.len() > 8u64
+                assert sw[0u64] == 0x89u8
+                assert sw[1u64] == 0x50u8
+            }
+        }
+    }
+}
+
+test "prov_wasm compare, reencode scrub, screenshot crop, crop rect, poster and rectify" {
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let pem = read_fixture("assets/trust/c2pa-trust-list.pem")
+                let img = read_fixture("tests/fixtures/images/ai-claim-test-root.png")
+                let jpg = read_fixture("tests/fixtures/images/jpeg-camera-leica-gps.jpg")
+                let weights = read_fixture("assets/weights/poster-quad-v1.bin")
+
+                // Compare JSON + heatmap
+                let cmp_len = 0u32
+                let cmp_ptr = prov_wasm_compare_json(
+                    img.view_of(),
+                    jpg.view_of(),
+                    pem.view_of(),
+                    5u32,
+                    mut cmp_len,
+                )
+                let cmp_json = read_exported_str(cmp_ptr, cmp_len)
+                assert cmp_json.contains("\"compare\"")
+                assert cmp_json.contains("\"pixel_diff\"")
+                assert cmp_json.contains("\"diff_heatmap_png_base64\"")
+
+                // Re-encode scrub PNG (0) and JPEG (1)
+                let png_len = 0u32
+                let png_ptr = prov_wasm_scrub_reencode(jpg.view_of(), 0u32, 85u32, mut png_len)
+                let png_bytes = read_exported_bytes(png_ptr, png_len)
+                assert png_bytes[0u64] == 0x89u8
+                assert png_bytes[1u64] == 0x50u8
+
+                let j_len = 0u32
+                let j_ptr = prov_wasm_scrub_reencode(jpg.view_of(), 1u32, 85u32, mut j_len)
+                let j_bytes = read_exported_bytes(j_ptr, j_len)
+                assert j_bytes[0u64] == 0xFFu8
+                assert j_bytes[1u64] == 0xD8u8
+
+                // Screenshot crop JSON
+                let sc_len = 0u32
+                let sc_ptr = prov_wasm_detect_screenshot_crop_json(img.view_of(), mut sc_len)
+                let sc_json = read_exported_str(sc_ptr, sc_len)
+                assert sc_json.contains("\"detected\"")
+                assert sc_json.contains("\"crop_rect\"")
+
+                // Crop rect PNG + OOB error
+                let crop_len = 0u32
+                let crop_ptr = prov_wasm_crop_rect_png(img.view_of(), 4u32, 4u32, 16u32, 16u32, mut crop_len)
+                let crop = read_exported_bytes(crop_ptr, crop_len)
+                assert crop[0u64] == 0x89u8
+                assert crop[1u64] == 0x50u8
+
+                let bad_len = 99u32
+                let bad_ptr = prov_wasm_crop_rect_png(img.view_of(), 1000u32, 1000u32, 16u32, 16u32, mut bad_len)
+                assert bad_ptr.is_none()
+                assert bad_len == 0u32
+                let err_len = 0u32
+                let err_ptr = prov_wasm_last_error(mut err_len)
+                let err_msg = read_exported_str(err_ptr, err_len)
+                assert err_msg.contains("bounds")
+
+                // Poster quad JSON with CNN weights and empty weights Hough fallback
+                let q_len = 0u32
+                let q_ptr = prov_wasm_detect_poster_quad_json(img.view_of(), weights.view_of(), mut q_len)
+                let q_json = read_exported_str(q_ptr, q_len)
+                assert q_json.contains("\"method\"")
+                assert q_json.contains("\"tl\"")
+                assert q_json.contains("\"tr\"")
+                assert q_json.contains("\"br\"")
+                assert q_json.contains("\"bl\"")
+                assert q_json.contains("\"score\"")
+
+                let h_len = 0u32
+                let h_ptr = prov_wasm_detect_poster_quad_json(img.view_of(), [], mut h_len)
+                let h_json = read_exported_str(h_ptr, h_len)
+                assert h_json.contains("\"hough\"") || h_json.contains("\"fallback\"")
+
+                // Rectify poster PNG
+                let coords = std.bytes.of_str("{\"tl\":[0.1,0.1],\"tr\":[0.9,0.1],\"br\":[0.9,0.9],\"bl\":[0.1,0.9]}")
+                let rect_len = 0u32
+                let rect_ptr = prov_wasm_rectify_poster_png(
+                    img.view_of(),
+                    coords.view_of(),
+                    0u32,
+                    mut rect_len,
+                )
+                let rect = read_exported_bytes(rect_ptr, rect_len)
+                assert rect[0u64] == 0x89u8
+                assert rect[1u64] == 0x50u8
+            }
+        }
+    }
+}
+
+test "prov_wasm exports markdown/HTML, URL validation, batch CSV, quick inspect" {
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let pem = read_fixture("assets/trust/c2pa-trust-list.pem")
+                let signed = read_fixture("public/examples/signed-photo.jpg")
+                let gps_jpg = read_fixture("tests/fixtures/images/jpeg-camera-leica-gps.jpg")
+
+                let md_len = 0u32
+                let md_ptr = prov_wasm_export_markdown(signed.view_of(), pem.view_of(), 0u32, mut md_len)
+                let md = read_exported_str(md_ptr, md_len)
+                assert md.contains("### Image Provenance")
+
+                let html_len = 0u32
+                let html_ptr = prov_wasm_export_printable_html(signed.view_of(), pem.view_of(), 0u32, mut html_len)
+                let html = read_exported_str(html_ptr, html_len)
+                assert html.contains("<!doctype html>")
+                assert !html.contains("<script")
+
+                let u_bytes = std.bytes.of_str("https://www.instagram.com/p/abc/")
+                let u_len = 0u32
+                let u_ptr = prov_wasm_validate_url_json(u_bytes.view_of(), mut u_len)
+                let u_json = read_exported_str(u_ptr, u_len)
+                assert u_json.contains("\"ok\":true")
+                assert u_json.contains("Instagram")
+
+                let bad_url = std.bytes.of_str("http://127.0.0.1/x.jpg")
+                let bu_len = 0u32
+                let bu_ptr = prov_wasm_validate_url_json(bad_url.view_of(), mut bu_len)
+                let bu_json = read_exported_str(bu_ptr, bu_len)
+                assert bu_json.contains("\"ok\":false")
+                assert bu_json.contains("InsecureScheme")
+
+                let item_json = std.bytes.of_str("[{\"item_index\":1,\"label\":\"Image 1\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"format\":\"JPEG\",\"width\":64,\"height\":64,\"bytes\":100,\"headline_kind\":\"NoSignals\",\"headline_title\":\"=CMD\",\"fusion_tier\":\"NoSignals\",\"privacy_risk\":\"Clear\",\"error\":null}]")
+                let csv_len = 0u32
+                let csv_ptr = prov_wasm_batch_csv_from_json(item_json.view_of(), mut csv_len)
+                let csv = read_exported_str(csv_ptr, csv_len)
+                assert csv.contains("Specimen,Item Index,SHA-256")
+                assert csv.contains("'=CMD")
+
+                let q_len = 0u32
+                let q_ptr = prov_wasm_quick_inspect_json(signed.view_of(), pem.view_of(), mut q_len)
+                let q_json = read_exported_str(q_ptr, q_len)
+                assert q_json.contains("\"sha256\"")
+                assert q_json.contains("\"ValidUntrusted\"")
+                assert q_json.contains("\"c2pa_signer_name\"")
+                assert q_json.contains("\"negative_caveat\"")
+                assert q_json.contains("C2PA Signer")
+
+                let qg_len = 0u32
+                let qg_ptr = prov_wasm_quick_inspect_json(gps_jpg.view_of(), [], mut qg_len)
+                let qg_json = read_exported_str(qg_ptr, qg_len)
+                assert !qg_json.contains("-33.868")
+                assert !qg_json.contains("151.209")
             }
         }
     }
