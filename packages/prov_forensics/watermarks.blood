@@ -109,10 +109,14 @@ priv fn inflate_stealth_bounded(raw: [u8], max_out: u64) -> StealthInflateResult
 priv fn is_valid_json_object_nonempty(bytes: [u8]) -> bool {
     let c = std.json.Cursor.new(bytes)
     try {
-        let k = c.kind()?
-        if k != .Object { return false }
-        let mut_c = c
-        let first = mut_c.next_field()?
+        if c.kind()? != .Object { return false }
+        // Validate the entire JSON object strictly (RFC 8259 + depth cap) and reject trailing data
+        let full = c
+        full.skip_value()?
+        if !full.at_end() { return false }
+        // Confirm at least one top-level member
+        let iter = c
+        let first = iter.next_field()?
         first is .Some(_)
     } catch {
         err => {
@@ -478,20 +482,37 @@ priv fn hit_to_finding(hit: view prov_types.WatermarkHit) -> prov_types.Finding 
         .StealthPngInfo => "stealth-pnginfo"
         .SdDwtDct => "sd-dwtdct"
     }
+    let field_path = match hit.payload_preview {
+        .Some(prev) => "${technique}:${prev}"
+        .None => hit.variant.clone()
+    }
+    // Open and stealth watermarks are non-cryptographic local clues, NOT
+    // authoritative remote provider provenance (kind: .Watermark is reserved
+    // for remote provider watermarks such as SynthID in prov_domain).
     prov_types.Finding {
-        kind: .Watermark
+        kind: .Metadata
         technique
         detection: .Detected
         validation: .NotApplicable
         scope: .Generation
         ai_related: hit.ai_related
+        field_path: .Some(move field_path)
         summary: hit.summary.clone()
     }
 }
 
-/// Runs deterministic local watermark detectors (Stealth PNG Info + SD DWT-DCT)
-/// on an already decoded RGBA8 pixel buffer without mutating it.
-pub fn detect_watermarks_from_image(img: view image.Image) -> prov_types.WatermarkReport {
+@derive(Copy)
+pub struct WatermarkDetectOptions {
+    pub check_stealth: bool = true
+    pub check_dwtdct: bool = true
+}
+
+/// Runs deterministic local watermark detectors over an already decoded RGBA8
+/// pixel buffer according to `options`, without mutating the buffer.
+pub fn detect_watermarks_from_image_with(
+    img: view image.Image,
+    options: WatermarkDetectOptions,
+) -> prov_types.WatermarkReport {
     let checked: Vec<prov_types.LocalWatermarkTechnique> = []
     let hits: Vec<prov_types.WatermarkHit> = []
     let findings: Vec<prov_types.Finding> = []
@@ -504,36 +525,40 @@ pub fn detect_watermarks_from_image(img: view image.Image) -> prov_types.Waterma
 
     let pix = img.pixels.view_of()
 
-    // 1. Stealth PNG Info (alpha plane first, then RGB planes)
-    checked.push(.StealthPngInfo)
-    match detect_stealth_mode(pix, img.w, img.h, false, mut limitations) {
-        .Some(h) => {
-            findings.push(hit_to_finding(h))
-            hits.push(move h)
-        }
-        .None => {
-            match detect_stealth_mode(pix, img.w, img.h, true, mut limitations) {
-                .Some(h) => {
-                    findings.push(hit_to_finding(h))
-                    hits.push(move h)
+    // 1. Stealth PNG Info (alpha plane first, then RGB planes; PNG/WebP only)
+    if options.check_stealth {
+        checked.push(.StealthPngInfo)
+        match detect_stealth_mode(pix, img.w, img.h, false, mut limitations) {
+            .Some(h) => {
+                findings.push(hit_to_finding(h))
+                hits.push(move h)
+            }
+            .None => {
+                match detect_stealth_mode(pix, img.w, img.h, true, mut limitations) {
+                    .Some(h) => {
+                        findings.push(hit_to_finding(h))
+                        hits.push(move h)
+                    }
+                    .None => {}
                 }
-                .None => {}
             }
         }
     }
 
     // 2. Stable Diffusion / Diffusers DWT-DCT
-    let (dwt_hit, skip_reason) = detect_sd_dwtdct(pix, img.w, img.h, DEFAULT_DWTDCT_SCALE)
-    match skip_reason {
-        .Some(reason) => limitations.push(move reason)
-        .None => {
-            checked.push(.SdDwtDct)
-            match dwt_hit {
-                .Some(h) => {
-                    findings.push(hit_to_finding(h))
-                    hits.push(move h)
+    if options.check_dwtdct {
+        let (dwt_hit, skip_reason) = detect_sd_dwtdct(pix, img.w, img.h, DEFAULT_DWTDCT_SCALE)
+        match skip_reason {
+            .Some(reason) => limitations.push(move reason)
+            .None => {
+                checked.push(.SdDwtDct)
+                match dwt_hit {
+                    .Some(h) => {
+                        findings.push(hit_to_finding(h))
+                        hits.push(move h)
+                    }
+                    .None => {}
                 }
-                .None => {}
             }
         }
     }
@@ -543,8 +568,15 @@ pub fn detect_watermarks_from_image(img: view image.Image) -> prov_types.Waterma
     prov_types.WatermarkReport { checked, hits, findings, limitations }
 }
 
+/// Runs all local watermark detectors (Stealth PNG Info + SD DWT-DCT)
+/// on an already decoded RGBA8 pixel buffer without mutating it.
+pub fn detect_watermarks_from_image(img: view image.Image) -> prov_types.WatermarkReport {
+    detect_watermarks_from_image_with(img, WatermarkDetectOptions {})
+}
+
 /// Decodes image bytes within the 16 MP local watermark decode cap and runs local
-/// watermark checks without mutating original bytes.
+/// watermark checks without mutating original bytes. Stealth PNG Info LSB scanning
+/// runs on lossless-capable containers (PNG/WebP) and is gated off for JPEG.
 pub fn detect_watermarks(bytes: [u8]) -> prov_types.WatermarkReport {
     let caps = image.Caps { max_pixels: prov_types.MAX_PIXELS, max_chunks: 4096u64 }
     let .Some(hdr) = image.probe(bytes, caps) else {
@@ -563,7 +595,11 @@ pub fn detect_watermarks(bytes: [u8]) -> prov_types.WatermarkReport {
             limitations: ["Image pixel decode failed within safety bounds; local watermark checks skipped."]
         }
     }
-    detect_watermarks_from_image(img)
+    let check_stealth = hdr.format == .Png || hdr.format == .Webp
+    detect_watermarks_from_image_with(img, WatermarkDetectOptions {
+        check_stealth
+        check_dwtdct: true
+    })
 }
 
 // =========================================================================

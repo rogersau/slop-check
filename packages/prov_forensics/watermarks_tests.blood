@@ -46,8 +46,14 @@ test "watermarks: stealth_pnginfo uncompressed JSON + redaction invariant" {
     } else {
         assert false
     }
-    assert report.findings[0u64].kind == .Watermark
+    assert report.findings[0u64].kind == .Metadata
     assert report.findings[0u64].ai_related
+    if report.findings[0u64].field_path is .Some(fp) {
+        assert fp.starts_with("stealth-pnginfo:")
+        assert !fp.contains("TOP_SECRET_STEALTH_PROMPT_XYZ")
+    } else {
+        assert false
+    }
 }
 
 test "watermarks: stealth_pngcomp gzip and zlib + stealth_rgbinfo + stealth_rgbcomp" {
@@ -135,7 +141,9 @@ test "watermarks: sd-dwtdct SDV2 (48-bit) and StableDiffusionV1 (136-bit)" {
         assert false
     }
     assert rep_sdv2.findings.len() == 1u64
+    assert rep_sdv2.findings[0u64].kind == .Metadata
     assert rep_sdv2.findings[0u64].technique == "sd-dwtdct"
+    assert rep_sdv2.findings[0u64].field_path == .Some("sd-dwtdct:SDV2")
 
     // Embed StableDiffusionV1 136-bit watermark
     let .Some(sdv1_img) = embed_sd_dwtdct(base, "StableDiffusionV1", 36.0) else {
@@ -173,7 +181,51 @@ test "watermarks: zero false positives on checked-in examples and safe handling 
     assert rep_corrupt.hits.is_empty()
     assert rep_corrupt.limitations.len() >= 2u64
 
-    // 2. Checked-in real examples have zero false watermark detections
+    // 2. Malformed JSON stealth payload `{"a": broken}` rejected strictly
+    let .Some(bad_json) = embed_stealth_pnginfo(
+        base,
+        "{\"a\": broken}",
+        StealthEmbedOptions { rgb_mode: false, compressed: false, use_zlib: false },
+    ) else {
+        assert false
+        return
+    }
+    let rep_bad_json = detect_watermarks_from_image(bad_json)
+    assert rep_bad_json.hits.is_empty()
+
+    // 3. Oversized > 512 KiB compressed stealth payload hits 512 KiB inflate cap cleanly
+    let big_buf = std.text.Builder.with_capacity(600_000u64)
+    big_buf.push_str("{\"prompt\":\"")
+    for _ in 0u64..6000u64 {
+        big_buf.push_str("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    }
+    big_buf.push_str("\"}")
+    let big_payload = big_buf.finish()
+    let big_base = make_wm_base_image(128u32, 128u32)
+    let .Some(bomb_img) = embed_stealth_pnginfo(
+        big_base,
+        big_payload,
+        StealthEmbedOptions { rgb_mode: false, compressed: true, use_zlib: true },
+    ) else {
+        assert false
+        return
+    }
+    let rep_bomb = detect_watermarks_from_image(bomb_img)
+    assert rep_bomb.hits.is_empty()
+    let saw_cap_lim = for lim in rep_bomb.limitations {
+        if lim.contains("512 KiB") { break true }
+    } else {
+        false
+    }
+    assert saw_cap_lim
+
+    // 4. JPEG container gates stealth-pnginfo off (only checks sd-dwtdct)
+    let jpg_bytes = image.jpeg_encode_420(big_base, 90u32)?
+    let rep_jpg = detect_watermarks(jpg_bytes.view_of())
+    assert !rep_jpg.checked.contains(.StealthPngInfo)
+    assert rep_jpg.checked.contains(.SdDwtDct)
+
+    // 5. Checked-in real examples have zero false watermark detections
     provide { std.sys.SystemFs } {
         let examples: Vec<str> = [
             "tests/fixtures/images/no-manifest.png"

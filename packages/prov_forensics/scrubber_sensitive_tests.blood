@@ -291,3 +291,88 @@ test "sensitive inspector: compressed PNG zTXt prompt and EXIF serial/artist PII
     assert sens.prompts[0u64].text.contains("cyberpunk skyline")
     assert sens.prompts[0u64].text.contains("Seed: 777")
 }
+
+test "sensitive inspector: XMP ignores comments/closing-tags/plain-text, unwraps rdf:Seq/Alt, and enforces 4 MiB inflate cap" {
+    // 1. XMP with commented-out GPS, plain text mentioning "creator", and real rdf:Seq/rdf:Alt containers
+    let xmp = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><!-- exif:GPSLatitude=\"37,46.494N\" exif:GPSLongitude=\"122,25.164W\" --><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:exif=\"http://ns.adobe.com/exif/1.0/\"><dc:title>photo by creator fake</dc:title><dc:creator><rdf:Seq><rdf:li>Alice Photographer</rdf:li></rdf:Seq></dc:creator><exif:UserComment><rdf:Alt><rdf:li xml:lang=\"x-default\">mountain sunrise prompt</rdf:li></rdf:Alt></exif:UserComment></rdf:Description></rdf:RDF></x:xmpmeta>"
+    let xmp_hdr = "http://ns.adobe.com/xap/1.0/"
+    let payload_len = xmp_hdr.len() + 1u64 + xmp.len()
+    let seg_len = (2u64 + payload_len).to_u16()
+    let jpg = std.bytes.Bytes.with_capacity(6u64 + seg_len.to_u64())
+    jpg.push_byte(0xFFu8)
+    jpg.push_byte(0xD8u8)
+    jpg.push_byte(0xFFu8)
+    jpg.push_byte(0xE1u8)
+    jpg.push_u16_be(seg_len)
+    jpg.push_str(xmp_hdr)
+    jpg.push_byte(0x00u8)
+    jpg.push_str(xmp)
+    jpg.push_byte(0xFFu8)
+    jpg.push_byte(0xD9u8)
+    let jpg_vec = std.bytes.Bytes.into_vec(move jpg)
+
+    let sens = inspect_sensitive_local(jpg_vec.view_of())
+    // Commented-out GPS MUST NOT be extracted
+    assert sens.gps is .None
+    // rdf:Alt UserComment extracted
+    assert sens.prompts.len() == 1u64
+    assert sens.prompts[0u64].text == "mountain sunrise prompt"
+    // rdf:Seq dc:creator extracted accurately (not "photo by creator fake")
+    let found_alice = for pf in sens.personal_fields {
+        if pf.key == "creator" && pf.value == "Alice Photographer" { break true }
+    } else {
+        false
+    }
+    assert found_alice
+
+    // 2. Cumulative 4 MiB inflate cap across 6 compressed zTXt chunks of 900 KiB each
+    let img = image.Image { w: 1u32, h: 1u32, pixels: [10u8, 20u8, 30u8, 255u8] }
+    let base_png = image.png_encode(img)?
+    let big_chunk_raw: Vec<u8> = Vec.filled(900_000u64, 65u8)
+    let zdata = std.compress.deflate.deflate_zlib(big_chunk_raw.view_of())
+
+    let cdata = std.bytes.Bytes.with_capacity(12u64 + zdata.len())
+    cdata.push_str("parameters")
+    cdata.push_byte(0u8)
+    cdata.push_byte(0u8)
+    cdata.push_bytes(zdata.view_of())
+    let cdata_vec = std.bytes.Bytes.into_vec(move cdata)
+
+    let png_out = std.bytes.Bytes.with_capacity(base_png.len() + 6u64 * (12u64 + cdata_vec.len()))
+    let iend_pos = base_png.len() - 12u64
+    png_out.push_bytes(base_png[0u64..iend_pos])
+    for _ in 0u64..6u64 {
+        png_out.push_u32_be(cdata_vec.len().to_u32())
+        png_out.push_str("zTXt")
+        png_out.push_bytes(cdata_vec.view_of())
+        png_out.push_u32_be(0u32)
+    }
+    png_out.push_bytes(base_png[iend_pos..base_png.len()])
+    let png_multi = std.bytes.Bytes.into_vec(move png_out)
+
+    let sens_multi = inspect_sensitive_local(png_multi.view_of())
+    // 4 * 900_000 = 3.6 MiB <= 4 MiB, 5th chunk would exceed 4_194_304 so only 4 succeed
+    assert sens_multi.prompts.len() == 4u64
+}
+
+test "scrubber: verify_scrubbed_bytes rejects stale WebP VP8X EXIF/XMP flags" {
+    provide { std.sys.SystemFs } {
+        let wp = std.sys.Fs.read("public/examples/ai-metadata.webp")?
+        let clean = scrub_lossless(wp.view_of())
+        assert clean.result.ok
+        assert verify_scrubbed_bytes(clean.bytes.view_of(), false)
+
+        // Mutate a copy of clean WebP to set stale EXIF bit (0x08) in VP8X flags
+        let stale: Vec<u8> = Vec.with_capacity(clean.bytes.len())
+        for b in clean.bytes { stale.push(b) }
+        assert stale.len() >= 21u64 && starts_with_ascii(stale.view_of(), 12u64, "VP8X")
+        stale[20u64] = stale[20u64] | 0x08u8
+        assert !verify_scrubbed_bytes(stale.view_of(), false)
+
+        // Running scrub_lossless on the stale WebP clears the flag and passes verification
+        let fixed = scrub_lossless(stale.view_of())
+        assert fixed.result.ok
+        assert fixed.result.verified_clean
+        assert verify_scrubbed_bytes(fixed.bytes.view_of(), false)
+    }
+}

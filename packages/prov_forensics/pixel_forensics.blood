@@ -105,8 +105,7 @@ priv fn flatten_rgba_white(img: view image.Image) -> image.Image {
     image.Image { w: img.w, h: img.h, pixels: move out }
 }
 
-priv fn reencode_jpeg_for_ela(img: view image.Image, quality: u32) -> Option<image.Image> {
-    let flat = flatten_rgba_white(img)
+priv fn reencode_flat_jpeg_for_ela(flat: view image.Image, quality: u32) -> Option<image.Image> {
     let encoded: Option<Vec<u8>> = try {
         let jpg = image.jpeg_encode_420(flat, quality)?
         .Some(move jpg)
@@ -1010,10 +1009,12 @@ pub fn analyze_pixel_forensics_from_image(
 
     let indicators: Vec<prov_types.PixelSignalIndicator> = []
 
-    // 1. ELA
-    let ela_opt: Option<prov_types.ElaMetrics> = match reencode_jpeg_for_ela(work_img, ELA_JPEG_QUALITY) {
+    // 1. ELA: composite alpha over white once so transparent PNG/WebP regions
+    // match the white-composited JPEG baseline instead of causing false splice deltas.
+    let flat_work = flatten_rgba_white(work_img)
+    let ela_opt: Option<prov_types.ElaMetrics> = match reencode_flat_jpeg_for_ela(flat_work, ELA_JPEG_QUALITY) {
         .Some(recomp) => {
-            let (em, eind) = compute_ela(work_img, recomp, ELA_JPEG_QUALITY)
+            let (em, eind) = compute_ela(flat_work, recomp, ELA_JPEG_QUALITY)
             indicators.push(move eind)
             .Some(em)
         }
@@ -1719,6 +1720,25 @@ pub fn analyze_recapture(img: view image.Image) -> RecaptureReport {
 /// Compares two decoded images on a bounded aligned grid without mutating inputs.
 pub fn diff_rasters(img_a: view image.Image, img_b: view image.Image) -> PixelDiffReport {
     let dims_match = img_a.w == img_b.w && img_a.h == img_b.h
+    let valid_a = img_a.w > 0u32 && img_a.h > 0u32 && img_a.pixels.len() >= img_a.w.to_u64() * img_a.h.to_u64() * 4u64
+    let valid_b = img_b.w > 0u32 && img_b.h > 0u32 && img_b.pixels.len() >= img_b.w.to_u64() * img_b.h.to_u64() * 4u64
+    if !valid_a || !valid_b {
+        return PixelDiffReport {
+            dimensions_match: dims_match
+            width_a: img_a.w
+            height_a: img_a.h
+            width_b: img_b.w
+            height_b: img_b.h
+            compared_width: 0u32
+            compared_height: 0u32
+            rmse: 0.0
+            psnr_db: 0.0
+            changed_pixels_pct: 0.0
+            mean_delta: 0.0
+            max_delta: 0u32
+            summary: "Cannot compute pixel diff: one or both pixel buffers are empty or truncated."
+        }
+    }
     let (tw, th, _) = compute_bounded_dims(img_a.w, img_a.h, MAX_ANALYSIS_LONG_EDGE)
     let aligned_a = resample_rgba_bilinear(img_a, tw, th)
     let aligned_b = resample_rgba_bilinear(img_b, tw, th)

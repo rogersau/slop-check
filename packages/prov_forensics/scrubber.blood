@@ -481,11 +481,36 @@ priv fn strip_webp_lossless(src: [u8], keep_color_profile: bool) -> Result<RawSt
 // 4. Post-Scrub Clean Verification
 // =========================================================================
 
+priv fn webp_vp8x_flags_clean(bytes: [u8], keep_color_profile: bool) -> bool {
+    if bytes.len() < 12u64 || !starts_with_ascii(bytes, 0u64, "RIFF") || !starts_with_ascii(bytes, 8u64, "WEBP") {
+        return false
+    }
+    let .Some(declared_size) = read_u32_le(bytes, 4u64) else { return false }
+    if declared_size < 4u64 || declared_size > bytes.len() - 8u64 { return false }
+    let riff_end = 8u64 + declared_size
+    let offset = 12u64
+    let chunks = 0u64
+    while offset + 8u64 <= riff_end && chunks < 16_384u64 {
+        chunks = chunks + 1u64
+        let .Some(clen) = read_u32_le(bytes, offset + 4u64) else { return false }
+        if clen > riff_end - (offset + 8u64) { return false }
+        if slice_eq_ascii(bytes, offset, 4u64, "VP8X") && clen >= 10u64 {
+            let flags = bytes[offset + 8u64]
+            // EXIF (0x08) and XMP (0x04) bits must both be clear
+            if (flags & 0x0Cu8) != 0u8 { return false }
+            // ICC bit (0x20) must be clear when color profile was not retained
+            if !keep_color_profile && (flags & 0x20u8) != 0u8 { return false }
+        }
+        offset = offset + 8u64 + clen + (clen & 1u64)
+    }
+    true
+}
+
 /// Re-scans container bytes to confirm zero metadata, C2PA, GPS, prompt,
-/// comment, or trailing blocks remain.
+/// personal PII, comment, trailing blocks, or stale WebP VP8X flags remain.
 pub fn verify_scrubbed_bytes(bytes: [u8], keep_color_profile: bool) -> bool {
     let .Some(fmt) = detect_scrub_format(bytes) else { return false }
-    match fmt {
+    let container_clean = match fmt {
         .Jpeg => match strip_jpeg_lossless(bytes, keep_color_profile) {
             .Ok(res) => res.removed_blocks.is_empty()
             .Err(_) => false
@@ -495,11 +520,14 @@ pub fn verify_scrubbed_bytes(bytes: [u8], keep_color_profile: bool) -> bool {
             .Err(_) => false
         }
         .Webp => match strip_webp_lossless(bytes, keep_color_profile) {
-            .Ok(res) => res.removed_blocks.is_empty()
+            .Ok(res) => res.removed_blocks.is_empty() && webp_vp8x_flags_clean(bytes, keep_color_profile)
             .Err(_) => false
         }
         .Avif => false
     }
+    if !container_clean { return false }
+    let sens = inspect_sensitive_local(bytes)
+    sens.gps is .None && sens.prompts.is_empty() && sens.personal_fields.is_empty()
 }
 
 // =========================================================================

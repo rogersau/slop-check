@@ -276,3 +276,47 @@ test "pixel forensics: flat uniform, tiny images, malformed bytes, and WebP/PNG 
         assert rep_png.indicators.len() == 5u64
     }
 }
+
+test "pixel forensics: transparent PNG does not trigger false ELA splice and diff_rasters guards bad inputs" {
+    // 1. Transparent PNG: half fully transparent (0,0,0,0), half soft gray opaque (200,200,200,255)
+    let trans_pix: Vec<u8> = Vec.with_capacity(96u64 * 96u64 * 4u64)
+    for y in 0u64..96u64 {
+        for x in 0u64..96u64 {
+            if x < 48u64 {
+                trans_pix.push(0u8)
+                trans_pix.push(0u8)
+                trans_pix.push(0u8)
+                trans_pix.push(0u8)
+            } else {
+                trans_pix.push(200u8)
+                trans_pix.push(200u8)
+                trans_pix.push(200u8)
+                trans_pix.push(255u8)
+            }
+        }
+    }
+    let trans_img = image.Image { w: 96u32, h: 96u32, pixels: move trans_pix }
+    let trans_png = image.png_encode(trans_img)?
+    let rep_trans = analyze_pixel_forensics(trans_png.view_of())
+    assert rep_trans.analyzed
+    if rep_trans.ela is .Some(e) {
+        // Without white-flattening both sides, transparent (0,0,0,0) vs JPEG (255,255,255) gave mean_error > 120!
+        assert e.mean_error < 5.0
+    } else {
+        assert false
+    }
+    assert rep_trans.indicators[0u64].id == "ela-splice"
+    assert rep_trans.indicators[0u64].status != .Elevated
+
+    // 2. diff_rasters safely handles zero-dim and truncated-pixel images without panic
+    let zero_img = image.Image { w: 0u32, h: 0u32, pixels: [] }
+    let valid_img = image.Image { w: 2u32, h: 2u32, pixels: Vec.filled(16u64, 100u8) }
+    let trunc_img = image.Image { w: 4u32, h: 4u32, pixels: [1u8, 2u8, 3u8] }
+
+    let d1 = diff_rasters(zero_img, valid_img)
+    assert d1.compared_width == 0u32 && d1.compared_height == 0u32
+    let d2 = diff_rasters(valid_img, zero_img)
+    assert d2.compared_width == 0u32 && d2.compared_height == 0u32
+    let d3 = diff_rasters(trunc_img, valid_img)
+    assert d3.compared_width == 0u32 && d3.compared_height == 0u32
+}

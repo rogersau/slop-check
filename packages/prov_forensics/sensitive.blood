@@ -232,76 +232,269 @@ priv fn parse_xmp_coordinate(raw: str) -> Option<f64> {
     .Some(if hemi_neg { -std.f64.abs(v) } else { v })
 }
 
-priv fn find_xmp_local_value(xml: str, local_name: str) -> Option<str> {
-    let lower_xml = std.text.ascii_lower_str(xml)
-    let lower_key = std.text.ascii_lower_str(local_name)
-    let klen = lower_key.len()
-    let pos = 0u64
+priv fn is_xml_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
 
-    while pos < lower_xml.len() {
-        let found: Option<u64> = try {
-            .Some(lower_xml.find_from(lower_key, pos)?)
+priv fn is_xml_name_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+}
+
+priv fn strip_xml_comments(xml: str) -> str {
+    let n = xml.len()
+    let out = std.text.Builder.with_capacity(n)
+    let pos = 0u64
+    while pos < n {
+        if pos + 4u64 <= n
+            && xml.byte(pos) == 60u8
+            && xml.byte(pos + 1u64) == 33u8
+            && xml.byte(pos + 2u64) == 45u8
+            && xml.byte(pos + 3u64) == 45u8
+        {
+            let close: Option<u64> = try {
+                .Some(xml.find_from("-->", pos + 4u64)?)
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                }
+            }
+            match close {
+                .Some(end_idx) => { pos = end_idx + 3u64 }
+                .None => break
+            }
+            continue
+        }
+        let next_comment: Option<u64> = try {
+            .Some(xml.find_from("<!--", pos)?)
         } catch {
             err => {
                 let _ = err
                 .None
             }
         }
-        let .Some(idx) = found else { break }
-        let after = idx + klen
-        // Ensure preceded by ':' or '<' or whitespace
-        let valid_prev = idx == 0u64
-            || lower_xml.byte(idx - 1u64) == 58u8
-            || lower_xml.byte(idx - 1u64) == 60u8
-            || lower_xml.byte(idx - 1u64) == 32u8
-            || lower_xml.byte(idx - 1u64) == 10u8
-            || lower_xml.byte(idx - 1u64) == 9u8
+        let chunk_end = match next_comment {
+            .Some(ci) => ci
+            .None => n
+        }
+        if chunk_end > pos {
+            out.push_str(xml[pos..chunk_end])
+        }
+        pos = chunk_end
+    }
+    out.finish()
+}
 
-        if valid_prev && after < xml.len() {
-            // Skip spaces
-            let cur = after
-            while cur < xml.len() && (xml.byte(cur) == 32u8 || xml.byte(cur) == 9u8) {
-                cur = cur + 1u64
+priv fn xml_local_name_matches(full_name: str, local_lower: str) -> bool {
+    let n = full_name.len()
+    if n == 0u64 { return false }
+    let start = 0u64
+    for i in 0u64..n {
+        if full_name.byte(i) == 58u8 {
+            start = i + 1u64
+        }
+    }
+    if start >= n { return false }
+    let local_part = full_name[start..n]
+    std.text.eq_ignore_ascii_case(local_part, local_lower)
+}
+
+/// Finds the end `>` of an XML opening tag starting at `lt_pos`, respecting quotes.
+priv fn find_tag_close(xml: str, lt_pos: u64) -> Option<u64> {
+    let n = xml.len()
+    let pos = lt_pos + 1u64
+    let in_quote: u8 = 0u8
+    while pos < n {
+        let b = xml.byte(pos)
+        if in_quote != 0u8 {
+            if b == in_quote { in_quote = 0u8 }
+        } else if b == 34u8 || b == 39u8 {
+            in_quote = b
+        } else if b == 62u8 {
+            return .Some(pos)
+        }
+        pos = pos + 1u64
+    }
+    .None
+}
+
+/// Searches attributes inside an opening tag slice (`tag_inner` = between tag name and `>`).
+priv fn find_attr_in_opening_tag(tag_inner: str, local_lower: str) -> Option<str> {
+    let n = tag_inner.len()
+    let pos = 0u64
+    while pos < n {
+        while pos < n && is_xml_ws(tag_inner.byte(pos)) { pos = pos + 1u64 }
+        if pos >= n || tag_inner.byte(pos) == 47u8 { break }
+        let name_start = pos
+        while pos < n && (is_xml_name_byte(tag_inner.byte(pos)) || tag_inner.byte(pos) == 58u8) {
+            pos = pos + 1u64
+        }
+        let name_end = pos
+        while pos < n && is_xml_ws(tag_inner.byte(pos)) { pos = pos + 1u64 }
+        if pos >= n || tag_inner.byte(pos) != 61u8 {
+            // Malformed/valueless token; advance safely
+            if pos == name_start { pos = pos + 1u64 }
+            continue
+        }
+        pos = pos + 1u64
+        while pos < n && is_xml_ws(tag_inner.byte(pos)) { pos = pos + 1u64 }
+        if pos >= n { break }
+        let q = tag_inner.byte(pos)
+        if q != 34u8 && q != 39u8 {
+            pos = pos + 1u64
+            continue
+        }
+        let vstart = pos + 1u64
+        let vend = vstart
+        while vend < n && tag_inner.byte(vend) != q { vend = vend + 1u64 }
+        if vend >= n { break }
+        if name_end > name_start && xml_local_name_matches(tag_inner[name_start..name_end], local_lower) {
+            let val = sanitize_multiline(tag_inner[vstart..vend])
+            if !val.is_empty() { return .Some(move val) }
+        }
+        pos = vend + 1u64
+    }
+    .None
+}
+
+/// Extracts text from `<rdf:li ...>...</rdf:li>` items inside an RDF Seq/Bag/Alt body.
+priv fn extract_rdf_list_items(body: str) -> Option<str> {
+    let items: Vec<str> = []
+    let n = body.len()
+    let pos = 0u64
+    while pos < n && items.len() < 16u64 {
+        let lt_opt: Option<u64> = try {
+            .Some(body.find_from("<", pos)?)
+        } catch {
+            err => {
+                let _ = err
+                .None
             }
-            // Attribute form: key="value" or key='value'
-            if cur < xml.len() && xml.byte(cur) == 61u8 {
-                cur = cur + 1u64
-                while cur < xml.len() && (xml.byte(cur) == 32u8 || xml.byte(cur) == 9u8) {
-                    cur = cur + 1u64
+        }
+        let .Some(lt) = lt_opt else { break }
+        let .Some(gt) = find_tag_close(body, lt) else { break }
+        if lt + 1u64 < gt && body.byte(lt + 1u64) != 47u8 && body.byte(lt + 1u64) != 33u8 && body.byte(lt + 1u64) != 63u8 {
+            let ns = lt + 1u64
+            let ne = ns
+            while ne < gt && (is_xml_name_byte(body.byte(ne)) || body.byte(ne) == 58u8) {
+                ne = ne + 1u64
+            }
+            let self_closing = gt > lt + 1u64 && body.byte(gt - 1u64) == 47u8
+            if !self_closing && ne > ns && xml_local_name_matches(body[ns..ne], "li") {
+                let text_start = gt + 1u64
+                let close_lt_opt: Option<u64> = try {
+                    .Some(body.find_from("<", text_start)?)
+                } catch {
+                    err => {
+                        let _ = err
+                        .None
+                    }
                 }
-                if cur < xml.len() && (xml.byte(cur) == 34u8 || xml.byte(cur) == 39u8) {
-                    let quote = xml.byte(cur)
-                    let vstart = cur + 1u64
-                    let vend = vstart
-                    while vend < xml.len() && xml.byte(vend) != quote {
-                        vend = vend + 1u64
+                if close_lt_opt is .Some(clt) {
+                    if clt > text_start {
+                        let item = sanitize_multiline(body[text_start..clt])
+                        if !item.is_empty() {
+                            items.push(move item)
+                        }
                     }
-                    if vend > vstart && vend < xml.len() {
-                        let val = sanitize_multiline(xml[vstart..vend].clone())
-                        if !val.is_empty() { return .Some(move val) }
-                    }
+                    pos = clt
+                    continue
                 }
             }
-            // Element form: <ns:key ...>value</ns:key>
-            if cur < xml.len() && (xml.byte(cur) == 62u8 || xml.byte(cur) == 32u8) {
-                let gt = cur
-                while gt < xml.len() && xml.byte(gt) != 62u8 {
-                    gt = gt + 1u64
+        }
+        pos = gt + 1u64
+    }
+    if items.is_empty() { return .None }
+    .Some(std.text.join(items, ", "))
+}
+
+/// Finds a matching closing tag `</[prefix:]local_name>` starting at `start_pos`.
+priv fn find_closing_element(xml: str, start_pos: u64, local_lower: str) -> Option<u64> {
+    let n = xml.len()
+    let pos = start_pos
+    while pos < n {
+        let lt_opt: Option<u64> = try {
+            .Some(xml.find_from("</", pos)?)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            }
+        }
+        let .Some(lt) = lt_opt else { return .None }
+        let .Some(gt) = find_tag_close(xml, lt) else { return .None }
+        let ns = lt + 2u64
+        let ne = ns
+        while ne < gt && (is_xml_name_byte(xml.byte(ne)) || xml.byte(ne) == 58u8) {
+            ne = ne + 1u64
+        }
+        if ne > ns && xml_local_name_matches(xml[ns..ne], local_lower) {
+            return .Some(lt)
+        }
+        pos = gt + 1u64
+    }
+    .None
+}
+
+priv fn find_xmp_local_value(xml: str, local_name: str) -> Option<str> {
+    let clean = strip_xml_comments(xml)
+    let local_lower = std.text.ascii_lower_str(local_name)
+    let n = clean.len()
+    let pos = 0u64
+
+    while pos < n {
+        let lt_opt: Option<u64> = try {
+            .Some(clean.find_from("<", pos)?)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            }
+        }
+        let .Some(lt) = lt_opt else { break }
+        let .Some(gt) = find_tag_close(clean, lt) else { break }
+
+        if lt + 1u64 < gt {
+            let first = clean.byte(lt + 1u64)
+            // Only inspect opening tags (skip closing </...>, decls <!...>, PIs <?...>)
+            if first != 47u8 && first != 33u8 && first != 63u8 {
+                let ns = lt + 1u64
+                let ne = ns
+                while ne < gt && (is_xml_name_byte(clean.byte(ne)) || clean.byte(ne) == 58u8) {
+                    ne = ne + 1u64
                 }
-                if gt < xml.len() && (gt == 0u64 || xml.byte(gt - 1u64) != 47u8) {
-                    let vstart = gt + 1u64
-                    let vend = vstart
-                    while vend < xml.len() && xml.byte(vend) != 60u8 {
-                        vend = vend + 1u64
+                if ne > ns {
+                    // 1. Check attributes inside this opening tag
+                    if ne < gt {
+                        if find_attr_in_opening_tag(clean[ne..gt], local_lower) is .Some(attr_val) {
+                            return .Some(move attr_val)
+                        }
                     }
-                    if vend > vstart {
-                        let val = sanitize_multiline(xml[vstart..vend].clone())
-                        if !val.is_empty() { return .Some(move val) }
+                    // 2. Check if the element tag itself matches `local_name`
+                    let self_closing = clean.byte(gt - 1u64) == 47u8
+                    if !self_closing && xml_local_name_matches(clean[ns..ne], local_lower) {
+                        let body_start = gt + 1u64
+                        if find_closing_element(clean, body_start, local_lower) is .Some(close_lt) {
+                            let body = clean[body_start..close_lt]
+                            if body.contains("<") {
+                                if extract_rdf_list_items(body) is .Some(list_val) {
+                                    return .Some(move list_val)
+                                }
+                            } else {
+                                let val = sanitize_multiline(body)
+                                if !val.is_empty() { return .Some(move val) }
+                            }
+                        }
                     }
                 }
             }
         }
-        pos = after
+        pos = gt + 1u64
     }
     .None
 }
@@ -673,8 +866,9 @@ priv fn extract_xmp_pii_and_prompts(
     }
 }
 
-priv fn inflate_png_text_bounded(compressed: [u8]) -> Option<Vec<u8>> {
-    let opts = std.compress.deflate.Options { max_out: MAX_SENSITIVE_CHUNK_BYTES }
+priv fn inflate_png_text_bounded(compressed: [u8], max_out: u64) -> Option<Vec<u8>> {
+    if max_out == 0u64 { return .None }
+    let opts = std.compress.deflate.Options { max_out: max_out }
     try {
         let out = std.compress.deflate.inflate_zlib(compressed, opts)?
         .Some(move out)
@@ -707,13 +901,18 @@ pub fn inspect_sensitive_local(bytes: [u8]) -> prov_types.SensitiveLocalDetails 
         }
     }
 
-    // 2. PNG text prompts (tEXt, zTXt, iTXt with bounded zlib inflate)
+    // 2. PNG text prompts (tEXt, zTXt, iTXt with 1 MiB per-field & 4 MiB cumulative inflate caps)
+    let total_inflated: u64 = 0u64
     for pt in blocks.png_texts {
         if prompts.len() >= MAX_PROMPT_ITEMS { break }
         if !is_prompt_keyword(pt.keyword) { continue }
         let raw_slice = bytes[pt.start..pt.end]
         if pt.compressed {
-            if inflate_png_text_bounded(raw_slice) is .Some(inflated) {
+            if total_inflated >= prov_types.MAX_METADATA_TOTAL_BYTES { continue }
+            let remaining = prov_types.MAX_METADATA_TOTAL_BYTES - total_inflated
+            let field_cap = std.num.min<u64>(MAX_SENSITIVE_CHUNK_BYTES, remaining)
+            if inflate_png_text_bounded(raw_slice, field_cap) is .Some(inflated) {
+                total_inflated = total_inflated + inflated.len()
                 if inflated.len() > 0u64 && inflated.len() <= MAX_SENSITIVE_CHUNK_BYTES {
                     push_prompt(mut prompts, PromptDraft {
                         source: "PNG text"

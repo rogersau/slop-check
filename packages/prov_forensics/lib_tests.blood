@@ -265,4 +265,21 @@ test "phash and exif thumbnail: malformed, empty, solid-color, and rejected IFD1
     let rep_bad = analyze_exif_thumbnail(bad_file.view_of())
     assert !rep_bad.present
     assert rep_bad.verdict == .Unavailable
+
+    // Very dark image (luma <= 1.0) vs dark thumbnail (luma 1/255 higher) must NOT mis-scale MAD to 1.0
+    let dark_main_pix: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 0u8)
+    for i in 0u64..(64u64 * 64u64) { dark_main_pix[i * 4u64 + 3u64] = 255u8 }
+    let dark_thumb_pix: Vec<u8> = Vec.filled(32u64 * 32u64 * 4u64, 1u8)
+    for i in 0u64..(32u64 * 32u64) { dark_thumb_pix[i * 4u64 + 3u64] = 255u8 }
+    let dark_main_jpg = image.jpeg_encode_420(image.Image { w: 64u32, h: 64u32, pixels: move dark_main_pix }, 95u32)?
+    let dark_thumb_jpg = image.jpeg_encode_420(image.Image { w: 32u32, h: 32u32, pixels: move dark_thumb_pix }, 95u32)?
+    let dark_file = inject_exif_ifd1_thumbnail(dark_main_jpg.view_of(), dark_thumb_jpg.view_of())
+    let rep_dark = analyze_exif_thumbnail(dark_file.view_of())
+    assert rep_dark.present
+    assert rep_dark.verdict == .Matches
+    if rep_dark.luma_mad is .Some(mad) {
+        assert mad < 0.02
+    } else {
+        assert false
+    }
 }

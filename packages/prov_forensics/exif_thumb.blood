@@ -344,7 +344,13 @@ pub fn analyze_exif_thumbnail(bytes: [u8]) -> prov_types.ExifThumbnailReport {
 
     let main_8x8 = resample_luma_bilinear(main_luma.view_of(), main_img.w, main_img.h, 8u32, 8u32)
     let thumb_8x8 = resample_luma_bilinear(thumb_luma.view_of(), thumb_img.w, thumb_img.h, 8u32, 8u32)
-    let luma_mad = compute_luma_grid_mad(main_8x8.view_of(), thumb_8x8.view_of())
+    // Always normalize [0..255] luma samples to [0..1] before MAD so very dark
+    // images (all luma <= 1.0) are never mis-scaled by 255x.
+    let main_norm: Vec<f64> = Vec.with_capacity(main_8x8.len())
+    for v in main_8x8 { main_norm.push(v / 255.0) }
+    let thumb_norm: Vec<f64> = Vec.with_capacity(thumb_8x8.len())
+    for v in thumb_8x8 { thumb_norm.push(v / 255.0) }
+    let luma_mad = compute_luma_grid_mad(main_norm.view_of(), thumb_norm.view_of())
 
     let (verdict, summary) = classify_thumbnail_verdict(
         main_img.w,
