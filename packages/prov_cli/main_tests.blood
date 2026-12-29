@@ -1,9 +1,1308 @@
 namespace prov_cli
 
-test "prov_cli smoke: banner and workspace wiring" {
-    assert banner().contains("image-provenance")
-    let h = prov_domain.default_no_signals_headline()
-    assert h.kind == prov_types.HeadlineKind.NoSignals
-    let c = prov_c2pa.empty_report()
-    assert !c.manifest_present
+// Comprehensive end-to-end 32-fixture golden-oracle parity and CLI integration test suite.
+
+priv struct OracleExpect {
+    path: str
+    bytes: u64
+    sha256: str
+    format: prov_types.ImageFormat
+    width: u32
+    height: u32
+    preview_ok: bool = true
+    parity_headline: prov_types.HeadlineKind
+    parity_tier: prov_types.SignalFusionTier
+    prod_c2pa_headline: prov_types.HeadlineKind
+    prod_c2pa_tier: prov_types.SignalFusionTier
+    prod_c2pa_trust: prov_types.C2paTrustStatus = .NotPresent
+    privacy_risk: prov_types.PrivacyRiskLevel
+    gen_status: prov_types.GeneratorAttributionStatus = .None
+    camera_title: Option<str> = .None
+    delivery_clues: Vec<str> = []
+    has_gps: bool = false
+    prompt_count: u64 = 0u64
+    redaction_secrets: Vec<str> = []
+    expect_jpeg_fp: bool = false
+}
+
+priv fn all_32_oracle_cases() -> Vec<OracleExpect> {
+    [
+        // 01
+        OracleExpect {
+            path: "tests/fixtures/images/no-manifest.png"
+            bytes: 12420u64
+            sha256: "3883ded45e3230e120d4b0c1f94fc724271ca876b841ed03344f9feed819ed52"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .NoSignals
+            prod_c2pa_tier: .NoSignals
+            prod_c2pa_trust: .NotPresent
+            privacy_risk: .Clear
+        }
+        // 02
+        OracleExpect {
+            path: "tests/fixtures/images/ai-claim-test-root.png"
+            bytes: 29851u64
+            sha256: "112981a2caf6af99094f3965b0dcf5e5f5d03620af072e965768f5bd1acc94e9"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            prod_c2pa_trust: .ValidUntrusted
+            privacy_risk: .Clear
+        }
+        // 03
+        OracleExpect {
+            path: "tests/fixtures/images/capture-claim-test-root.png"
+            bytes: 29848u64
+            sha256: "e1679f044ebe38dc16c8f38d385cd26257d2ff5812174eed7bf40de90ce4f87c"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .Credentials
+            prod_c2pa_tier: .NoSignals
+            prod_c2pa_trust: .ValidUntrusted
+            privacy_risk: .Clear
+        }
+        // 04
+        OracleExpect {
+            path: "tests/fixtures/images/corrupted-asset.png"
+            bytes: 29851u64
+            sha256: "285caccf08b6555797ff1ea4629d2d29dd9294be0fea30807ec9877eef12919e"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .UnverifiedCredentials
+            prod_c2pa_tier: .Incomplete
+            prod_c2pa_trust: .Invalid
+            privacy_risk: .Clear
+        }
+        // 05
+        OracleExpect {
+            path: "tests/fixtures/images/contradictory-claim-test-root.png"
+            bytes: 29965u64
+            sha256: "c366494a9e4736c6fba3ca21d46971b116b5cb9378a085b25393fd71ed7add4f"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            prod_c2pa_trust: .ValidUntrusted
+            privacy_risk: .Clear
+        }
+        // 06 (without C2PA, malformed XMP triggers Wave-1 partial-coverage Incomplete finding;
+        //     with C2PA enabled, remote-manifest detection yields UnverifiedCredentials + Incomplete)
+        OracleExpect {
+            path: "tests/fixtures/images/remote-manifest.png"
+            bytes: 12846u64
+            sha256: "2354ade0f36bde50b29bdcf6ea74e44321e137d8728c0ad0ccdb3b07ea2ad6ac"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            parity_headline: .Incomplete
+            parity_tier: .Incomplete
+            prod_c2pa_headline: .UnverifiedCredentials
+            prod_c2pa_tier: .Incomplete
+            prod_c2pa_trust: .Incomplete
+            privacy_risk: .Clear
+            redaction_secrets: ["example.invalid"]
+        }
+        // 07
+        OracleExpect {
+            path: "tests/fixtures/images/metadata-ai-tool.png"
+            bytes: 12470u64
+            sha256: "33d8df1de8ae8f69638c5a080e79734c72354f248a3035f79c18e1a4d2ecaf58"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Low
+            gen_status: .AttributedClue
+        }
+        // 08
+        OracleExpect {
+            path: "tests/fixtures/images/metadata-edit-tool.png"
+            bytes: 12481u64
+            sha256: "16a1433afe43055333cc3dd84141d2a69a25865d655595ca8ea00d7255e13f58"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .NoSignals
+            prod_c2pa_tier: .NoSignals
+            privacy_risk: .Low
+        }
+        // 09
+        OracleExpect {
+            path: "tests/fixtures/images/metadata-params.png"
+            bytes: 12503u64
+            sha256: "8a8da33385de2236e8348b9985de4b92feb4fec3285e5d3bc6a16f39e3f22586"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Medium
+            gen_status: .AttributedClue
+            prompt_count: 1u64
+            redaction_secrets: ["<script>window.__pwned=1</script>", "__pwned"]
+        }
+        // 10
+        OracleExpect {
+            path: "tests/fixtures/images/metadata-workflow.png"
+            bytes: 12472u64
+            sha256: "3ebc6d94b7530729b790f82f5063b7400d06c615c19ac98c256b367299cbbf85"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Medium
+            gen_status: .AttributedClue
+            prompt_count: 1u64
+            redaction_secrets: ["KSampler"]
+        }
+        // 11
+        OracleExpect {
+            path: "tests/fixtures/images/metadata-unsigned-software.png"
+            bytes: 12498u64
+            sha256: "224b27fa8593c1f14fce3156e8e3c471ba39a981d29a5b94e657d41f4a1a4896"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .NoSignals
+            prod_c2pa_tier: .NoSignals
+            privacy_risk: .Low
+        }
+        // 12
+        OracleExpect {
+            path: "tests/fixtures/images/large-dimensions.png"
+            bytes: 65u64
+            sha256: "78fdcc93a21e95dc9140ced627930729dd0d74c2e026de900ac6e12bd409b8db"
+            format: .Png
+            width: 6000u32
+            height: 3000u32
+            preview_ok: false
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .NoSignals
+            prod_c2pa_tier: .NoSignals
+            privacy_risk: .Clear
+        }
+        // 13
+        OracleExpect {
+            path: "tests/fixtures/images/jpeg-exif-a1111.jpg"
+            bytes: 556u64
+            sha256: "e1a8b250ef4faf3b6dd8f5f56be08304fe6b1b2683e33052e135705ada1f3bc7"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Medium
+            gen_status: .AttributedClue
+            prompt_count: 1u64
+            redaction_secrets: ["SECRET_A1111_PROMPT_TOKEN", "__a1111_xss"]
+            expect_jpeg_fp: true
+        }
+        // 14
+        OracleExpect {
+            path: "tests/fixtures/images/jpeg-exif-comfyui-unicode.jpg"
+            bytes: 757u64
+            sha256: "5c578fee73b9bfaace095bf532d1728a41c7a1b0d5d8b72a246c1db9540f6101"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Medium
+            gen_status: .AttributedClue
+            prompt_count: 1u64
+            redaction_secrets: ["SECRET_COMFY_UNICODE_PROMPT", "__comfy_xss"]
+            expect_jpeg_fp: true
+        }
+        // 15
+        OracleExpect {
+            path: "tests/fixtures/images/jpeg-iptc-ai.jpg"
+            bytes: 703u64
+            sha256: "942dd700bed3449107bf864c719aa2dcc927e0db86d2856df967747b23b01409"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Clear
+            expect_jpeg_fp: true
+        }
+        // 16
+        OracleExpect {
+            path: "tests/fixtures/images/jpeg-iptc-capture.jpg"
+            bytes: 694u64
+            sha256: "29b4c9885c40da1e13af0691e5a8732d34306be7143091a2569a4c3742b8e7b9"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .NoSignals
+            prod_c2pa_tier: .NoSignals
+            privacy_risk: .Clear
+            expect_jpeg_fp: true
+        }
+        // 17
+        OracleExpect {
+            path: "tests/fixtures/images/webp-exif-flux.webp"
+            bytes: 98u64
+            sha256: "503eba9f2bab716d0599f0a5e1f3e20ede94e0298a2afa1e1a60013d7266b924"
+            format: .Webp
+            width: 64u32
+            height: 64u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Low
+            gen_status: .AttributedClue
+        }
+        // 18
+        OracleExpect {
+            path: "tests/fixtures/images/webp-xmp-iptc-ai-edit.webp"
+            bytes: 430u64
+            sha256: "eee84fb07f3a7c7709e383002ad768a66bc2ca3b0fdf1545d2d930d056cf803a"
+            format: .Webp
+            width: 64u32
+            height: 64u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Clear
+        }
+        // 19
+        OracleExpect {
+            path: "tests/fixtures/images/avif-exif-midjourney.avif"
+            bytes: 335u64
+            sha256: "771d6a85c9935a17f1720ec0c9cf299692d239d4afd082befe801ed06215e262"
+            format: .Avif
+            width: 64u32
+            height: 64u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Low
+            gen_status: .AttributedClue
+        }
+        // 20
+        OracleExpect {
+            path: "tests/fixtures/images/avif-xmp-iptc-ai.avif"
+            bytes: 663u64
+            sha256: "7368a39e54f0773b44194cd9bcda12ffe9eb603288953b2783cc1f9aa54e47c7"
+            format: .Avif
+            width: 64u32
+            height: 64u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Clear
+        }
+        // 21
+        OracleExpect {
+            path: "tests/fixtures/images/png-invokeai-metadata.png"
+            bytes: 12554u64
+            sha256: "606493ab97a591929a69207680c72ae63f89f9cff0ef265f54805703c5d891b4"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Medium
+            gen_status: .AttributedClue
+            prompt_count: 1u64
+            redaction_secrets: ["SECRET_INVOKEAI_PROMPT_TOKEN", "__invoke_xss"]
+        }
+        // 22
+        OracleExpect {
+            path: "tests/fixtures/images/png-sui-params.png"
+            bytes: 12553u64
+            sha256: "0fbfb8ac8da3e67aa66b9960a3d407f8ebfa9a21f72401b69a066b7db89a8167"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Medium
+            gen_status: .AttributedClue
+            prompt_count: 1u64
+            redaction_secrets: ["SECRET_SWARMUI_PROMPT_TOKEN", "__sui_xss"]
+        }
+        // 23
+        OracleExpect {
+            path: "tests/fixtures/images/jpeg-camera-leica-gps.jpg"
+            bytes: 660u64
+            sha256: "4c8b82070169f035f93dfeaa1ffc9a8a311e9cea20b6ede8b63bc6afd24e712d"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .NoSignals
+            prod_c2pa_tier: .NoSignals
+            privacy_risk: .High
+            camera_title: .Some("Shot on LEICA M11-P")
+            has_gps: true
+            redaction_secrets: ["GPSLatitude", "-33.868611", "151.209167"]
+            expect_jpeg_fp: true
+        }
+        // 24
+        OracleExpect {
+            path: "tests/fixtures/images/jpeg-edit-photoshop-lightroom.jpg"
+            bytes: 689u64
+            sha256: "ac9c465f0bc0d4b2feaa6a355d7592416622d5ed97d415c911691e8995c8a4ab"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .NoSignals
+            prod_c2pa_tier: .NoSignals
+            privacy_risk: .Low
+            expect_jpeg_fp: true
+        }
+        // 25
+        OracleExpect {
+            path: "tests/fixtures/images/png-retina-screenshot.png"
+            bytes: 37104u64
+            sha256: "398214cbd6c4c326e3e823a8579e2d544a8f9a91897467db011afb1d65f32ba7"
+            format: .Png
+            width: 128u32
+            height: 96u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .NoSignals
+            prod_c2pa_tier: .NoSignals
+            privacy_risk: .Clear
+            delivery_clues: ["retina-screenshot"]
+        }
+        // 26
+        OracleExpect {
+            path: "tests/fixtures/images/jpeg-stripped-1080.jpg"
+            bytes: 28575u64
+            sha256: "ecc870bc0c60158e2e4216013a43dadf1583697ea4923b4858bbe24b0f2c1e84"
+            format: .Jpeg
+            width: 1080u32
+            height: 720u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .NoSignals
+            prod_c2pa_tier: .NoSignals
+            privacy_risk: .Clear
+            delivery_clues: ["stripped-reencode"]
+            expect_jpeg_fp: true
+        }
+        // 27
+        OracleExpect {
+            path: "tests/fixtures/images/jpeg-iptc-ai-credit.jpg"
+            bytes: 368u64
+            sha256: "f75fab030fe204bfa1a3f524c159a32c0fd4d19aca09f94ea9e65c5877670572"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Clear
+            gen_status: .AttributedClue
+            expect_jpeg_fp: true
+        }
+        // 28
+        OracleExpect {
+            path: "tests/fixtures/images/jpeg-iptc-ai-credit-edit.jpg"
+            bytes: 373u64
+            sha256: "512208da76423bab42f9457a498b746c0e0a3f105ef22bfdbf3fbe1a810beb2d"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Clear
+            expect_jpeg_fp: true
+        }
+        // 29
+        OracleExpect {
+            path: "public/examples/signed-photo.jpg"
+            bytes: 178709u64
+            sha256: "cafc48c53e651f7ba4622d1f72783827074211e42b9634cc863ec3be3c7651b3"
+            format: .Jpeg
+            width: 1024u32
+            height: 683u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .Credentials
+            prod_c2pa_tier: .NoSignals
+            prod_c2pa_trust: .ValidUntrusted
+            privacy_risk: .Clear
+            expect_jpeg_fp: true
+        }
+        // 30
+        OracleExpect {
+            path: "public/examples/ai-metadata.webp"
+            bytes: 44344u64
+            sha256: "8e0f978bedcb0d3658f3d18060bf72c1f8bba638ab4fb412676552bfa3240d5f"
+            format: .Webp
+            width: 512u32
+            height: 512u32
+            parity_headline: .AiRelated
+            parity_tier: .PossibleAiSignals
+            prod_c2pa_headline: .AiRelated
+            prod_c2pa_tier: .PossibleAiSignals
+            privacy_risk: .Low
+            gen_status: .AttributedClue
+        }
+        // 31
+        OracleExpect {
+            path: "public/examples/unmarked-ai.webp"
+            bytes: 136076u64
+            sha256: "5cedd932471ae12a16be2d9f93ec245026df76742a5509dc7dc6e95d82e49177"
+            format: .Webp
+            width: 1024u32
+            height: 1024u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .NoSignals
+            prod_c2pa_tier: .NoSignals
+            privacy_risk: .Clear
+            delivery_clues: ["stripped-reencode"]
+        }
+        // 32
+        OracleExpect {
+            path: "public/examples/unmarked-photo.png"
+            bytes: 240512u64
+            sha256: "596aa1e7cb875eb79f437e310381d26b338a81c2da23439704a73c4651e8c4bb"
+            format: .Png
+            width: 451u32
+            height: 300u32
+            parity_headline: .NoSignals
+            parity_tier: .NoSignals
+            prod_c2pa_headline: .NoSignals
+            prod_c2pa_tier: .NoSignals
+            privacy_risk: .Low
+        }
+    ]
+}
+
+// ============================================================================
+// 1. End-to-End 32-Fixture Full-Pipeline Golden-Oracle Parity Tests
+// ============================================================================
+
+test "e2e 32-fixture parity: fast local pipeline and prod-anchor C2PA pipeline match golden_oracle.json" {
+    provide { std.sys.SystemFs } {
+        let cases = all_32_oracle_cases()
+        assert cases.len() == 32u64
+        assert default_corpus_paths().len() == 32u64
+
+        let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
+        assert prov_c2pa.parse_pem_certificate_count(prod_pem.view_of()) == 30u32
+        let prod_snap = trust_snapshot_from_pem(prod_pem.view_of(), DEFAULT_TRUST_PEM_PATH)
+        assert prod_snap.sha256 == prov_types.TRUST_SNAPSHOT_SHA256
+        assert prod_snap.certificate_count == 30u32
+
+        let total_bytes = 0u64
+        let ai_meta_count = 0u32
+        let gen_attr_count = 0u32
+        let jpeg_fp_count = 0u32
+        let gps_count = 0u32
+        let prompt_file_count = 0u32
+
+        for idx in 0u64..cases.len() {
+            let c = cases[idx]
+            assert default_corpus_paths()[idx] == c.path
+
+            let raw = std.sys.Fs.read(c.path)?
+            assert raw.len() == c.bytes
+            total_bytes = total_bytes + raw.len()
+
+            let sha_before = prov_formats.sha256_hex(raw.view_of())
+            assert sha_before == c.sha256
+
+            // (A) Parity local pipeline (exact incumbent Node apples-to-apples mode)
+            let parity_opts = fast_local_no_c2pa_options()
+            parity_opts.scan_id = "parity-$idx"
+            let parity_res = match analyze_image_bytes(raw.view_of(), [], parity_opts) {
+                .Ok(r) => r
+                .Err(ve) => {
+                    std.r#test.fail_msg("parity pipeline failed on ${c.path}: ${ve.message}")
+                    return
+                }
+            }
+            // Original bytes immutable
+            assert prov_formats.sha256_hex(raw.view_of()) == sha_before
+            assert parity_res.sensitive is .None
+            assert parity_res.can_preview == c.preview_ok
+            assert parity_res.report.sha256 == c.sha256
+            assert parity_res.report.caveat == prov_types.NEGATIVE_CAVEAT
+            assert parity_res.report.headline.kind == c.parity_headline
+            assert parity_res.report.signal_fusion.tier == c.parity_tier
+            assert parity_res.report.privacy_summary.risk_level == c.privacy_risk
+            assert parity_res.report.generator_attribution.status == c.gen_status
+            assert parity_res.report.c2pa_report is .None
+
+            if parity_res.report.image_info is .Some(info) {
+                assert info.format == c.format
+                assert info.width == c.width
+                assert info.height == c.height
+                assert info.bytes == c.bytes
+            } else {
+                std.r#test.fail_msg("missing image_info on ${c.path}")
+            }
+
+            if c.camera_title is .Some(expected_cam) {
+                assert parity_res.report.camera_story.has_camera_story
+                assert parity_res.report.camera_story.title == expected_cam
+            }
+
+            if c.expect_jpeg_fp {
+                assert parity_res.report.jpeg_fingerprint.is_some()
+                jpeg_fp_count = jpeg_fp_count + 1u32
+            } else {
+                assert parity_res.report.jpeg_fingerprint.is_none()
+            }
+
+            if parity_res.report.forensic_context is .Some(fc) {
+                assert fc.delivery_clues.len() == c.delivery_clues.len()
+                for ci in 0u64..c.delivery_clues.len() {
+                    assert fc.delivery_clues[ci].id == c.delivery_clues[ci]
+                }
+                assert fc.has_gps == c.has_gps
+            } else {
+                std.r#test.fail_msg("missing forensic_context on ${c.path}")
+            }
+
+            if c.parity_headline == .AiRelated { ai_meta_count = ai_meta_count + 1u32 }
+            if c.gen_status == .AttributedClue { gen_attr_count = gen_attr_count + 1u32 }
+            if c.has_gps { gps_count = gps_count + 1u32 }
+            if c.prompt_count > 0u64 { prompt_file_count = prompt_file_count + 1u32 }
+
+            // (B) Full native Blood pipeline WITH real pure-Blood C2PA against prod trust anchors
+            let c2pa_opts = full_with_c2pa_options()
+            c2pa_opts.scan_id = "prod-c2pa-$idx"
+            c2pa_opts.trust_snapshot = .Some(prod_snap.clone())
+            let c2pa_res = match analyze_image_bytes(raw.view_of(), prod_pem.view_of(), c2pa_opts) {
+                .Ok(r) => r
+                .Err(ve) => {
+                    std.r#test.fail_msg("prod C2PA pipeline failed on ${c.path}: ${ve.message}")
+                    return
+                }
+            }
+            assert prov_formats.sha256_hex(raw.view_of()) == sha_before
+            assert c2pa_res.sensitive is .None
+            assert c2pa_res.report.headline.kind == c.prod_c2pa_headline
+            assert c2pa_res.report.signal_fusion.tier == c.prod_c2pa_tier
+            assert c2pa_res.report.caveat == prov_types.NEGATIVE_CAVEAT
+            if c2pa_res.report.c2pa_report is .Some(cre) {
+                assert cre.trust_status == c.prod_c2pa_trust
+            } else {
+                std.r#test.fail_msg("missing c2pa_report in FullWithC2pa mode on ${c.path}")
+            }
+
+            // (C) Redaction & negative-caveat invariants across JSON / Text / Markdown
+            let json_out = render_inspect_output(c2pa_res, .Json, false)
+            let text_out = render_inspect_output(c2pa_res, .Text, false)
+            let md_out = render_inspect_output(c2pa_res, .Markdown, false)
+            assert json_out.contains(prov_types.NEGATIVE_CAVEAT)
+            assert text_out.contains(prov_types.NEGATIVE_CAVEAT)
+            assert md_out.contains(prov_types.NEGATIVE_CAVEAT)
+
+            for secret in c.redaction_secrets {
+                assert !json_out.contains(secret)
+                assert !text_out.contains(secret)
+                assert !md_out.contains(secret)
+            }
+        }
+
+        // Exact golden_oracle.json corpus-level summary counts
+        assert total_bytes == 904_023u64
+        assert ai_meta_count == 15u32
+        assert gen_attr_count == 11u32
+        assert jpeg_fp_count == 10u32
+        assert gps_count == 1u32
+        assert prompt_file_count == 6u32
+    }
+}
+
+test "e2e C2PA parity: all 6 C2PA PNG fixtures + signed-photo.jpg with test roots vs prod anchors" {
+    provide { std.sys.SystemFs } {
+        let test_pem = std.sys.Fs.read("tests/fixtures/trust/test-roots.pem")?
+        let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
+        assert prov_c2pa.parse_pem_certificate_count(test_pem.view_of()) == 2u32
+
+        let test_snap = trust_snapshot_from_pem(test_pem.view_of(), "tests/fixtures/trust/test-roots.pem")
+        assert test_snap.certificate_count == 2u32
+
+        // 1. ai-claim-test-root.png -> Trusted + AiProvenance + VerifiedAi (test roots)
+        //                           -> ValidUntrusted + AiRelated + PossibleAiSignals (prod anchors)
+        let ai_img = std.sys.Fs.read("tests/fixtures/images/ai-claim-test-root.png")?
+        let o_test = full_with_c2pa_options()
+        o_test.trust_snapshot = .Some(test_snap.clone())
+        let r_ai_test = match analyze_image_bytes(ai_img.view_of(), test_pem.view_of(), o_test) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert r_ai_test.report.headline.kind == .AiProvenance
+        assert r_ai_test.report.signal_fusion.tier == .VerifiedAi
+        if r_ai_test.report.c2pa_report is .Some(c) {
+            assert c.manifest_present
+            assert c.trust_status == .Trusted
+        } else { assert false }
+
+        let r_ai_prod = match analyze_image_bytes(ai_img.view_of(), prod_pem.view_of(), full_with_c2pa_options()) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert r_ai_prod.report.headline.kind == .AiRelated
+        assert r_ai_prod.report.signal_fusion.tier == .PossibleAiSignals
+        if r_ai_prod.report.c2pa_report is .Some(c) {
+            assert c.trust_status == .ValidUntrusted
+        } else { assert false }
+
+        // 2. capture-claim-test-root.png -> Trusted + Credentials + VerifiedCamera (test roots)
+        //                                -> ValidUntrusted + Credentials + NoSignals (prod anchors)
+        let cap_img = std.sys.Fs.read("tests/fixtures/images/capture-claim-test-root.png")?
+        let r_cap_test = match analyze_image_bytes(cap_img.view_of(), test_pem.view_of(), o_test) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert r_cap_test.report.headline.kind == .Credentials
+        assert !prov_domain.is_untrusted_signer_headline(r_cap_test.report.headline)
+        assert r_cap_test.report.signal_fusion.tier == .VerifiedCamera
+        if r_cap_test.report.c2pa_report is .Some(c) {
+            assert c.trust_status == .Trusted
+        } else { assert false }
+
+        let r_cap_prod = match analyze_image_bytes(cap_img.view_of(), prod_pem.view_of(), full_with_c2pa_options()) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert r_cap_prod.report.headline.kind == .Credentials
+        assert prov_domain.is_untrusted_signer_headline(r_cap_prod.report.headline)
+        assert r_cap_prod.report.signal_fusion.tier == .NoSignals
+        if r_cap_prod.report.c2pa_report is .Some(c) {
+            assert c.trust_status == .ValidUntrusted
+        } else { assert false }
+
+        // 3. corrupted-asset.png -> Invalid + UnverifiedCredentials + Incomplete (both roots)
+        let corr_img = std.sys.Fs.read("tests/fixtures/images/corrupted-asset.png")?
+        let r_corr_test = match analyze_image_bytes(corr_img.view_of(), test_pem.view_of(), o_test) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert r_corr_test.report.headline.kind == .UnverifiedCredentials
+        assert r_corr_test.report.signal_fusion.tier == .Incomplete
+        if r_corr_test.report.c2pa_report is .Some(c) {
+            assert c.trust_status == .Invalid
+        } else { assert false }
+
+        // 4. contradictory-claim-test-root.png -> Trusted + Review + Conflicting (test roots)
+        //                                      -> ValidUntrusted + AiRelated + PossibleAiSignals (prod)
+        let conf_img = std.sys.Fs.read("tests/fixtures/images/contradictory-claim-test-root.png")?
+        let r_conf_test = match analyze_image_bytes(conf_img.view_of(), test_pem.view_of(), o_test) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert r_conf_test.report.headline.kind == .Review
+        assert r_conf_test.report.headline.tone == .Conflict
+        assert r_conf_test.report.signal_fusion.tier == .Conflicting
+        if r_conf_test.report.c2pa_report is .Some(c) {
+            assert c.trust_status == .Trusted
+        } else { assert false }
+
+        let r_conf_prod = match analyze_image_bytes(conf_img.view_of(), prod_pem.view_of(), full_with_c2pa_options()) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert r_conf_prod.report.headline.kind == .AiRelated
+        assert r_conf_prod.report.signal_fusion.tier == .PossibleAiSignals
+        if r_conf_prod.report.c2pa_report is .Some(c) {
+            assert c.trust_status == .ValidUntrusted
+        } else { assert false }
+
+        // 5. remote-manifest.png -> Incomplete + UnverifiedCredentials + Incomplete (never leaks URI)
+        let rem_img = std.sys.Fs.read("tests/fixtures/images/remote-manifest.png")?
+        let r_rem_test = match analyze_image_bytes(rem_img.view_of(), test_pem.view_of(), o_test) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert r_rem_test.report.headline.kind == .UnverifiedCredentials
+        assert r_rem_test.report.signal_fusion.tier == .Incomplete
+        if r_rem_test.report.c2pa_report is .Some(c) {
+            assert !c.manifest_present
+            assert c.remote_manifest_referenced
+            assert c.trust_status == .Incomplete
+        } else { assert false }
+        assert !prov_domain.export_json(r_rem_test.report).contains("example.invalid")
+
+        // 6. no-manifest.png -> NotPresent + NoSignals
+        let nm_img = std.sys.Fs.read("tests/fixtures/images/no-manifest.png")?
+        let r_nm = match analyze_image_bytes(nm_img.view_of(), test_pem.view_of(), o_test) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert r_nm.report.headline.kind == .NoSignals
+        if r_nm.report.c2pa_report is .Some(c) {
+            assert !c.manifest_present
+            assert c.trust_status == .NotPresent
+        } else { assert false }
+
+        // 7. public/examples/signed-photo.jpg -> ValidUntrusted (prod), Trusted (test roots),
+        //    JPEG DQT populated (Q~75, 4:4:4, libjpeg/Pillow), ingredient filename redacted in JSON!
+        let sp_img = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+        let r_sp_prod = match analyze_image_bytes(sp_img.view_of(), prod_pem.view_of(), full_with_c2pa_options()) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert r_sp_prod.report.headline.kind == .Credentials
+        assert prov_domain.is_untrusted_signer_headline(r_sp_prod.report.headline)
+        if r_sp_prod.report.c2pa_report is .Some(c) {
+            assert c.manifest_present
+            assert c.trust_status == .ValidUntrusted
+            assert c.ingredients.len() == 1u64
+            assert c.ingredients[0u64].title is .None
+        } else { assert false }
+        if r_sp_prod.report.jpeg_fingerprint is .Some(jf) {
+            assert jf.estimated_quality == .Some(75u32)
+            assert jf.subsampling == .S444
+            assert jf.encoder_hint == .SoftwareLibjpegPillow
+        } else { assert false }
+        let sp_json = prov_domain.export_json(r_sp_prod.report)
+        assert !sp_json.contains("\"A.jpg\"")
+
+        let r_sp_test = match analyze_image_bytes(sp_img.view_of(), test_pem.view_of(), o_test) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert r_sp_test.report.headline.kind == .Credentials
+        assert !prov_domain.is_untrusted_signer_headline(r_sp_test.report.headline)
+        if r_sp_test.report.c2pa_report is .Some(c) {
+            assert c.trust_status == .Trusted
+        } else { assert false }
+    }
+}
+
+// ============================================================================
+// 2. Opt-in Sensitive Local Reveal vs. Default / JSON Redaction Tests
+// ============================================================================
+
+test "privacy invariant: Leica GPS and 6/6 prompt fixtures redacted by default/JSON, revealed only with --reveal-sensitive" {
+    provide { std.sys.SystemFs } {
+        let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
+
+        // 1. jpeg-camera-leica-gps.jpg -> Shot on LEICA M11-P, High privacy, Sydney coords opt-in only
+        let leica = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+        let def_res = match analyze_image_bytes(leica.view_of(), prod_pem.view_of(), full_with_c2pa_options()) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert def_res.sensitive is .None
+        assert def_res.report.camera_story.title == "Shot on LEICA M11-P"
+        assert def_res.report.privacy_summary.risk_level == .High
+
+        let def_json = render_inspect_output(def_res, .Json, false)
+        let def_text = render_inspect_output(def_res, .Text, false)
+        assert !def_json.contains("-33.868611")
+        assert !def_json.contains("151.209167")
+        assert !def_json.contains("GPSLatitude")
+        assert !def_text.contains("-33.868611")
+        assert !def_text.contains("151.209167")
+
+        let rev_opts = full_with_c2pa_options()
+        rev_opts.reveal_sensitive = true
+        let rev_res = match analyze_image_bytes(leica.view_of(), prod_pem.view_of(), rev_opts) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert rev_res.sensitive.is_some()
+        // Even if reveal_sensitive ran, --json NEVER leaks raw GPS!
+        let rev_json = render_inspect_output(rev_res, .Json, true)
+        assert !rev_json.contains("-33.868611")
+        assert !rev_json.contains("151.209167")
+        assert !rev_json.contains("GPSLatitude")
+        // Opt-in --text reveal shows exact Sydney coordinates!
+        let rev_text = render_inspect_output(rev_res, .Text, true)
+        assert rev_text.contains("-33.868611, 151.209167")
+        assert rev_text.contains("33°52'07.0\"S, 151°12'33.0\"E")
+
+        // 2. All 6 prompt fixtures: redacted in default/JSON, revealed ONLY with --reveal-sensitive
+        let prompt_paths: Vec<str> = [
+            "tests/fixtures/images/metadata-params.png"
+            "tests/fixtures/images/metadata-workflow.png"
+            "tests/fixtures/images/png-invokeai-metadata.png"
+            "tests/fixtures/images/png-sui-params.png"
+            "tests/fixtures/images/jpeg-exif-a1111.jpg"
+            "tests/fixtures/images/jpeg-exif-comfyui-unicode.jpg"
+        ]
+        let prompt_markers: Vec<str> = [
+            "__pwned"
+            "KSampler"
+            "SECRET_INVOKEAI_PROMPT_TOKEN"
+            "SECRET_SWARMUI_PROMPT_TOKEN"
+            "SECRET_A1111_PROMPT_TOKEN"
+            "SECRET_COMFY_UNICODE_PROMPT"
+        ]
+
+        for i in 0u64..prompt_paths.len() {
+            let p = prompt_paths[i]
+            let marker = prompt_markers[i]
+            let bytes = std.sys.Fs.read(p)?
+
+            let d_res = match analyze_image_bytes(bytes.view_of(), prod_pem.view_of(), full_with_c2pa_options()) {
+                .Ok(r) => r
+                .Err(_) => { assert false; return }
+            }
+            assert d_res.sensitive is .None
+            assert !render_inspect_output(d_res, .Json, false).contains(marker)
+            assert !render_inspect_output(d_res, .Text, false).contains(marker)
+            assert !render_inspect_output(d_res, .Markdown, false).contains(marker)
+
+            let r_opts = full_with_c2pa_options()
+            r_opts.reveal_sensitive = true
+            let r_res = match analyze_image_bytes(bytes.view_of(), prod_pem.view_of(), r_opts) {
+                .Ok(r) => r
+                .Err(_) => { assert false; return }
+            }
+            assert !render_inspect_output(r_res, .Json, true).contains(marker)
+            let revealed = render_inspect_output(r_res, .Text, true)
+            assert revealed.contains(marker)
+        }
+    }
+}
+
+test "deep forensics pipeline: C2PA + pHash/dHash + watermarks + pixel forensics across formats & >16MP safe skip" {
+    provide { std.sys.SystemFs } {
+        let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
+
+        // JPEG with C2PA (signed-photo.jpg)
+        let sp = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+        let sha_before = prov_formats.sha256_hex(sp.view_of())
+        let sp_deep = match analyze_image_bytes(sp.view_of(), prod_pem.view_of(), full_with_deep_forensics_options()) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert prov_formats.sha256_hex(sp.view_of()) == sha_before
+        assert sp_deep.report.c2pa_report.is_some()
+        assert sp_deep.report.perceptual_hashes.is_some()
+        assert sp_deep.report.watermark_report.is_some()
+        if sp_deep.report.pixel_forensics is .Some(pf) {
+            assert pf.analyzed
+            assert pf.ela.is_some()
+            assert pf.noise.is_some()
+            assert pf.fft.is_some()
+            assert pf.cfa.is_some()
+        } else { assert false }
+
+        // Large dimensions PNG (6000x3000 = 18 MP > 16 MP preview cap): must not error or OOM!
+        let big = std.sys.Fs.read("tests/fixtures/images/large-dimensions.png")?
+        let big_deep = match analyze_image_bytes(big.view_of(), prod_pem.view_of(), full_with_deep_forensics_options()) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert !big_deep.can_preview
+        assert big_deep.report.headline.kind == .NoSignals
+        assert big_deep.report.perceptual_hashes is .None
+    }
+}
+
+// ============================================================================
+// 3. CLI Argument Parsing Tests
+// ============================================================================
+
+test "cli arg parser: all subcommands, flags, inline values, and error rejection" {
+    // Help & version
+    assert parse_cli_args([]) == .Ok(.Help)
+    assert parse_cli_args(["--help"]) == .Ok(.Help)
+    assert parse_cli_args(["-h"]) == .Ok(.Help)
+    assert parse_cli_args(["--version"]) == .Ok(.Version)
+    assert parse_cli_args(["-V"]) == .Ok(.Version)
+    assert version_text().contains("0.1.0-blood")
+    assert usage_text().contains("inspect")
+    assert usage_text().contains("bench")
+
+    // inspect
+    assert parse_cli_args(["inspect", "a.png"]) == .Ok(.Inspect(InspectArgs {
+        file: "a.png"
+        format: .Text
+    }))
+    assert parse_cli_args(["inspect", "a.png", "--json", "--deep", "--reveal-sensitive", "--trust-pem=custom.pem"]) == .Ok(.Inspect(InspectArgs {
+        file: "a.png"
+        format: .Json
+        deep: true
+        reveal_sensitive: true
+        trust_pem: .Some("custom.pem")
+    }))
+    assert parse_cli_args(["inspect", "--md", "a.png"]) == .Ok(.Inspect(InspectArgs {
+        file: "a.png"
+        format: .Markdown
+    }))
+    assert parse_cli_args(["inspect"]).is_err()
+    assert parse_cli_args(["inspect", "a.png", "b.png"]).is_err()
+    assert parse_cli_args(["inspect", "a.png", "--bogus"]).is_err()
+
+    // batch
+    assert parse_cli_args(["batch", "a.png", "b.jpg", "--json", "--deep"]) == .Ok(.Batch(BatchArgs {
+        files: ["a.png", "b.jpg"]
+        format: .Json
+        deep: true
+    }))
+    assert parse_cli_args(["batch", "a.png", "--csv"]) == .Ok(.Batch(BatchArgs {
+        files: ["a.png"]
+        format: .Csv
+    }))
+    assert parse_cli_args(["batch"]).is_err()
+
+    // compare
+    assert parse_cli_args(["compare", "a.jpg", "b.jpg", "--json", "--deep"]) == .Ok(.Compare(CompareArgs {
+        file_a: "a.jpg"
+        file_b: "b.jpg"
+        json: true
+        deep: true
+    }))
+    assert parse_cli_args(["compare", "only-one.jpg"]).is_err()
+
+    // scrub
+    assert parse_cli_args(["scrub", "in.jpg", "out.jpg", "--mode", "lossless", "--keep-color-profile"]) == .Ok(.Scrub(ScrubArgs {
+        input: "in.jpg"
+        output: "out.jpg"
+        mode: .Lossless
+        keep_color_profile: true
+    }))
+    assert parse_cli_args(["scrub", "in.avif", "out.png", "--mode=reencode", "--format=png", "--quality", "88"]) == .Ok(.Scrub(ScrubArgs {
+        input: "in.avif"
+        output: "out.png"
+        mode: .Reencode
+        format: .Some(.Png)
+        quality: 88u32
+    }))
+    assert parse_cli_args(["scrub", "in.jpg", "out.png", "--format", "png"]).is_err()
+    assert parse_cli_args(["scrub", "in.jpg", "out.jpg", "--mode", "reencode", "--quality", "10"]).is_err()
+
+    // url
+    assert parse_cli_args(["url", "https://example.com/a.jpg", "--json"]) == .Ok(.Url(UrlArgs {
+        raw_url: "https://example.com/a.jpg"
+        json: true
+    }))
+    assert parse_cli_args(["url"]).is_err()
+
+    // bench
+    assert parse_cli_args(["bench", "--runs", "5", "--mode", "parity"]) == .Ok(.Bench(BenchArgs {
+        runs: 5u32
+        mode: .Parity
+    }))
+    assert parse_cli_args(["bench", "--runs=3", "--mode=deep", "--json", "a.png", "b.jpg"]) == .Ok(.Bench(BenchArgs {
+        runs: 3u32
+        mode: .Deep
+        json: true
+        files: ["a.png", "b.jpg"]
+    }))
+    assert parse_cli_args(["bench", "--runs", "0"]).is_err()
+    assert parse_cli_args(["bench", "--mode", "invalid"]).is_err()
+
+    // serve
+    assert parse_cli_args(["serve", "--host", "127.0.0.1", "--port", "9090", "--examples-dir", "ex"]) == .Ok(.Serve(ServeArgs {
+        host: "127.0.0.1"
+        port: 9090u16
+        trust_pem: "assets/trust/c2pa-trust-list.pem"
+        examples_dir: "ex"
+    }))
+    assert parse_cli_args(["serve", "--port", "0"]).is_err()
+    assert parse_cli_args(["unknown-cmd"]).is_err()
+}
+
+// ============================================================================
+// 4. Subcommand Integration Tests (`compare`, `batch`, `scrub`, `url`, `bench`)
+// ============================================================================
+
+test "compare subcommand: identical bytes, signed vs scrubbed C2PA strip, and distinct images" {
+    provide { std.sys.SystemFs } {
+        let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
+        let sp = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+        let scrubbed = prov_forensics.scrub_lossless(sp.view_of())
+        assert scrubbed.result.ok
+
+        let opts = full_with_c2pa_options()
+        opts.include_perceptual_hashes = true
+        let r_orig = match analyze_image_bytes(sp.view_of(), prod_pem.view_of(), opts) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        let r_clean = match analyze_image_bytes(scrubbed.bytes.view_of(), prod_pem.view_of(), opts) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+
+        // 1. Identical files
+        let cmp_same = prov_domain.compare_reports(r_orig.report, r_orig.report, .None)
+        assert cmp_same.identical_bytes
+        assert cmp_same.similarity_band == .Some("identical-bytes")
+        assert cmp_same.phash_distance == .Some(0u32)
+        assert cmp_same.dhash_distance == .Some(0u32)
+
+        // 2. Signed photo vs lossless scrubbed copy: C2PA stripped, visually identical (0% pixels changed)
+        let pd = prov_forensics.diff_images(sp.view_of(), scrubbed.bytes.view_of())
+        assert pd.is_some()
+        let pd_in: Option<prov_domain.PixelDiffInput> = match pd {
+            .Some(d) => {
+                assert d.dimensions_match
+                assert d.max_delta == 0u32
+                .Some(prov_domain.PixelDiffInput {
+                    mean_abs_diff: d.mean_delta
+                    max_abs_diff: d.max_delta.to_f64()
+                    changed_pixel_ratio: d.changed_pixels_pct / 100.0
+                })
+            }
+            .None => .None
+        }
+        let cmp_strip = prov_domain.compare_reports(r_orig.report, r_clean.report, pd_in)
+        assert !cmp_strip.identical_bytes
+        assert cmp_strip.similarity_band == .Some("near-identical")
+        let saw_c2pa_stripped = false
+        for row in cmp_strip.rows {
+            if row.id == "c2pa-manifest" && row.diff == .Stripped {
+                saw_c2pa_stripped = true
+            }
+        }
+        assert saw_c2pa_stripped
+        let txt = format_compare_text(cmp_strip, pd)
+        assert txt.contains("near-identical")
+        assert txt.contains("[stripped]")
+        assert txt.contains(prov_types.NEGATIVE_CAVEAT)
+    }
+}
+
+test "batch subcommand: anonymized CSV/JSON exports and validation error handling" {
+    provide { std.sys.SystemFs } {
+        let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
+        let paths: Vec<str> = [
+            "tests/fixtures/images/metadata-ai-tool.png"
+            "tests/fixtures/images/jpeg-camera-leica-gps.jpg"
+            "public/examples/signed-photo.jpg"
+        ]
+        let items: Vec<prov_types.BatchItemSummary> = []
+        let idx = 1u32
+        for p in paths {
+            let b = std.sys.Fs.read(p)?
+            let res = match analyze_image_bytes(b.view_of(), prod_pem.view_of(), full_with_c2pa_options()) {
+                .Ok(r) => r
+                .Err(_) => { assert false; return }
+            }
+            items.push(prov_domain.summarize_batch_item(idx, res.report))
+            idx = idx + 1u32
+        }
+        // Also verify invalid/empty bytes produce a clean error batch row
+        let bad_err = match prov_formats.validate_image_bytes([]) {
+            .Ok(_) => { assert false; return }
+            .Err(e) => e
+        }
+        let err_rep = build_error_report("batch-4", "", prov_formats.sha256_hex([]), bad_err)
+        items.push(prov_domain.summarize_batch_item(4u32, err_rep))
+
+        let csv = prov_domain.export_batch_csv(items)
+        assert csv.contains("Image 1")
+        assert csv.contains("Image 2")
+        assert csv.contains("Image 3")
+        assert csv.contains("Image 4")
+        assert !csv.contains("jpeg-camera-leica-gps.jpg")
+        assert !csv.contains("signed-photo.jpg")
+        assert !csv.contains("-33.868611")
+        assert csv.contains(prov_types.NEGATIVE_CAVEAT)
+
+        let js = prov_domain.export_batch_json(items)
+        assert js.contains("\"total_count\": 4")
+        assert js.contains("\"ai_related\": 1")
+        assert js.contains("\"credentials\": 1")
+        assert js.contains("\"no_signals\": 1")
+        assert !js.contains("jpeg-camera-leica-gps.jpg")
+        assert !js.contains("151.209167")
+    }
+}
+
+test "scrub subcommand: round-trip disk write, byte deltas, clean verify, reencode, and AVIF rejection" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("prov-cli-scrub")?
+        let base = tmp.path()
+        defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+        // 1. Lossless scrub on signed-photo.jpg (178,709 B -> 49,621 B)
+        let out_sp = std.path.join(base, "clean-signed.jpg")
+        let rc1 = run_cli(["scrub", "public/examples/signed-photo.jpg", out_sp.clone()])
+        assert rc1 == 0u8
+        let clean_sp = std.sys.Fs.read(out_sp)?
+        assert clean_sp.len() == 49_621u64
+        assert prov_forensics.verify_scrubbed_bytes(clean_sp.view_of(), false)
+        let sp_c2pa = prov_c2pa.analyze_c2pa(clean_sp.view_of(), [])
+        assert !sp_c2pa.manifest_present
+
+        // 2. Lossless scrub on Leica GPS JPEG (660 B -> 314 B, GPS completely gone)
+        let out_gps = std.path.join(base, "clean-gps.jpg")
+        let rc2 = run_cli(["scrub", "tests/fixtures/images/jpeg-camera-leica-gps.jpg", out_gps.clone()])
+        assert rc2 == 0u8
+        let clean_gps = std.sys.Fs.read(out_gps)?
+        assert clean_gps.len() == 314u64
+        assert prov_forensics.verify_scrubbed_bytes(clean_gps.view_of(), false)
+        let sens_after = prov_forensics.inspect_sensitive_local(clean_gps.view_of())
+        assert sens_after.gps is .None
+
+        // 3. Lossless scrub with --keep-color-profile on Retina PNG (37,104 B -> 37,104 B)
+        let out_icc = std.path.join(base, "clean-icc.png")
+        let rc3 = run_cli(["scrub", "tests/fixtures/images/png-retina-screenshot.png", out_icc.clone(), "--keep-color-profile"])
+        assert rc3 == 0u8
+        let clean_icc = std.sys.Fs.read(out_icc)?
+        assert clean_icc.len() == 37_104u64
+        assert prov_forensics.verify_scrubbed_bytes(clean_icc.view_of(), true)
+
+        // 4. Re-encode scrub (--mode reencode --format png)
+        let out_re = std.path.join(base, "reencoded.png")
+        let rc4 = run_cli(["scrub", "tests/fixtures/images/jpeg-camera-leica-gps.jpg", out_re.clone(), "--mode", "reencode", "--format", "png"])
+        assert rc4 == 0u8
+        let clean_re = std.sys.Fs.read(out_re)?
+        assert prov_forensics.verify_scrubbed_bytes(clean_re.view_of(), false)
+        assert prov_forensics.inspect_sensitive_local(clean_re.view_of()).gps is .None
+
+        // 5. Honest non-zero rejection on lossless AVIF + zero output file created
+        let out_avif = std.path.join(base, "should-not-exist.avif")
+        let rc5 = run_cli(["scrub", "tests/fixtures/images/avif-exif-midjourney.avif", out_avif.clone()])
+        assert rc5 != 0u8
+        assert !std.sys.Fs.exists(out_avif)?
+        }
+    }
+}
+
+test "url subcommand: strictly offline validation and social platform download guidance" {
+    let ok_plain = evaluate_url_offline("https://example.com/images/sample.jpg")
+    assert ok_plain.ok
+    assert ok_plain.offline_only
+    assert ok_plain.host == .Some("example.com")
+    assert ok_plain.social_guidance is .None
+    assert format_url_text(ok_plain).contains("no network request")
+
+    let ok_social = evaluate_url_offline("https://www.instagram.com/p/ABC123/")
+    assert ok_social.ok
+    assert ok_social.social_guidance.is_some()
+    let social_txt = format_url_text(ok_social)
+    assert social_txt.contains("Instagram")
+    assert social_txt.contains("no network request")
+
+    let bad_http = evaluate_url_offline("http://example.com/photo.jpg")
+    assert !bad_http.ok
+    assert bad_http.error_code == .Some(.InsecureScheme)
+
+    let bad_local = evaluate_url_offline("https://127.0.0.1/secret.png")
+    assert !bad_local.ok
+
+    let bad_creds = evaluate_url_offline("https://user:pass@example.com/a.jpg")
+    assert !bad_creds.ok
+    assert bad_creds.error_code == .Some(.CredentialsNotAllowed)
+
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Null } {
+            assert run_cli(["url", "https://x.com/user/status/12345", "--json"]) == 0u8
+            assert run_cli(["url", "http://localhost:8080/a.png"]) == 1u8
+        }
+    }
+}
+
+test "bench subcommand: monotonic Clock benchmark across parity, c2pa, and deep modes + JSON schema" {
+    provide { std.sys.Host } {
+        let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
+        let sample_files: Vec<str> = [
+            "tests/fixtures/images/no-manifest.png"
+            "tests/fixtures/images/metadata-ai-tool.png"
+            "public/examples/signed-photo.jpg"
+        ]
+
+        // 1. Parity mode
+        let b_parity = match run_benchmark(sample_files.view_of(), [], "unused", .Parity, 2u32) {
+            .Ok(r) => r
+            .Err(msg) => { std.r#test.fail_msg("parity bench failed: $msg"); return }
+        }
+        assert b_parity.mode == "parity"
+        assert b_parity.runs == 2u32
+        assert b_parity.image_count == 3u64
+        assert b_parity.total_input_bytes == 12_420u64 + 12_470u64 + 178_709u64
+        assert b_parity.warm_runs_total_ms.len() == 2u64
+        assert b_parity.cold_total_ms >= 0.0
+        assert b_parity.warm_median_total_ms >= 0.0
+        assert b_parity.images.len() == 3u64
+        assert b_parity.images[2u64].c2pa_trust_status is .None
+
+        // 2. C2PA mode (real pure-Blood cryptographic verify on signed-photo.jpg!)
+        let b_c2pa = match run_benchmark(sample_files.view_of(), prod_pem.view_of(), DEFAULT_TRUST_PEM_PATH, .C2pa, 2u32) {
+            .Ok(r) => r
+            .Err(msg) => { std.r#test.fail_msg("c2pa bench failed: $msg"); return }
+        }
+        assert b_c2pa.mode == "c2pa"
+        assert b_c2pa.images[2u64].headline_kind == "credentials"
+        assert b_c2pa.images[2u64].c2pa_trust_status == .Some("valid-untrusted")
+
+        // 3. Deep mode (C2PA + pHash/dHash + watermarks + ELA/SRM/FFT/CFA)
+        let b_deep = match run_benchmark(sample_files.view_of(), prod_pem.view_of(), DEFAULT_TRUST_PEM_PATH, .Deep, 1u32) {
+            .Ok(r) => r
+            .Err(msg) => { std.r#test.fail_msg("deep bench failed: $msg"); return }
+        }
+        assert b_deep.mode == "deep"
+        assert b_deep.warm_runs_total_ms.len() == 1u64
+
+        let bench_json = std.json.encode_pretty(b_c2pa)
+        assert bench_json.contains("\"warm_median_total_ms\"")
+        assert bench_json.contains("\"cold_total_ms\"")
+        assert bench_json.contains("\"total_input_bytes\"")
+        assert format_bench_text(b_c2pa).contains("Warm median total:")
+
+        // Pure median helper check
+        assert median_f64([5.0, 1.0, 3.0]) == 3.0
+        assert median_f64([4.0, 1.0, 2.0, 3.0]) == 2.5
+
+        // CLI dispatcher smoke checks
+        provide { std.sys.Stdio.Null } {
+            assert run_cli(["--version"]) == 0u8
+            assert run_cli(["--help"]) == 0u8
+            assert run_cli(["inspect", "public/examples/signed-photo.jpg", "--json"]) == 0u8
+            assert run_cli(["inspect", "public/examples/signed-photo.jpg", "--trust-pem", "does-not-exist.pem"]) == 1u8
+        }
+    }
 }
