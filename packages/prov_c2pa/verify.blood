@@ -86,6 +86,8 @@ priv enum SigVerifyOutcome {
     InvalidSignature
     MissingSignature
     MalformedCose
+    CertProfileInvalid
+    MissingCertChain
     UnsupportedAlgorithm
 }
 
@@ -133,6 +135,9 @@ priv struct ParsedX509Cert {
     subject_o: Option<str> = .None
     pub_key: CertPubKeyKind
     is_ca: bool = false
+    has_key_usage: bool = false
+    ku_digital_signature: bool = false
+    ku_key_cert_sign: bool = false
     has_eku: bool = false
     has_c2pa_signing_eku: bool = false
     has_timestamp_eku: bool = false
@@ -249,6 +254,9 @@ priv fn parse_c2pa_x509_inner(der: [u8]) -> ParsedX509Cert fails { tls.BadDer } 
     let pub_key = parse_spki(der, tr, spki_item)?
 
     let is_ca = false
+    let has_key_usage = false
+    let ku_digital_signature = false
+    let ku_key_cert_sign = false
     let has_eku = false
     let has_c2pa_signing_eku = false
     let has_timestamp_eku = false
@@ -308,11 +316,19 @@ priv fn parse_c2pa_x509_inner(der: [u8]) -> ParsedX509Cert fails { tls.BadDer } 
                         }
                     }
                 } else if std.bytes.eq(oid_bytes, OID_EXT_KEY_USAGE) {
-                    // Validated syntactically as BIT STRING inside OCTET STRING
+                    // RFC 5280 §4.2.1.3 KeyUsage BIT STRING: bit 0 (0x80) = digitalSignature, bit 5 (0x04) = keyCertSign
+                    has_key_usage = true
                     let kur = xr.over(val_item.body)?
-                    let ku_bits = kur.expect(der, DER_TAG_BIT_STRING)?
-                    let _parsed_ku = tls.der_bits(der, ku_bits)?
+                    let ku_bits_item = kur.expect(der, DER_TAG_BIT_STRING)?
+                    let ku_bits = tls.der_bits(der, ku_bits_item)?
                     kur.finish()?
+                    let ku_slice = span_slice(der, ku_bits.bytes)
+                    if ku_slice.is_empty() {
+                        fail tls.BadDer { at: ku_bits_item.whole.off.to_u64() }
+                    }
+                    let b0 = ku_slice[0]
+                    ku_digital_signature = (b0 & 0x80u8) != 0u8
+                    ku_key_cert_sign = (b0 & 0x04u8) != 0u8
                 }
             }
         } else {
@@ -333,6 +349,9 @@ priv fn parse_c2pa_x509_inner(der: [u8]) -> ParsedX509Cert fails { tls.BadDer } 
         subject_o
         pub_key
         is_ca
+        has_key_usage
+        ku_digital_signature
+        ku_key_cert_sign
         has_eku
         has_c2pa_signing_eku
         has_timestamp_eku
@@ -529,7 +548,7 @@ priv fn parse_spki(
             } else if parse_rsassa_pss_params(der, ar, pitem)? is .Some(h) {
                 .PssFixed { hash: h }
             } else {
-                .Pss
+                return .UnsupportedOther
             }
         } else {
             .Pss
@@ -884,7 +903,7 @@ priv fn verify_cose_and_chain(
 
     if raw_certs.is_empty() {
         return CoseVerifyResult {
-            sig_outcome: .InvalidSignature
+            sig_outcome: .MissingCertChain
             chain_outcome: .NoCertChain
             signature_info: .Some(prov_types.C2paSignatureInfo {
                 alg: .Some(cose_alg_name(cose_alg))
@@ -901,7 +920,7 @@ priv fn verify_cose_and_chain(
             chain.push(OwnedCert { der: move raw_der, parsed: move parsed })
         } else {
             return CoseVerifyResult {
-                sig_outcome: .InvalidSignature
+                sig_outcome: .CertProfileInvalid
                 chain_outcome: .InvalidCertOrChain
                 signature_info: .Some(prov_types.C2paSignatureInfo {
                     alg: .Some(cose_alg_name(cose_alg))
@@ -925,18 +944,26 @@ priv fn verify_cose_and_chain(
         alg: .Some(cose_alg_name(cose_alg))
     }
 
-    // Check C2PA leaf certificate profile constraints (non-CA, C2PA signing EKU if EKU present)
+    // Check C2PA leaf certificate profile constraints (non-CA, digitalSignature KeyUsage if present, C2PA EKU if present)
     if leaf.parsed.is_ca {
         return CoseVerifyResult {
-            sig_outcome: .InvalidSignature
+            sig_outcome: .CertProfileInvalid
             chain_outcome: .InvalidCertOrChain
             signature_info: .Some(sig_info)
             detail: .Some("Leaf signing certificate has BasicConstraints CA=TRUE.")
         }
     }
+    if leaf.parsed.has_key_usage && !leaf.parsed.ku_digital_signature {
+        return CoseVerifyResult {
+            sig_outcome: .CertProfileInvalid
+            chain_outcome: .InvalidCertOrChain
+            signature_info: .Some(sig_info)
+            detail: .Some("Leaf signing certificate KeyUsage does not include digitalSignature.")
+        }
+    }
     if leaf.parsed.has_any_eku || (leaf.parsed.has_eku && !leaf.parsed.has_c2pa_signing_eku) {
         return CoseVerifyResult {
-            sig_outcome: .InvalidSignature
+            sig_outcome: .CertProfileInvalid
             chain_outcome: .InvalidCertOrChain
             signature_info: .Some(sig_info)
             detail: .Some("Leaf signing certificate EKU does not permit C2PA claim signing.")
@@ -1100,6 +1127,9 @@ priv fn verify_x509_chain(chain: [OwnedCert], anchors: [OwnedCert]) -> (ChainVer
         if i + 1 < chain.len() {
             let issuer = chain[i + 1]
             if !issuer.parsed.is_ca {
+                return (.InvalidCertOrChain, .None)
+            }
+            if issuer.parsed.has_key_usage && !issuer.parsed.ku_key_cert_sign {
                 return (.InvalidCertOrChain, .None)
             }
             let (ok, unsup) = verify_cert_issued_by(cur, issuer)

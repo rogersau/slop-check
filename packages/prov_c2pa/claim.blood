@@ -58,6 +58,8 @@ priv struct ParsedAssertionBox {
     content_start: u64
     content_end: u64
     has_content: bool = false
+    referenced: bool = false
+    hash_verified: bool = false
 }
 
 priv struct ParsedManifestData {
@@ -79,11 +81,24 @@ priv struct ParsedManifestData {
     bmff_hash_ok: bool = false
     bmff_hash_malformed: bool = false
     hard_binding_redacted: bool = false
+    multiple_hard_bindings: bool = false
+    unverified_assertion_present: bool = false
+    duplicate_assertion_label: bool = false
     assertion_hashes_checked: u32 = 0u32
     assertion_hash_mismatches: u32 = 0u32
     assertion_hash_missing: u32 = 0u32
     claim_malformed: bool = false
     has_contradictory_actions: bool = false
+}
+
+priv struct BmffDataFilter {
+    offset: u64
+    value: Vec<u8>
+}
+
+priv struct BmffExclusionRule {
+    xpath: str
+    data_filters: Vec<BmffDataFilter> = []
 }
 
 priv struct IngredientFindingEntry {
@@ -244,6 +259,9 @@ priv fn parse_manifest_data(
 
     let assertion_boxes: Vec<ParsedAssertionBox> = []
     let claim_is_v2 = false
+    let assertion_store_count: u32 = 0u32
+    let claim_box_count: u32 = 0u32
+    let sig_box_count: u32 = 0u32
 
     for i in 0..manifest_box.children.len() {
         let child = manifest_box.children[i]
@@ -254,31 +272,68 @@ priv fn parse_manifest_data(
         let clabel = cd.label.clone() ?? ""
 
         if uuid_is_c2pa_assertions(cd.uuid) || clabel == "c2pa.assertions" {
-            collect_assertion_boxes(child, mut assertion_boxes)
+            assertion_store_count += 1u32
+            if assertion_store_count == 1u32 {
+                collect_assertion_boxes(child, mut assertion_boxes)
+            } else {
+                out.claim_malformed = true
+            }
         } else if uuid_is_c2pa_claim_v1(cd.uuid) || clabel == "c2pa.claim" {
-            if find_content_box(child, b"cbor") is .Some(cb_idx) {
-                let cb = child.children[cb_idx]
-                out.has_claim = true
-                out.claim_cbor_start = cb.body_start
-                out.claim_cbor_end = cb.body_end
-                claim_is_v2 = false
+            claim_box_count += 1u32
+            if claim_box_count == 1u32 {
+                if find_content_box(child, b"cbor") is .Some(cb_idx) {
+                    let cb = child.children[cb_idx]
+                    out.has_claim = true
+                    out.claim_cbor_start = cb.body_start
+                    out.claim_cbor_end = cb.body_end
+                    claim_is_v2 = false
+                }
+            } else {
+                out.claim_malformed = true
             }
         } else if uuid_is_c2pa_claim_v2(cd.uuid) || clabel == "c2pa.claim.v2" {
-            if find_content_box(child, b"cbor") is .Some(cb_idx) {
-                let cb = child.children[cb_idx]
-                out.has_claim = true
-                out.claim_cbor_start = cb.body_start
-                out.claim_cbor_end = cb.body_end
-                claim_is_v2 = true
+            claim_box_count += 1u32
+            if claim_box_count == 1u32 {
+                if find_content_box(child, b"cbor") is .Some(cb_idx) {
+                    let cb = child.children[cb_idx]
+                    out.has_claim = true
+                    out.claim_cbor_start = cb.body_start
+                    out.claim_cbor_end = cb.body_end
+                    claim_is_v2 = true
+                }
+            } else {
+                out.claim_malformed = true
             }
         } else if uuid_is_c2pa_signature(cd.uuid) || clabel == "c2pa.signature" {
-            if find_content_box(child, b"cbor") is .Some(sb_idx) {
-                let sb = child.children[sb_idx]
-                out.has_sig = true
-                out.sig_cbor_start = sb.body_start
-                out.sig_cbor_end = sb.body_end
+            sig_box_count += 1u32
+            if sig_box_count == 1u32 {
+                if find_content_box(child, b"cbor") is .Some(sb_idx) {
+                    let sb = child.children[sb_idx]
+                    out.has_sig = true
+                    out.sig_cbor_start = sb.body_start
+                    out.sig_cbor_end = sb.body_end
+                }
+            } else {
+                out.claim_malformed = true
             }
         }
+    }
+
+    // Reject duplicate assertion labels inside `c2pa.assertions` (prevents assertion-shadowing attacks)
+    // and count total hard-binding assertions across the entire store.
+    let hard_binding_count: u32 = 0u32
+    for i in 0..assertion_boxes.len() {
+        if is_hard_binding_label(assertion_boxes[i].label) {
+            hard_binding_count += 1u32
+        }
+        for j in (i + 1)..assertion_boxes.len() {
+            if assertion_boxes[i].label == assertion_boxes[j].label {
+                out.duplicate_assertion_label = true
+            }
+        }
+    }
+    if hard_binding_count > 1u32 {
+        out.multiple_hard_bindings = true
     }
 
     if out.has_claim {
@@ -292,29 +347,37 @@ priv fn parse_manifest_data(
                     }
                 }
             }
-            // Verify assertion hashes referenced by the claim
+            // Verify assertion hashes referenced by the signed claim and mark exact verified box indices
             for aref in pc.assertion_refs {
                 let target_lbl_opt = extract_assertion_label_from_uri(aref.url)
                 let .Some(target_lbl) = target_lbl_opt else {
                     out.assertion_hash_missing += 1u32
                     continue
                 }
-                let matched_idx: Option<u64> = .None
+                let matched_count: u32 = 0u32
+                let matched_idx: u64 = 0
                 for ai in 0..assertion_boxes.len() {
                     if assertion_boxes[ai].label == target_lbl {
-                        matched_idx = .Some(ai)
-                        break
+                        matched_count += 1u32
+                        matched_idx = ai
                     }
                 }
-                let .Some(ai) = matched_idx else {
+                if matched_count == 0u32 {
                     out.assertion_hash_missing += 1u32
                     continue
                 }
-                let ab = assertion_boxes[ai]
-                let superbox_body = jumbf_bytes[ab.superbox_body_start..ab.superbox_body_end]
+                if matched_count > 1u32 {
+                    out.duplicate_assertion_label = true
+                    out.assertion_hash_mismatches += 1u32
+                    continue
+                }
+                assertion_boxes[matched_idx].referenced = true
+                let superbox_body = jumbf_bytes[assertion_boxes[matched_idx].superbox_body_start..assertion_boxes[matched_idx].superbox_body_end]
                 if hash_bytes_with_alg(aref.alg, superbox_body) is .Some(computed) {
                     out.assertion_hashes_checked += 1u32
-                    if !std.crypto.ct_eq(computed, aref.hash) {
+                    if std.crypto.ct_eq(computed, aref.hash) {
+                        assertion_boxes[matched_idx].hash_verified = true
+                    } else {
                         out.assertion_hash_mismatches += 1u32
                     }
                 } else {
@@ -329,8 +392,16 @@ priv fn parse_manifest_data(
 
     let default_alg: str = if out.claim is .Some(c) { c.alg.clone() } else { "sha256" }
 
-    // Parse each assertion box in declaration order
+    // ONLY interpret assertion boxes that were referenced by the signed claim AND passed hash verification.
+    // Unhashed or injected assertion boxes are rejected and never allowed to contribute actions,
+    // ingredients, or hard-binding pass verdicts.
     for ab in assertion_boxes {
+        if !ab.hash_verified {
+            if !ab.referenced {
+                out.unverified_assertion_present = true
+            }
+            continue
+        }
         let lbl = ab.label.clone()
         let content = if ab.has_content {
             jumbf_bytes[ab.content_start..ab.content_end]
@@ -351,40 +422,50 @@ priv fn parse_manifest_data(
                 summary: "$count recorded action(s)"
             })
         } else if lbl == "c2pa.hash.data" {
-            out.has_data_hash = true
-            if verify_hard_binding {
-                let (ok, malformed, summary) = verify_data_hash_cbor(content, default_alg, image_bytes, container_exclusions)
-                out.data_hash_ok = ok
-                out.data_hash_malformed = malformed
-                out.assertions.push(prov_types.C2paAssertion {
-                    label: lbl
-                    kind: "hard-binding"
-                    summary
-                })
+            if out.has_data_hash || out.has_bmff_hash || out.multiple_hard_bindings {
+                out.multiple_hard_bindings = true
+                out.data_hash_ok = false
             } else {
-                out.assertions.push(prov_types.C2paAssertion {
-                    label: lbl
-                    kind: "hard-binding"
-                    summary: "Ancestor asset data hash"
-                })
+                out.has_data_hash = true
+                if verify_hard_binding {
+                    let (ok, malformed, summary) = verify_data_hash_cbor(content, default_alg, image_bytes, container_exclusions)
+                    out.data_hash_ok = ok
+                    out.data_hash_malformed = malformed
+                    out.assertions.push(prov_types.C2paAssertion {
+                        label: lbl
+                        kind: "hard-binding"
+                        summary
+                    })
+                } else {
+                    out.assertions.push(prov_types.C2paAssertion {
+                        label: lbl
+                        kind: "hard-binding"
+                        summary: "Ancestor asset data hash"
+                    })
+                }
             }
         } else if lbl == "c2pa.hash.bmff" || lbl == "c2pa.hash.bmff.v2" || lbl == "c2pa.hash.bmff.v3" {
-            out.has_bmff_hash = true
-            if verify_hard_binding {
-                let (ok, malformed, summary) = verify_bmff_hash_cbor(content, default_alg, image_bytes)
-                out.bmff_hash_ok = ok
-                out.bmff_hash_malformed = malformed
-                out.assertions.push(prov_types.C2paAssertion {
-                    label: lbl
-                    kind: "hard-binding"
-                    summary
-                })
+            if out.has_data_hash || out.has_bmff_hash || out.multiple_hard_bindings {
+                out.multiple_hard_bindings = true
+                out.bmff_hash_ok = false
             } else {
-                out.assertions.push(prov_types.C2paAssertion {
-                    label: lbl
-                    kind: "hard-binding"
-                    summary: "Ancestor BMFF box hash"
-                })
+                out.has_bmff_hash = true
+                if verify_hard_binding {
+                    let (ok, malformed, summary) = verify_bmff_hash_cbor(content, default_alg, image_bytes, container_exclusions)
+                    out.bmff_hash_ok = ok
+                    out.bmff_hash_malformed = malformed
+                    out.assertions.push(prov_types.C2paAssertion {
+                        label: lbl
+                        kind: "hard-binding"
+                        summary
+                    })
+                } else {
+                    out.assertions.push(prov_types.C2paAssertion {
+                        label: lbl
+                        kind: "hard-binding"
+                        summary: "Ancestor BMFF box hash"
+                    })
+                }
             }
         } else if is_ingredient_label(lbl) {
             if parse_ingredient_cbor(content) is .Some(ing) {
@@ -910,7 +991,12 @@ priv fn hash_excluded_image_bytes(alg: str, image_bytes: [u8], merged_exclusions
     .None
 }
 
-priv fn verify_bmff_hash_cbor(raw: [u8], default_alg: str, image_bytes: [u8]) -> (bool, bool, str) {
+priv fn verify_bmff_hash_cbor(
+    raw: [u8],
+    default_alg: str,
+    image_bytes: [u8],
+    container_exclusions: [ByteRange]
+) -> (bool, bool, str) {
     let doc_opt: Option<cbor.Doc> = try { .Some(cbor.Doc.parse_with(raw, cbor_safe_opts())?) } catch {
         cbor.Error { at: _, fault: _ } => .None
     }
@@ -920,6 +1006,9 @@ priv fn verify_bmff_hash_cbor(raw: [u8], default_alg: str, image_bytes: [u8]) ->
     let root = doc.root()
     if doc.kind(root) != .Map {
         return (false, true, "c2pa.hash.bmff.v2 root is not a CBOR map")
+    }
+    if doc.get_text(root, raw, "merkle") is .Some(mid) && doc.kind(mid) != .Null {
+        return (false, true, "Chunked merkle BMFF hashing is not supported by this local verifier")
     }
     let alg = if doc.get_text(root, raw, "alg") is .Some(aid) {
         doc.as_str(aid, raw) ?? default_alg.clone()
@@ -932,24 +1021,75 @@ priv fn verify_bmff_hash_cbor(raw: [u8], default_alg: str, image_bytes: [u8]) ->
     let .Some(expected_hash) = doc.as_bytes(hash_id, raw) else {
         return (false, true, "c2pa.hash.bmff.v2 hash is not bytes")
     }
+    if expected_hash.is_empty() {
+        return (false, true, "c2pa.hash.bmff.v2 hash is empty")
+    }
 
-    // Collect excluded top-level xpaths (e.g. "/uuid", "/ftyp", "/meta")
-    let excluded_xpaths: Vec<str> = []
-    if doc.get_text(root, raw, "exclusions") is .Some(earr) && doc.kind(earr) == .Array {
+    // Collect excluded top-level xpaths with optional `data` byte-match filters;
+    // reject unsupported partial `subset` / `version` / `flags` filters instead of over-excluding.
+    let exclusion_rules: Vec<BmffExclusionRule> = []
+    if doc.get_text(root, raw, "exclusions") is .Some(earr) {
+        if doc.kind(earr) != .Array {
+            return (false, true, "c2pa.hash.bmff.v2 exclusions is not an array")
+        }
         let it = doc.array_iter(earr)
         while it.next(doc) is .Some(eitem) {
-            if doc.kind(eitem) == .Map {
-                if doc.get_text(eitem, raw, "xpath") is .Some(xid) {
-                    if doc.as_str(xid, raw) is .Some(xp) {
-                        excluded_xpaths.push(xp)
+            if exclusion_rules.len() >= MAX_EXCLUSIONS {
+                return (false, true, "c2pa.hash.bmff.v2 exceeded maximum exclusion count")
+            }
+            if doc.kind(eitem) != .Map {
+                return (false, true, "c2pa.hash.bmff.v2 exclusion entry is not a map")
+            }
+            if doc.get_text(eitem, raw, "subset") is .Some(sid) && doc.kind(sid) != .Null {
+                return (false, true, "Unsupported BMFF subset exclusion in c2pa.hash.bmff.v2")
+            }
+            if doc.get_text(eitem, raw, "version") is .Some(vid) && doc.kind(vid) != .Null {
+                return (false, true, "Unsupported BMFF version filter in c2pa.hash.bmff.v2")
+            }
+            if doc.get_text(eitem, raw, "flags") is .Some(fid) && doc.kind(fid) != .Null {
+                return (false, true, "Unsupported BMFF flags filter in c2pa.hash.bmff.v2")
+            }
+            let .Some(xid) = doc.get_text(eitem, raw, "xpath") else {
+                return (false, true, "c2pa.hash.bmff.v2 exclusion missing xpath")
+            }
+            let .Some(xp) = doc.as_str(xid, raw) else {
+                return (false, true, "c2pa.hash.bmff.v2 exclusion xpath is not text")
+            }
+            let filters: Vec<BmffDataFilter> = []
+            if doc.get_text(eitem, raw, "data") is .Some(darr) && doc.kind(darr) != .Null {
+                if doc.kind(darr) != .Array {
+                    return (false, true, "c2pa.hash.bmff.v2 exclusion data filter is not an array")
+                }
+                let dit = doc.array_iter(darr)
+                while dit.next(doc) is .Some(ditem) {
+                    if doc.kind(ditem) != .Map {
+                        return (false, true, "c2pa.hash.bmff.v2 data filter entry is not a map")
                     }
+                    let .Some(oid) = doc.get_text(ditem, raw, "offset") else {
+                        return (false, true, "c2pa.hash.bmff.v2 data filter missing offset")
+                    }
+                    let .Some(vid) = doc.get_text(ditem, raw, "value") else {
+                        return (false, true, "c2pa.hash.bmff.v2 data filter missing value")
+                    }
+                    let .Some(off) = doc.as_u64(oid) else {
+                        return (false, true, "c2pa.hash.bmff.v2 data filter offset is not unsigned")
+                    }
+                    let .Some(val_slice) = doc.as_bytes(vid, raw) else {
+                        return (false, true, "c2pa.hash.bmff.v2 data filter value is not bytes")
+                    }
+                    let vb = std.bytes.Bytes.with_capacity(val_slice.len())
+                    vb.push_bytes(val_slice)
+                    filters.push(BmffDataFilter { offset: off, value: vb.into_vec() })
                 }
             }
+            exclusion_rules.push(BmffExclusionRule { xpath: xp, data_filters: move filters })
         }
     }
 
     // Walk top-level ISOBMFF boxes and hash included boxes with their 8-byte BE file offset prefix (C2PA BMFF v2)
     let included = std.bytes.Bytes.new()
+    let excluded_boxes: Vec<ByteRange> = []
+    let included_box_bytes: u64 = 0
     let pos: u64 = 0
     let box_count: u64 = 0
     while pos + 8 <= image_bytes.len() && box_count < MAX_CONTAINER_SEGMENTS {
@@ -973,18 +1113,43 @@ priv fn verify_bmff_hash_cbor(raw: [u8], default_alg: str, image_bytes: [u8]) ->
         }
         let btype_str = std.text.from_utf8_lossy(btype_slice)
         let xpath = "/$btype_str"
-        let is_excluded = for ex in excluded_xpaths {
-            if ex == xpath {
+        let box_bytes = image_bytes[pos..(pos + box_len)]
+        let is_excluded = for rule in exclusion_rules {
+            if rule.xpath == xpath && bmff_data_filters_match(box_bytes, rule.data_filters) {
                 break true
             }
         } else {
             false
         }
-        if !is_excluded {
+        if is_excluded {
+            excluded_boxes.push(ByteRange { start: pos, length: box_len })
+        } else {
             included.push_u64_be(pos)
-            included.push_bytes(image_bytes[pos..(pos + box_len)])
+            included.push_bytes(box_bytes)
+            included_box_bytes += box_len
         }
         pos += box_len
+    }
+
+    if pos != image_bytes.len() {
+        return (false, true, "Trailing unparsed bytes outside ISOBMFF boxes during BMFF hash check")
+    }
+    if included_box_bytes == 0 {
+        return (false, true, "c2pa.hash.bmff.v2 excludes entire asset")
+    }
+    // Verify embedded C2PA container uuid box(es) are covered by BMFF exclusions
+    for ce in container_exclusions {
+        let ce_end = ce.start + ce.length
+        let covered = for eb in excluded_boxes {
+            if eb.start <= ce.start && (eb.start + eb.length) >= ce_end {
+                break true
+            }
+        } else {
+            false
+        }
+        if !covered {
+            return (false, false, "c2pa.hash.bmff.v2 exclusions do not cover embedded JUMBF uuid box")
+        }
     }
 
     let computed_opt = hash_bytes_with_alg(alg, included.view_of())
@@ -996,6 +1161,18 @@ priv fn verify_bmff_hash_cbor(raw: [u8], default_alg: str, image_bytes: [u8]) ->
     } else {
         (false, false, "BMFF box hash mismatch ($alg)")
     }
+}
+
+priv fn bmff_data_filters_match(box_bytes: [u8], filters: [BmffDataFilter]) -> bool {
+    for f in filters {
+        if f.offset > box_bytes.len() || f.value.len() > box_bytes.len() - f.offset {
+            return false
+        }
+        if !std.bytes.eq(box_bytes[f.offset..(f.offset + f.value.len())], f.value) {
+            return false
+        }
+    }
+    true
 }
 
 priv fn parse_ingredient_cbor(raw: [u8]) -> Option<IngredientRef> {

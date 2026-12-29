@@ -47,6 +47,9 @@ pub fn analyze_c2pa_with_snapshot(
         if container.remote_manifest_referenced {
             return build_remote_blocked_report(trust_snapshot)
         }
+        if container.malformed {
+            return build_container_incomplete_report(trust_snapshot, container.error_detail)
+        }
         let report = prov_types.C2paReport {
             manifest_present: false
             remote_manifest_referenced: false
@@ -146,24 +149,34 @@ pub fn analyze_c2pa_with_snapshot(
         limitations.push("The manifest store did not identify a usable active manifest label, so its history could not be verified.")
     }
     if active.claim_malformed || !active.has_claim {
-        codes.failure.push("claim.malformed")
+        push_unique_str(mut codes.failure, "claim.malformed")
     }
     if active.hard_binding_redacted {
-        codes.failure.push("assertion.hardBinding.redacted")
+        push_unique_str(mut codes.failure, "assertion.hardBinding.redacted")
+    }
+    if active.duplicate_assertion_label {
+        push_unique_str(mut codes.failure, "assertion.hashedURI.mismatch")
+        limitations.push("The assertion store contained duplicate assertion labels and was rejected.")
+    }
+    if active.unverified_assertion_present {
+        push_unique_str(mut codes.failure, "assertion.hashedURI.mismatch")
+        limitations.push("The assertion store contained an unreferenced/unhashed assertion box and was rejected.")
     }
 
     // Assertion hash verification codes
     if active.assertion_hash_missing > 0u32 {
-        codes.failure.push("assertion.hashedURI.missing")
+        push_unique_str(mut codes.failure, "assertion.hashedURI.missing")
     }
     if active.assertion_hash_mismatches > 0u32 {
-        codes.failure.push("assertion.hashedURI.mismatch")
-    } else if active.assertion_hashes_checked > 0u32 && active.assertion_hash_missing == 0u32 {
-        codes.success.push("assertion.hashedURI.match")
+        push_unique_str(mut codes.failure, "assertion.hashedURI.mismatch")
+    } else if active.assertion_hashes_checked > 0u32 && active.assertion_hash_missing == 0u32 && !active.duplicate_assertion_label && !active.unverified_assertion_present {
+        push_unique_str(mut codes.success, "assertion.hashedURI.match")
     }
 
     // Asset hard-binding verification codes (`c2pa.hash.data` / `c2pa.hash.bmff.v2`)
-    if active.has_data_hash {
+    if active.multiple_hard_bindings {
+        codes.failure.push("assertion.multipleHardBindings")
+    } else if active.has_data_hash {
         if active.data_hash_malformed {
             codes.failure.push("assertion.dataHash.malformed")
         } else if active.data_hash_ok {
@@ -239,6 +252,18 @@ pub fn analyze_c2pa_with_snapshot(
             .MissingSignature => {
                 codes.failure.push("claimSignature.missing")
             }
+            .CertProfileInvalid => {
+                codes.failure.push("signingCredential.invalid")
+                if vres.detail is .Some(d) {
+                    limitations.push(d)
+                }
+            }
+            .MissingCertChain => {
+                codes.failure.push("signingCredential.invalid")
+                if vres.detail is .Some(d) {
+                    limitations.push(d)
+                }
+            }
             .InvalidSignature => {
                 codes.failure.push("claimSignature.mismatch")
             }
@@ -307,6 +332,8 @@ pub fn check_c2pa_with_snapshot(
     let report = analyze_c2pa_with_snapshot(image_bytes, trust_pem_bytes, trust_snapshot)
     let reason_code: Option<str> = if !report.manifest_present && report.remote_manifest_referenced {
         .Some("remote_manifest_blocked")
+    } else if !report.manifest_present && report.trust_status == .Incomplete {
+        .Some("container_scan_incomplete")
     } else {
         .None
     }
@@ -321,6 +348,41 @@ pub fn check_c2pa_with_snapshot(
         limitations: report.limitations.clone()
     }
     (move report, move check)
+}
+
+priv fn build_container_incomplete_report(
+    trust_snapshot: prov_types.C2paTrustSnapshot,
+    error_detail: Option<str>
+) -> prov_types.C2paReport {
+    let lims: Vec<str> = []
+    if error_detail is .Some(msg) {
+        lims.push(msg.clone())
+    }
+    lims.push("Because the container scan could not complete, we can't say the image has no history — only that it couldn't be fully checked.")
+    lims.push(OFFLINE_NO_NET_CAVEAT.clone())
+    lims.push(SIG_NOT_IDENTITY_CAVEAT.clone())
+    prov_types.C2paReport {
+        manifest_present: false
+        remote_manifest_referenced: false
+        active_label: .None
+        trust_status: .Incomplete
+        validation_codes: prov_types.C2paValidationCodes {
+            informational: ["manifest.container.incomplete"]
+        }
+        trust_snapshot: trust_snapshot.clone()
+        limitations: lims
+        findings: [
+            prov_types.Finding {
+                kind: .C2pa
+                technique: "c2pa"
+                detection: .Inconclusive
+                validation: .Incomplete
+                scope: .Unknown
+                ai_related: false
+                summary: "This image container was truncated or exceeded local scan limits, so its history couldn't be fully checked."
+            }
+        ]
+    }
 }
 
 priv fn build_remote_blocked_report(trust_snapshot: prov_types.C2paTrustSnapshot) -> prov_types.C2paReport {
@@ -352,6 +414,12 @@ priv fn build_remote_blocked_report(trust_snapshot: prov_types.C2paTrustSnapshot
         ]
     }
     report
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) {
+    if !has_code(xs, val) {
+        xs.push(val.clone())
+    }
 }
 
 priv fn has_code(codes: [str], target: str) -> bool {

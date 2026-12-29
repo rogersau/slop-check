@@ -323,6 +323,10 @@ priv fn extract_png_c2pa(data: [u8]) -> JumbfContainerResult {
         }
         pos += chunk_total
     }
+    if chunks >= MAX_CONTAINER_SEGMENTS && pos < data.len() {
+        res.malformed = true
+        res.error_detail = .Some("PNG chunk scan exceeded maximum container segment limit.")
+    }
     res
 }
 
@@ -421,6 +425,9 @@ priv fn extract_jpeg_c2pa(data: [u8]) -> JumbfContainerResult {
                         payload_start
                         payload_len
                     })
+                } else {
+                    res.malformed = true
+                    res.error_detail = .Some("JPEG APP11 segment count exceeded maximum safety limit.")
                 }
             }
         } else if marker == 0xe1u8 {
@@ -434,6 +441,10 @@ priv fn extract_jpeg_c2pa(data: [u8]) -> JumbfContainerResult {
             }
         }
         pos = seg_end
+    }
+    if segs >= MAX_CONTAINER_SEGMENTS && pos < data.len() {
+        res.malformed = true
+        res.error_detail = .Some("JPEG segment scan exceeded maximum container segment limit.")
     }
 
     if packets.is_empty() {
@@ -503,6 +514,9 @@ priv fn extract_jpeg_c2pa(data: [u8]) -> JumbfContainerResult {
             res.jumbf_bytes = out.into_vec()
             res.excluded_ranges = move ranges
             return res
+        } else if !ok {
+            res.malformed = true
+            res.error_detail = .Some("JPEG APP11 JUMBF box exceeded size limit or had truncated continuation header.")
         }
     }
     res
@@ -549,6 +563,10 @@ priv fn extract_webp_c2pa(data: [u8]) -> JumbfContainerResult {
         }
         pos += total
     }
+    if chunks >= MAX_CONTAINER_SEGMENTS && pos < data.len() {
+        res.malformed = true
+        res.error_detail = .Some("WebP chunk scan exceeded maximum container segment limit.")
+    }
     res
 }
 
@@ -579,6 +597,7 @@ priv fn scan_bmff_boxes(
         let box_size: u64 = if size32 == 1 {
             if pos + 16 > end {
                 res.malformed = true
+                res.error_detail = .Some("Truncated ISOBMFF extended box header.")
                 return
             }
             hdr_len = 16
@@ -590,6 +609,7 @@ priv fn scan_bmff_boxes(
         }
         if box_size < hdr_len || box_size > end - pos {
             res.malformed = true
+            res.error_detail = .Some("Malformed or truncated ISOBMFF box length.")
             return
         }
         let body_start = pos + hdr_len
@@ -610,6 +630,7 @@ priv fn scan_bmff_boxes(
                         res.excluded_ranges.push(ByteRange { start: pos, length: box_size })
                     } else {
                         res.malformed = true
+                        res.error_detail = .Some("AVIF JUMBF uuid box exceeds maximum size limit.")
                     }
                 }
             } else if uuid_eq(utype, UUID_BMFF_XMP) {
@@ -627,6 +648,10 @@ priv fn scan_bmff_boxes(
             }
         }
         pos = body_end
+    }
+    if box_count >= MAX_CONTAINER_SEGMENTS && pos < end {
+        res.malformed = true
+        res.error_detail = .Some("ISOBMFF box scan exceeded maximum container segment limit.")
     }
 }
 

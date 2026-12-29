@@ -560,15 +560,19 @@ test "malformed, truncated, and empty inputs fail safely without panic" {
     assert !garbage_rep.manifest_present
     assert garbage_rep.trust_status == .NotPresent
 
-    // Truncated PNG with bogus caBX length
+    // Truncated PNG with bogus caBX length MUST report Incomplete/Inconclusive, NEVER clean NotPresent!
     let trunc_png = std.bytes.Bytes.new()
     trunc_png.push_bytes(PNG_SIG)
     trunc_png.push_u32_be(99999u32)
     trunc_png.push_bytes(b"caBX")
     trunc_png.push_bytes(b"short")
-    let trunc_rep = analyze_c2pa(trunc_png.view_of(), b"")
+    let (trunc_rep, trunc_chk) = check_c2pa("scan-trunc-png", trunc_png.view_of(), b"")
     assert !trunc_rep.manifest_present
-    assert trunc_rep.trust_status == .NotPresent
+    assert trunc_rep.trust_status == .Incomplete
+    assert trunc_chk.reason_code == .Some("container_scan_incomplete")
+    assert trunc_rep.findings.len() == 1
+    assert trunc_rep.findings[0].detection == .Inconclusive
+    assert trunc_rep.findings[0].validation == .Incomplete
 }
 
 test "XMP comment suppression, compressed PNG iTXt remote XMP, and c2pa.hash.bmff.v2" {
@@ -626,16 +630,80 @@ test "XMP comment suppression, compressed PNG iTXt remote XMP, and c2pa.hash.bmf
     enc.bytes(digest)
     let bmff_cbor = enc.finish()
 
-    let (ok1, mal1, _) = verify_bmff_hash_cbor(bmff_cbor, "sha256", bmff_vec)
+    let uuid_excl: Vec<ByteRange> = [ByteRange { start: 16, length: 24 }]
+    let (ok1, mal1, _) = verify_bmff_hash_cbor(bmff_cbor, "sha256", bmff_vec, uuid_excl)
     assert ok1
     assert !mal1
 
     // Flip 1 byte in mdat -> must fail integrity!
     let tampered = bmff_vec.clone()
     tampered[50] = 'Z'
-    let (ok2, mal2, _) = verify_bmff_hash_cbor(bmff_cbor, "sha256", tampered)
+    let (ok2, mal2, _) = verify_bmff_hash_cbor(bmff_cbor, "sha256", tampered, uuid_excl)
     assert !ok2
     assert !mal2
+
+    // BMFF exclusion covering ALL boxes (zero included bytes) must fail malformed!
+    let enc_all = cbor.Encoder.new()
+    enc_all.map(3)
+    enc_all.text("alg")
+    enc_all.text("sha256")
+    enc_all.text("exclusions")
+    enc_all.array(3)
+    enc_all.map(1)
+    enc_all.text("xpath")
+    enc_all.text("/ftyp")
+    enc_all.map(1)
+    enc_all.text("xpath")
+    enc_all.text("/uuid")
+    enc_all.map(1)
+    enc_all.text("xpath")
+    enc_all.text("/mdat")
+    enc_all.text("hash")
+    enc_all.bytes(digest)
+    let (ok3, mal3, _) = verify_bmff_hash_cbor(enc_all.finish(), "sha256", bmff_vec, uuid_excl)
+    assert !ok3
+    assert mal3
+
+    // BMFF exclusion with unsupported `subset` filter must NOT silently over-exclude!
+    let enc_sub = cbor.Encoder.new()
+    enc_sub.map(3)
+    enc_sub.text("alg")
+    enc_sub.text("sha256")
+    enc_sub.text("exclusions")
+    enc_sub.array(1)
+    enc_sub.map(2)
+    enc_sub.text("xpath")
+    enc_sub.text("/uuid")
+    enc_sub.text("subset")
+    enc_sub.array(0)
+    enc_sub.text("hash")
+    enc_sub.bytes(digest)
+    let (ok4, mal4, _) = verify_bmff_hash_cbor(enc_sub.finish(), "sha256", bmff_vec, uuid_excl)
+    assert !ok4
+    assert mal4
+
+    // BMFF exclusion with `data` byte-filter matching UUID_BMFF_JUMBF at offset 8 passes; non-matching data fails!
+    let enc_data_ok = cbor.Encoder.new()
+    enc_data_ok.map(3)
+    enc_data_ok.text("alg")
+    enc_data_ok.text("sha256")
+    enc_data_ok.text("exclusions")
+    enc_data_ok.array(1)
+    enc_data_ok.map(2)
+    enc_data_ok.text("xpath")
+    enc_data_ok.text("/uuid")
+    enc_data_ok.text("data")
+    enc_data_ok.array(1)
+    enc_data_ok.map(2)
+    enc_data_ok.text("offset")
+    enc_data_ok.u64(8u64)
+    enc_data_ok.text("value")
+    enc_data_ok.bytes(UUID_BMFF_JUMBF)
+    enc_data_ok.text("hash")
+    enc_data_ok.bytes(digest)
+    let (ok5, mal5, _) = verify_bmff_hash_cbor(enc_data_ok.finish(), "sha256", bmff_vec, uuid_excl)
+    assert ok5
+    assert !mal5
 }
 
 test "c2pa.claim.v2 CBOR parsing and stds.iptc.photo-metadata summary" {
@@ -695,5 +763,261 @@ test "non-C2PA example & fixture images cleanly report NotPresent" {
             assert !rep.remote_manifest_referenced
             assert rep.trust_status == .NotPresent
         }
+    }
+}
+
+priv fn make_cbor_assertion_jumb(label: str, cbor_payload: [u8]) -> Vec<u8> {
+    // jumd: uuid(16) + toggles(1 = 0x03) + label + '\0'
+    let jumd_body = std.bytes.Bytes.new()
+    let cbor_uuid: [u8; 16] = [
+        0x63u8, 0x62u8, 0x6fu8, 0x72u8, 0x00u8, 0x11u8, 0x00u8, 0x10u8,
+        0x80u8, 0x00u8, 0x00u8, 0xaau8, 0x00u8, 0x38u8, 0x9bu8, 0x71u8
+    ]
+    jumd_body.push_bytes(cbor_uuid)
+    jumd_body.push_byte(0x03u8)
+    jumd_body.push_str(label)
+    jumd_body.push_byte(0u8)
+
+    let jumd_len = 8 + jumd_body.len()
+    let cbor_len = 8 + cbor_payload.len()
+    let total = 8 + jumd_len + cbor_len
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_be(total.to_u32())
+    out.push_bytes(b"jumb")
+    out.push_u32_be(jumd_len.to_u32())
+    out.push_bytes(b"jumd")
+    out.push_bytes(jumd_body.view_of())
+    out.push_u32_be(cbor_len.to_u32())
+    out.push_bytes(b"cbor")
+    out.push_bytes(cbor_payload)
+    out.into_vec()
+}
+
+// Rebuilds `capture-claim-test-root.png` with an extra unhashed assertion box spliced into `c2pa.assertions`
+// and shrinks the COSE unprotected `"pad"` by the exact same byte count so `caBX` total size,
+// `c2pa.claim` bytes, and the COSE_Sign1 cryptographic signature remain 100% valid.
+priv fn splice_unhashed_assertion_into_png(orig_png: [u8], injected_box: [u8], tamper_idat: bool) -> Vec<u8> {
+    let ext = extract_container_c2pa(orig_png)
+    let j = ext.jumbf_bytes
+    let parsed = parse_jumbf_boxes(j)
+    let .Some(sidx) = find_c2pa_store_box(parsed.boxes) else { return [] }
+    let store = parsed.boxes[sidx]
+    let mbox = store.children[1]
+    // mbox.children: [0]=jumd, [1]=c2pa.assertions, [2]=c2pa.claim, [3]=c2pa.signature
+    let astore = mbox.children[1]
+    let claim_box = mbox.children[2]
+    let sig_box = mbox.children[3]
+
+    // Shrink the trailing zero padding inside sig_box's CBOR unprotected map (`"pad": b"\x00..."`)
+    let sig_cbor_child = sig_box.children[1]
+    let sig_cbor = j[sig_cbor_child.body_start..sig_cbor_child.body_end]
+    let delta = injected_box.len()
+
+    // Locate `"pad"` key followed by CBOR major-2 length (0x59 u16_be) in sig_cbor
+    let pad_key = b"pad\x59"
+    let .Some(pk) = find_bytes_from(sig_cbor, pad_key, 0) else { return [] }
+    let old_pad_len = std.bytes.load_u16_be(sig_cbor, pk + 4).to_u64()
+    if old_pad_len <= delta + 16 { return [] }
+    let new_pad_len = old_pad_len - delta
+
+    let new_sig_cbor = std.bytes.Bytes.with_capacity(sig_cbor.len() - delta)
+    new_sig_cbor.push_bytes(sig_cbor[0..(pk + 4)])
+    new_sig_cbor.push_u16_be(new_pad_len.to_u16())
+    new_sig_cbor.push_bytes(sig_cbor[(pk + 6)..(pk + 6 + new_pad_len)])
+    new_sig_cbor.push_bytes(sig_cbor[(pk + 6 + old_pad_len)..])
+    let new_sig_cbor_vec = new_sig_cbor.into_vec()
+
+    // Rebuild c2pa.signature superbox (shorter by `delta`)
+    let sig_jumd = sig_box.children[0]
+    let new_sig_cbor_box_len = 8 + new_sig_cbor_vec.len()
+    let new_sig_box_len = 8 + (sig_jumd.raw_end - sig_jumd.raw_start) + new_sig_cbor_box_len
+    let new_sig_box = std.bytes.Bytes.with_capacity(new_sig_box_len)
+    new_sig_box.push_u32_be(new_sig_box_len.to_u32())
+    new_sig_box.push_bytes(b"jumb")
+    new_sig_box.push_bytes(j[sig_jumd.raw_start..sig_jumd.raw_end])
+    new_sig_box.push_u32_be(new_sig_cbor_box_len.to_u32())
+    new_sig_box.push_bytes(b"cbor")
+    new_sig_box.push_bytes(new_sig_cbor_vec)
+
+    // Rebuild c2pa.assertions superbox (longer by `delta`, appending `injected_box`)
+    let new_astore_len = (astore.raw_end - astore.raw_start) + delta
+    let new_astore = std.bytes.Bytes.with_capacity(new_astore_len)
+    new_astore.push_u32_be(new_astore_len.to_u32())
+    new_astore.push_bytes(b"jumb")
+    new_astore.push_bytes(j[astore.body_start..astore.body_end])
+    new_astore.push_bytes(injected_box)
+
+    // Reassemble JUMBF store (exact same total byte length as original!)
+    let new_j = std.bytes.Bytes.with_capacity(j.len())
+    new_j.push_bytes(j[0..astore.raw_start])
+    new_j.push_bytes(new_astore.view_of())
+    new_j.push_bytes(j[claim_box.raw_start..claim_box.raw_end])
+    new_j.push_bytes(new_sig_box.view_of())
+    let new_j_vec = new_j.into_vec()
+
+    // Replace PNG caBX body (starts at offset 33 + 8 = 41)
+    let out = std.bytes.Bytes.with_capacity(orig_png.len())
+    out.push_bytes(orig_png[0..41])
+    out.push_bytes(new_j_vec)
+    out.push_bytes(orig_png[(41 + new_j_vec.len())..])
+    let out_vec = out.into_vec()
+    if tamper_idat {
+        let idat_pos = 41 + new_j_vec.len() + 4 + 16
+        out_vec[idat_pos] = out_vec[idat_pos] ^ 0x5au8
+    }
+    out_vec
+}
+
+test "adversarial security: injected unhashed c2pa.hash.data cannot forge Trusted on tampered pixels" {
+    provide { std.sys.SystemFs } {
+        let orig = read_fixture_bytes("tests/fixtures/images/capture-claim-test-root.png")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+
+        // Precompute what the tampered PNG's excluded hash will be (same caBX range: start=33, length=17428)
+        let ext = extract_container_c2pa(orig)
+        let excl = ext.excluded_ranges[0]
+        let tampered_copy = orig.clone()
+        let idat_pos = excl.start + excl.length + 16
+        tampered_copy[idat_pos] = tampered_copy[idat_pos] ^ 0x5au8
+        let h = std.crypto.Sha256.new()
+        h.update(tampered_copy[0..excl.start])
+        h.update(tampered_copy[(excl.start + excl.length)..])
+        let forged_digest = h.finish()
+
+        // Build an unhashed second `c2pa.hash.data` matching the tampered pixels
+        let enc = cbor.Encoder.new()
+        enc.map(3)
+        enc.text("alg")
+        enc.text("sha256")
+        enc.text("exclusions")
+        enc.array(1)
+        enc.map(2)
+        enc.text("start")
+        enc.u64(excl.start)
+        enc.text("length")
+        enc.u64(excl.length)
+        enc.text("hash")
+        enc.bytes(forged_digest)
+        let forged_hash_box = make_cbor_assertion_jumb("c2pa.hash.data", enc.finish())
+
+        let attack_png = splice_unhashed_assertion_into_png(orig, forged_hash_box, true)
+        assert attack_png.len() == orig.len()
+
+        let rep = analyze_c2pa(attack_png, test_pem)
+        // COSE signature over original claim STILL verifies cryptographically...
+        assert contains_str(rep.validation_codes.success, "claimSignature.validated")
+        // ...but the injected duplicate/unhashed hard-binding MUST be rejected as Invalid!
+        assert rep.trust_status == .Invalid
+        assert contains_str(rep.validation_codes.failure, "assertion.multipleHardBindings")
+        assert contains_str(rep.validation_codes.failure, "assertion.hashedURI.mismatch")
+        assert !contains_str(rep.validation_codes.success, "assertion.dataHash.match")
+    }
+}
+
+test "adversarial security: injected unhashed c2pa.actions.v2 cannot forge Trusted AI claims" {
+    provide { std.sys.SystemFs } {
+        let orig = read_fixture_bytes("tests/fixtures/images/capture-claim-test-root.png")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+
+        // Build an unhashed `c2pa.actions.v2` declaring AI generation
+        let enc = cbor.Encoder.new()
+        enc.map(1)
+        enc.text("actions")
+        enc.array(1)
+        enc.map(2)
+        enc.text("action")
+        enc.text("c2pa.created")
+        enc.text("digitalSourceType")
+        enc.text(AI_GEN_URI)
+        let injected_ai_box = make_cbor_assertion_jumb("c2pa.actions.v2", enc.finish())
+
+        let attack_png = splice_unhashed_assertion_into_png(orig, injected_ai_box, false)
+        assert attack_png.len() == orig.len()
+
+        let rep = analyze_c2pa(attack_png, test_pem)
+        // Original COSE sig and data hash both remain intact, yet injected unhashed assertion MUST fail!
+        assert contains_str(rep.validation_codes.success, "claimSignature.validated")
+        assert contains_str(rep.validation_codes.success, "assertion.dataHash.match")
+        assert rep.trust_status == .Invalid
+        assert contains_str(rep.validation_codes.failure, "assertion.hashedURI.mismatch")
+        // ZERO forged AI actions or findings may be emitted from unhashed assertion boxes!
+        for act in rep.actions {
+            assert !act.ai_related
+        }
+        for f in rep.findings {
+            assert !f.ai_related
+            assert f.validation == .Invalid
+        }
+    }
+}
+
+test "X.509 profile & validation-code precision: KeyUsage, missing x5chain, CA-as-leaf" {
+    provide { std.sys.SystemFs } {
+        let img = read_fixture_bytes("tests/fixtures/images/ai-claim-test-root.png")?
+        let ext = extract_container_c2pa(img)
+        let parsed = parse_jumbf_boxes(ext.jumbf_bytes)
+        let .Some(sidx) = find_c2pa_store_box(parsed.boxes) else { assert false; return }
+        let mbox = parsed.boxes[sidx].children[1]
+        let md = parse_manifest_data(mbox, ext.jumbf_bytes, img, ext.excluded_ranges, false)
+        let sig_slice = ext.jumbf_bytes[md.sig_cbor_start..md.sig_cbor_end]
+        let doc = cbor.Doc.parse_with(sig_slice, cbor_safe_opts())?
+        let .Some(arr) = doc.tag_child(doc.root()) else { assert false; return }
+        let it = doc.array_iter(arr)
+        let .Some(prot_id) = it.next(doc) else { assert false; return }
+        let .Some(prot_raw) = doc.as_bytes(prot_id, sig_slice) else { assert false; return }
+        let pdoc = cbor.Doc.parse_with(prot_raw, cbor_safe_opts())?
+        let .Some(x5_node) = pdoc.get_u64(pdoc.root(), 33) else { assert false; return }
+        let certs: Vec<Vec<u8>> = []
+        collect_x5chain(pdoc, x5_node, prot_raw, mut certs)
+        assert certs.len() == 2
+
+        // 1. Verify KeyUsage bits parsed accurately on leaf and intermediate CA
+        let .Some(leaf_c) = parse_c2pa_x509(certs[0]) else { assert false; return }
+        assert leaf_c.has_key_usage
+        assert leaf_c.ku_digital_signature
+        assert !leaf_c.ku_key_cert_sign
+        let .Some(ca_c) = parse_c2pa_x509(certs[1]) else { assert false; return }
+        assert ca_c.is_ca
+        assert ca_c.has_key_usage
+        assert ca_c.ku_key_cert_sign
+
+        // 2. Missing x5chain must yield MissingCertChain (NOT InvalidSignature)
+        let penc1 = cbor.Encoder.new()
+        penc1.map(1)
+        penc1.u64(1u64)
+        penc1.i64(-7)
+        let prot_no_x5 = penc1.finish()
+        let senc1 = cbor.Encoder.new()
+        senc1.tag(18u64)
+        senc1.array(4)
+        senc1.bytes(prot_no_x5)
+        senc1.map(0)
+        senc1.null()
+        let z64 = std.bytes.Bytes.zeroed(64)
+        senc1.bytes(z64.view_of())
+        let v_no_x5 = verify_cose_and_chain(senc1.finish(), b"claim", b"")
+        assert v_no_x5.sig_outcome == .MissingCertChain
+        assert v_no_x5.chain_outcome == .NoCertChain
+
+        // 3. Using CA cert (CA=TRUE) as leaf must yield CertProfileInvalid (NOT InvalidSignature)
+        let penc2 = cbor.Encoder.new()
+        penc2.map(2)
+        penc2.u64(1u64)
+        penc2.i64(-7)
+        penc2.u64(33u64)
+        penc2.array(1)
+        penc2.bytes(certs[1])
+        let prot_ca_leaf = penc2.finish()
+        let senc2 = cbor.Encoder.new()
+        senc2.tag(18u64)
+        senc2.array(4)
+        senc2.bytes(prot_ca_leaf)
+        senc2.map(0)
+        senc2.null()
+        senc2.bytes(z64.view_of())
+        let v_ca_leaf = verify_cose_and_chain(senc2.finish(), b"claim", b"")
+        assert v_ca_leaf.sig_outcome == .CertProfileInvalid
+        assert v_ca_leaf.chain_outcome == .InvalidCertOrChain
     }
 }
