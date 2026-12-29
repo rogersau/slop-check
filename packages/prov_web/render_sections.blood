@@ -796,10 +796,112 @@ priv fn render_action_cards_and_chat(bundle: InspectionBundle) -> html.Html {
     }
 }
 
+priv fn strip_svg_inline_style(svg: str) -> str {
+    let start_opt: Option<u64> = try { Option.Some(svg.find("<style>")?) } catch { std.NotFound => Option.None }
+    let .Some(sidx) = start_opt else { return svg.clone() }
+    let end_opt: Option<u64> = try { Option.Some(svg.find_from("</style>", sidx)?) } catch { std.NotFound => Option.None }
+    let .Some(eidx) = end_opt else { return svg.clone() }
+    let after = eidx + 8u64
+    let b = std.text.Builder.new()
+    if sidx > 0u64 {
+        b.push_str(svg[0u64..sidx])
+    }
+    if after < svg.len() {
+        b.push_str(svg[after..svg.len()])
+    }
+    b.finish()
+}
+
+priv fn render_export_download_controls(bundle: InspectionBundle) -> html.Html {
+    let sample_links = match bundle.sample_name {
+        .Some(sname) => {
+            let deep_q = if bundle.deep_forensics_ran { "&deep_forensics=1" } else { "" }
+            let u_json = parse_safe_local_url("/export/json?sample=$sname$deep_q")
+            let u_md = parse_safe_local_url("/export/markdown?sample=$sname$deep_q")
+            let u_html = parse_safe_local_url("/export/html?sample=$sname$deep_q")
+            let u_svg = parse_safe_local_url("/export/verdict-card?sample=$sname$deep_q")
+            let btns: Vec<html.Html> = []
+            if u_json is .Some(u) {
+                let el = try { html.strict"<a class=\"button button-small\" href=\"$u\">Download JSON</a>"? } catch { err => fallback_template_error(err) }
+                btns.push(move el)
+            }
+            if u_md is .Some(u) {
+                let el = try { html.strict"<a class=\"button button-small\" href=\"$u\">Download Markdown</a>"? } catch { err => fallback_template_error(err) }
+                btns.push(move el)
+            }
+            if u_html is .Some(u) {
+                let el = try { html.strict"<a class=\"button button-small\" href=\"$u\">Download Printable HTML</a>"? } catch { err => fallback_template_error(err) }
+                btns.push(move el)
+            }
+            if u_svg is .Some(u) {
+                let el = try { html.strict"<a class=\"button-primary button-small\" href=\"$u\">Download Verdict Card SVG</a>"? } catch { err => fallback_template_error(err) }
+                btns.push(move el)
+            }
+            let inner = html.Html.concat(btns.view_of())
+            try { html.strict"<div class=\"export-actions-row\">$inner</div>"? } catch { err => fallback_template_error(err) }
+        }
+        .None => html.Html.empty()
+    }
+
+    let post_form = try {
+        html.strict"""
+            <details class="pf-details">
+              <summary><span class="pf-sum-left">Download Report Attachments (JSON · Markdown · Printable HTML · Verdict Card SVG)</span><span class="pf-badge pf-badge-ok">Redacted · Zero storage</span></summary>
+              <div class="pf-details-body">
+                <p class="small muted">Because this server never stores uploaded images, re-select the image file below to download a redacted attachment directly. Raw GPS, prompts, filenames, and printable strings are always excluded.</p>
+                <form method="post" action="/export/json" enctype="multipart/form-data" class="pf-upload-zone">
+                  <div class="pf-field">
+                    <label for="export-file-input">Image specimen to export</label>
+                    <input id="export-file-input" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif" required>
+                  </div>
+                  <div class="export-actions-row">
+                    <button type="submit" formaction="/export/json" class="button button-small">Download JSON</button>
+                    <button type="submit" formaction="/export/markdown" class="button button-small">Download Markdown</button>
+                    <button type="submit" formaction="/export/html" class="button button-small">Download Printable HTML</button>
+                    <button type="submit" formaction="/export/verdict-card" class="button-primary button-small">Download Verdict Card SVG</button>
+                  </div>
+                </form>
+              </div>
+            </details>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+
+    html.Html.concat([move sample_links, move post_form])
+}
+
+priv fn render_verdict_card_and_exports_card(bundle: InspectionBundle) -> html.Html {
+    let raw_svg = prov_domain.render_verdict_card_svg(bundle.report)
+    let clean_svg = strip_svg_inline_style(raw_svg)
+    let svg_html = html.Html.raw_trusted(move clean_svg)
+    let dl_controls = render_export_download_controls(bundle)
+
+    try {
+        html.strict"""
+            <section class="pf-card" aria-labelledby="verdict-card-heading">
+              <div class="pf-card-head">
+                <div class="pf-card-title-group">
+                  <span class="pf-card-eyebrow">Shareable 1200×630 Provenance Facts Card · Zero JS</span>
+                  <h4 id="verdict-card-heading" class="pf-card-title">Verdict Card &amp; Report Downloads</h4>
+                </div>
+                <span class="pf-badge pf-badge-ok">1200 × 630 SVG · Redacted</span>
+              </div>
+              <p class="small muted">Privacy-safe summary card omitting original image bytes, filenames, GPS coordinates, and prompts.</p>
+              <figure class="verdict-card-stage">$svg_html</figure>
+              $dl_controls
+            </section>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+}
+
 pub fn render_overview_tab(bundle: InspectionBundle) -> html.Html {
     let report = bundle.report
     let parts: Vec<html.Html> = [
         render_signal_breakdown(report.signal_fusion)
+        render_verdict_card_and_exports_card(bundle)
         render_credential_checks_card(report)
         render_generator_attribution_card(report.generator_attribution)
         render_camera_story_card(report.camera_story)
@@ -1221,7 +1323,406 @@ priv fn render_forensic_lab_card(bundle: InspectionBundle) -> html.Html {
     }
 }
 
-priv fn render_embedded_thumbnail_card(report: prov_types.FullAnalysisReport) -> html.Html {
+priv fn render_png_map_card(title: str, badge: str, badge_cls: str, png_bytes: [u8], alt_txt: str, meta_line: str, note: str) -> html.Html {
+    let img_html = match encode_image_data_url("image/png", png_bytes) {
+        .Some(u) => try { html.strict"<img class=\"forensic-map-img\" src=\"$u\" alt=\"$alt_txt\" loading=\"lazy\" decoding=\"async\">"? } catch { err => fallback_template_error(err) }
+        .None => try { html.strict"<span class=\"small muted\">PNG map unavailable</span>"? } catch { err => fallback_template_error(err) }
+    }
+    let note_p = if note.is_empty() {
+        html.Html.empty()
+    } else {
+        try { html.strict"<p class=\"small muted\">$note</p>"? } catch { err => fallback_template_error(err) }
+    }
+    try {
+        html.strict"""
+            <figure class="forensic-map-card">
+              <div class="forensic-map-head">
+                <span class="forensic-map-title">$title</span>
+                <span class="$badge_cls">$badge</span>
+              </div>
+              <div class="forensic-map-frame">$img_html</div>
+              <figcaption class="forensic-map-meta">$meta_line</figcaption>
+              $note_p
+            </figure>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+}
+
+priv fn render_forensic_visual_gallery(vb: prov_forensics.ForensicVisualBundle) -> html.Html {
+    let core_cards: Vec<html.Html> = []
+
+    // 1. ELA Inferno Heatmap PNG
+    if vb.ela is .Some(e) {
+        let (st_lbl, st_cls, _) = pixel_status_info(e.status)
+        let mean_s = std.text.fmt_f64_fixed(e.mean_diff, 2u64)
+        let p95_s = std.text.fmt_f64_fixed(e.p95_diff, 2u64)
+        let hs_s = std.text.fmt_f64_fixed(e.hotspot_fraction * 100.0, 2u64)
+        let rr_s = std.text.fmt_f64_fixed(e.regional_ratio, 2u64)
+        core_cards.push(render_png_map_card(
+            "ELA Inferno Heatmap (Q${e.quality_used})",
+            st_lbl,
+            st_cls,
+            e.png.view_of(),
+            "Error Level Analysis Inferno heatmap",
+            "p95_diff $p95_s · hotspot $hs_s% · mean $mean_s · ratio ${rr_s}x",
+            e.summary,
+        ))
+    }
+
+    // 2. SRM 3x3 Noise Residual PNG
+    let (n_lbl, n_cls, _) = pixel_status_info(vb.noise.status)
+    let n_std = std.text.fmt_f64_fixed(vb.noise.global_std, 2u64)
+    let n_cv = std.text.fmt_f64_fixed(vb.noise.block_cv, 3u64)
+    let n_clr = std.text.fmt_f64_fixed(vb.noise.chroma_luma_ratio, 3u64)
+    core_cards.push(render_png_map_card(
+        "SRM 3×3 Noise Residual Map",
+        n_lbl,
+        n_cls,
+        vb.noise.png.view_of(),
+        "3x3 SRM high-pass noise residual heatmap",
+        "std $n_std · block CV $n_cv · chroma/luma $n_clr",
+        vb.noise.summary,
+    ))
+
+    // 3. 2D FFT Spectrum PNG
+    let (f_lbl, f_cls, _) = pixel_status_info(vb.fft.periodic_status)
+    let f_slope = std.text.fmt_f64_fixed(vb.fft.high_freq_slope, 3u64)
+    let f_spike = std.text.fmt_f64_fixed(vb.fft.periodic_spike_ratio, 2u64)
+    let f_mid = std.text.fmt_f64_fixed(vb.fft.mid_high_energy_ratio, 3u64)
+    core_cards.push(render_png_map_card(
+        "2D FFT Power Spectrum",
+        f_lbl,
+        f_cls,
+        vb.fft.png.view_of(),
+        "2D FFT log-magnitude power spectrum",
+        "HF slope $f_slope · spike ${f_spike}x · mid/high $f_mid",
+        vb.fft.periodic_summary,
+    ))
+
+    // 4. Sobel Edge Map PNG
+    let s_mean = std.text.fmt_f64_fixed(vb.sobel.mean_magnitude, 2u64)
+    let s_max = std.text.fmt_f64_fixed(vb.sobel.max_magnitude, 1u64)
+    let s_edge = std.text.fmt_f64_fixed(vb.sobel.strong_edge_fraction * 100.0, 1u64)
+    core_cards.push(render_png_map_card(
+        "Sobel Edge Map",
+        "$s_edge% strong",
+        "pf-badge pf-badge-neutral",
+        vb.sobel.png.view_of(),
+        "3x3 Sobel edge magnitude map",
+        "mean mag $s_mean · max $s_max · strong edges $s_edge%",
+        "Highlights sharp structural boundaries, composited cut seams, and halo artifacts.",
+    ))
+
+    // 5. 360-degree HSV Luminance-Gradient Direction PNG
+    core_cards.push(render_png_map_card(
+        "360° HSV Luminance Gradient",
+        "Direction & Coherence",
+        "pf-badge pf-badge-neutral",
+        vb.luminance_gradient_png.view_of(),
+        "360 degree HSV luminance gradient direction map",
+        "0° Red = right · 90° Yellow-Green = down · 180° Cyan = left · 270° Violet = up",
+        "Encodes dominant lighting/slope angle as hue and local 3×3 directional coherence as saturation/value.",
+    ))
+
+    // 6. Copy-Move Clone Overlay PNG
+    if vb.copy_move is .Some(cm) {
+        let cm_lbl = if cm.suspicious { "${cm.cluster_count} cluster(s)" } else { "No suspicious clusters" }
+        let cm_cls = if cm.suspicious { "pf-badge pf-badge-warn" } else { "pf-badge pf-badge-ok" }
+        core_cards.push(render_png_map_card(
+            "Copy-Move Clone Overlay",
+            cm_lbl,
+            cm_cls,
+            cm.overlay_png.view_of(),
+            "Copy-move clone detection orange and cyan overlay",
+            "textured ${cm.textured_blocks} · matched pairs ${cm.matched_block_pairs} · largest cluster ${cm.largest_cluster_pairs}",
+            cm.summary,
+        ))
+    }
+
+    let core_html = html.Html.concat(core_cards.view_of())
+
+    // 7. JPEG Ghost Sweep (Q45-Q95)
+    let ghost_section = if vb.jpeg_ghost.is_jpeg {
+        let best_q_badge = match vb.jpeg_ghost.most_uneven_quality {
+            .Some(q) => "Peak unevenness: Q$q"
+            .None => "JPEG Ghost"
+        }
+        let ghost_map = match vb.jpeg_ghost.heatmap_png {
+            .Some(gpng) => render_png_map_card(
+                "JPEG Ghost Heatmap ($best_q_badge)",
+                best_q_badge,
+                "pf-badge pf-badge-caution",
+                gpng.view_of(),
+                "JPEG ghost quality unevenness heatmap",
+                vb.jpeg_ghost.summary,
+                "Regions originally compressed at a different JPEG quality appear darker/brighter at that quality step.",
+            )
+            .None => html.Html.empty()
+        }
+        let f_rows: Vec<html.Html> = []
+        let f_thumbs: Vec<html.Html> = []
+        for fr in vb.jpeg_ghost.frames {
+            let md = std.text.fmt_f64_fixed(fr.mean_diff, 3u64)
+            let rv = std.text.fmt_f64_fixed(fr.regional_variance, 4u64)
+            let tr = try {
+                html.strict"<tr><td class=\"mono\"><strong>Q${fr.quality}</strong></td><td class=\"mono\">$md</td><td class=\"mono\">$rv</td></tr>"?
+            } catch {
+                err => fallback_template_error(err)
+            }
+            f_rows.push(move tr)
+            f_thumbs.push(render_png_map_card(
+                "Ghost Q${fr.quality}",
+                "var $rv",
+                "pf-badge pf-badge-neutral",
+                fr.png.view_of(),
+                "JPEG ghost frame at Q${fr.quality}",
+                "mean diff $md",
+                "",
+            ))
+        }
+        let f_rows_html = html.Html.concat(f_rows.view_of())
+        let f_thumbs_html = html.Html.concat(f_thumbs.view_of())
+        try {
+            html.strict"""
+                <details class="pf-details" open>
+                  <summary><span class="pf-sum-left">JPEG Ghost Quality Sweep (Q45–Q95)</span><span class="pf-badge pf-badge-caution">$best_q_badge</span></summary>
+                  <div class="pf-details-body">
+                    $ghost_map
+                    <div class="table-wrap">
+                      <table>
+                        <thead><tr><th>Quality</th><th>Mean Diff</th><th>Regional Variance</th></tr></thead>
+                        <tbody>$f_rows_html</tbody>
+                      </table>
+                    </div>
+                    <div class="ghost-frames-grid">$f_thumbs_html</div>
+                  </div>
+                </details>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    } else {
+        try {
+            html.strict"""
+                <div class="pf-caveat-band"><strong>JPEG Ghost Sweep:</strong> ${vb.jpeg_ghost.summary}</div>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+
+    // 8. Level Sweep (Shadows / Midtones / Highlights)
+    let level_cards: Vec<html.Html> = [
+        render_png_map_card("Shadows (0–85)", "Level Sweep", "pf-badge pf-badge-neutral", vb.level_sweep.shadows_png.view_of(), "Shadows tonal level sweep", "Stretches luminance 0–85 across full contrast", "")
+        render_png_map_card("Midtones (85–170)", "Level Sweep", "pf-badge pf-badge-neutral", vb.level_sweep.midtones_png.view_of(), "Midtones tonal level sweep", "Stretches luminance 85–170 across full contrast", "")
+        render_png_map_card("Highlights (170–255)", "Level Sweep", "pf-badge pf-badge-neutral", vb.level_sweep.highlights_png.view_of(), "Highlights tonal level sweep", "Stretches luminance 170–255 across full contrast", "")
+    ]
+    let level_html = html.Html.concat(level_cards.view_of())
+
+    // 9. Color Channels (R, G, B, Y, Cb, Cr)
+    let chan_cards: Vec<html.Html> = [
+        render_png_map_card("Red (R)", "RGB", "pf-badge pf-badge-neutral", vb.channel_r_png.view_of(), "Red channel separation", "Grayscale R intensity", "")
+        render_png_map_card("Green (G)", "RGB", "pf-badge pf-badge-neutral", vb.channel_g_png.view_of(), "Green channel separation", "Grayscale G intensity", "")
+        render_png_map_card("Blue (B)", "RGB", "pf-badge pf-badge-neutral", vb.channel_b_png.view_of(), "Blue channel separation", "Grayscale B intensity", "")
+        render_png_map_card("Luma (Y)", "YCbCr", "pf-badge pf-badge-neutral", vb.channel_y_png.view_of(), "Luminance Y channel", "BT.601 luminance", "")
+        render_png_map_card("Chroma Blue (Cb)", "YCbCr 2×", "pf-badge pf-badge-neutral", vb.channel_cb_png.view_of(), "Chroma Cb channel", "2× amplified Cb chroma", "")
+        render_png_map_card("Chroma Red (Cr)", "YCbCr 2×", "pf-badge pf-badge-neutral", vb.channel_cr_png.view_of(), "Chroma Cr channel", "2× amplified Cr chroma", "")
+    ]
+    let chan_html = html.Html.concat(chan_cards.view_of())
+
+    // 10. Bit Planes (0..7)
+    let bp_cards: Vec<html.Html> = []
+    for bp in vb.bit_planes {
+        let ones_p = std.text.fmt_f64_fixed(bp.ones_fraction * 100.0, 1u64)
+        let trans_p = std.text.fmt_f64_fixed(bp.transition_rate * 100.0, 1u64)
+        let role = if bp.bit == 0u8 { "LSB" } else if bp.bit == 7u8 { "MSB" } else { "Bit ${bp.bit}" }
+        bp_cards.push(render_png_map_card(
+            "Bit Plane ${bp.bit}",
+            role,
+            "pf-badge pf-badge-neutral",
+            bp.png.view_of(),
+            "Luma bit plane ${bp.bit}",
+            "ones $ones_p% · flips $trans_p%",
+            "",
+        ))
+    }
+    let bp_html = html.Html.concat(bp_cards.view_of())
+
+    try {
+        html.strict"""
+            <section class="pf-card" aria-labelledby="forensic-gallery-heading">
+              <div class="pf-card-head">
+                <div class="pf-card-title-group">
+                  <span class="pf-card-eyebrow">Server-Rendered PNG Forensic Lab · Bounded &lt;= 512 px · Zero JS</span>
+                  <h4 id="forensic-gallery-heading" class="pf-card-title">Visual Forensic Maps Gallery</h4>
+                </div>
+                <span class="pf-badge pf-badge-ok">${vb.width} × ${vb.height} px · PNG</span>
+              </div>
+              <div class="forensic-gallery-grid">$core_html</div>
+              $ghost_section
+              <details class="pf-details" open>
+                <summary><span class="pf-sum-left">Level Sweep (Shadows · Midtones · Highlights)</span><span class="pf-badge pf-badge-neutral">3 tonal slices</span></summary>
+                <div class="pf-details-body"><div class="forensic-level-grid">$level_html</div></div>
+              </details>
+              <details class="pf-details">
+                <summary><span class="pf-sum-left">Color Channel Separations (R · G · B · Y · Cb · Cr)</span><span class="pf-badge pf-badge-neutral">6 channels</span></summary>
+                <div class="pf-details-body"><div class="forensic-channels-grid">$chan_html</div></div>
+              </details>
+              <details class="pf-details">
+                <summary><span class="pf-sum-left">Luminance Bit Planes (Bit 0 LSB – Bit 7 MSB)</span><span class="pf-badge pf-badge-neutral">8 planes</span></summary>
+                <div class="pf-details-body"><div class="forensic-bitplanes-grid">$bp_html</div></div>
+              </details>
+            </section>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+}
+
+priv fn render_capture_context_card(bundle: InspectionBundle) -> html.Html {
+    let cards: Vec<html.Html> = []
+
+    if bundle.screenshot_crop is .Some(sc) {
+        if sc.detected {
+            let rem_pct = std.text.fmt_f64_fixed(sc.removed_area_fraction * 100.0, 1u64)
+            let conf_pct = std.text.fmt_f64_fixed(sc.confidence * 100.0, 0u64)
+            let crop_img = match bundle.screenshot_crop_preview_url {
+                .Some(u) => try {
+                    html.strict"""
+                        <figure class="thumb-compare-slot">
+                          <div class="thumb-compare-mat"><img src="$u" alt="Auto-cropped screenshot media region preview"></div>
+                          <figcaption class="forensic-map-meta">Auto-cropped content (${sc.crop_w} × ${sc.crop_h} px · ${rem_pct}% UI chrome removed)</figcaption>
+                        </figure>
+                        """?
+                } catch {
+                    err => fallback_template_error(err)
+                }
+                .None => html.Html.empty()
+            }
+            let sc_card = try {
+                html.strict"""
+                    <section class="pf-card" aria-labelledby="screenshot-crop-heading">
+                      <div class="pf-card-head">
+                        <div class="pf-card-title-group">
+                          <span class="pf-card-eyebrow">Capture Context · Phone Screenshot Detector</span>
+                          <h4 id="screenshot-crop-heading" class="pf-card-title">Mobile Screenshot Chrome Detected</h4>
+                        </div>
+                        <span class="pf-badge pf-badge-caution">${sc.kind} · ${sc.chrome_theme} · $conf_pct%</span>
+                      </div>
+                      <p class="small">${sc.summary}</p>
+                      <dl class="forensic-metrics-dl">
+                        <div><dt>Crop Region</dt><dd>${sc.crop_x}, ${sc.crop_y} · ${sc.crop_w} × ${sc.crop_h} px</dd></div>
+                        <div><dt>Removed Chrome</dt><dd>$rem_pct% of frame</dd></div>
+                        <div><dt>Context Rule</dt><dd>Capture context only — never AI proof</dd></div>
+                      </dl>
+                      $crop_img
+                    </section>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+            cards.push(move sc_card)
+        }
+    }
+
+    let show_poster = match bundle.poster_quad {
+        .Some(pq) => pq.detected
+        .None => false
+    }
+    let show_recap = match bundle.recapture_detailed {
+        .Some(rc) => rc.likelihood_tier != "none"
+        .None => false
+    }
+
+    if show_poster || show_recap {
+        let pq_meta = match bundle.poster_quad {
+            .Some(pq) => if pq.detected {
+                let c_pct = std.text.fmt_f64_fixed(pq.confidence * 100.0, 0u64)
+                let a_pct = std.text.fmt_f64_fixed(pq.area_fraction * 100.0, 1u64)
+                let p_pct = std.text.fmt_f64_fixed(pq.presence_prob * 100.0, 0u64)
+                try {
+                    html.strict"""
+                        <dl class="forensic-metrics-dl">
+                          <div><dt>PosterQuadNet</dt><dd>Detected ($c_pct% conf · $p_pct% prob)</dd></div>
+                          <div><dt>Quad Coverage</dt><dd>$a_pct% area · ${pq.snapped_sides}/4 snapped edges</dd></div>
+                        </dl>
+                        """?
+                } catch {
+                    err => fallback_template_error(err)
+                }
+            } else {
+                html.Html.empty()
+            }
+            .None => html.Html.empty()
+        }
+        let rect_img = match bundle.rectified_poster_preview_url {
+            .Some(u) => try {
+                html.strict"""
+                    <figure class="thumb-compare-slot">
+                      <div class="thumb-compare-mat"><img src="$u" alt="Perspective-rectified detected poster preview"></div>
+                      <figcaption class="forensic-map-meta">Perspective-rectified poster quad preview (derived copy; original bytes untouched)</figcaption>
+                    </figure>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+            .None => html.Html.empty()
+        }
+        let rc_html = match bundle.recapture_detailed {
+            .Some(rc) => {
+                let ht_s = std.text.fmt_f64_fixed(rc.halftone.rosette_score, 2u64)
+                let mo_s = std.text.fmt_f64_fixed(rc.moire.score, 2u64)
+                let ti_s = std.text.fmt_f64_fixed(rc.tonal_illumination.score, 2u64)
+                let note_p = if rc.screen_vs_print_note.is_empty() {
+                    html.Html.empty()
+                } else {
+                    try { html.strict"<p class=\"small muted\">${rc.screen_vs_print_note}</p>"? } catch { err => fallback_template_error(err) }
+                }
+                try {
+                    html.strict"""
+                        <p class="small">${rc.summary}</p>
+                        $note_p
+                        <dl class="forensic-metrics-dl">
+                          <div><dt>Tier &amp; Surface</dt><dd>${rc.likelihood_tier} · ${rc.surface_classification}</dd></div>
+                          <div><dt>Multi-Patch Analysis</dt><dd>${rc.active_patches} patches (${rc.patch_size} px)</dd></div>
+                          <div><dt>Halftone / Moiré / Tonal</dt><dd>$ht_s / $mo_s / $ti_s</dd></div>
+                        </dl>
+                        """?
+                } catch {
+                    err => fallback_template_error(err)
+                }
+            }
+            .None => html.Html.empty()
+        }
+        let badge_txt = if show_poster { "Poster Quad Detected" } else { "Recapture Signals" }
+        let recap_card = try {
+            html.strict"""
+                <section class="pf-card" aria-labelledby="recapture-geometry-heading">
+                  <div class="pf-card-head">
+                    <div class="pf-card-title-group">
+                      <span class="pf-card-eyebrow">Capture Context · PosterQuadNet &amp; Multi-Patch Recapture</span>
+                      <h4 id="recapture-geometry-heading" class="pf-card-title">Print / Screen Recapture &amp; Poster Geometry</h4>
+                    </div>
+                    <span class="pf-badge pf-badge-caution">$badge_txt</span>
+                  </div>
+                  $rc_html
+                  $pq_meta
+                  $rect_img
+                </section>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        cards.push(move recap_card)
+    }
+
+    html.Html.concat(cards.view_of())
+}
+
+priv fn render_embedded_thumbnail_card(bundle: InspectionBundle) -> html.Html {
+    let report = bundle.report
     let .Some(th) = report.exif_thumbnail else {
         return html.Html.empty()
     }
@@ -1241,6 +1742,71 @@ priv fn render_embedded_thumbnail_card(report: prov_types.FullAnalysisReport) ->
     let src_s = th.source ?? "EXIF IFD1"
     let bytes_s = if th.byte_length > 0u64 { fmt_bytes(th.byte_length) } else { "—" }
 
+    let orient_badge = match bundle.exif_thumbnail_detail {
+        .Some(det) => if det.orientation_adjusted {
+            try { html.strict"<span class=\"pf-badge pf-badge-proof\">Orientation ${det.exif_orientation} · Adjusted</span>"? } catch { err => fallback_template_error(err) }
+        } else {
+            try { html.strict"<span class=\"pf-badge pf-badge-neutral\">Orientation ${det.exif_orientation}</span>"? } catch { err => fallback_template_error(err) }
+        }
+        .None => html.Html.empty()
+    }
+
+    let ar_extra = match bundle.exif_thumbnail_detail {
+        .Some(det) => {
+            let ard = std.text.fmt_f64_fixed(det.aspect_ratio_delta, 3u64)
+            try { html.strict"<div><dt>Aspect Delta</dt><dd>$ard</dd></div>"? } catch { err => fallback_template_error(err) }
+        }
+        .None => html.Html.empty()
+    }
+
+    let side_by_side = match bundle.exif_thumbnail_preview_url {
+        .Some(turl) => {
+            let main_slot = match bundle.preview_url {
+                .Some(murl) => try {
+                    html.strict"""
+                        <figure class="thumb-compare-slot">
+                          <div class="thumb-compare-mat"><img src="$murl" alt="Main image specimen"></div>
+                          <figcaption class="forensic-map-meta">Main Image</figcaption>
+                        </figure>
+                        """?
+                } catch {
+                    err => fallback_template_error(err)
+                }
+                .None => try {
+                    html.strict"""
+                        <figure class="thumb-compare-slot">
+                          <div class="thumb-compare-mat"><span class="small muted">Main preview skipped</span></div>
+                          <figcaption class="forensic-map-meta">Main Image</figcaption>
+                        </figure>
+                        """?
+                } catch {
+                    err => fallback_template_error(err)
+                }
+            }
+            let thumb_slot = try {
+                html.strict"""
+                    <figure class="thumb-compare-slot">
+                      <div class="thumb-compare-mat"><img src="$turl" alt="Embedded EXIF IFD1 JPEG thumbnail"></div>
+                      <figcaption class="forensic-map-meta">Embedded EXIF Thumbnail ($dims · $bytes_s)</figcaption>
+                    </figure>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+            try {
+                html.strict"""
+                    <div class="thumb-compare-grid">
+                      $main_slot
+                      $thumb_slot
+                    </div>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+        }
+        .None => html.Html.empty()
+    }
+
     try {
         html.strict"""
             <section class="pf-card embedded-thumb-card" aria-labelledby="embedded-thumb-heading">
@@ -1249,15 +1815,16 @@ priv fn render_embedded_thumbnail_card(report: prov_types.FullAnalysisReport) ->
                   <span class="pf-card-eyebrow">Embedded EXIF Preview Comparator</span>
                   <h4 id="embedded-thumb-heading" class="pf-card-title">Embedded EXIF Thumbnail</h4>
                 </div>
-                <span class="$v_cls">$v_lbl</span>
+                <div>$orient_badge <span class="$v_cls">$v_lbl</span></div>
               </div>
               <p class="small">${th.summary}</p>
+              $side_by_side
               <dl class="forensic-metrics-dl">
                 <div><dt>Source &amp; Size</dt><dd>$src_s · $bytes_s</dd></div>
                 <div><dt>Thumbnail Dims</dt><dd>$dims</dd></div>
                 <div><dt>dHash / Luma MAD</dt><dd>$dhash_s · $mad_s</dd></div>
+                $ar_extra
               </dl>
-              <p class="small muted">Embedded thumbnails are compared purely by local pixel metrics and are never auto-rendered as images in the page (prevents unexpected exposure of pre-crop thumbnail contents).</p>
             </section>
             """?
     } catch {
@@ -1270,17 +1837,26 @@ pub fn render_forensics_tab(bundle: InspectionBundle) -> html.Html {
     let parts: Vec<html.Html> = []
     parts.push(render_findings_and_metadata_table(report))
 
-    if bundle.channel_forensics is .Some(ch) {
-        if ch.width > 0u32 && ch.height > 0u32 {
-            parts.push(render_histogram_chart(ch))
+    match bundle.visual_bundle {
+        .Some(vb) => {
+            parts.push(render_histogram_256_chart(vb.histogram, vb.width, vb.height, bundle.channel_forensics))
+            parts.push(render_forensic_visual_gallery(vb))
+        }
+        .None => {
+            if bundle.channel_forensics is .Some(ch) {
+                if ch.width > 0u32 && ch.height > 0u32 {
+                    parts.push(render_histogram_chart(ch))
+                }
+            }
         }
     }
 
+    parts.push(render_capture_context_card(bundle))
     parts.push(render_forensic_lab_card(bundle))
-    parts.push(render_embedded_thumbnail_card(report))
+    parts.push(render_embedded_thumbnail_card(bundle))
 
     if report.container_structure is .Some(cs) {
-        parts.push(render_container_explorer(cs))
+        parts.push(render_container_explorer(cs, bundle.local_printable_strings.view_of()))
     }
 
     html.Html.concat(parts.view_of())
@@ -1444,23 +2020,35 @@ pub fn render_privacy_tab(bundle: InspectionBundle) -> html.Html {
             <section class="pf-card" aria-labelledby="quick-scrub-heading">
               <div class="pf-card-head">
                 <div class="pf-card-title-group">
-                  <span class="pf-card-eyebrow">Byte-Level Metadata Removal</span>
-                  <h4 id="quick-scrub-heading" class="pf-card-title">Lossless Privacy Scrubber</h4>
+                  <span class="pf-card-eyebrow">Metadata Removal · Lossless or Re-encode</span>
+                  <h4 id="quick-scrub-heading" class="pf-card-title">Privacy Scrubber</h4>
                 </div>
-                <span class="pf-badge pf-badge-ok">Zero re-encoding</span>
+                <span class="pf-badge pf-badge-ok">Lossless &amp; Re-encode</span>
               </div>
-              <p class="small muted">Strip EXIF, GPS, XMP, IPTC, PNG text, and C2PA manifests from JPEG, PNG, or WebP without touching pixel quality. AVIF cannot be stripped losslessly and returns an honest explanation. Note: scrubbing removes signed Content Credentials (C2PA).</p>
+              <p class="small muted">Strip EXIF, GPS, XMP, IPTC, PNG text, and C2PA manifests from JPEG, PNG, or WebP losslessly, or re-encode to a fresh metadata-free PNG/JPEG. AVIF is not supported by either lossless stripping or pure-Blood pixel decoding yet. Note: scrubbing removes signed Content Credentials (C2PA).</p>
               <form method="post" action="/scrub" enctype="multipart/form-data" class="pf-upload-zone">
                 <div class="pf-field">
                   <label for="privacy-scrub-file">Choose image to scrub cleanly</label>
                   <input id="privacy-scrub-file" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif" required>
                 </div>
+                <div class="pf-field">
+                  <label for="privacy-scrub-mode">Scrub mode</label>
+                  <select id="privacy-scrub-mode" name="mode">
+                    <option value="lossless" selected>Lossless byte strip (JPEG, PNG, WebP — pixels untouched)</option>
+                    <option value="reencode_png">Re-encode clean PNG (metadata-free container)</option>
+                    <option value="reencode_jpeg">Re-encode clean JPEG (Q92 metadata-free container)</option>
+                  </select>
+                </div>
                 <label class="pf-check-row">
                   <input type="checkbox" name="keep_icc" value="1">
-                  <span>Keep ICC colour profile</span>
+                  <span>Keep ICC colour profile (lossless mode only)</span>
+                </label>
+                <label class="pf-check-row">
+                  <input type="checkbox" name="summary" value="1">
+                  <span>Show byte delta, stripped metadata count &amp; verified-clean summary page</span>
                 </label>
                 <div class="pf-cta-row">
-                  <button type="submit" class="button-primary">Download scrubbed copy</button>
+                  <button type="submit" class="button-primary">Scrub image</button>
                 </div>
               </form>
             </section>
@@ -1756,6 +2344,8 @@ pub fn render_technical_tab(bundle: InspectionBundle) -> html.Html {
         "Sanitised JSON (${bounded_json.original_bytes} bytes, <= 256 KiB cap)."
     }
 
+    let dl_controls = render_export_download_controls(bundle)
+
     let exports_card = try {
         html.strict"""
             <section class="pf-card" aria-labelledby="tech-exports-heading">
@@ -1766,7 +2356,8 @@ pub fn render_technical_tab(bundle: InspectionBundle) -> html.Html {
                 </div>
                 <span class="pf-badge pf-badge-ok">Redacted</span>
               </div>
-              <p class="small muted">Both exports below exclude original bytes, uploaded filenames, full source URLs, raw GPS coordinates, and prompt/workflow text. $trunc_note</p>
+              <p class="small muted">All exports below exclude original bytes, uploaded filenames, full source URLs, raw GPS coordinates, printable strings, and prompt/workflow text. $trunc_note</p>
+              $dl_controls
               <h4>Technical Details JSON</h4>
               <pre class="code-box">${bounded_json.text}</pre>
               <h4>Markdown Report</h4>

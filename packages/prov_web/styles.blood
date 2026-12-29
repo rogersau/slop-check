@@ -2036,6 +2036,178 @@ pub fn stylesheet_css() -> str {
     .compare-table tr[data-diff="stripped"] > * { background: var(--v-warn-bg); }
     .compare-table tr[data-diff="absent"] > * { color: var(--muted); }
 
+    .compare-plates-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    /* ---------- Select Controls & Export Actions ---------- */
+    .pf-field select {
+      width: 100%;
+      padding: 9px 11px;
+      border: 2px solid var(--line-strong);
+      border-radius: var(--radius-sm);
+      background: var(--bubble);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 0.88rem;
+      font-weight: 600;
+    }
+
+    .export-actions-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    /* ---------- Inline 1200x630 Verdict Card SVG (Strict style-src 'self') ---------- */
+    .pf-sans { font-family: "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif; }
+    .pf-mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+
+    .verdict-card-stage {
+      margin: 0;
+      padding: 10px;
+      background: var(--surface);
+      border: 2px solid var(--line-strong);
+      box-shadow: var(--shadow-soft);
+      overflow: hidden;
+    }
+    .verdict-card-stage svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 1200 / 630;
+    }
+
+    /* ---------- Server-Side PNG Forensic Lab Gallery ---------- */
+    .forensic-gallery-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .forensic-level-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .forensic-channels-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .forensic-bitplanes-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .ghost-frames-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .forensic-map-card {
+      margin: 0;
+      padding: 10px;
+      background: var(--paper);
+      border: 1.5px solid var(--line-strong);
+      display: grid;
+      gap: 7px;
+      align-content: start;
+    }
+    .forensic-map-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .forensic-map-title {
+      font-size: 0.82rem;
+      font-weight: 800;
+      color: var(--ink);
+    }
+    .forensic-map-frame {
+      background: #0e0e0c;
+      border: 1px solid var(--line-strong);
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+      min-height: 110px;
+    }
+    .forensic-map-img {
+      display: block;
+      width: 100%;
+      max-height: 280px;
+      object-fit: contain;
+    }
+    .forensic-map-meta {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+
+    /* ---------- Embedded EXIF Thumbnail Side-by-Side & Capture Previews ---------- */
+    .thumb-compare-grid,
+    .capture-preview-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .thumb-compare-slot {
+      margin: 0;
+      padding: 8px;
+      background: var(--paper);
+      border: 1.5px solid var(--line-strong);
+      display: grid;
+      gap: 6px;
+    }
+    .thumb-compare-mat {
+      aspect-ratio: 4 / 3;
+      background: repeating-conic-gradient(var(--checker-a) 0% 25%, var(--checker-b) 0% 50%) 0 0 / 10px 10px;
+      border: 1px solid var(--line);
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+    }
+    .thumb-compare-mat img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+
+    /* ---------- Batch Summary & Scrub Summary Grids ---------- */
+    .batch-counts-grid,
+    .scrub-delta-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .batch-count-tile {
+      padding: 10px 12px;
+      background: var(--paper);
+      border: 1.5px solid var(--line-strong);
+      display: grid;
+      gap: 3px;
+    }
+    .batch-count-tile dt {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+    .batch-count-tile dd {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 1.05rem;
+      font-weight: 800;
+      color: var(--ink);
+    }
+
     /* ---------- Footer ---------- */
     .page-footer-wrap {
       padding-bottom: 24px;
@@ -2069,8 +2241,20 @@ pub fn stylesheet_css() -> str {
       .forensic-indicators,
       .privacy-checklist,
       .spotter-list,
-      .compare-plates {
+      .compare-plates,
+      .compare-plates-3,
+      .forensic-gallery-grid,
+      .forensic-level-grid,
+      .forensic-channels-grid,
+      .ghost-frames-grid,
+      .thumb-compare-grid,
+      .capture-preview-grid {
         grid-template-columns: minmax(0, 1fr);
+      }
+      .forensic-bitplanes-grid,
+      .batch-counts-grid,
+      .scrub-delta-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
       }
 
       .pf-promise + .pf-promise { border-left: 0; border-top: 2px solid var(--line-strong); }

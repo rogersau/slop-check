@@ -1,9 +1,10 @@
 namespace prov_web
 
-// Security headers, fail-closed capabilities, per-client rate limiting,
-// exact origin / Sec-Fetch-Site checks, `/health`, `/api/capabilities`, and `/api/check`.
+// Security headers (strict style-src 'self', zero 'unsafe-inline'), fail-closed capabilities,
+// per-client rate limiting, exact origin / Sec-Fetch-Site checks, `/health`,
+// `/api/capabilities`, and `/api/check` (local NDJSON + fail-closed gated remote providers).
 
-pub const HTML_CSP: str = "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src 'none'"
+pub const HTML_CSP: str = "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src 'none'"
 pub const API_CSP: str = "default-src 'none'; script-src 'none'; frame-ancestors 'none'"
 pub const CONSENT_POLICY_VERSION: str = "2026-12-26-v2"
 pub const MAX_NDJSON_LINE_BYTES: u64 = 262_144u64
@@ -172,19 +173,62 @@ pub struct NdjsonCompleteEvent {
     pub report: Option<prov_types.FullAnalysisReport> = .None
 }
 
-pub fn handle_health() -> http.Response {
-    let body = HealthPayload {}
+@derive(std.Json, Eq, Show)
+pub struct NdjsonRemoteCompleteEvent {
+    pub r#type: str = "complete"
+    pub seq: u32
+    pub scan_id: str
+    pub mode: str = "remote"
+    pub caveat: str = prov_types.NEGATIVE_CAVEAT
+}
+
+pub fn handle_health(remote_enabled: bool = false) -> http.Response {
+    let body = HealthPayload { remote_enabled }
     apply_security_headers(http.Response.json(200u16, body), API_CSP)
 }
 
-pub fn handle_api_capabilities(now_utc: str) -> http.Response {
+pub fn handle_api_capabilities_with_env(remote_env: RemoteProviderEnv, now_utc: str) -> http.Response {
     let caps = default_capabilities()
+    let oa_act = assess_openai_activation(remote_env)
+    let go_act = assess_google_activation(remote_env)
+    let ts_cfg = assess_turnstile_config(remote_env)
+    let any_rem = oa_act.available || go_act.available
+
+    let providers: Vec<prov_types.RemoteProviderSlot> = []
+    for p in caps.providers {
+        if p.id == "openai-provenance" {
+            providers.push(prov_types.RemoteProviderSlot {
+                id: p.id.clone()
+                label: p.label.clone()
+                available: oa_act.available
+                reason_code: oa_act.reason_code.clone()
+                techniques: p.techniques.clone()
+                max_bytes: p.max_bytes
+                disclosure: p.disclosure.clone()
+                terms_url: p.terms_url.clone()
+            })
+        } else if p.id == "google-watermark-check" {
+            providers.push(prov_types.RemoteProviderSlot {
+                id: p.id.clone()
+                label: p.label.clone()
+                available: go_act.available
+                reason_code: go_act.reason_code.clone()
+                techniques: p.techniques.clone()
+                max_bytes: p.max_bytes
+                disclosure: p.disclosure.clone()
+                terms_url: p.terms_url.clone()
+            })
+        } else {
+            providers.push(p.clone())
+        }
+    }
+
     let payload = ApiCapabilitiesPayload {
         schema_version: caps.schema_version
         app_version: prov_types.APP_VERSION
         generated_at: now_utc.clone()
         documentation_reviewed_at: caps.documentation_reviewed_at
-        remote_enabled: false
+        remote_enabled: any_rem
         local_checkers: [
             LocalCheckerSlot {
                 id: "local-c2pa"
@@ -205,10 +249,10 @@ pub fn handle_api_capabilities(now_utc: str) -> http.Response {
                 max_bytes: prov_types.MAX_BYTES
             }
         ]
-        providers: move caps.providers
+        providers: move providers
         turnstile: TurnstilePublicConfig {
-            enabled: false
-            site_key: .None
+            enabled: any_rem && ts_cfg.configured
+            site_key: if any_rem { ts_cfg.site_key } else { .None }
         }
         consent: ConsentPolicyPayload {
             policy_version: caps.consent_policy_version
@@ -222,11 +266,15 @@ pub fn handle_api_capabilities(now_utc: str) -> http.Response {
     apply_security_headers(http.Response.json(200u16, payload), API_CSP)
 }
 
-priv fn api_error(status: u16, code: str, message: str) -> http.Response {
+pub fn handle_api_capabilities(now_utc: str) -> http.Response {
+    handle_api_capabilities_with_env(RemoteProviderEnv {}, now_utc)
+}
+
+priv fn api_error(status: u16, code: str, message: str, remote_enabled: bool = false) -> http.Response {
     let body = ApiErrorPayload {
         code: code.clone()
         message: message.clone()
-        remote_enabled: false
+        remote_enabled
     }
     apply_security_headers(http.Response.json(status, body), API_CSP)
 }
@@ -309,6 +357,20 @@ pub fn extract_client_key(req: http.Request, trust_proxy_headers: bool) -> str {
     raw[0u64..end].clone()
 }
 
+/// Extracts the bare request hostname (stripping `:port`) from `Host` header for Turnstile binding.
+priv fn extract_request_hostname(req: http.Request) -> str {
+    let raw = (req.header("host") ?? "").trim()
+    if raw.is_empty() {
+        return "localhost"
+    }
+    let colon_opt: Option<u64> = try { Option.Some(raw.find(":")?) } catch { std.NotFound => Option.None }
+    let h = match colon_opt {
+        .Some(idx) => raw[0u64..idx].trim()
+        .None => raw
+    }
+    std.text.ascii_lower_str(h)
+}
+
 /// Validates a caller-supplied scan ID (`^[A-Za-z0-9-]{1,64}$`).
 pub fn is_valid_scan_id(s: str) -> bool {
     if s.is_empty() || s.len() > 64u64 {
@@ -380,6 +442,26 @@ priv fn is_local_check_mode(req: http.Request) -> bool {
     false
 }
 
+priv fn is_deep_forensics_requested(req: http.Request) -> bool {
+    if req.header("x-deep-forensics") is .Some(v) {
+        if is_truthy_checkbox(v) {
+            return true
+        }
+    }
+    let qparams = parse_query_params(req.query())
+    if form_field(qparams.view_of(), "deep") is .Some(v) {
+        if is_truthy_checkbox(v) {
+            return true
+        }
+    }
+    if form_field(qparams.view_of(), "deep_forensics") is .Some(v) {
+        if is_truthy_checkbox(v) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn validation_error_http_status(code: prov_types.ValidationErrorCode) -> u16 {
     match code {
         .TooLarge => 413u16
@@ -401,22 +483,230 @@ priv fn push_ndjson_line(mut out: std.bytes.Bytes, line: str) -> bool {
     true
 }
 
+priv fn remote_error_run_status(ec: str) -> prov_types.RunStatus {
+    if ec == "cancelled" {
+        return .Cancelled
+    }
+    if ec == "activation_missing" || ec == "access_denied" {
+        return .Unavailable
+    }
+    .Error
+}
+
+priv fn parse_provider_ids(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() && !out.contains(t) {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn handle_remote_provider_check(
+    req: http.Request,
+    state: WebState,
+    store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
+    provider_ids: [str],
+    now_epoch_ms: i64,
+) -> http.Response needs { http.Client } {
+    let any_rem = any_remote_provider_available(state.remote_env)
+    if provider_ids.is_empty() || provider_ids.len() > 2u64 {
+        return api_error(400u16, "invalid_provider", "Select 1 or 2 supported remote providers.", any_rem)
+    }
+
+    // 1. Validate every requested provider against strict 8-point fail-closed activation gate.
+    for pid in provider_ids {
+        if !is_supported_remote_provider(pid) {
+            return api_error(400u16, "invalid_provider", "The selected provider is not supported.", any_rem)
+        }
+        let act = assess_provider_activation(state.remote_env, pid)
+        if !act.available {
+            return api_error(
+                503u16,
+                "remote_checks_disabled",
+                "Remote provider checks are disabled by default (fail-closed). No external providers were contacted.",
+                any_rem,
+            )
+        }
+    }
+
+    // 2. Enforce explicit consent policy version header.
+    let consent_hdr = (req.header("x-consent-policy") ?? "").trim()
+    if consent_hdr != CONSENT_POLICY_VERSION {
+        return api_error(400u16, "consent_required", "Consent for the current provider disclosure is required.", any_rem)
+    }
+
+    // 3. Validate scan ID.
+    let scan_id = match req.header("x-scan-id") {
+        .Some(sid) => {
+            let t = sid.trim()
+            if !is_valid_scan_id(t) {
+                return api_error(400u16, "invalid_scan_id", "X-Scan-Id must match ^[A-Za-z0-9-]{1,64}$.", any_rem)
+            }
+            t
+        }
+        .None => next_scan_id(store)
+    }
+
+    // 4. Verify Cloudflare Turnstile token BEFORE reading or validating image bytes.
+    let remote_ip_opt: Option<str> = if state.trust_proxy_headers {
+        let k = extract_client_key(req, true)
+        if k == "local" { .None } else { .Some(k) }
+    } else {
+        .None
+    }
+    let ts_ver = verify_turnstile_token(
+        store,
+        req.header("x-turnstile-token"),
+        state.remote_env.turnstile_secret_key,
+        extract_request_hostname(req),
+        TURNSTILE_ACTION,
+        remote_ip_opt,
+        now_epoch_ms,
+    )
+    if !ts_ver.ok {
+        return api_error(ts_ver.status, ts_ver.code, ts_ver.message, any_rem)
+    }
+
+    // 5. Read bounded body (<= 10 MiB) and revalidate magic bytes server-side.
+    let raw_body = req.body_bytes()
+    if raw_body.is_empty() {
+        return api_error(400u16, "empty_body", "Request body is empty; send exact image bytes.", any_rem)
+    }
+    if raw_body.len() > prov_types.MAX_BYTES {
+        return api_error(413u16, "too_large", "Image exceeds the 10 MiB limit.", any_rem)
+    }
+    let info = match prov_formats.validate_image_bytes(raw_body) {
+        .Ok(ii) => ii
+        .Err(ve) => return api_error(validation_error_http_status(ve.code), "invalid_image", ve.message, any_rem)
+    }
+    if info.format == .Avif {
+        return api_error(415u16, "unsupported_media_type", "Remote providers only support JPEG, PNG, and WebP images.", any_rem)
+    }
+
+    // 6. Atomically reserve daily quota BEFORE any outbound provider call.
+    let now_epoch_secs = now_epoch_ms / 1_000i64
+    for pid in provider_ids {
+        let .Some(daily_cap) = daily_quota_for_provider(state.remote_env, pid) else {
+            return api_error(503u16, "quota_unavailable", "Daily quota is not configured for this provider.", any_rem)
+        }
+        let resv = std.sync.Shared.with_mutex<WebRuntimeState, QuotaReservation>(
+            store,
+            |mut st: WebRuntimeState| -> QuotaReservation {
+                reserve_daily_quota(mut st.quota_store, pid, daily_cap, now_epoch_secs)
+            },
+        )
+        if !resv.ok {
+            let err_res = api_error(
+                429u16,
+                "quota_exhausted",
+                "The daily request quota for this remote provider is used up.",
+                any_rem,
+            )
+            return err_res.with_header("Retry-After", "${resv.retry_after_secs}")
+        }
+    }
+
+    // 7. Execute selected adapter(s) and emit bounded NDJSON events.
+    let ndjson = std.bytes.Bytes.new()
+    let seq = 1u32
+    let _ = push_ndjson_line(mut ndjson, std.json.encode(NdjsonStartedEvent {
+        r#type: "started"
+        seq
+        scan_id: scan_id.clone()
+        mode: "remote"
+        schema_version: prov_types.SCHEMA_VERSION
+    }))
+
+    for pid in provider_ids {
+        let outcome = if pid == "openai-provenance" {
+            run_openai_provenance_check(state.remote_env.openai_api_key, raw_body, info.mime)
+        } else {
+            run_google_verify_ai_check(
+                store,
+                state.remote_env.google_project_id,
+                state.remote_env.google_location,
+                state.remote_env.google_service_account_json,
+                raw_body,
+                info.mime,
+                now_epoch_ms,
+            )
+        }
+        let chk_res = if outcome.ok {
+            prov_types.CheckResult {
+                scan_id: scan_id.clone()
+                checker_id: pid.clone()
+                location: .Provider
+                status: .Completed
+                findings: move outcome.findings
+                reason_code: .None
+                duration_ms: 0u64
+                limitations: move outcome.limitations
+            }
+        } else {
+            let ec = outcome.error_code ?? "provider_error"
+            prov_types.CheckResult {
+                scan_id: scan_id.clone()
+                checker_id: pid.clone()
+                location: .Provider
+                status: remote_error_run_status(ec)
+                findings: []
+                reason_code: .Some(ec)
+                duration_ms: 0u64
+                limitations: [outcome.message]
+            }
+        }
+        seq = seq + 1u32
+        let _ = push_ndjson_line(mut ndjson, std.json.encode(NdjsonCheckResultEvent {
+            r#type: "check_result"
+            seq
+            scan_id: scan_id.clone()
+            result: move chk_res
+        }))
+    }
+
+    seq = seq + 1u32
+    let _ = push_ndjson_line(mut ndjson, std.json.encode(NdjsonRemoteCompleteEvent {
+        r#type: "complete"
+        seq
+        scan_id: scan_id.clone()
+        mode: "remote"
+        caveat: prov_types.NEGATIVE_CAVEAT
+    }))
+
+    let ndjson_str = try {
+        ndjson.to_str()?
+    } catch {
+        std.Malformed { .. } => return api_error(500u16, "encode_error", "Failed to encode NDJSON output.", any_rem)
+    }
+
+    let res = http.Response.text(200u16, move ndjson_str)
+        .with_content_type("application/x-ndjson; charset=utf-8")
+    apply_security_headers(move res, API_CSP)
+}
+
 /// Handles `POST /api/check` with strict fail-closed enforcement:
 /// 1. Exact `Origin` + `Sec-Fetch-Site` check
 /// 2. `ratelimit.KeyedLimiter` (5 req / 60s per client key)
-/// 3. Fail-closed refusal of all remote provider requests (HTTP 503)
-/// 4. Local-only NDJSON mode (`X-Check-Mode: local` or `?mode=local`) with bounded <= 10 MiB body
-///    and server-side magic-byte revalidation.
+/// 3. Remote provider checks: 100% disabled by default (HTTP 503) unless all 8 activation gates,
+///    consent policy, Turnstile verification + replay cache, and atomic daily quota pass.
+/// 4. Local-only NDJSON mode (`X-Check-Mode: local` or `?mode=local`, honoring `?deep=1` /
+///    `X-Deep-Forensics: 1`) with bounded <= 10 MiB body and server-side magic-byte revalidation.
 pub fn handle_api_check(
     req: http.Request,
     state: WebState,
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_ns: u64,
     now_utc: str,
-) -> http.Response {
+    now_epoch_ms: i64 = 0i64,
+) -> http.Response needs { http.Client } {
+    let any_rem = any_remote_provider_available(state.remote_env)
+
     // 1. Exact Origin and Sec-Fetch-Site enforcement before reading body bytes.
     if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
-        return api_error(403u16, "forbidden_origin", msg)
+        return api_error(403u16, "forbidden_origin", msg, any_rem)
     }
 
     // 2. Per-client token-bucket rate limit (5 req / 60s).
@@ -426,32 +716,38 @@ pub fn handle_api_check(
             429u16,
             "rate_limited",
             "Rate limit exceeded (5 requests per 60 seconds). Please retry later.",
+            any_rem,
         )
         return res.with_header("Retry-After", "$retry_s")
     }
 
-    // 3. Reject any remote provider request fail-closed (never calls external networks).
+    // 3. Determine local vs remote provider request.
     let local_mode = is_local_check_mode(req)
     let qparams = parse_query_params(req.query())
-    let has_remote_provider_req = match req.header("x-providers") {
-        .Some(provs) => !provs.trim().is_empty()
-        .None => false
-    } || match form_field(qparams.view_of(), "providers") {
-        .Some(provs) => !provs.trim().is_empty()
-        .None => false
+    let raw_provs = match req.header("x-providers") {
+        .Some(p) => p.trim()
+        .None => (form_field(qparams.view_of(), "providers") ?? "").trim()
     }
-    if has_remote_provider_req {
-        return api_error(
-            503u16,
-            "remote_checks_disabled",
-            "Remote provider checks are disabled by default (fail-closed). No external providers were contacted.",
-        )
+
+    if !raw_provs.is_empty() {
+        if local_mode {
+            return api_error(
+                503u16,
+                "remote_checks_disabled",
+                "Remote provider checks cannot be combined with local-only mode. No external providers were contacted.",
+                any_rem,
+            )
+        }
+        let pids = parse_provider_ids(raw_provs)
+        return handle_remote_provider_check(req, state, store, pids.view_of(), now_epoch_ms)
     }
+
     if !local_mode {
         return api_error(
             503u16,
             "remote_checks_disabled",
             "Remote provider checks are disabled by default (fail-closed). Pass X-Check-Mode: local or ?mode=local for zero-egress local inspection.",
+            any_rem,
         )
     }
 
@@ -460,7 +756,7 @@ pub fn handle_api_check(
         .Some(sid) => {
             let t = sid.trim()
             if !is_valid_scan_id(t) {
-                return api_error(400u16, "invalid_scan_id", "X-Scan-Id must match ^[A-Za-z0-9-]{1,64}$.")
+                return api_error(400u16, "invalid_scan_id", "X-Scan-Id must match ^[A-Za-z0-9-]{1,64}$.", any_rem)
             }
             t
         }
@@ -470,7 +766,7 @@ pub fn handle_api_check(
     // 5. Extract exact image bytes (raw binary body OR multipart `image` part) and enforce <= 10 MiB.
     let raw_body = req.body_bytes()
     if raw_body.is_empty() {
-        return api_error(400u16, "empty_body", "Request body is empty; send exact image bytes.")
+        return api_error(400u16, "empty_body", "Request body is empty; send exact image bytes.", any_rem)
     }
 
     let ct_hdr = req.header("content-type") ?? ""
@@ -483,22 +779,23 @@ pub fn handle_api_check(
                             503u16,
                             "remote_checks_disabled",
                             "Remote provider checks are disabled by default (fail-closed). No external providers were contacted.",
+                            any_rem,
                         )
                     }
                 }
                 match form.find_part("image") {
                     .Some(part) => move part.data
-                    .None => return api_error(400u16, "missing_image", "Multipart upload is missing the 'image' field.")
+                    .None => return api_error(400u16, "missing_image", "Multipart upload is missing the 'image' field.", any_rem)
                 }
             }
             .Err(e) => {
                 let st = if e.code == .BodyTooLarge { 413u16 } else { 400u16 }
-                return api_error(st, "invalid_multipart", e.message)
+                return api_error(st, "invalid_multipart", e.message, any_rem)
             }
         }
     } else {
         if raw_body.len() > prov_types.MAX_BYTES {
-            return api_error(413u16, "too_large", "Image exceeds the 10 MiB limit.")
+            return api_error(413u16, "too_large", "Image exceeds the 10 MiB limit.", any_rem)
         }
         let v: Vec<u8> = Vec.with_capacity(raw_body.len())
         v.push_bytes(raw_body)
@@ -506,14 +803,21 @@ pub fn handle_api_check(
     }
 
     if img_bytes_vec.len() > prov_types.MAX_BYTES {
-        return api_error(413u16, "too_large", "Image exceeds the 10 MiB limit.")
+        return api_error(413u16, "too_large", "Image exceeds the 10 MiB limit.", any_rem)
+    }
+
+    let deep_req = is_deep_forensics_requested(req)
+    let eval_epoch_secs = now_epoch_ms / 1_000i64
+    let pq_weights: Option<[u8]> = match state.poster_quad_weights_bytes {
+        .Some(wb) => .Some(wb.view_of())
+        .None => .None
     }
 
     // 6. Server-side magic-byte revalidation + local-only zero-egress analysis (NEVER reveals sensitive GPS/prompts).
     let inspect_res = run_local_inspection(
         img_bytes_vec.view_of(),
         InspectOptions {
-            deep_forensics: false
+            deep_forensics: deep_req
             reveal_sensitive: false
             input_method: "api-local"
         },
@@ -521,11 +825,13 @@ pub fn handle_api_check(
         state.trust_snapshot,
         scan_id,
         now_utc,
+        eval_epoch_secs,
+        pq_weights,
     )
 
     let bundle = match inspect_res {
         .Ok(b) => move b
-        .Err(ve) => return api_error(validation_error_http_status(ve.code), "invalid_image", ve.message)
+        .Err(ve) => return api_error(validation_error_http_status(ve.code), "invalid_image", ve.message, any_rem)
     }
 
     // 7. Serialize sanitised NDJSON events (`started`, `check_result`..., `complete`), each <= 256 KiB.
@@ -580,7 +886,7 @@ pub fn handle_api_check(
     let ndjson_str = try {
         ndjson.to_str()?
     } catch {
-        std.Malformed { .. } => return api_error(500u16, "encode_error", "Failed to encode NDJSON output.")
+        std.Malformed { .. } => return api_error(500u16, "encode_error", "Failed to encode NDJSON output.", any_rem)
     }
 
     let res = http.Response.text(200u16, move ndjson_str)

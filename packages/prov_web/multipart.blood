@@ -6,6 +6,9 @@ namespace prov_web
 
 pub const MAX_MULTIPART_BODY: u64 = prov_types.MAX_MULTIPART_BODY_BYTES
 pub const MAX_MULTIPART_PARTS: u64 = 8u64
+pub const MAX_BATCH_BODY_BYTES: u64 = 25_165_824u64
+pub const MAX_BATCH_FILES: u64 = 12u64
+pub const MAX_BATCH_PARTS: u64 = 16u64
 pub const MAX_PART_HEADER_BYTES: u64 = 16_384u64
 pub const MAX_PART_HEADERS: u64 = 32u64
 pub const MAX_BOUNDARY_LEN: u64 = 70u64
@@ -51,6 +54,17 @@ pub fn MultipartForm.find_part(form: MultipartForm, field_name: str) -> Option<M
         }
     }
     .None
+}
+
+/// Returns all parts whose `name` matches `field_name`, preserving upload order.
+pub fn MultipartForm.find_all_parts(form: MultipartForm, field_name: str) -> Vec<MultipartPart> {
+    let out: Vec<MultipartPart> = []
+    for part in form.parts {
+        if part.name == field_name {
+            out.push(part.clone())
+        }
+    }
+    out
 }
 
 /// Returns the UTF-8 text of the first part named `field_name`, if present and valid UTF-8.
@@ -433,19 +447,23 @@ priv fn parse_part_header_block(hdr_bytes: [u8]) -> Result<ParsedPartHeaders, Mu
     })
 }
 
-/// Parses an RFC 7578 `multipart/form-data` body with strict resource bounds and exact binary preservation.
-pub fn parse_multipart(
+/// Parses an RFC 7578 `multipart/form-data` body with explicit body and part ceilings
+/// (used by both standard single-file routes and `/batch` multi-file inspection).
+pub fn parse_multipart_with_limits(
     content_type: str,
     body: [u8],
-    max_body: u64 = MAX_MULTIPART_BODY,
+    max_body: u64,
+    max_parts: u64,
 ) -> Result<MultipartForm, MultipartError> {
-    let effective_max = if max_body > MAX_MULTIPART_BODY { MAX_MULTIPART_BODY } else { max_body }
+    let effective_max = if max_body > MAX_BATCH_BODY_BYTES { MAX_BATCH_BODY_BYTES } else { max_body }
     if body.len() > effective_max {
+        let mb = effective_max / 1_048_576u64
         return .Err(MultipartError {
             code: .BodyTooLarge
-            message: "Upload exceeds the 12 MiB multipart body limit."
+            message: "Upload exceeds the $mb MiB multipart body limit."
         })
     }
+    let effective_parts = if max_parts > MAX_BATCH_PARTS { MAX_BATCH_PARTS } else { max_parts }
     let boundary = extract_multipart_boundary(content_type)?
     let dash_boundary = "--$boundary"
     let crlf_dash_boundary = "\r\n--$boundary"
@@ -487,10 +505,10 @@ pub fn parse_multipart(
         }
         pos = pos + 2u64
 
-        if parts.len() >= MAX_MULTIPART_PARTS {
+        if parts.len() >= effective_parts {
             return .Err(MultipartError {
                 code: .TooManyParts
-                message: "Upload contains more than the maximum 8 multipart fields."
+                message: "Upload contains more than the maximum $effective_parts multipart fields."
             })
         }
 
@@ -551,4 +569,14 @@ pub fn parse_multipart(
 
         pos = next_delim + crlf_dash_b.len()
     }
+}
+
+/// Parses an RFC 7578 `multipart/form-data` body with strict resource bounds and exact binary preservation.
+pub fn parse_multipart(
+    content_type: str,
+    body: [u8],
+    max_body: u64 = MAX_MULTIPART_BODY,
+) -> Result<MultipartForm, MultipartError> {
+    let cap = if max_body > MAX_MULTIPART_BODY { MAX_MULTIPART_BODY } else { max_body }
+    parse_multipart_with_limits(content_type, body, cap, MAX_MULTIPART_PARTS)
 }

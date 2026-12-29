@@ -1,6 +1,7 @@
 namespace prov_web
 
-// Local inspection orchestration, sample allowlist, trust store loading, and runtime state.
+// Local inspection orchestration, visual forensic bundle wiring, sample allowlist,
+// trust store & PosterQuadNet weight loading, batch inspection, and runtime state.
 // Immutable original received bytes are borrowed read-only by every analyzer.
 
 @derive(Eq, Show)
@@ -22,7 +23,16 @@ pub struct InspectionBundle {
     pub channel_forensics: Option<prov_forensics.ChannelForensicsReport> = .None
     pub copy_move: Option<prov_forensics.CopyMoveReport> = .None
     pub recapture: Option<prov_forensics.RecaptureReport> = .None
+    pub recapture_detailed: Option<prov_forensics.RecaptureDetailedReport> = .None
+    pub screenshot_crop: Option<prov_forensics.ScreenshotCropResult> = .None
+    pub screenshot_crop_preview_url: Option<html.Url> = .None
+    pub poster_quad: Option<prov_forensics.HybridPosterQuadResult> = .None
+    pub rectified_poster_preview_url: Option<html.Url> = .None
+    pub exif_thumbnail_detail: Option<prov_forensics.ExifThumbnailDetailedReport> = .None
+    pub exif_thumbnail_preview_url: Option<html.Url> = .None
+    pub visual_bundle: Option<prov_forensics.ForensicVisualBundle> = .None
     pub sensitive_details: Option<prov_types.SensitiveLocalDetails> = .None
+    pub local_printable_strings: Vec<prov_types.PrintableStringItem> = []
     pub scan_duration_ms: u64 = 0u64
     pub sample_name: Option<str> = .None
 }
@@ -32,11 +42,22 @@ pub struct CompareBundle {
     pub right: prov_types.FullAnalysisReport
     pub compare: prov_types.CompareReport
     pub pixel_diff: Option<prov_forensics.PixelDiffReport> = .None
+    pub pixel_diff_detailed: Option<prov_forensics.PixelDiffDetailedResult> = .None
+    pub diff_heatmap_url: Option<html.Url> = .None
+    pub diff_gain: u32 = 5u32
     pub left_preview_url: Option<html.Url> = .None
     pub right_preview_url: Option<html.Url> = .None
 }
 
-/// Immutable server configuration & preloaded trust store shared by `ProvWebApp`.
+pub struct BatchInspectionBundle {
+    pub items: Vec<prov_types.BatchItemSummary> = []
+    pub counts: prov_domain.BatchExportCounts = prov_domain.BatchExportCounts {}
+    pub csv: str = ""
+    pub json: str = ""
+    pub scanned_at_utc: str = ""
+}
+
+/// Immutable server configuration & preloaded trust store / optional geometry weights shared by `ProvWebApp`.
 pub struct WebState {
     pub trust_pem_bytes: Vec<u8> = []
     pub trust_snapshot: prov_types.C2paTrustSnapshot = prov_types.C2paTrustSnapshot {}
@@ -44,12 +65,15 @@ pub struct WebState {
     pub max_body_bytes: u64 = prov_types.MAX_MULTIPART_BODY_BYTES
     pub allowed_origins: Vec<str> = []
     pub trust_proxy_headers: bool = false
+    pub poster_quad_weights_bytes: Option<Vec<u8>> = .None
+    pub remote_env: RemoteProviderEnv = RemoteProviderEnv {}
 }
 
 /// Mutable per-server runtime state guarded by `std.sync.Shared<std.sync.Mutex<WebRuntimeState>>`.
 pub struct WebRuntimeState {
     pub limiter: Option<ratelimit.KeyedLimiter<str>>
     pub scan_counter: u64
+    pub quota_store: ProviderQuotaStore = ProviderQuotaStore {}
 }
 
 pub fn create_runtime_store() -> std.sync.Shared<std.sync.Mutex<WebRuntimeState>> {
@@ -67,10 +91,12 @@ pub fn create_runtime_store() -> std.sync.Shared<std.sync.Mutex<WebRuntimeState>
     std.sync.Shared.new_mutex<WebRuntimeState>(WebRuntimeState {
         limiter: move lim_opt
         scan_counter: 0u64
+        quota_store: ProviderQuotaStore {}
     })
 }
 
-/// Loads `WebState` from a `WebConfig`, reading the C2PA trust PEM snapshot from disk.
+/// Loads `WebState` from a `WebConfig`, reading the C2PA trust PEM snapshot from disk
+/// and gracefully loading optional PosterQuadNet INT8 weights when present & verified.
 /// Fails closed if `config.trust_pem_path` is missing, unreadable, or contains 0 valid PEM certs.
 pub fn load_web_state(config: WebConfig) -> Result<WebState, str> needs { std.sys.Fs } {
     let pem_bytes: Vec<u8> = try {
@@ -93,18 +119,37 @@ pub fn load_web_state(config: WebConfig) -> Result<WebState, str> needs { std.sy
         sha256: move pem_sha
         certificate_count: cert_count
     }
+
+    // Load optional PosterQuadNet weights gracefully (never blocks server startup if missing).
+    let weights_opt: Option<Vec<u8>> = if !config.poster_quad_weights_path.trim().is_empty() {
+        try {
+            let wb = std.sys.Fs.read(config.poster_quad_weights_path)?
+            if prov_forensics.verify_poster_quad_weights_bytes(wb.view_of()) {
+                Option.Some(move wb)
+            } else {
+                Option.None
+            }
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+    } else {
+        Option.None
+    }
+
     .Ok(WebState {
         trust_pem_bytes: move pem_bytes
         trust_snapshot: move snapshot
         examples_dir: config.examples_dir.clone()
         max_body_bytes: config.max_body_bytes
-        allowed_origins: []
-        trust_proxy_headers: false
+        allowed_origins: config.allowed_origins.clone()
+        trust_proxy_headers: config.trust_proxy_headers
+        poster_quad_weights_bytes: move weights_opt
+        remote_env: RemoteProviderEnv {}
     })
 }
 
-/// Strict 4-file allowlist for `GET /sample?name=...` and `GET /sample-asset?name=...`.
-/// Rejects path traversal (`../`), slashes, URL tricks, and unknown filenames.
+/// Strict 4-file allowlist for `GET /sample?name=...`, `GET /sample-asset?name=...`,
+/// and `GET /export/*?sample=...`. Rejects path traversal (`../`), slashes, and unknown names.
 pub fn resolve_sample_filename(raw_name: str) -> Option<str> {
     let name = raw_name.trim()
     if name == "signed-photo.jpg" {
@@ -143,6 +188,16 @@ pub fn current_utc_iso() -> str needs { std.sys.Clock } {
     std.time.format_datetime_utc(dt)
 }
 
+/// Returns current UTC epoch seconds from `std.sys.Clock.wall()`.
+pub fn current_utc_epoch_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+/// Returns current UTC epoch milliseconds from `std.sys.Clock.wall()`.
+pub fn current_utc_epoch_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
 /// Generates a bounded scan ID (`^[A-Za-z0-9-]{1,64}$`) from the atomic runtime counter.
 pub fn next_scan_id(store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>) -> str {
     let seq = std.sync.Shared.with_mutex<WebRuntimeState, u64>(store, |mut st: WebRuntimeState| -> u64 {
@@ -152,7 +207,25 @@ pub fn next_scan_id(store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>) -> 
     "scan-$seq"
 }
 
-priv fn decode_bounded_for_deep_forensics(bytes: [u8]) -> Option<image.Image> {
+/// Encodes an allowlisted binary image buffer as a safe `data:<mime>;base64,...` `html.Url`.
+pub fn encode_image_data_url(mime: str, bytes: [u8]) -> Option<html.Url> {
+    if bytes.is_empty() {
+        return .None
+    }
+    try {
+        Option.Some(html.Url.from_data(mime, bytes)?)
+    } catch {
+        html.Error.InvalidMediaType { .. }
+        | html.Error.UnsafeUrl { .. }
+        | html.Error.DisallowedHole { .. }
+        | html.Error.InvalidTag { .. }
+        | html.Error.InvalidAttr { .. }
+        | html.Error.InvalidCss { .. }
+        | html.Error.MalformedTemplate { .. } => Option.None
+    }
+}
+
+priv fn decode_bounded_for_forensics(bytes: [u8]) -> Option<image.Image> {
     let caps = image.Caps { max_pixels: prov_types.PREVIEW_PIXEL_LIMIT, max_chunks: 4096u64 }
     let .Some(hdr) = image.probe(bytes, caps) else { return .None }
     if hdr.w == 0u32 || hdr.h == 0u32 { return .None }
@@ -170,7 +243,7 @@ priv fn decode_bounded_for_deep_forensics(bytes: [u8]) -> Option<image.Image> {
     }
 }
 
-priv fn map_recapture_context(rc: prov_forensics.RecaptureReport) -> Option<prov_domain.RecaptureContext> {
+priv fn map_recapture_detailed_context(rc: prov_forensics.RecaptureDetailedReport) -> Option<prov_domain.RecaptureContext> {
     let likelihood = if rc.likelihood_tier == "likely-print-recapture" {
         prov_domain.RecaptureLikelihood.LikelyPrintRecapture
     } else if rc.likelihood_tier == "possible-print-or-screen" {
@@ -194,7 +267,28 @@ priv fn map_recapture_context(rc: prov_forensics.RecaptureReport) -> Option<prov
         likelihood
         surface
         summary: rc.summary.clone()
-        screen_vs_print_note: ""
+        screen_vs_print_note: rc.screen_vs_print_note.clone()
+    })
+}
+
+priv fn map_screenshot_context(sc: prov_forensics.ScreenshotCropResult) -> Option<prov_domain.ScreenshotContext> {
+    if !sc.detected {
+        return .None
+    }
+    let layout_kind = if sc.kind == "letterbox" {
+        prov_domain.ScreenshotLayoutKind.Letterbox
+    } else if sc.kind == "social-feed" {
+        prov_domain.ScreenshotLayoutKind.SocialFeed
+    } else if sc.kind == "mixed-chrome" {
+        prov_domain.ScreenshotLayoutKind.MixedChrome
+    } else {
+        prov_domain.ScreenshotLayoutKind.None
+    }
+    .Some(prov_domain.ScreenshotContext {
+        detected: true
+        layout_kind
+        removed_area_fraction: sc.removed_area_fraction
+        summary: sc.summary.clone()
     })
 }
 
@@ -206,16 +300,19 @@ pub fn run_local_inspection(
     trust_snapshot: prov_types.C2paTrustSnapshot,
     scan_id: str,
     scanned_at_utc: str,
+    eval_epoch_secs: i64 = 0i64,
+    poster_quad_weights: Option<[u8]> = .None,
 ) -> Result<InspectionBundle, prov_types.ValidationError> {
     // 1. Authoritative magic-byte & dimension validation before anything else.
     let info = prov_formats.validate_image_bytes(bytes)?
 
-    // 2. Local offline C2PA Content Credentials verification (zero network egress).
-    let (c2pa_report, c2pa_check) = prov_c2pa.check_c2pa_with_snapshot(
+    // 2. Local offline C2PA Content Credentials verification at current UTC epoch seconds.
+    let (c2pa_report, c2pa_check) = prov_c2pa.check_c2pa_with_snapshot_at_time(
         scan_id,
         bytes,
         trust_pem,
         trust_snapshot,
+        eval_epoch_secs,
     )
 
     // 3. Container format, metadata, forensic context, segment tree, and JPEG fingerprint.
@@ -223,7 +320,11 @@ pub fn run_local_inspection(
     let meta_check = prov_formats.build_metadata_check_result(scan_id, fmt.metadata, 0u64)
 
     // 4. Pure local forensics on exact immutable bytes (preview/rasters stay isolated inside forensics).
-    let exif_thumb = prov_forensics.analyze_exif_thumbnail(bytes)
+    let exif_thumb_detail = prov_forensics.analyze_exif_thumbnail_detailed(bytes)
+    let exif_thumb_preview_url: Option<html.Url> = match exif_thumb_detail.thumbnail_bytes {
+        .Some(tb) => encode_image_data_url("image/jpeg", tb.view_of())
+        .None => .None
+    }
     let phashes = prov_forensics.compute_perceptual_hashes(bytes)
     let watermarks = prov_forensics.detect_watermarks(bytes)
 
@@ -231,29 +332,119 @@ pub fn run_local_inspection(
     let channel_opt: Option<prov_forensics.ChannelForensicsReport> = .None
     let copy_move_opt: Option<prov_forensics.CopyMoveReport> = .None
     let recapture_opt: Option<prov_forensics.RecaptureReport> = .None
+    let recapture_detailed_opt: Option<prov_forensics.RecaptureDetailedReport> = .None
+    let screenshot_crop_opt: Option<prov_forensics.ScreenshotCropResult> = .None
+    let screenshot_crop_preview_url: Option<html.Url> = .None
+    let poster_quad_opt: Option<prov_forensics.HybridPosterQuadResult> = .None
+    let rectified_poster_preview_url: Option<html.Url> = .None
+    let visual_bundle_opt: Option<prov_forensics.ForensicVisualBundle> = .None
 
-    if opts.deep_forensics {
-        match decode_bounded_for_deep_forensics(bytes) {
-            .Some(decoded) => {
-                let pf = prov_forensics.analyze_pixel_forensics_from_image(
-                    decoded,
-                    prov_forensics.PixelForensicsSourceInfo {
-                        orig_bytes: bytes.len()
-                        format: .Some(info.format)
-                    },
-                )
-                let ch = prov_forensics.analyze_channel_forensics(decoded)
-                let cm = prov_forensics.detect_copy_move(decoded)
-                let rc = prov_forensics.analyze_recapture(decoded)
-                pixel_opt = .Some(move pf)
-                channel_opt = .Some(move ch)
-                copy_move_opt = .Some(move cm)
-                recapture_opt = .Some(move rc)
+    let has_camera_exif = fmt.forensic_context.camera.is_some()
+    let has_screenshot_clue = for dc in fmt.forensic_context.delivery_clues {
+        if dc.id.contains("screenshot") {
+            break true
+        }
+    } else {
+        false
+    }
+
+    // 4b. Bounded decode for geometry, recapture, screenshot crop, and optional deep visual forensics.
+    if decode_bounded_for_forensics(bytes) is .Some(decoded) {
+        // Hybrid PosterQuadNet (using bundled weights when present, graceful fallback to edge/Hough).
+        let region_quad: Option<prov_forensics.PosterQuad> = match poster_quad_weights {
+            .Some(wb) => match prov_forensics.infer_poster_quad_from_bytes(bytes, wb) {
+                .Some(hq) => {
+                    let q_opt: Option<prov_forensics.PosterQuad> = if hq.detected {
+                        .Some(hq.quad)
+                    } else {
+                        .None
+                    }
+                    poster_quad_opt = .Some(move hq)
+                    q_opt
+                }
+                .None => {
+                    let eq = prov_forensics.detect_poster_quad(decoded)
+                    if eq.detected { .Some(eq.quad) } else { .None }
+                }
             }
             .None => {
-                pixel_opt = .Some(prov_forensics.analyze_pixel_forensics(bytes))
+                let eq = prov_forensics.detect_poster_quad(decoded)
+                if eq.detected {
+                    poster_quad_opt = .Some(prov_forensics.HybridPosterQuadResult {
+                        detected: true
+                        quad: eq.quad
+                        confidence: eq.confidence
+                        area_fraction: eq.area_fraction
+                        presence_prob: eq.confidence
+                        mask_consistency: eq.confidence
+                        snapped_sides: 4u32
+                        fallback_reason: .Some("weights-not-loaded-edge-fallback")
+                    })
+                    .Some(eq.quad)
+                } else {
+                    .None
+                }
             }
         }
+
+        // Multi-patch recapture analysis (wired into real RecaptureContext — zero dead wiring).
+        let rc_det = prov_forensics.analyze_recapture_detailed(decoded, region_quad)
+        let likely_print = rc_det.likelihood_tier == "likely-print-recapture"
+            || rc_det.surface_classification == "likely-print"
+
+        // Phone screenshot auto-crop detection (wired into real ScreenshotContext — zero dead wiring).
+        let sc_opts = prov_forensics.ScreenshotCropOptions {
+            source_width: .Some(info.width)
+            source_height: .Some(info.height)
+            has_camera_exif
+            has_screenshot_profile: has_screenshot_clue
+            recapture_likely_print: likely_print
+        }
+        let sc_res = prov_forensics.detect_screenshot_crop_from_image(decoded, sc_opts)
+        if sc_res.detected {
+            if sc_res.cropped_png is .Some(cpng) {
+                screenshot_crop_preview_url = encode_image_data_url("image/png", cpng.view_of())
+            }
+        }
+        screenshot_crop_opt = .Some(move sc_res)
+
+        // When a poster quad is detected, rectify preview for the visual lab.
+        if region_quad is .Some(q) {
+            if prov_forensics.rectify_poster_region(decoded, q, prov_forensics.RectifyOptions {}) is .Some(rect_res) {
+                rectified_poster_preview_url = encode_image_data_url("image/png", rect_res.png.view_of())
+            }
+        }
+
+        recapture_detailed_opt = .Some(move rc_det)
+
+        if opts.deep_forensics {
+            let pf = prov_forensics.analyze_pixel_forensics_from_image(
+                decoded,
+                prov_forensics.PixelForensicsSourceInfo {
+                    orig_bytes: bytes.len()
+                    format: .Some(info.format)
+                },
+            )
+            let ch = prov_forensics.analyze_channel_forensics(decoded)
+            let cm = prov_forensics.detect_copy_move(decoded)
+            let rc = prov_forensics.analyze_recapture(decoded)
+            pixel_opt = .Some(move pf)
+            channel_opt = .Some(move ch)
+            copy_move_opt = .Some(move cm)
+            recapture_opt = .Some(move rc)
+            visual_bundle_opt = prov_forensics.render_forensic_visual_bundle(bytes)
+        }
+    } else if opts.deep_forensics {
+        pixel_opt = .Some(prov_forensics.analyze_pixel_forensics(bytes))
+    }
+
+    let recapture_ctx: Option<prov_domain.RecaptureContext> = match recapture_detailed_opt {
+        .Some(rc_det) => map_recapture_detailed_context(rc_det)
+        .None => .None
+    }
+    let screenshot_ctx: Option<prov_domain.ScreenshotContext> = match screenshot_crop_opt {
+        .Some(sc) => map_screenshot_context(sc)
+        .None => .None
     }
 
     let checks: Vec<prov_types.CheckResult> = [
@@ -261,7 +452,7 @@ pub fn run_local_inspection(
         move meta_check
     ]
 
-    // 5. Assemble sanitised FullAnalysisReport (NEVER includes SensitiveLocalDetails).
+    // 5. Assemble sanitised FullAnalysisReport (NEVER includes SensitiveLocalDetails or printable strings).
     let report = prov_domain.assemble_report(prov_domain.AssembleReportInput {
         scan_id: scan_id.clone()
         scanned_at_utc: scanned_at_utc.clone()
@@ -275,18 +466,16 @@ pub fn run_local_inspection(
         container_structure: .Some(fmt.container_structure.clone())
         jpeg_fingerprint: fmt.jpeg_fingerprint.clone()
         c2pa_report: .Some(c2pa_report.clone())
-        exif_thumbnail: .Some(move exif_thumb)
+        exif_thumbnail: .Some(exif_thumb_detail.report.clone())
         watermark_report: .Some(move watermarks)
         perceptual_hashes: move phashes
         pixel_forensics: move pixel_opt
+        recapture: recapture_ctx.clone()
+        screenshot_context: screenshot_ctx.clone()
     })
 
     // 6. Evidence guide, plain-language explanation, chat summary, and recorded C2PA history.
     let evidence_guide = prov_domain.derive_evidence_guide(report.checks)
-    let recapture_ctx: Option<prov_domain.RecaptureContext> = match recapture_opt {
-        .Some(rc) => map_recapture_context(rc)
-        .None => .None
-    }
     let can_scrub = info.format != .Avif
     let plain = prov_domain.build_plain_explanation(prov_domain.PlainExplanationInput {
         headline: report.headline.clone()
@@ -295,6 +484,7 @@ pub fn run_local_inspection(
         forensics: report.forensic_context.clone()
         privacy: .Some(report.privacy_summary.clone())
         recapture: recapture_ctx.clone()
+        screenshot_context: screenshot_ctx.clone()
         can_scrub_metadata: can_scrub
         input_method: opts.input_method.clone()
         scanned_at_utc: .Some(scanned_at_utc.clone())
@@ -306,6 +496,7 @@ pub fn run_local_inspection(
         forensics: report.forensic_context.clone()
         privacy: .Some(report.privacy_summary.clone())
         recapture: move recapture_ctx
+        screenshot_context: move screenshot_ctx
         can_scrub_metadata: can_scrub
         input_method: opts.input_method.clone()
         scanned_at_utc: .Some(scanned_at_utc.clone())
@@ -315,27 +506,22 @@ pub fn run_local_inspection(
     // 7. Safe data: preview ONLY when `can_preview(info)` holds (<= 16 MP).
     let preview_ok = prov_formats.can_preview(info)
     let preview_url: Option<html.Url> = if preview_ok {
-        try {
-            Option.Some(html.Url.from_data(info.mime, bytes)?)
-        } catch {
-            html.Error.InvalidMediaType { .. }
-            | html.Error.UnsafeUrl { .. }
-            | html.Error.DisallowedHole { .. }
-            | html.Error.InvalidTag { .. }
-            | html.Error.InvalidAttr { .. }
-            | html.Error.InvalidCss { .. }
-            | html.Error.MalformedTemplate { .. } => Option.None
-        }
+        encode_image_data_url(info.mime, bytes)
     } else {
         .None
     }
 
-    // 8. Opt-in Local-Only sensitive details (GPS, full prompts, PII).
+    // 8. Opt-in Local-Only sensitive details (GPS, full prompts, PII, printable strings).
     // NEVER invoked unless user explicitly checked reveal; NEVER packed into `report`!
     let sensitive_details: Option<prov_types.SensitiveLocalDetails> = if opts.reveal_sensitive {
         .Some(prov_forensics.inspect_sensitive_local(bytes))
     } else {
         .None
+    }
+    let local_printable_strings: Vec<prov_types.PrintableStringItem> = if opts.reveal_sensitive {
+        prov_formats.extract_printable_strings(bytes, 6u64, 120u64, 262_144u64, 200u64, true)
+    } else {
+        []
     }
 
     .Ok(InspectionBundle {
@@ -350,13 +536,22 @@ pub fn run_local_inspection(
         channel_forensics: move channel_opt
         copy_move: move copy_move_opt
         recapture: move recapture_opt
+        recapture_detailed: move recapture_detailed_opt
+        screenshot_crop: move screenshot_crop_opt
+        screenshot_crop_preview_url: move screenshot_crop_preview_url
+        poster_quad: move poster_quad_opt
+        rectified_poster_preview_url: move rectified_poster_preview_url
+        exif_thumbnail_detail: .Some(move exif_thumb_detail)
+        exif_thumbnail_preview_url: move exif_thumb_preview_url
+        visual_bundle: move visual_bundle_opt
         sensitive_details: move sensitive_details
+        local_printable_strings: move local_printable_strings
         scan_duration_ms: 0u64
         sample_name: .None
     })
 }
 
-/// Runs local inspection on two image byte buffers plus aligned pixel diff and domain comparison.
+/// Runs local inspection on two image byte buffers plus amplified pixel diff heatmap and domain comparison.
 pub fn run_local_compare(
     bytes_a: [u8],
     bytes_b: [u8],
@@ -365,15 +560,28 @@ pub fn run_local_compare(
     scan_id_a: str,
     scan_id_b: str,
     scanned_at_utc: str,
+    gain: u32 = 5u32,
+    threshold: u8 = 1u8,
+    eval_epoch_secs: i64 = 0i64,
+    poster_quad_weights: Option<[u8]> = .None,
 ) -> Result<CompareBundle, prov_types.ValidationError> {
     let opts = InspectOptions {
         deep_forensics: false
         reveal_sensitive: false
         input_method: "compare"
     }
-    let a = run_local_inspection(bytes_a, opts, trust_pem, trust_snapshot, scan_id_a, scanned_at_utc)?
-    let b = run_local_inspection(bytes_b, opts, trust_pem, trust_snapshot, scan_id_b, scanned_at_utc)?
-    let pd_opt = prov_forensics.diff_images(bytes_a, bytes_b)
+    let a = run_local_inspection(bytes_a, opts, trust_pem, trust_snapshot, scan_id_a, scanned_at_utc, eval_epoch_secs, poster_quad_weights)?
+    let b = run_local_inspection(bytes_b, opts, trust_pem, trust_snapshot, scan_id_b, scanned_at_utc, eval_epoch_secs, poster_quad_weights)?
+    let eff_gain = if gain == 1u32 || gain == 5u32 || gain == 15u32 { gain } else { 5u32 }
+    let pd_det_opt = prov_forensics.diff_images_detailed(bytes_a, bytes_b, eff_gain, threshold)
+    let pd_opt: Option<prov_forensics.PixelDiffReport> = match pd_det_opt {
+        .Some(det) => .Some(det.report.clone())
+        .None => prov_forensics.diff_images(bytes_a, bytes_b)
+    }
+    let diff_heatmap_url: Option<html.Url> = match pd_det_opt {
+        .Some(det) => encode_image_data_url("image/png", det.heatmap_png.view_of())
+        .None => .None
+    }
     let pd_input: Option<prov_domain.PixelDiffInput> = match pd_opt {
         .Some(pd) => .Some(prov_domain.PixelDiffInput {
             mean_abs_diff: pd.mean_delta
@@ -388,7 +596,107 @@ pub fn run_local_compare(
         right: move b.report
         compare: move cmp
         pixel_diff: move pd_opt
+        pixel_diff_detailed: move pd_det_opt
+        diff_heatmap_url: move diff_heatmap_url
+        diff_gain: eff_gain
         left_preview_url: move a.preview_url
         right_preview_url: move b.preview_url
     })
+}
+
+/// Runs anonymized multi-file batch inspection (up to 12 files), returning sanitized
+/// `BatchItemSummary` rows (`Image 1`, `Image 2`, ...) plus RFC 4180 CSV & JSON exports.
+pub fn run_local_batch(
+    files: [MultipartPart],
+    trust_pem: [u8],
+    trust_snapshot: prov_types.C2paTrustSnapshot,
+    store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
+    scanned_at_utc: str,
+    eval_epoch_secs: i64 = 0i64,
+    poster_quad_weights: Option<[u8]> = .None,
+) -> BatchInspectionBundle {
+    let items: Vec<prov_types.BatchItemSummary> = []
+    let counts = prov_domain.BatchExportCounts {}
+    let limit = std.num.min<u64>(files.len(), MAX_BATCH_FILES)
+    let opts = InspectOptions {
+        deep_forensics: false
+        reveal_sensitive: false
+        input_method: "batch"
+    }
+
+    for i in 0u64..limit {
+        let idx_u32 = (i + 1u64).to_u32()
+        let label = "Image $idx_u32"
+        let fbytes = files[i].data.view_of()
+        let sha = prov_formats.sha256_hex(fbytes)
+        let sid = next_scan_id(store)
+
+        match run_local_inspection(fbytes, opts, trust_pem, trust_snapshot, sid, scanned_at_utc, eval_epoch_secs, poster_quad_weights) {
+            .Ok(b) => {
+                let r = b.report
+                match r.headline.kind {
+                    .AiProvenance => counts.ai_provenance = counts.ai_provenance + 1u32
+                    .AiRelated => counts.ai_related = counts.ai_related + 1u32
+                    .Credentials => counts.credentials = counts.credentials + 1u32
+                    .UnverifiedCredentials => counts.unverified_credentials = counts.unverified_credentials + 1u32
+                    .NoSignals => counts.no_signals = counts.no_signals + 1u32
+                    .Review => counts.review = counts.review + 1u32
+                    .Incomplete => counts.incomplete = counts.incomplete + 1u32
+                }
+                let fmt_s: Option<str> = match r.image_info {
+                    .Some(ii) => .Some(std.text.ascii_upper_str(prov_types.ImageFormat.as_str(ii.format)))
+                    .None => .None
+                }
+                let w_opt: Option<u32> = match r.image_info {
+                    .Some(ii) => .Some(ii.width)
+                    .None => .None
+                }
+                let h_opt: Option<u32> = match r.image_info {
+                    .Some(ii) => .Some(ii.height)
+                    .None => .None
+                }
+                items.push(prov_types.BatchItemSummary {
+                    item_index: idx_u32
+                    label
+                    sha256: r.sha256
+                    format: move fmt_s
+                    width: w_opt
+                    height: h_opt
+                    bytes: fbytes.len()
+                    headline_kind: r.headline.kind
+                    headline_title: r.headline.title
+                    fusion_tier: r.signal_fusion.tier
+                    privacy_risk: r.privacy_summary.risk_level
+                    error: .None
+                })
+            }
+            .Err(ve) => {
+                counts.incomplete = counts.incomplete + 1u32
+                items.push(prov_types.BatchItemSummary {
+                    item_index: idx_u32
+                    label
+                    sha256: move sha
+                    format: .None
+                    width: .None
+                    height: .None
+                    bytes: fbytes.len()
+                    headline_kind: .Incomplete
+                    headline_title: "Could not inspect"
+                    fusion_tier: .Incomplete
+                    privacy_risk: .Clear
+                    error: .Some(ve.message)
+                })
+            }
+        }
+    }
+
+    let csv = prov_domain.export_batch_csv(items)
+    let json = prov_domain.export_batch_json(items)
+    BatchInspectionBundle {
+        items: move items
+        counts
+        csv: move csv
+        json: move json
+        scanned_at_utc: scanned_at_utc.clone()
+    }
 }

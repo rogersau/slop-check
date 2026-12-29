@@ -1,7 +1,8 @@
 namespace prov_web
 
-// Inline pure-SVG icons, pure-SVG RGB + Luma HistogramChart (zero JS),
-// and visual ContainerExplorer proportional byte-segment bar + offset table.
+// Inline pure-SVG icons, pure-SVG 256-bin & 16-bin RGB + Luma HistogramChart (zero JS),
+// and visual ContainerExplorer proportional byte-segment bar + offset table +
+// opt-in Local-Only Printable Strings viewer (excluded from exports).
 
 // =========================================================================
 // Trusted Static Vector Icons (Zero JS, aria-hidden)
@@ -52,24 +53,18 @@ priv fn icon_refresh() -> html.Html {
 }
 
 // =========================================================================
-// Pure-SVG RGB + Luminance HistogramChart (Zero JS, Pure-CSS Channel Toggles)
+// Pure-SVG 256-Bin & 16-Bin RGB + Luminance HistogramChart (Zero JS)
 // =========================================================================
 
-priv fn compute_histogram_scale_max(ch: prov_forensics.ChannelForensicsReport) -> f64 {
+priv fn compute_bins_scale_max(lists: [Vec<u32>]) -> f64 {
     let abs_max = 0u32
     let interior_max = 0u32
-    let lists: [Vec<u32>; 4] = [
-        ch.hist16_luma.clone()
-        ch.hist16_r.clone()
-        ch.hist16_g.clone()
-        ch.hist16_b.clone()
-    ]
     for bins in lists {
         let n = bins.len()
         for i in 0u64..n {
             let v = bins[i]
             if v > abs_max { abs_max = v }
-            if i > 0u64 && i + 1u64 < n && v > interior_max {
+            if i > 1u64 && i + 2u64 < n && v > interior_max {
                 interior_max = v
             }
         }
@@ -80,53 +75,76 @@ priv fn compute_histogram_scale_max(ch: prov_forensics.ChannelForensicsReport) -
     if abs_max == 0u32 { 1.0 } else { abs_max.to_f64() }
 }
 
-/// Builds crisp stepped SVG area and top-stroke path strings over `viewBox="0 0 256 100"`
-/// for a 16-bin channel distribution (each bin spans 16 x-units across 0..256).
-priv fn build_hist16_svg_paths(bins: [u32], scale_max: f64) -> (str, str) {
+/// Builds crisp SVG area and top-stroke path strings over `viewBox="0 0 256 100"`
+/// for an N-bin distribution (256-bin uses smooth 1-unit per tone polyline; 16-bin uses stepped bars).
+priv fn build_hist_svg_paths(bins: [u32], scale_max: f64) -> (str, str) {
     if bins.is_empty() {
         return ("M 0 100 L 256 100 Z", "M 0 100 L 256 100")
     }
     let denom = if scale_max <= 0.0 { 1.0 } else { scale_max }
     let n = bins.len()
-    let step_w = 256.0 / n.to_f64()
-    let area = std.bytes.Bytes.with_capacity(512u64)
-    let stroke = std.bytes.Bytes.with_capacity(512u64)
+    let area = std.bytes.Bytes.with_capacity(n * 18u64 + 64u64)
+    let stroke = std.bytes.Bytes.with_capacity(n * 18u64 + 64u64)
     area.push_str("M 0 100")
 
-    for i in 0u64..n {
-        let frac = bins[i].to_f64() / denom
-        let clamped = if frac > 1.0 { 1.0 } else if frac < 0.0 { 0.0 } else { frac }
-        let y = 100.0 - clamped * 96.0
-        let x0 = i.to_f64() * step_w
-        let x1 = (i + 1u64).to_f64() * step_w
-        let x0_s = std.text.fmt_f64_fixed(x0, 1u64)
-        let x1_s = std.text.fmt_f64_fixed(x1, 1u64)
-        let y_s = std.text.fmt_f64_fixed(y, 1u64)
-
-        area.push_str(" L ")
-        area.push_str(x0_s)
-        area.push_str(" ")
-        area.push_str(y_s)
-        area.push_str(" L ")
-        area.push_str(x1_s)
-        area.push_str(" ")
-        area.push_str(y_s)
-
-        if i == 0u64 {
-            stroke.push_str("M ")
-        } else {
-            stroke.push_str(" L ")
+    if n == 256u64 {
+        for i in 0u64..256u64 {
+            let frac = bins[i].to_f64() / denom
+            let clamped = if frac > 1.0 { 1.0 } else if frac < 0.0 { 0.0 } else { frac }
+            let y = 100.0 - clamped * 96.0
+            let y_s = std.text.fmt_f64_fixed(y, 1u64)
+            let x_s = "$i"
+            area.push_str(" L ")
+            area.push_str(x_s)
+            area.push_str(" ")
+            area.push_str(y_s)
+            if i == 0u64 {
+                stroke.push_str("M ")
+            } else {
+                stroke.push_str(" L ")
+            }
+            stroke.push_str(x_s)
+            stroke.push_str(" ")
+            stroke.push_str(y_s)
         }
-        stroke.push_str(x0_s)
-        stroke.push_str(" ")
-        stroke.push_str(y_s)
-        stroke.push_str(" L ")
-        stroke.push_str(x1_s)
-        stroke.push_str(" ")
-        stroke.push_str(y_s)
+        area.push_str(" L 256 100 Z")
+    } else {
+        let step_w = 256.0 / n.to_f64()
+        for i in 0u64..n {
+            let frac = bins[i].to_f64() / denom
+            let clamped = if frac > 1.0 { 1.0 } else if frac < 0.0 { 0.0 } else { frac }
+            let y = 100.0 - clamped * 96.0
+            let x0 = i.to_f64() * step_w
+            let x1 = (i + 1u64).to_f64() * step_w
+            let x0_s = std.text.fmt_f64_fixed(x0, 1u64)
+            let x1_s = std.text.fmt_f64_fixed(x1, 1u64)
+            let y_s = std.text.fmt_f64_fixed(y, 1u64)
+
+            area.push_str(" L ")
+            area.push_str(x0_s)
+            area.push_str(" ")
+            area.push_str(y_s)
+            area.push_str(" L ")
+            area.push_str(x1_s)
+            area.push_str(" ")
+            area.push_str(y_s)
+
+            if i == 0u64 {
+                stroke.push_str("M ")
+            } else {
+                stroke.push_str(" L ")
+            }
+            stroke.push_str(x0_s)
+            stroke.push_str(" ")
+            stroke.push_str(y_s)
+            stroke.push_str(" L ")
+            stroke.push_str(x1_s)
+            stroke.push_str(" ")
+            stroke.push_str(y_s)
+        }
+        area.push_str(" L 256 100 Z")
     }
 
-    area.push_str(" L 256 100 Z")
     let area_str = try {
         area.to_str()?
     } catch {
@@ -138,6 +156,137 @@ priv fn build_hist16_svg_paths(bins: [u32], scale_max: f64) -> (str, str) {
         std.Malformed { .. } => "M 0 100 L 256 100"
     }
     (move area_str, move stroke_str)
+}
+
+/// Renders the full 256-bin pure-SVG RGB + Luminance HistogramChart (zero JS)
+/// driven by `prov_forensics.compute_channel_histogram_256`, with pure-CSS channel
+/// toggles, shadow/highlight clipping alerts, active luma span, comb gaps, and optional Sobel/LSB metrics.
+pub fn render_histogram_256_chart(
+    hist: prov_forensics.ChannelHistogram256,
+    width: u32,
+    height: u32,
+    ch_opt: Option<prov_forensics.ChannelForensicsReport>,
+) -> html.Html {
+    let lists: [Vec<u32>; 4] = [
+        hist.bins_luma.clone()
+        hist.bins_r.clone()
+        hist.bins_g.clone()
+        hist.bins_b.clone()
+    ]
+    let scale_max = compute_bins_scale_max(lists)
+    let (luma_area, luma_stroke) = build_hist_svg_paths(hist.bins_luma.view_of(), scale_max)
+    let (r_area, r_stroke) = build_hist_svg_paths(hist.bins_r.view_of(), scale_max)
+    let (g_area, g_stroke) = build_hist_svg_paths(hist.bins_g.view_of(), scale_max)
+    let (b_area, b_stroke) = build_hist_svg_paths(hist.bins_b.view_of(), scale_max)
+
+    let shadow_pct = std.text.fmt_f64_fixed(hist.shadow_fraction * 100.0, 1u64)
+    let high_pct = std.text.fmt_f64_fixed(hist.highlight_fraction * 100.0, 1u64)
+    let rgb_sh_pct = std.text.fmt_f64_fixed(hist.rgb_shadow_fraction * 100.0, 1u64)
+    let rgb_hi_pct = std.text.fmt_f64_fixed(hist.rgb_highlight_fraction * 100.0, 1u64)
+    let mean_luma = std.text.fmt_f64_fixed(hist.mean_luma, 0u64)
+    let mean_r = std.text.fmt_f64_fixed(hist.mean_r, 0u64)
+    let mean_g = std.text.fmt_f64_fixed(hist.mean_g, 0u64)
+    let mean_b = std.text.fmt_f64_fixed(hist.mean_b, 0u64)
+    let shadow_alert = if hist.shadow_fraction >= 0.05 { "true" } else { "false" }
+    let high_alert = if hist.highlight_fraction >= 0.05 { "true" } else { "false" }
+    let comb_alert = if hist.interior_comb_gaps >= 12u32 { "true" } else { "false" }
+    let gaps_label = if hist.interior_comb_gaps == 0u32 { "None" } else { "${hist.interior_comb_gaps} levels" }
+
+    let extra_dl = match ch_opt {
+        .Some(ch) => {
+            let sobel_mean = std.text.fmt_f64_fixed(ch.sobel_mean_magnitude, 2u64)
+            let sobel_edges = std.text.fmt_f64_fixed(ch.sobel_strong_edge_fraction * 100.0, 1u64)
+            let lsb_luma = std.text.fmt_f64_fixed(ch.lsb_entropy_luma, 3u64)
+            let lsb_r = std.text.fmt_f64_fixed(ch.lsb_entropy_r, 3u64)
+            let lsb_g = std.text.fmt_f64_fixed(ch.lsb_entropy_g, 3u64)
+            let lsb_b = std.text.fmt_f64_fixed(ch.lsb_entropy_b, 3u64)
+            let lsb_trans = std.text.fmt_f64_fixed(ch.lsb_transition_rate * 100.0, 1u64)
+            try {
+                html.strict"""
+                    <dl class="forensic-metrics-dl">
+                      <div><dt>RGB Mean (R/G/B)</dt><dd>$mean_r / $mean_g / $mean_b (span ${hist.active_luma_span})</dd></div>
+                      <div><dt>RGB Channel Clip</dt><dd>Shadow $rgb_sh_pct% · Highlight $rgb_hi_pct%</dd></div>
+                      <div><dt>Sobel mean edge</dt><dd>$sobel_mean ($sobel_edges% strong)</dd></div>
+                      <div><dt>LSB entropy (Luma)</dt><dd>$lsb_luma bits (trans $lsb_trans%)</dd></div>
+                      <div><dt>LSB entropy (R/G/B)</dt><dd>$lsb_r / $lsb_g / $lsb_b</dd></div>
+                    </dl>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+        }
+        .None => try {
+            html.strict"""
+                <dl class="forensic-metrics-dl">
+                  <div><dt>RGB Mean (R/G/B)</dt><dd>$mean_r / $mean_g / $mean_b</dd></div>
+                  <div><dt>Active luma span</dt><dd>${hist.active_luma_span} / 256 levels</dd></div>
+                  <div><dt>RGB Channel Clip</dt><dd>Shadow $rgb_sh_pct% · Highlight $rgb_hi_pct%</dd></div>
+                </dl>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+
+    let svg_desc = "256-bin RGB and Luminance histogram across $width by $height pixels. Mean brightness $mean_luma out of 255. Shadow clipping $shadow_pct percent, highlight clipping $high_pct percent."
+    let desc_esc = html.escape_text(svg_desc)
+    let svg_raw = """
+        <svg class="histogram-svg" viewBox="0 0 256 100" preserveAspectRatio="none" role="img" aria-label="256-bin RGB and Luminance Histogram"><title>256-Bin Tone and Colour Histogram</title><desc>$desc_esc</desc><line x1="64" y1="0" x2="64" y2="100" class="histogram-grid-line"/><line x1="128" y1="0" x2="128" y2="100" class="histogram-grid-line"/><line x1="192" y1="0" x2="192" y2="100" class="histogram-grid-line"/><g class="histogram-series histogram-series-luma"><path d="$luma_area" class="histogram-area histogram-area-luma"/><path d="$luma_stroke" class="histogram-line histogram-line-luma" vector-effect="non-scaling-stroke"/></g><g class="histogram-series histogram-series-r"><path d="$r_area" class="histogram-area histogram-area-r"/><path d="$r_stroke" class="histogram-line histogram-line-r" vector-effect="non-scaling-stroke"/></g><g class="histogram-series histogram-series-g"><path d="$g_area" class="histogram-area histogram-area-g"/><path d="$g_stroke" class="histogram-line histogram-line-g" vector-effect="non-scaling-stroke"/></g><g class="histogram-series histogram-series-b"><path d="$b_area" class="histogram-area histogram-area-b"/><path d="$b_stroke" class="histogram-line histogram-line-b" vector-effect="non-scaling-stroke"/></g></svg>
+        """
+    let svg_markup = html.Html.raw_trusted(move svg_raw)
+
+    try {
+        html.strict"""
+            <section class="histogram-card" aria-labelledby="histogram-title">
+              <input type="checkbox" id="hist-ch-luma" class="sr-only" checked>
+              <input type="checkbox" id="hist-ch-r" class="sr-only" checked>
+              <input type="checkbox" id="hist-ch-g" class="sr-only" checked>
+              <input type="checkbox" id="hist-ch-b" class="sr-only" checked>
+              <div class="histogram-head">
+                <div>
+                  <h4 id="histogram-title" class="histogram-title">Tone &amp; Colour Histogram</h4>
+                  <span class="histogram-meta">256 bins (0–255) · RGB &amp; Luminance · $width × $height px · Pure SVG</span>
+                </div>
+                <div class="histogram-pills" role="group" aria-label="Toggle histogram channels">
+                  <label for="hist-ch-luma" class="histogram-pill"><span class="histogram-pill-dot" data-channel="luma" aria-hidden="true"></span><span>Luma</span></label>
+                  <label for="hist-ch-r" class="histogram-pill"><span class="histogram-pill-dot" data-channel="r" aria-hidden="true"></span><span>R</span></label>
+                  <label for="hist-ch-g" class="histogram-pill"><span class="histogram-pill-dot" data-channel="g" aria-hidden="true"></span><span>G</span></label>
+                  <label for="hist-ch-b" class="histogram-pill"><span class="histogram-pill-dot" data-channel="b" aria-hidden="true"></span><span>B</span></label>
+                </div>
+              </div>
+              <div class="histogram-plot-wrap">
+                $svg_markup
+                <div class="histogram-axis" aria-hidden="true">
+                  <span>0 · Shadows</span>
+                  <span>128 · Midtones</span>
+                  <span>255 · Highlights</span>
+                </div>
+              </div>
+              <dl class="histogram-stats">
+                <div class="histogram-stat" data-alert="$shadow_alert">
+                  <dt>Shadow clip (0)</dt>
+                  <dd>$shadow_pct%</dd>
+                </div>
+                <div class="histogram-stat" data-alert="$high_alert">
+                  <dt>Highlight clip (255)</dt>
+                  <dd>$high_pct%</dd>
+                </div>
+                <div class="histogram-stat">
+                  <dt>Mean brightness</dt>
+                  <dd>$mean_luma / 255</dd>
+                </div>
+                <div class="histogram-stat" data-alert="$comb_alert">
+                  <dt>Interior comb gaps</dt>
+                  <dd>$gaps_label</dd>
+                </div>
+              </dl>
+              $extra_dl
+              <p class="histogram-caption">${hist.caption}</p>
+            </section>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
 }
 
 priv fn build_histogram_caption(ch: prov_forensics.ChannelForensicsReport) -> str {
@@ -159,14 +308,19 @@ priv fn build_histogram_caption(ch: prov_forensics.ChannelForensicsReport) -> st
     "Tonal distribution spans smoothly without extreme clipping spikes or heavy combing gaps. Histogram shape alone never proves AI or camera origin."
 }
 
-/// Renders an interactive zero-JS pure-SVG RGB + Luminance HistogramChart with
-/// pure-CSS channel filter checkboxes, clipping/mean/comb-gap readouts, and Sobel/LSB metrics.
+/// Fallback 16-bin pure-SVG RGB + Luminance HistogramChart when 256-bin bundle is unavailable.
 pub fn render_histogram_chart(ch: prov_forensics.ChannelForensicsReport) -> html.Html {
-    let scale_max = compute_histogram_scale_max(ch)
-    let (luma_area, luma_stroke) = build_hist16_svg_paths(ch.hist16_luma.view_of(), scale_max)
-    let (r_area, r_stroke) = build_hist16_svg_paths(ch.hist16_r.view_of(), scale_max)
-    let (g_area, g_stroke) = build_hist16_svg_paths(ch.hist16_g.view_of(), scale_max)
-    let (b_area, b_stroke) = build_hist16_svg_paths(ch.hist16_b.view_of(), scale_max)
+    let lists: [Vec<u32>; 4] = [
+        ch.hist16_luma.clone()
+        ch.hist16_r.clone()
+        ch.hist16_g.clone()
+        ch.hist16_b.clone()
+    ]
+    let scale_max = compute_bins_scale_max(lists)
+    let (luma_area, luma_stroke) = build_hist_svg_paths(ch.hist16_luma.view_of(), scale_max)
+    let (r_area, r_stroke) = build_hist_svg_paths(ch.hist16_r.view_of(), scale_max)
+    let (g_area, g_stroke) = build_hist_svg_paths(ch.hist16_g.view_of(), scale_max)
+    let (b_area, b_stroke) = build_hist_svg_paths(ch.hist16_b.view_of(), scale_max)
 
     let shadow_pct = std.text.fmt_f64_fixed(ch.shadow_clip_fraction * 100.0, 1u64)
     let high_pct = std.text.fmt_f64_fixed(ch.highlight_clip_fraction * 100.0, 1u64)
@@ -185,9 +339,7 @@ pub fn render_histogram_chart(ch: prov_forensics.ChannelForensicsReport) -> html
     let lsb_b = std.text.fmt_f64_fixed(ch.lsb_entropy_b, 3u64)
     let lsb_trans = std.text.fmt_f64_fixed(ch.lsb_transition_rate * 100.0, 1u64)
 
-    let svg_desc = "RGB and Luminance histogram across ${ch.width} by ${ch.height} pixels. Mean brightness $mean_luma out of 255. Shadow clipping $shadow_pct percent, highlight clipping $high_pct percent."
-
-    // Build trusted SVG chart from strictly numeric coordinate paths & escaped description.
+    let svg_desc = "RGB and Luminance histogram across ${ch.width} by ${ch.height} pixels. Mean brightness $mean_luma out of 255."
     let desc_esc = html.escape_text(svg_desc)
     let svg_raw = """
         <svg class="histogram-svg" viewBox="0 0 256 100" preserveAspectRatio="none" role="img" aria-label="RGB and Luminance Histogram"><title>Tone and Colour Histogram</title><desc>$desc_esc</desc><line x1="64" y1="0" x2="64" y2="100" class="histogram-grid-line"/><line x1="128" y1="0" x2="128" y2="100" class="histogram-grid-line"/><line x1="192" y1="0" x2="192" y2="100" class="histogram-grid-line"/><g class="histogram-series histogram-series-luma"><path d="$luma_area" class="histogram-area histogram-area-luma"/><path d="$luma_stroke" class="histogram-line histogram-line-luma" vector-effect="non-scaling-stroke"/></g><g class="histogram-series histogram-series-r"><path d="$r_area" class="histogram-area histogram-area-r"/><path d="$r_stroke" class="histogram-line histogram-line-r" vector-effect="non-scaling-stroke"/></g><g class="histogram-series histogram-series-g"><path d="$g_area" class="histogram-area histogram-area-g"/><path d="$g_stroke" class="histogram-line histogram-line-g" vector-effect="non-scaling-stroke"/></g><g class="histogram-series histogram-series-b"><path d="$b_area" class="histogram-area histogram-area-b"/><path d="$b_stroke" class="histogram-line histogram-line-b" vector-effect="non-scaling-stroke"/></g></svg>
@@ -253,7 +405,8 @@ pub fn render_histogram_chart(ch: prov_forensics.ChannelForensicsReport) -> html
 }
 
 // =========================================================================
-// Visual ContainerExplorer (Proportional Byte-Segment SVG Bar + Offset Table)
+// Visual ContainerExplorer (Proportional Byte-Segment SVG Bar + Offset Table
+// + Opt-In Local-Only Printable Strings Viewer)
 // =========================================================================
 
 priv fn segment_svg_class(k: prov_types.ContainerSegmentKind) -> str {
@@ -285,8 +438,11 @@ priv fn fmt_byte_pct(n: u64, total: u64) -> str {
 
 /// Renders the visual Swiss `ContainerExplorer` with a proportional color-coded
 /// `<svg>` byte-segment bar, category legend, trailing-bytes callout, offset table,
-/// and collapsible printable strings viewer.
-pub fn render_container_explorer(cs: prov_types.ContainerStructure) -> html.Html {
+/// and opt-in Local-Only Printable Strings viewer (strictly omitted unless `reveal_sensitive=1`).
+pub fn render_container_explorer(
+    cs: prov_types.ContainerStructure,
+    opt_in_strings: [prov_types.PrintableStringItem] = [],
+) -> html.Html {
     let total = if cs.total_bytes == 0u64 { 1u64 } else { cs.total_bytes }
     let rects = std.bytes.Bytes.with_capacity(2048u64)
     let hdr_bytes = 0u64
@@ -407,13 +563,14 @@ pub fn render_container_explorer(cs: prov_types.ContainerStructure) -> html.Html
     }
     let rows_html = html.Html.concat(rows.view_of())
 
-    let strings_block = if cs.printable_strings.is_empty() {
+    // Strictly opt-in Local-Only Printable Strings (only rendered when user checked reveal_sensitive=1).
+    let strings_block = if opt_in_strings.is_empty() {
         html.Html.empty()
     } else {
         let srows: Vec<html.Html> = []
         let shown = 0u64
-        for item in cs.printable_strings {
-            if shown >= 40u64 { break }
+        for item in opt_in_strings {
+            if shown >= 80u64 { break }
             shown = shown + 1u64
             let hx = prov_formats.format_offset_hex(item.offset)
             let row = try {
@@ -430,21 +587,19 @@ pub fn render_container_explorer(cs: prov_types.ContainerStructure) -> html.Html
             srows.push(move row)
         }
         let srows_html = html.Html.concat(srows.view_of())
-        let total_str_cnt = cs.printable_strings.len()
+        let total_str_cnt = opt_in_strings.len()
         try {
             html.strict"""
-                <details class="pf-details">
-                  <summary><span class="pf-sum-left">Container Printable Strings (bounded local preview)</span><span class="pf-badge pf-badge-neutral">$total_str_cnt strings</span></summary>
-                  <div class="pf-details-body">
-                    <p class="small muted">Extracted locally from non-pixel segments (escaped plain text, never executed).</p>
-                    <div class="table-wrap">
-                      <table>
-                        <thead><tr><th>Offset</th><th>Encoding</th><th>Text</th></tr></thead>
-                        <tbody>$srows_html</tbody>
-                      </table>
-                    </div>
+                <div class="local-reveal-box" role="region" aria-label="Local-only container printable strings">
+                  <h4>Local-Only (Excluded from Exports) — Container Printable Strings ($total_str_cnt)</h4>
+                  <p class="small">Extracted locally (ASCII &amp; UTF-16LE/BE) only because you enabled opt-in sensitive reveal. Always omitted on default scans and <strong>never</strong> included in JSON, Markdown, Printable HTML, or Verdict Card exports.</p>
+                  <div class="table-wrap">
+                    <table>
+                      <thead><tr><th>Offset</th><th>Encoding</th><th>Text (Escaped)</th></tr></thead>
+                      <tbody>$srows_html</tbody>
+                    </table>
                   </div>
-                </details>
+                </div>
                 """?
         } catch {
             err => fallback_template_error(err)
