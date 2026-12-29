@@ -1,0 +1,395 @@
+namespace prov_web
+
+// Zero-JS Forensic Lab parameter controls (`ela_quality`, `ghost_q`, `level_slice`)
+// and bounded derived map renderers that never touch original provenance bytes.
+
+pub const LAB_ELA_QUALITY_DEFAULT: u32 = 90u32
+pub const LAB_ELA_QUALITY_MIN: u32 = 45u32
+pub const LAB_ELA_QUALITY_MAX: u32 = 95u32
+pub const LAB_GHOST_Q_MIN: u32 = 45u32
+pub const LAB_GHOST_Q_MAX: u32 = 95u32
+
+pub struct LabControls {
+    pub ela_quality: u32 = LAB_ELA_QUALITY_DEFAULT
+    pub ghost_q: Option<u32> = .None
+    pub level_slice: str = ""
+    pub level_min: u32 = 0u32
+    pub level_max: u32 = 255u32
+}
+
+priv fn parse_lab_u32(raw: Option<str>) -> Option<u32> {
+    let .Some(s) = raw else { return .None }
+    let t = s.trim()
+    if t.is_empty() || t.len() > 6u64 {
+        return .None
+    }
+    try {
+        let v = std.num.parse_u64(t)?
+        if v > 4_294_967_295u64 {
+            Option.None
+        } else {
+            Option.Some(v.to_u32())
+        }
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None
+    }
+}
+
+pub fn parse_ela_quality(raw: Option<str>) -> u32 {
+    let .Some(v) = parse_lab_u32(raw) else { return LAB_ELA_QUALITY_DEFAULT }
+    std.num.clamp<u32>(v, LAB_ELA_QUALITY_MIN, LAB_ELA_QUALITY_MAX)
+}
+
+pub fn parse_ghost_q(raw: Option<str>) -> Option<u32> {
+    let .Some(v) = parse_lab_u32(raw) else { return .None }
+    .Some(std.num.clamp<u32>(v, LAB_GHOST_Q_MIN, LAB_GHOST_Q_MAX))
+}
+
+priv fn parse_level_bounds(raw: str, fallback_min: u32, fallback_max: u32) -> (u32, u32) {
+    let t = raw.trim()
+    let sep_opt: Option<u64> = try {
+        Option.Some(t.find("-")?)
+    } catch {
+        std.NotFound => Option.None
+    }
+    if sep_opt is .Some(sep_idx) {
+        let lo_s = t[0u64..sep_idx].trim()
+        let hi_s = t[sep_idx + 1u64..t.len()].trim()
+        let lo = parse_lab_u32(.Some(lo_s)) ?? fallback_min
+        let hi = parse_lab_u32(.Some(hi_s)) ?? fallback_max
+        let lo_c = std.num.min<u32>(lo, 254u32)
+        let hi_c = std.num.clamp<u32>(hi, lo_c + 1u32, 255u32)
+        return (lo_c, hi_c)
+    }
+    let lo_c = std.num.min<u32>(fallback_min, 254u32)
+    let hi_c = std.num.clamp<u32>(fallback_max, lo_c + 1u32, 255u32)
+    (lo_c, hi_c)
+}
+
+pub fn normalize_level_slice(
+    raw: Option<str>,
+    raw_min: Option<str>,
+    raw_max: Option<str>,
+) -> (str, u32, u32) {
+    let .Some(raw_s) = raw else { return ("", 0u32, 255u32) }
+    let t = std.text.ascii_lower_str(raw_s.trim())
+    if t.is_empty() || t == "all" || t == "full" || t == "default" || t == "none" {
+        return ("", 0u32, 255u32)
+    }
+    if t == "shadows" {
+        return ("shadows", 0u32, 85u32)
+    }
+    if t == "midtones" {
+        return ("midtones", 85u32, 170u32)
+    }
+    if t == "highlights" {
+        return ("highlights", 170u32, 255u32)
+    }
+    let min_opt = parse_lab_u32(raw_min)
+    let max_opt = parse_lab_u32(raw_max)
+    if t == "custom" {
+        if min_opt is .Some(lo) && max_opt is .Some(hi) {
+            let lo_c = std.num.min<u32>(lo, 254u32)
+            let hi_c = std.num.clamp<u32>(hi, lo_c + 1u32, 255u32)
+            return ("custom", lo_c, hi_c)
+        }
+        return ("custom", 60u32, 180u32)
+    }
+    if t.starts_with("custom:") {
+        let body = t[7u64..t.len()]
+        let (lo, hi) = parse_level_bounds(body, 60u32, 180u32)
+        return ("custom", lo, hi)
+    }
+    if t.contains("-") {
+        let (lo, hi) = parse_level_bounds(t, 60u32, 180u32)
+        return ("custom", lo, hi)
+    }
+    ("", 0u32, 255u32)
+}
+
+pub fn parse_lab_controls_fields(
+    raw_ela: Option<str>,
+    raw_ghost: Option<str>,
+    raw_level: Option<str>,
+    raw_min: Option<str>,
+    raw_max: Option<str>,
+) -> LabControls {
+    let ela_q = parse_ela_quality(raw_ela)
+    let ghost_q = parse_ghost_q(raw_ghost)
+    let (slice, lmin, lmax) = normalize_level_slice(raw_level, raw_min, raw_max)
+    LabControls {
+        ela_quality: ela_q
+        ghost_q
+        level_slice: slice
+        level_min: lmin
+        level_max: lmax
+    }
+}
+
+pub fn parse_lab_controls_query(query: [(str, str)]) -> LabControls {
+    parse_lab_controls_fields(
+        form_field(query, "ela_quality"),
+        form_field(query, "ghost_q"),
+        form_field(query, "level_slice"),
+        form_field(query, "level_min"),
+        form_field(query, "level_max"),
+    )
+}
+
+priv fn lab_field(
+    form: MultipartForm,
+    query: [(str, str)],
+    key: str,
+) -> Option<str> {
+    match form.text_field(key) {
+        .Some(v) => if v.trim().is_empty() { form_field(query, key) } else { .Some(v) }
+        .None => form_field(query, key)
+    }
+}
+
+pub fn parse_lab_controls_form(
+    form: MultipartForm,
+    query: [(str, str)],
+) -> LabControls {
+    parse_lab_controls_fields(
+        lab_field(form, query, "ela_quality"),
+        lab_field(form, query, "ghost_q"),
+        lab_field(form, query, "level_slice"),
+        lab_field(form, query, "level_min"),
+        lab_field(form, query, "level_max"),
+    )
+}
+
+pub fn lab_level_slice_display(controls: LabControls) -> (str, f64, f64) {
+    if controls.level_slice == "shadows" {
+        return ("Shadows (0–85)", 42.5, 85.0)
+    }
+    if controls.level_slice == "midtones" {
+        return ("Midtones (85–170)", 127.5, 85.0)
+    }
+    if controls.level_slice == "highlights" {
+        return ("Highlights (170–255)", 212.5, 85.0)
+    }
+    if controls.level_slice == "custom" {
+        let lo = std.num.min<u32>(controls.level_min, 254u32)
+        let hi = std.num.clamp<u32>(controls.level_max, lo + 1u32, 255u32)
+        let mid = (lo.to_f64() + hi.to_f64()) * 0.5
+        let width = std.f64.max(1.0, hi.to_f64() - lo.to_f64())
+        return ("Custom ($lo–$hi)", mid, width)
+    }
+    ("", 0.0, 255.0)
+}
+
+pub struct SelectedGhostFrame {
+    pub png: Vec<u8>
+    pub mean_diff: f64
+    pub regional_variance: f64
+}
+
+priv fn tool_clamp_byte(v: f64) -> u8 {
+    if v <= 0.0 {
+        return 0u8
+    }
+    if v >= 255.0 {
+        return 255u8
+    }
+    std.f64.round(v).to_u8()
+}
+
+priv fn downscale_for_ghost(img: view image.Image, max_edge: u32) -> image.Image {
+    let w = img.w
+    let h = img.h
+    let longest = std.num.max<u32>(w, h)
+    if longest <= max_edge || w == 0u32 || h == 0u32 {
+        let total = w.to_u64() * h.to_u64() * 4u64
+        let cp: Vec<u8> = Vec.with_capacity(total)
+        for i in 0u64..total {
+            cp.push(img.pixels[i])
+        }
+        return image.Image { w, h, pixels: move cp }
+    }
+    let scale = max_edge.to_f64() / longest.to_f64()
+    let tw = std.num.max<u32>(1u32, std.f64.round(w.to_f64() * scale).to_u32())
+    let th = std.num.max<u32>(1u32, std.f64.round(h.to_f64() * scale).to_u32())
+    let out: Vec<u8> = Vec.with_capacity(tw.to_u64() * th.to_u64() * 4u64)
+    for y in 0u64..th.to_u64() {
+        let sy = std.num.min<u64>(h.to_u64() - 1u64, (y * h.to_u64()) / th.to_u64())
+        for x in 0u64..tw.to_u64() {
+            let sx = std.num.min<u64>(w.to_u64() - 1u64, (x * w.to_u64()) / tw.to_u64())
+            let p = (sy * w.to_u64() + sx) * 4u64
+            out.push(img.pixels[p])
+            out.push(img.pixels[p + 1u64])
+            out.push(img.pixels[p + 2u64])
+            out.push(img.pixels[p + 3u64])
+        }
+    }
+    image.Image { w: tw, h: th, pixels: move out }
+}
+
+priv fn flatten_on_white(img: view image.Image) -> image.Image {
+    let total = img.w.to_u64() * img.h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(total * 4u64)
+    for i in 0u64..total {
+        let p = i * 4u64
+        let a = img.pixels[p + 3u64].to_f64() / 255.0
+        let inv = 1.0 - a
+        out.push(tool_clamp_byte(img.pixels[p].to_f64() * a + 255.0 * inv))
+        out.push(tool_clamp_byte(img.pixels[p + 1u64].to_f64() * a + 255.0 * inv))
+        out.push(tool_clamp_byte(img.pixels[p + 2u64].to_f64() * a + 255.0 * inv))
+        out.push(255u8)
+    }
+    image.Image { w: img.w, h: img.h, pixels: move out }
+}
+
+priv fn pixel_to_ghost_lut(byte: u8) -> (u8, u8, u8) {
+    let t = byte.to_f64() / 255.0
+    if t < 0.25 {
+        let u = t / 0.25
+        return (
+            tool_clamp_byte(9.0 + (43.0 - 9.0) * u),
+            tool_clamp_byte(12.0 + (20.0 - 12.0) * u),
+            tool_clamp_byte(34.0 + (87.0 - 34.0) * u),
+        )
+    }
+    if t < 0.5 {
+        let u = (t - 0.25) / 0.25
+        return (
+            tool_clamp_byte(43.0 + (138.0 - 43.0) * u),
+            tool_clamp_byte(20.0 + (32.0 - 20.0) * u),
+            tool_clamp_byte(87.0 + (107.0 - 87.0) * u),
+        )
+    }
+    if t < 0.75 {
+        let u = (t - 0.5) / 0.25
+        return (
+            tool_clamp_byte(138.0 + (230.0 - 138.0) * u),
+            tool_clamp_byte(32.0 + (97.0 - 32.0) * u),
+            tool_clamp_byte(107.0 + (46.0 - 107.0) * u),
+        )
+    }
+    let u = (t - 0.75) / 0.25
+    (
+        tool_clamp_byte(230.0 + (255.0 - 230.0) * u),
+        tool_clamp_byte(97.0 + (246.0 - 97.0) * u),
+        tool_clamp_byte(46.0 + (168.0 - 46.0) * u),
+    )
+}
+
+/// Renders a bounded JPEG-ghost heatmap at any requested `quality` in `[45, 95]`.
+/// Operates strictly on a derived copy and never mutates original image bytes.
+pub fn render_selected_ghost_frame(
+    img: view image.Image,
+    quality: u32,
+) -> Option<SelectedGhostFrame> needs { prov_avif.AvifSys } {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    let q = std.num.clamp<u32>(quality, LAB_GHOST_Q_MIN, LAB_GHOST_Q_MAX)
+    let work = downscale_for_ghost(img, 512u32)
+    let flat = flatten_on_white(work)
+    let jpg: Option<Vec<u8>> = try {
+        let out = image.jpeg_encode_420(flat, q)?
+        Option.Some(move out)
+    } catch {
+        err => {
+            let _ = err
+            Option.None
+        }
+    }
+    let .Some(jpg_bytes) = jpg else { return .None }
+    let .Some(recomp) = prov_avif.decode_any_image_with_avif(jpg_bytes.view_of(), prov_types.PREVIEW_PIXEL_LIMIT) else {
+        return .None
+    }
+    if recomp.w != flat.w || recomp.h != flat.h {
+        return .None
+    }
+    let w = flat.w
+    let h = flat.h
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let total = wu * hu
+    if total == 0u64 {
+        return .None
+    }
+    let diffs: Vec<f64> = Vec.with_capacity(total)
+    let sum_diff = 0.0
+    let max_diff = 0.0
+    for i in 0u64..total {
+        let p = i * 4u64
+        let dr = std.f64.abs(flat.pixels[p].to_f64() - recomp.pixels[p].to_f64())
+        let dg = std.f64.abs(flat.pixels[p + 1u64].to_f64() - recomp.pixels[p + 1u64].to_f64())
+        let db = std.f64.abs(flat.pixels[p + 2u64].to_f64() - recomp.pixels[p + 2u64].to_f64())
+        let avg = (dr + dg + db) / 3.0
+        diffs.push(avg)
+        sum_diff = sum_diff + avg
+        if avg > max_diff { max_diff = avg }
+    }
+    let mean_diff = sum_diff / total.to_f64()
+
+    // 8x8 regional unevenness variance (matches the sweep's normalized variance spirit).
+    let gcols = std.num.min<u64>(8u64, wu)
+    let grows = std.num.min<u64>(8u64, hu)
+    let cell_means: Vec<f64> = Vec.with_capacity(gcols * grows)
+    for gy in 0u64..grows {
+        let y0 = (gy * hu) / grows
+        let y1 = ((gy + 1u64) * hu) / grows
+        for gx in 0u64..gcols {
+            let x0 = (gx * wu) / gcols
+            let x1 = ((gx + 1u64) * wu) / gcols
+            let s = 0.0
+            let c = 0u64
+            for y in y0..y1 {
+                let row = y * wu
+                for x in x0..x1 {
+                    s = s + diffs[row + x]
+                    c = c + 1u64
+                }
+            }
+            if c > 0u64 {
+                cell_means.push(s / c.to_f64())
+            }
+        }
+    }
+    let reg_var = 0.0
+    if cell_means.len() > 1u64 {
+        let mean_c = 0.0
+        for m in cell_means {
+            mean_c = mean_c + m
+        }
+        mean_c = mean_c / cell_means.len().to_f64()
+        let sq = 0.0
+        for m in cell_means {
+            let d = m - mean_c
+            sq = sq + d * d
+        }
+        let norm = (mean_diff + 1.0) * (mean_diff + 1.0)
+        reg_var = (sq / cell_means.len().to_f64()) / norm
+    }
+
+    let scale = std.f64.max(max_diff * 0.65, 4.0)
+    let out: Vec<u8> = Vec.with_capacity(total * 4u64)
+    for i in 0u64..total {
+        let norm = std.num.clamp<f64>(diffs[i] / scale, 0.0, 1.0)
+        let idx = tool_clamp_byte(norm * 255.0)
+        let (r, g, b) = pixel_to_ghost_lut(idx)
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(255u8)
+    }
+    let png: Option<Vec<u8>> = try {
+        let out_bytes = image.png_encode(image.Image { w, h, pixels: move out })?
+        Option.Some(move out_bytes)
+    } catch {
+        err => {
+            let _ = err
+            Option.None
+        }
+    }
+    let .Some(png_bytes) = png else { return .None }
+    .Some(SelectedGhostFrame {
+        png: move png_bytes
+        mean_diff
+        regional_variance: reg_var
+    })
+}

@@ -9,6 +9,11 @@ pub struct InspectOptions {
     pub deep_forensics: bool = false
     pub reveal_sensitive: bool = false
     pub input_method: str = "file"
+    pub ela_quality: u32 = 90u32
+    pub ghost_q: Option<u32> = .None
+    pub level_slice: str = ""
+    pub level_min: u32 = 0u32
+    pub level_max: u32 = 255u32
 }
 
 pub struct InspectionBundle {
@@ -35,6 +40,17 @@ pub struct InspectionBundle {
     pub local_printable_strings: Vec<prov_types.PrintableStringItem> = []
     pub scan_duration_ms: u64 = 0u64
     pub sample_name: Option<str> = .None
+    pub lab_ela_quality: u32 = 90u32
+    pub lab_ghost_q: Option<u32> = .None
+    pub selected_ghost_q: Option<u32> = .None
+    pub selected_ghost_png: Option<Vec<u8>> = .None
+    pub selected_ghost_mean_diff: f64 = 0.0
+    pub selected_ghost_regional_variance: f64 = 0.0
+    pub lab_level_slice: str = ""
+    pub lab_level_min: u32 = 0u32
+    pub lab_level_max: u32 = 255u32
+    pub selected_level_png: Option<Vec<u8>> = .None
+    pub selected_level_label: str = ""
 }
 
 pub struct CompareBundle {
@@ -93,6 +109,23 @@ pub fn create_runtime_store() -> std.sync.Shared<std.sync.Mutex<WebRuntimeState>
         scan_counter: 0u64
         quota_store: ProviderQuotaStore {}
     })
+}
+
+/// Creates the runtime store and hydrates durable quota state when `quota_state_path` is configured.
+/// Corrupt/unreadable state files mark the quota store fail-closed rather than crashing startup.
+pub fn create_runtime_store_for_state(
+    state: WebState,
+) -> std.sync.Shared<std.sync.Mutex<WebRuntimeState>> needs { std.sys.Fs } {
+    let store = create_runtime_store()
+    if state.remote_env.quota_state_path is .Some(qpath) {
+        let _ = std.sync.Shared.with_mutex<WebRuntimeState, QuotaStateLoad>(
+            store,
+            |mut st: WebRuntimeState| -> QuotaStateLoad {
+                hydrate_quota_store_from_file(mut st.quota_store, qpath)
+            },
+        )
+    }
+    store
 }
 
 /// Loads `WebState` from a `WebConfig`, reading the C2PA trust PEM snapshot from disk
@@ -393,6 +426,12 @@ pub fn run_local_inspection(
     let poster_quad_opt: Option<prov_forensics.HybridPosterQuadResult> = .None
     let rectified_poster_preview_url: Option<html.Url> = .None
     let visual_bundle_opt: Option<prov_forensics.ForensicVisualBundle> = .None
+    let selected_ghost_q: Option<u32> = .None
+    let selected_ghost_png: Option<Vec<u8>> = .None
+    let selected_ghost_mean_diff = 0.0
+    let selected_ghost_regional_variance = 0.0
+    let selected_level_png: Option<Vec<u8>> = .None
+    let selected_level_label = ""
 
     let has_camera_exif = fmt.forensic_context.camera.is_some()
     let has_screenshot_clue = for dc in fmt.forensic_context.delivery_clues {
@@ -486,6 +525,22 @@ pub fn run_local_inspection(
                     format: .Some(info.format)
                 },
             )
+            let custom_ela_opt: Option<prov_forensics.ElaVisualMap> = if opts.ela_quality != prov_forensics.ELA_JPEG_QUALITY {
+                match prov_forensics.render_ela_map_from_image(decoded, opts.ela_quality) {
+                    .Some(e) => {
+                        pf.ela = .Some(prov_types.ElaMetrics {
+                            mean_error: e.mean_diff
+                            max_error: e.max_diff
+                            regional_ratio: e.regional_ratio
+                            quality_used: e.quality_used
+                        })
+                        .Some(e)
+                    }
+                    .None => .None
+                }
+            } else {
+                .None
+            }
             let ch = prov_forensics.analyze_channel_forensics(decoded)
             let cm = prov_forensics.detect_copy_move(decoded)
             let rc = prov_forensics.analyze_recapture(decoded)
@@ -493,7 +548,46 @@ pub fn run_local_inspection(
             channel_opt = .Some(move ch)
             copy_move_opt = .Some(move cm)
             recapture_opt = .Some(move rc)
-            visual_bundle_opt = render_visual_bundle_for_image(bytes, decoded, info.format)
+            let vb_base = render_visual_bundle_for_image(bytes, decoded, info.format)
+            if vb_base is .Some(vb) {
+                if custom_ela_opt is .Some(custom_ela) {
+                    vb.ela = .Some(move custom_ela)
+                }
+                visual_bundle_opt = .Some(move vb)
+            }
+
+            if opts.ghost_q is .Some(requested_q) {
+                let clamped_q = std.num.clamp<u32>(requested_q, LAB_GHOST_Q_MIN, LAB_GHOST_Q_MAX)
+                match render_selected_ghost_frame(decoded, clamped_q) {
+                    .Some(gf) => {
+                        selected_ghost_q = .Some(clamped_q)
+                        selected_ghost_png = .Some(move gf.png)
+                        selected_ghost_mean_diff = gf.mean_diff
+                        selected_ghost_regional_variance = gf.regional_variance
+                    }
+                    .None => {}
+                }
+            }
+
+            if !opts.level_slice.is_empty() {
+                let ctrl = LabControls {
+                    ela_quality: opts.ela_quality
+                    ghost_q: opts.ghost_q
+                    level_slice: opts.level_slice.clone()
+                    level_min: opts.level_min
+                    level_max: opts.level_max
+                }
+                let (label, position, width) = lab_level_slice_display(ctrl)
+                if !label.is_empty() {
+                    match prov_forensics.render_level_sweep_slice_from_image(decoded, position, width) {
+                        .Some(lpng) => {
+                            selected_level_png = .Some(move lpng)
+                            selected_level_label = move label
+                        }
+                        .None => {}
+                    }
+                }
+            }
         }
     } else if opts.deep_forensics {
         pixel_opt = .Some(prov_forensics.analyze_pixel_forensics(bytes))
@@ -609,6 +703,17 @@ pub fn run_local_inspection(
         local_printable_strings: move local_printable_strings
         scan_duration_ms: 0u64
         sample_name: .None
+        lab_ela_quality: opts.ela_quality
+        lab_ghost_q: opts.ghost_q
+        selected_ghost_q: move selected_ghost_q
+        selected_ghost_png: move selected_ghost_png
+        selected_ghost_mean_diff
+        selected_ghost_regional_variance
+        lab_level_slice: opts.level_slice.clone()
+        lab_level_min: opts.level_min
+        lab_level_max: opts.level_max
+        selected_level_png: move selected_level_png
+        selected_level_label: move selected_level_label
     })
 }
 

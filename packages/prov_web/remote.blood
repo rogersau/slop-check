@@ -78,6 +78,17 @@ pub struct RemoteProviderEnv {
     pub google_daily_quota: str = ""
     pub turnstile_site_key: str = ""
     pub turnstile_secret_key: str = ""
+    pub quota_state_path: Option<str> = .None
+}
+
+/// Parses optional `PROV_QUOTA_STATE_PATH`; empty/whitespace-only values disable file persistence.
+pub fn parse_quota_state_path_env(raw: Option<str>) -> Option<str> {
+    let .Some(v) = raw else { return .None }
+    let t = v.trim()
+    if t.is_empty() {
+        return .None
+    }
+    .Some(t)
 }
 
 /// Reads remote-provider activation env vars from process environment (fail-closed defaults).
@@ -96,6 +107,7 @@ pub fn load_remote_env() -> RemoteProviderEnv needs { std.sys.Env } {
         google_daily_quota: (std.sys.Env.var("GOOGLE_DAILY_QUOTA") ?? "").trim()
         turnstile_site_key: (std.sys.Env.var("TURNSTILE_SITE_KEY") ?? "").trim()
         turnstile_secret_key: (std.sys.Env.var("TURNSTILE_SECRET_KEY") ?? "").trim()
+        quota_state_path: parse_quota_state_path_env(std.sys.Env.var("PROV_QUOTA_STATE_PATH"))
     }
 }
 
@@ -357,6 +369,177 @@ pub struct ProviderQuotaStore {
     pub daily_counts: Map<str, u64> = Map.new<str, u64>()
     pub replay_cache: Map<str, i64> = Map.new<str, i64>()
     pub google_tokens: Map<str, CachedGoogleToken> = Map.new<str, CachedGoogleToken>()
+    pub corrupt_state: bool = false
+}
+
+@derive(std.Json, Copy)
+priv struct PersistedQuotaCounts {
+    openai: u64
+    google: u64
+}
+
+@derive(std.Json)
+priv struct PersistedQuotaState {
+    utc_day: str
+    counts: PersistedQuotaCounts
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuotaStateLoadStatus {
+    Missing
+    Loaded
+    Corrupt
+}
+
+@derive(Eq, Show)
+pub struct QuotaStateLoad {
+    pub status: QuotaStateLoadStatus
+    pub utc_day: str
+    pub openai: u64
+    pub google: u64
+}
+
+priv fn is_valid_utc_day_key(s: str) -> bool {
+    if s.len() != 10u64 {
+        return false
+    }
+    for i in 0u64..10u64 {
+        let b = s.byte(i)
+        if i == 4u64 || i == 7u64 {
+            if b != 0x2Du8 {
+                return false
+            }
+        } else if b < 0x30u8 || b > 0x39u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads the optional durable daily-quota state file. Only `utc_day` and `counts.{openai,google}` are accepted.
+/// Missing files yield `Missing`; unreadable, malformed, or invalid-shape files yield `Corrupt`.
+pub fn load_quota_state_file(path: str) -> QuotaStateLoad needs { std.sys.Fs } {
+    let text_res: Result<str, str> = try {
+        let raw = std.sys.Fs.read(path)?
+        let s = std.bytes.to_str(raw.view_of())?
+        .Ok(s)
+    } catch {
+        std.sys.IoError { .. } => .Err("missing")
+        std.Malformed { .. } => .Err("corrupt")
+    }
+    let text = match text_res {
+        .Ok(t) => move t
+        .Err(kind) => {
+            if kind == "missing" {
+                return QuotaStateLoad {
+                    status: .Missing
+                    utc_day: ""
+                    openai: 0u64
+                    google: 0u64
+                }
+            }
+            return QuotaStateLoad {
+                status: .Corrupt
+                utc_day: ""
+                openai: 0u64
+                google: 0u64
+            }
+        }
+    }
+    let parsed_res: Result<PersistedQuotaState, std.json.Bad> = try {
+        let p = std.json.decode<PersistedQuotaState>(text)?
+        .Ok(move p)
+    } catch {
+        err => .Err(err)
+    }
+    let parsed = match parsed_res {
+        .Ok(p) => move p
+        .Err(_) => return QuotaStateLoad {
+            status: .Corrupt
+            utc_day: ""
+            openai: 0u64
+            google: 0u64
+        }
+    }
+    if !is_valid_utc_day_key(parsed.utc_day) {
+        return QuotaStateLoad {
+            status: .Corrupt
+            utc_day: ""
+            openai: 0u64
+            google: 0u64
+        }
+    }
+    QuotaStateLoad {
+        status: .Loaded
+        utc_day: move parsed.utc_day
+        openai: parsed.counts.openai
+        google: parsed.counts.google
+    }
+}
+
+/// Hydrates persisted daily counts into `store`; corrupt state marks the store fail-closed.
+pub fn hydrate_quota_store_from_file(mut store: ProviderQuotaStore, path: str) -> QuotaStateLoad needs { std.sys.Fs } {
+    let loaded = load_quota_state_file(path)
+    match loaded.status {
+        .Loaded => {
+            let day = loaded.utc_day.clone()
+            store.daily_counts.insert("quota:openai-provenance:$day", loaded.openai)
+            store.daily_counts.insert("quota:google-watermark-check:$day", loaded.google)
+        }
+        .Corrupt => {
+            store.corrupt_state = true
+        }
+        .Missing => {}
+    }
+    loaded
+}
+
+priv fn remove_temp_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Persists ONLY `{ "utc_day": "...", "counts": { "openai": N, "google": M } }` via a sibling temp file + rename.
+pub fn persist_quota_state_from_store(
+    store: ProviderQuotaStore,
+    path: str,
+    utc_day: str,
+) -> bool needs { std.sys.Fs } {
+    let openai_count = store.daily_counts.lookup("quota:openai-provenance:$utc_day") ?? 0u64
+    let google_count = store.daily_counts.lookup("quota:google-watermark-check:$utc_day") ?? 0u64
+    let state_json = std.json.encode(PersistedQuotaState {
+        utc_day: utc_day.clone()
+        counts: PersistedQuotaCounts {
+            openai: openai_count
+            google: google_count
+        }
+    })
+    let temp_path = "$path.tmp"
+    let wrote = try {
+        std.sys.Fs.write(temp_path, std.bytes.of_str(state_json))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        let _ = remove_temp_file(temp_path)
+        return false
+    }
+    let renamed = try {
+        std.sys.Fs.rename(temp_path, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !renamed {
+        let _ = remove_temp_file(temp_path)
+        return false
+    }
+    true
 }
 
 @derive(Eq, Show)
@@ -404,6 +587,15 @@ pub fn reserve_daily_quota(
 ) -> QuotaReservation {
     let day = utc_day_key(now_epoch_secs)
     let retry_s = seconds_until_next_utc_day(now_epoch_secs)
+    if store.corrupt_state {
+        return QuotaReservation {
+            ok: false
+            used: 0u64
+            remaining: 0u64
+            day_key: move day
+            retry_after_secs: retry_s
+        }
+    }
     let cutoff_secs = if now_epoch_secs > QUOTA_RETENTION_DAYS * 86_400i64 {
         now_epoch_secs - QUOTA_RETENTION_DAYS * 86_400i64
     } else {
@@ -448,6 +640,24 @@ pub fn reserve_daily_quota(
         day_key: move day
         retry_after_secs: retry_s
     }
+}
+
+/// Reserves daily quota using the pure in-memory counter and, when `quota_state_path` is set,
+/// durably persists only the UTC day key and per-provider counts after a successful reservation.
+pub fn reserve_daily_quota_persisted(
+    mut store: ProviderQuotaStore,
+    quota_state_path: Option<str>,
+    provider_id: str,
+    daily_quota: u64,
+    now_epoch_secs: i64,
+) -> QuotaReservation needs { std.sys.Fs } {
+    let res = reserve_daily_quota(mut store, provider_id, daily_quota, now_epoch_secs)
+    if res.ok {
+        if quota_state_path is .Some(path) {
+            let _ = persist_quota_state_from_store(store, path, res.day_key)
+        }
+    }
+    res
 }
 
 /// Claims a Turnstile token's SHA-256 hash in the 5-minute replay cache.

@@ -1037,8 +1037,241 @@ priv fn render_findings_and_metadata_table(report: prov_types.FullAnalysisReport
     html.Html.concat([move findings_card, move meta_table_card])
 }
 
+priv fn render_forensic_lab_controls(bundle: InspectionBundle) -> html.Html {
+    let slice_cur = bundle.lab_level_slice.clone()
+    let ghost_val = match bundle.lab_ghost_q {
+        .Some(q) => "$q"
+        .None => "75"
+    }
+    let sel_all = if slice_cur.is_empty() { " selected" } else { "" }
+    let sel_sh = if slice_cur == "shadows" { " selected" } else { "" }
+    let sel_mid = if slice_cur == "midtones" { " selected" } else { "" }
+    let sel_hi = if slice_cur == "highlights" { " selected" } else { "" }
+    let sel_cu = if slice_cur == "custom" { " selected" } else { "" }
+    let slice_select = html.Html.raw_trusted(
+        "<select id=\"lab-level-slice\" name=\"level_slice\"><option value=\"\"$sel_all>Full sweep (all 3 slices)</option><option value=\"shadows\"$sel_sh>Shadows (0–85)</option><option value=\"midtones\"$sel_mid>Midtones (85–170)</option><option value=\"highlights\"$sel_hi>Highlights (170–255)</option><option value=\"custom\"$sel_cu>Custom range (use min/max)</option></select>"
+    )
+
+    let controls_html = try {
+        html.strict"""
+            <div class="pf-split-2">
+              <div class="pf-field">
+                <label for="lab-ela-quality">ELA JPEG quality (45–95, default 90)</label>
+                <input id="lab-ela-quality" type="number" name="ela_quality" min="45" max="95" value="${bundle.lab_ela_quality}" required>
+              </div>
+              <div class="pf-field">
+                <label for="lab-ghost-q">JPEG Ghost quality (45–95)</label>
+                <input id="lab-ghost-q" type="number" name="ghost_q" min="45" max="95" value="$ghost_val">
+              </div>
+            </div>
+            <div class="pf-split-2">
+              <div class="pf-field">
+                <label for="lab-level-slice">Level sweep slice</label>
+                $slice_select
+              </div>
+              <div class="pf-split-2">
+                <div class="pf-field">
+                  <label for="lab-level-min">Custom min (0–254)</label>
+                  <input id="lab-level-min" type="number" name="level_min" min="0" max="254" value="${bundle.lab_level_min}">
+                </div>
+                <div class="pf-field">
+                  <label for="lab-level-max">Custom max (1–255)</label>
+                  <input id="lab-level-max" type="number" name="level_max" min="1" max="255" value="${bundle.lab_level_max}">
+                </div>
+              </div>
+            </div>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+
+    let form_html = match bundle.sample_name {
+        .Some(sname) => try {
+            html.strict"""
+                <form method="get" action="/sample" class="pf-upload-zone">
+                  <input type="hidden" name="name" value="$sname">
+                  <input type="hidden" name="deep_forensics" value="1">
+                  $controls_html
+                  <div class="pf-cta-row">
+                    <button type="submit" class="button">Apply lab parameters</button>
+                  </div>
+                </form>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        .None => try {
+            html.strict"""
+                <form method="post" action="/inspect" enctype="multipart/form-data" class="pf-upload-zone">
+                  <div class="pf-field">
+                    <label for="lab-rerun-file">Image for parameter sweep</label>
+                    <input id="lab-rerun-file" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif" required>
+                  </div>
+                  <input type="hidden" name="deep_forensics" value="1">
+                  $controls_html
+                  <div class="pf-cta-row">
+                    <button type="submit" class="button">Apply lab parameters</button>
+                  </div>
+                </form>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+
+    try {
+        html.strict"""
+            <section class="pf-card" aria-labelledby="lab-controls-heading">
+              <div class="pf-card-head">
+                <div class="pf-card-title-group">
+                  <span class="pf-card-eyebrow">Zero-JS Forensic Parameter Controls</span>
+                  <h4 id="lab-controls-heading" class="pf-card-title">Forensic Lab Parameters</h4>
+                </div>
+                <span class="pf-badge pf-badge-neutral">ELA Q${bundle.lab_ela_quality} · 45–95</span>
+              </div>
+              <p class="small muted">Tune derived ELA JPEG quality, select a JPEG Ghost quality from 45 to 95, or focus the level sweep on shadows, midtones, highlights, or a custom 0–255 range. Original image bytes are never modified.</p>
+              $form_html
+            </section>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+}
+
+priv fn render_forensic_tool_source(bundle: InspectionBundle, field_id: str) -> html.Html {
+    match bundle.sample_name {
+        .Some(sname) => try {
+            html.strict"<input type=\"hidden\" name=\"sample\" value=\"$sname\">"?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        .None => try {
+            html.strict"""
+                <div class="pf-field">
+                  <label for="$field_id">Re-select image file (never stored)</label>
+                  <input id="$field_id" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif" required>
+                </div>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+}
+
+priv fn render_forensic_tools_card(bundle: InspectionBundle) -> html.Html {
+    let src_loupe = render_forensic_tool_source(bundle, "fl-loupe-file")
+    let src_rect = render_forensic_tool_source(bundle, "fl-rect-file")
+    let src_crop = render_forensic_tool_source(bundle, "fl-crop-file")
+
+    let loupe_form = try {
+        html.strict"""
+            <form method="post" action="/loupe" enctype="multipart/form-data" class="pf-upload-zone">
+              $src_loupe
+              <div class="pf-split-2">
+                <div class="pf-field"><label for="fl-loupe-x">X (px)</label><input id="fl-loupe-x" type="number" name="x" min="0" value="0" required></div>
+                <div class="pf-field"><label for="fl-loupe-y">Y (px)</label><input id="fl-loupe-y" type="number" name="y" min="0" value="0" required></div>
+              </div>
+              <div class="pf-field">
+                <label for="fl-loupe-zoom">Zoom</label>
+                <select id="fl-loupe-zoom" name="zoom">
+                  <option value="8">8×</option>
+                  <option value="16" selected>16×</option>
+                  <option value="32">32×</option>
+                </select>
+              </div>
+              <div class="pf-cta-row"><button type="submit" class="button-primary button-small">Open pixel loupe</button></div>
+            </form>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+
+    let rectify_form = try {
+        html.strict"""
+            <form method="post" action="/rectify" enctype="multipart/form-data" class="pf-upload-zone">
+              $src_rect
+              <div class="pf-field">
+                <label for="fl-rect-descreen">Halftone descreen</label>
+                <select id="fl-rect-descreen" name="descreen">
+                  <option value="none" selected>None</option>
+                  <option value="fft_notch">FFT notch</option>
+                </select>
+              </div>
+              <p class="small muted">Auto-detects corners (PosterQuadNet when weights are loaded, else Edge/Hough fallback). The next page lets you edit all 4 corner pairs and re-submit.</p>
+              <div class="pf-cta-row">
+                <button type="submit" class="button-primary button-small">Open poster rectifier</button>
+                <button type="submit" name="download" value="1" class="button button-small">Download PNG</button>
+              </div>
+            </form>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+
+    let crop_form = try {
+        html.strict"""
+            <form method="post" action="/crop-screenshot" enctype="multipart/form-data" class="pf-upload-zone">
+              $src_crop
+              <p class="small muted">Leave bounds blank to auto-detect phone screenshot chrome, or enter exact pixel bounds on the result page.</p>
+              <div class="pf-cta-row">
+                <button type="submit" class="button-primary button-small">Open screenshot cropper</button>
+                <button type="submit" name="download" value="1" class="button button-small">Download PNG</button>
+              </div>
+            </form>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+
+    try {
+        html.strict"""
+            <section class="pf-card" aria-labelledby="forensic-tools-heading">
+              <div class="pf-card-head">
+                <div class="pf-card-title-group">
+                  <span class="pf-card-eyebrow">Zero-JS Post-Inspection Tools · Derived Copies Only</span>
+                  <h4 id="forensic-tools-heading" class="pf-card-title">Forensic Pixel Loupe, Poster Rectifier &amp; Screenshot Cropper</h4>
+                </div>
+                <span class="pf-badge pf-badge-ok">No storage · Zero JS</span>
+              </div>
+              <div class="tool-forms-grid">
+                <section class="pf-card" aria-labelledby="fl-loupe-heading">
+                  <div class="pf-card-head">
+                    <div class="pf-card-title-group">
+                      <span class="pf-card-eyebrow">Exact Pixel Value</span>
+                      <h3 id="fl-loupe-heading" class="pf-card-title">Forensic Pixel Loupe</h3>
+                    </div>
+                  </div>
+                  $loupe_form
+                </section>
+                <section class="pf-card" aria-labelledby="fl-rect-heading">
+                  <div class="pf-card-head">
+                    <div class="pf-card-title-group">
+                      <span class="pf-card-eyebrow">Perspective Rectification</span>
+                      <h3 id="fl-rect-heading" class="pf-card-title">Poster Perspective Rectifier</h3>
+                    </div>
+                  </div>
+                  $rectify_form
+                </section>
+                <section class="pf-card" aria-labelledby="fl-crop-heading">
+                  <div class="pf-card-head">
+                    <div class="pf-card-title-group">
+                      <span class="pf-card-eyebrow">Screenshot Chrome Crop</span>
+                      <h3 id="fl-crop-heading" class="pf-card-title">Screenshot Cropper</h3>
+                    </div>
+                  </div>
+                  $crop_form
+                </section>
+              </div>
+            </section>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+}
+
 priv fn render_forensic_lab_card(bundle: InspectionBundle) -> html.Html {
     let report = bundle.report
+    let lab_controls_html = render_forensic_lab_controls(bundle)
     let lab_badge = if bundle.deep_forensics_ran {
         ("Deep forensics included", "pf-badge pf-badge-ok")
     } else {
@@ -1312,6 +1545,7 @@ priv fn render_forensic_lab_card(bundle: InspectionBundle) -> html.Html {
                 </div>
                 <span class="$lb_cls">$lb_lbl</span>
               </div>
+              $lab_controls_html
               $pixel_block
               $extra_deep_html
               $always_html
@@ -1350,7 +1584,15 @@ priv fn render_png_map_card(title: str, badge: str, badge_cls: str, png_bytes: [
     }
 }
 
-priv fn render_forensic_visual_gallery(vb: prov_forensics.ForensicVisualBundle) -> html.Html {
+priv fn render_forensic_visual_gallery(
+    vb: prov_forensics.ForensicVisualBundle,
+    sel_ghost_q: Option<u32>,
+    sel_ghost_png: Option<Vec<u8>>,
+    sel_ghost_md: f64,
+    sel_ghost_rv: f64,
+    sel_level_label: str,
+    sel_level_png: Option<Vec<u8>>,
+) -> html.Html {
     let core_cards: Vec<html.Html> = []
 
     // 1. ELA Inferno Heatmap PNG
@@ -1443,6 +1685,23 @@ priv fn render_forensic_visual_gallery(vb: prov_forensics.ForensicVisualBundle) 
 
     let core_html = html.Html.concat(core_cards.view_of())
 
+    let selected_ghost_card = match (sel_ghost_q, sel_ghost_png) {
+        (.Some(q), .Some(gpng)) => {
+            let md = std.text.fmt_f64_fixed(sel_ghost_md, 4u64)
+            let rv = std.text.fmt_f64_fixed(sel_ghost_rv, 4u64)
+            render_png_map_card(
+                "Selected JPEG Ghost Q$q",
+                "Requested Q$q",
+                "pf-badge pf-badge-caution",
+                gpng.view_of(),
+                "Selected JPEG ghost quality map at Q$q",
+                "mean diff $md · regional variance $rv",
+                "Selected from the Forensic Lab ghost quality parameter (45–95).",
+            )
+        }
+        _ => html.Html.empty()
+    }
+
     // 7. JPEG Ghost Sweep (Q45-Q95)
     let ghost_section = if vb.jpeg_ghost.is_jpeg {
         let best_q_badge = match vb.jpeg_ghost.most_uneven_quality {
@@ -1513,13 +1772,30 @@ priv fn render_forensic_visual_gallery(vb: prov_forensics.ForensicVisualBundle) 
         }
     }
 
-    // 8. Level Sweep (Shadows / Midtones / Highlights)
+    // 8. Level Sweep (Shadows / Midtones / Highlights + optional selected slice)
     let level_cards: Vec<html.Html> = [
         render_png_map_card("Shadows (0–85)", "Level Sweep", "pf-badge pf-badge-neutral", vb.level_sweep.shadows_png.view_of(), "Shadows tonal level sweep", "Stretches luminance 0–85 across full contrast", "")
         render_png_map_card("Midtones (85–170)", "Level Sweep", "pf-badge pf-badge-neutral", vb.level_sweep.midtones_png.view_of(), "Midtones tonal level sweep", "Stretches luminance 85–170 across full contrast", "")
         render_png_map_card("Highlights (170–255)", "Level Sweep", "pf-badge pf-badge-neutral", vb.level_sweep.highlights_png.view_of(), "Highlights tonal level sweep", "Stretches luminance 170–255 across full contrast", "")
     ]
     let level_html = html.Html.concat(level_cards.view_of())
+
+    let selected_level_card = match sel_level_png {
+        .Some(lpng) => if !sel_level_label.is_empty() {
+            render_png_map_card(
+                "Selected Level Slice: $sel_level_label",
+                "Requested slice",
+                "pf-badge pf-badge-proof",
+                lpng.view_of(),
+                "Selected tonal level sweep slice",
+                "Requested level slice from Forensic Lab parameters",
+                "",
+            )
+        } else {
+            html.Html.empty()
+        }
+        .None => html.Html.empty()
+    }
 
     // 9. Color Channels (R, G, B, Y, Cb, Cr)
     let chan_cards: Vec<html.Html> = [
@@ -1561,10 +1837,14 @@ priv fn render_forensic_visual_gallery(vb: prov_forensics.ForensicVisualBundle) 
                 <span class="pf-badge pf-badge-ok">${vb.width} × ${vb.height} px · PNG</span>
               </div>
               <div class="forensic-gallery-grid">$core_html</div>
+              $selected_ghost_card
               $ghost_section
               <details class="pf-details" open>
                 <summary><span class="pf-sum-left">Level Sweep (Shadows · Midtones · Highlights)</span><span class="pf-badge pf-badge-neutral">3 tonal slices</span></summary>
-                <div class="pf-details-body"><div class="forensic-level-grid">$level_html</div></div>
+                <div class="pf-details-body">
+                  $selected_level_card
+                  <div class="forensic-level-grid">$level_html</div>
+                </div>
               </details>
               <details class="pf-details">
                 <summary><span class="pf-sum-left">Color Channel Separations (R · G · B · Y · Cb · Cr)</span><span class="pf-badge pf-badge-neutral">6 channels</span></summary>
@@ -1840,7 +2120,15 @@ pub fn render_forensics_tab(bundle: InspectionBundle) -> html.Html {
     match bundle.visual_bundle {
         .Some(vb) => {
             parts.push(render_histogram_256_chart(vb.histogram, vb.width, vb.height, bundle.channel_forensics))
-            parts.push(render_forensic_visual_gallery(vb))
+            parts.push(render_forensic_visual_gallery(
+                vb,
+                bundle.selected_ghost_q,
+                bundle.selected_ghost_png,
+                bundle.selected_ghost_mean_diff,
+                bundle.selected_ghost_regional_variance,
+                bundle.selected_level_label.clone(),
+                bundle.selected_level_png,
+            ))
         }
         .None => {
             if bundle.channel_forensics is .Some(ch) {
@@ -1853,6 +2141,7 @@ pub fn render_forensics_tab(bundle: InspectionBundle) -> html.Html {
 
     parts.push(render_capture_context_card(bundle))
     parts.push(render_forensic_lab_card(bundle))
+    parts.push(render_forensic_tools_card(bundle))
     parts.push(render_embedded_thumbnail_card(bundle))
 
     if report.container_structure is .Some(cs) {

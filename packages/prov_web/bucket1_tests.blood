@@ -56,6 +56,23 @@ priv fn build_multipart_batch(
     buf.into_vec()
 }
 
+priv fn build_multipart_fields(boundary: str, fields: [(str, str)]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    for (k, v) in fields {
+        buf.push_str("--")
+        buf.push_str(boundary)
+        buf.push_str("\r\nContent-Disposition: form-data; name=\"")
+        buf.push_str(k)
+        buf.push_str("\"\r\n\r\n")
+        buf.push_str(v)
+        buf.push_str("\r\n")
+    }
+    buf.push_str("--")
+    buf.push_str(boundary)
+    buf.push_str("--\r\n")
+    buf.into_vec()
+}
+
 priv fn build_multipart_compare_with_gain(
     boundary: str,
     bytes_a: [u8],
@@ -907,6 +924,269 @@ test "prov_web B1.8 reverse-proxy env config, ?deep=1 / X-Deep-Forensics, 8-poin
             let ans_g2 = http.call_req(r_g2, test_http_cfg())
             assert ans_g2.status == 200u16
             assert http.ClientStubCtrl.request_count() == 5u64
+        }
+    }
+}
+
+test "prov_web B3 zero-JS loupe, poster rectifier, screenshot cropper, and Forensic Lab parameter controls" {
+    provide { std.sys.SystemFs, FixedTestClock(60_000_000_000u64) } {
+        let state = make_test_state()
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            // --- 1. Pixel loupe: known 16x16 image with exact (3,4) = #AABBCC ---
+            let w = 16u64
+            let h = 16u64
+            let pix: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+            for y in 0u64..h {
+                for x in 0u64..w {
+                    if x == 3u64 && y == 4u64 {
+                        pix.push(0xAAu8)
+                        pix.push(0xBBu8)
+                        pix.push(0xCCu8)
+                    } else {
+                        pix.push(32u8)
+                        pix.push(64u8)
+                        pix.push(96u8)
+                    }
+                    pix.push(255u8)
+                }
+            }
+            let loupe_png = image.png_encode(image.Image { w: 16u32, h: 16u32, pixels: move pix })?
+            let bnd = "ToolSuiteBoundary"
+            let mp_loupe = build_multipart_single_file(
+                bnd,
+                "image",
+                "pixel.png",
+                "image/png",
+                loupe_png.view_of(),
+                [("x", "3"), ("y", "4"), ("zoom", "16")],
+            )
+            let req_l = http.TestReq.post("/loupe")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_loupe.view_of())
+            let res_l = http.call_req(req_l, test_http_cfg())
+            assert res_l.status == 200u16
+            assert_test_res_security_headers(res_l, HTML_CSP)
+            let html_l = res_l.body_text()?
+            assert_strict_csp_and_zero_js(html_l)
+            assert html_l.contains("Forensic Pixel Loupe")
+            assert html_l.contains("#AABBCC")
+            assert html_l.contains("YCbCr (BT.601)")
+            assert html_l.contains("RGB (170, 187, 204)") || html_l.contains("(170, 187, 204)")
+            assert html_l.contains("data:image/png;base64,")
+            assert html_l.contains("15 × 15")
+
+            // Display-preview scaling (loupe.x/y with display_w/h) maps cleanly to original pixels.
+            let mp_loupe_scaled = build_multipart_single_file(
+                bnd,
+                "image",
+                "pixel.png",
+                "image/png",
+                loupe_png.view_of(),
+                [("loupe.x", "1.5"), ("loupe.y", "2"), ("display_w", "8"), ("display_h", "8"), ("zoom", "8")],
+            )
+            let req_ls = http.TestReq.post("/loupe")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_loupe_scaled.view_of())
+            let res_ls = http.call_req(req_ls, test_http_cfg())
+            assert res_ls.status == 200u16
+            let html_ls = res_ls.body_text()?
+            assert_strict_csp_and_zero_js(html_ls)
+            assert html_ls.contains("#AABBCC")
+            assert html_ls.contains("x = 3, y = 4")
+
+            // Sample-backed loupe (no upload bytes)
+            let mp_loupe_sample = build_multipart_fields(bnd, [
+                ("sample", "unmarked-photo.png"),
+                ("x", "10"),
+                ("y", "10"),
+                ("zoom", "8"),
+            ])
+            let req_lsample = http.TestReq.post("/loupe")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_loupe_sample.view_of())
+            let res_lsample = http.call_req(req_lsample, test_http_cfg())
+            assert res_lsample.status == 200u16
+            let html_lsample = res_lsample.body_text()?
+            assert_strict_csp_and_zero_js(html_lsample)
+            assert html_lsample.contains("Bundled sample: unmarked-photo.png")
+
+            // --- 2. Poster perspective rectifier: HTML preview + editable corners + PNG download ---
+            let rect_fields: [(str, str); 12] = [
+                ("sample", "unmarked-photo.png"),
+                ("tl_x", "0.1"),
+                ("tl_y", "0.1"),
+                ("tr_x", "0.9"),
+                ("tr_y", "0.1"),
+                ("br_x", "0.9"),
+                ("br_y", "0.9"),
+                ("bl_x", "0.1"),
+                ("bl_y", "0.9"),
+                ("coord_mode", "normalized"),
+                ("descreen", "none"),
+                ("unit", "test"),
+            ]
+            let mp_rect = build_multipart_fields(bnd, rect_fields)
+            let req_r = http.TestReq.post("/rectify")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_rect.view_of())
+            let res_r = http.call_req(req_r, test_http_cfg())
+            assert res_r.status == 200u16
+            assert_test_res_security_headers(res_r, HTML_CSP)
+            let html_r = res_r.body_text()?
+            assert_strict_csp_and_zero_js(html_r)
+            assert html_r.contains("Poster Perspective Rectifier")
+            assert html_r.contains("Rectified (After)")
+            assert html_r.contains("name=\"tl_x\"")
+            assert html_r.contains("name=\"br_y\"")
+            assert html_r.contains("Download rectified PNG")
+            assert html_r.contains("data:image/png;base64,")
+
+            let mp_rect_dl = build_multipart_fields(bnd, [
+                ("sample", "unmarked-photo.png"),
+                ("tl_x", "0.1"),
+                ("tl_y", "0.1"),
+                ("tr_x", "0.9"),
+                ("tr_y", "0.1"),
+                ("br_x", "0.9"),
+                ("br_y", "0.9"),
+                ("bl_x", "0.1"),
+                ("bl_y", "0.9"),
+                ("coord_mode", "normalized"),
+                ("descreen", "fft_notch"),
+                ("download", "1"),
+            ])
+            let req_rdl = http.TestReq.post("/rectify")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_rect_dl.view_of())
+            let res_rdl = http.call_req(req_rdl, test_http_cfg())
+            assert res_rdl.status == 200u16
+            assert_test_res_security_headers(res_rdl, API_CSP)
+            assert res_rdl.content_type() is .Some(ct) && ct == "image/png"
+            assert res_rdl.header("content-disposition") is .Some(cd) && cd.contains("attachment") && cd.contains("rectified-poster.png")
+            assert res_rdl.body.len() > 8u64 && res_rdl.body[0u64] == 0x89u8 && res_rdl.body[1u64] == 0x50u8
+
+            // Auto-detect path with no supplied corners still succeeds (full-frame or detected quad).
+            let mp_rect_auto = build_multipart_fields(bnd, [
+                ("sample", "unmarked-photo.png"),
+                ("descreen", "none"),
+            ])
+            let req_ra = http.TestReq.post("/rectify")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_rect_auto.view_of())
+            let res_ra = http.call_req(req_ra, test_http_cfg())
+            assert res_ra.status == 200u16
+            let html_ra = res_ra.body_text()?
+            assert_strict_csp_and_zero_js(html_ra)
+            assert html_ra.contains("Quad Source")
+            assert html_ra.contains("PosterQuadNet") || html_ra.contains("Edge/Hough") || html_ra.contains("Full-frame")
+
+            // --- 3. Screenshot cropper: auto-detect synthetic phone chrome + download PNG ---
+            let phone_png = make_synthetic_phone_screenshot_png()
+            let mp_phone = build_multipart_single_file(bnd, "image", "phone.png", "image/png", phone_png.view_of(), [])
+            let req_c = http.TestReq.post("/crop-screenshot")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_phone.view_of())
+            let res_c = http.call_req(req_c, test_http_cfg())
+            assert res_c.status == 200u16
+            assert_test_res_security_headers(res_c, HTML_CSP)
+            let html_c = res_c.body_text()?
+            assert_strict_csp_and_zero_js(html_c)
+            assert html_c.contains("Screenshot Cropper")
+            assert html_c.contains("Auto-detected screenshot chrome")
+            assert html_c.contains("name=\"x\"")
+            assert html_c.contains("name=\"w\"")
+            assert html_c.contains("Download cropped PNG")
+            assert html_c.contains("data:image/png;base64,")
+
+            let mp_phone_dl = build_multipart_single_file(bnd, "image", "phone.png", "image/png", phone_png.view_of(), [("download", "1")])
+            let req_cdl = http.TestReq.post("/crop-screenshot")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_phone_dl.view_of())
+            let res_cdl = http.call_req(req_cdl, test_http_cfg())
+            assert res_cdl.status == 200u16
+            assert_test_res_security_headers(res_cdl, API_CSP)
+            assert res_cdl.content_type() is .Some(ct) && ct == "image/png"
+            assert res_cdl.header("content-disposition") is .Some(cd) && cd.contains("attachment") && cd.contains("cropped-screenshot.png")
+            assert res_cdl.body.len() > 8u64 && res_cdl.body[0u64] == 0x89u8 && res_cdl.body[1u64] == 0x50u8
+            let out_dims = prov_forensics.probe_dimensions(res_cdl.body.view_of()) ?? (0u32, 0u32)
+            assert out_dims.0 > 0u32 && out_dims.1 > 0u32
+            assert out_dims.0 < 320u32 || out_dims.1 < 680u32
+
+            // Manual editable pixel bounds
+            let mp_phone_manual = build_multipart_single_file(
+                bnd,
+                "image",
+                "phone.png",
+                "image/png",
+                phone_png.view_of(),
+                [("units", "pixels"), ("x", "16"), ("y", "136"), ("w", "288"), ("h", "360"), ("download", "1")],
+            )
+            let req_cm = http.TestReq.post("/crop-screenshot")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_phone_manual.view_of())
+            let res_cm = http.call_req(req_cm, test_http_cfg())
+            assert res_cm.status == 200u16
+            assert res_cm.content_type() is .Some(ct) && ct == "image/png"
+            let manual_dims = prov_forensics.probe_dimensions(res_cm.body.view_of()) ?? (0u32, 0u32)
+            assert manual_dims == (288u32, 360u32)
+
+            // --- 4. Cross-site 403 on all three tools ---
+            let tool_routes: [str; 3] = ["/loupe", "/rectify", "/crop-screenshot"]
+            for path in tool_routes {
+                let req_xs = http.TestReq.post(path)
+                    .header("Sec-Fetch-Site", "cross-site")
+                    .body_text("x=1&y=1")
+                let res_xs = http.call_req(req_xs, test_http_cfg())
+                assert res_xs.status == 403u16
+                assert_test_res_security_headers(res_xs, HTML_CSP)
+                let body_xs = res_xs.body_text()?
+                assert_strict_csp_and_zero_js(body_xs)
+                assert body_xs.contains("Cross-site request blocked")
+            }
+
+            // --- 5. Forensic Lab parameter controls on /sample and /inspect ---
+            let lab_res = http.call(
+                http.Method.Get,
+                "/sample?name=signed-photo.jpg&deep_forensics=1&ela_quality=75&ghost_q=75&level_slice=custom&level_min=50&level_max=180",
+            )
+            assert lab_res.status == 200u16
+            assert_resp_security_headers(lab_res, HTML_CSP)
+            let lab_html = std.bytes.to_str(lab_res.body.as_bytes())?
+            assert_strict_csp_and_zero_js(lab_html)
+            assert lab_html.contains("Forensic Lab Parameters")
+            assert lab_html.contains("ELA Inferno Heatmap (Q75)")
+            assert lab_html.contains("Selected JPEG Ghost Q75")
+            assert lab_html.contains("Selected Level Slice: Custom (50–180)")
+            assert lab_html.contains("name=\"ela_quality\"")
+            assert lab_html.contains("name=\"ghost_q\"")
+            assert lab_html.contains("name=\"level_slice\"")
+            assert lab_html.contains("action=\"/loupe\"")
+            assert lab_html.contains("action=\"/rectify\"")
+            assert lab_html.contains("action=\"/crop-screenshot\"")
+
+            let mp_lab = build_multipart_single_file(
+                bnd,
+                "image",
+                "photo.png",
+                "image/png",
+                std.sys.Fs.read("public/examples/unmarked-photo.png")?.view_of(),
+                [
+                    ("deep_forensics", "1"),
+                    ("ela_quality", "85"),
+                    ("ghost_q", "65"),
+                    ("level_slice", "highlights"),
+                ],
+            )
+            let req_lab = http.TestReq.post("/inspect")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_lab.view_of())
+            let res_lab = http.call_req(req_lab, test_http_cfg())
+            assert res_lab.status == 200u16
+            let html_lab = res_lab.body_text()?
+            assert_strict_csp_and_zero_js(html_lab)
+            assert html_lab.contains("ELA Inferno Heatmap (Q85)")
+            assert html_lab.contains("Selected JPEG Ghost Q65")
+            assert html_lab.contains("Selected Level Slice: Highlights (170–255)")
         }
     }
 }
