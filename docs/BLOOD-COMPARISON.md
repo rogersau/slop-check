@@ -1,11 +1,13 @@
 # Blood Lang Rewrite vs. Incumbent TypeScript/React/Cloudflare Comparison
 
-**Branch:** `blood-rewrite` (merged commit `4078b31`, Blood `v0.0.26`, `0.1.0-blood`)
+**Branch:** `blood-rewrite` (current commit `5bf62ce`, **13 Blood packages**, `225/225` uncached tests, Blood `v0.0.26`, `0.1.0-blood`)
 **Incumbent baseline:** `master` (commit `11c61dc`, Node `v24.18.0` / React 19 / Vite+ / Cloudflare Workers)
 **Host measured:** Ubuntu 24.04.5 LTS (`x86_64`, Linux `6.8.0-149-generic`), Intel Core i7-8700T (6C/12T, x86-64-v3), glibc `2.39`, Clang/LLD `18.1.3`
 **Measurement date:** 29 December 2026
 
 All metrics below are directly measured on this machine from committed code. No numbers are estimated or extrapolated.
+
+> **Measurement history:** Sections 1–6 record the original 7-package baseline (`4078b31`); Section 7 records the 11-package Bucket 1 & 2 wave. **Section 8 records the current 13-package full-parity wave at `5bf62ce`**, including the zero-JS `/` workbench, interactive Wasm SPA/PWA `/app`, audited OpenSSL 3 C2PA, opt-in native Layer 4 visual AI, MV3 extension, and verified test counts. Earlier measurements are retained as recorded rather than re-estimated.
 
 ---
 
@@ -226,3 +228,69 @@ Following the baseline `4078b31` measurement above, two focused closure waves (*
 2. **MV3 Browser Extension & PWA:** Right-click Chrome/Firefox extension (`extension/`) and browser Service Worker / OS file-handler PWA remain browser-JS platform capabilities.
 3. **Client-Side Browser-Only Interactivity & Zero-Upload Public Hosting:** Zero-JS HTML5/CSS3 forms (`script-src 'none'`) require submitting image bytes to the Blood server (ideal on `127.0.0.1` or self-hosted private instances; public zero-upload execution requires browser JS/WASM, for which `prov_wasm` now compiles cleanly with `imports: []`), and omit JS drag-and-drop, clipboard paste, interactive canvas pan/zoom loupes, and client-side direct-URL CORS fetches.
 4. **Cloudflare Workers + Durable Objects Edge Runtime:** Blood targets native Linux/POSIX servers, containers (`Dockerfile`), CLI, interactive TUI, and WASI/Wasm rather than Cloudflare Durable Objects.
+
+---
+
+## 8. Full-Parity Wave (29 December 2026) — `5bf62ce`, 13 Blood Packages
+
+The full-parity wave closes the remaining UX, crypto, visual-AI, extension, and deployment gaps against `master` (`11c61dc`) while keeping the engine 100% Blood and keeping the 5 pure core packages Wasm-portable. Current workspace footprint (exact `git ls-files` / `wc -l` counts):
+
+- **13 Blood packages** (`prov_avif`, `prov_c2pa`, `prov_cli`, `prov_domain`, `prov_forensics`, `prov_formats`, `prov_onnx`, `prov_openssl`, `prov_tui`, `prov_types`, `prov_visual`, `prov_wasm`, `prov_web`), **115 `.blood` files / 88,662 LOC** (86 source files / 68,309 LOC incl. `workspace.blood`; 29 test files / 20,353 LOC), **4 C11 shims / 3,054 LOC**, **16 locked first-party Blood `pkg/*` deps** (`package.lock`).
+- **No TypeScript / React / npm runtime:** `0` `.ts`/`.tsx`/`.jsx` files and no `node_modules`/pnpm. Tracked JavaScript is limited to 15 thin vanilla ES modules for `/app` (`7,594 LOC`), `public/sw.js` (`139 LOC`), and the MV3 extension glue/tests (`4,345 LOC` incl. CSS/HTML/test). The `/` route remains **0 bytes JavaScript** with `script-src 'none'`.
+- **Wasm core (`prov_wasm` ABI v2):** **`4,491,302` B (`4.28 MiB`) raw / `1,516,710` B (`1.44 MiB`) gzipped**, **23 `prov_wasm_*` exports** (+ runtime memory/allocator symbols), **`0` host imports** (`WebAssembly.Module.imports(mod).length === 0`).
+
+### 8.1 Package Footprint (13 Packages; source files/LOC include `package.blood`)
+
+| Package | Compile-Time `caps` | Blood Src (files / LOC) | C11 Shim (LOC) | Tests (files / count) | Full-Parity Highlights |
+|---|---|---:|---:|---:|---|
+| `prov_types` | `[]` | 5 / 1,022 | — | 1 / 3 | Shared `@derive(std.Json)` domain, analysis, remote & visual capability types |
+| `prov_formats` | `[]` *(tests: `[.Fs]`)* | 10 / 9,036 | — | 3 / 28 | Magic-byte validation, SHA-256, EXIF/XMP/IPTC/PNG parser, 11 metadata rules, container explorer, forensic context, JPEG DQT, offline URL checks, deterministic fuzz suite |
+| `prov_c2pa` | `[.Fs]`\* | 6 / 6,050 | — | 3 / 36 | JUMBF/CBOR/COSE_Sign1, hardened RFC 5280 X.509, `sigTst`/`sigTst2`, ancestor verification, BMFF v1/v2, **pluggable `C2paCrypto` service** (`PureBloodCrypto` default; `*_with_crypto` wrappers) |
+| `prov_forensics` | `[]` *(tests: `[.Fs]`)* | 15 / 14,846 | — | 6 / 30 | pHash/dHash, EXIF Orientation 1–8 + IFD1, watermarks, 24+ PNG Forensic Lab maps, ELA/SRM/FFT/CFA/clone/recapture/ghost/levels, screenshot auto-crop, Hartley DLT + WOLA FFT descreen, pure-CPU INT8 `PosterQuadNet-v1`, scrubbers, sensitive local reveal |
+| `prov_domain` | `[]` | 10 / 9,620 | — | 6 / 33 | 6 headline rules + `review`, 4-layer fusion, credentials/stories/attribution/journey/privacy, compare, batch CSV/JSON, 1200×630 SVG Verdict Card, printable HTML |
+| `prov_visual` | `[]` | 5 / 2,390 | — | 1 / 9 | **Pure-Blood visual AI primitives:** Pillow-parity bicubic 440→384 preprocess, ImageNet NCHW tensor, sigmoid/log-odds ensemble, multi-crop, poster multi-view, 3×3 hotspots, SHA-256 sharded model assembly |
+| `prov_onnx` | `[]` *(FFI: `dlopen`)* | 2 / 786 | 1,013 | 1 / 3 | **Zero-`std.Unsafe` C11 `dlopen("libonnxruntime.so")`** C API v30 shim; in-memory verified sessions, non-finite rejection, graceful `Unavailable` when library/weights absent |
+| `prov_avif` | `[]` *(FFI: `dlopen`)* | 2 / 664 | 365 | 1 / 7 | Zero-`std.Unsafe` C11 `dlopen("libheif.so.1")` AV1/AVIF pixel decode and clean AVIF→PNG/JPEG re-encode |
+| `prov_openssl` | `[.Fs]`\* *(FFI: `libcrypto`)* | 3 / 451 | 1,143 | 1 / 11 | Audited OpenSSL 3 verifier (all 10 algorithms incl. **ES512/P-521**) + **`OpenSslC2paCrypto: prov_c2pa.C2paCrypto`** layer; live ES512 COSE `-36` C2PA fixture + RFC 3161 TSA verification |
+| `prov_tui` | `[.Env, .Fs]` *(0 C)* | 4 / 2,479 | — | 1 / 8 | 100% pure-Blood 5-tab Swiss terminal inspector (`pkg/tui`) with Unicode histogram canvas & opt-in sensitive reveal |
+| `prov_wasm` | `[.Fs, .Stdio]` | 3 / 2,277 | 533 | 1 / 13 | ABI v2 cdylib (**23 exports**, **0 host imports**) + WASI CLI; new exports for maps/ELA/level sweep/compare/scrub/crop/poster/rectify/exports/URL/batch/quick inspect/sensitive opt-in |
+| `prov_web` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | 14 / 14,924 | — | 3 / 27 | Zero-JS `/` workbench (`script-src 'none'`) **and** `/app` Wasm SPA/PWA static routes; `/loupe`, `/rectify`, `/crop-screenshot`; OpenSSL 3 C2PA; durable quota state; HTTP 431 & `Referrer-Policy: same-origin` hardening |
+| `prov_cli` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | 6 / 3,756 | — | 1 / 17 | Unified pipeline, positional CLI parser, OpenSSL 3 C2PA wiring, opt-in `--visual-ai` / `--deep-visual` / `--poster-visual`, `doctor` ONNX/model probes, `tui`, `serve` |
+| **Total** | **7 packages with `caps: []`** | **86 / 68,309** | **3,054** | **29 / 225** | **115 `.blood` files / 88,662 LOC; 0 `.ts/.tsx`; 16 locked Blood deps** |
+
+\* `caps: [.Fs]` in `prov_c2pa` and `prov_openssl` is a manifest ceiling forced by `pkg/tls`; all verification functions do zero `Fs`/`Net` I/O.
+
+### 8.2 Feature-Parity Matrix (`master` @ `11c61dc` vs. `blood-rewrite` @ `5bf62ce`)
+
+| Capability | Incumbent `master` @ `11c61dc` | Blood `blood-rewrite` @ `5bf62ce` | Verification |
+|---|---|---|---|
+| **Zero-JS Pure-Blood Web (`/`)** | React 19 SPA (JS/WASM required) | **`script-src 'none'`, 0 bytes JS**; Swiss "Slop Check · Provenance Facts" single-page workbench; **24+ (up to 31) server-rendered PNG forensic maps**; `/loupe` via native `<input type="image">`; `/rectify` (`PosterQuadNet-v1` + Hough + Hartley DLT + WOLA FFT descreen); `/crop-screenshot`; ELA/Ghost/Level controls; Compare 3-up A/B + amplified diff heatmap (`1×/5×/15×`); Batch anonymized CSV/JSON (≤12 files); Lossless/Re-encode Scrubber; Verdict Card SVG; Printable HTML; opt-in local sensitive reveal; fail-closed remote OpenAI/Google/Turnstile + durable `PROV_QUOTA_STATE_PATH`; HTTP 431 head/header limits (`65,536` B / `128` headers) and `Referrer-Policy: same-origin` hardened | `prov_web` + `prov_domain`/`prov_forensics` tests; Playwright Chromium E2E on `/` |
+| **Interactive Wasm SPA + PWA (`/app`)** | React 19 + Vite+ SPA/PWA, browser worker, 106 MiB ONNX Web | **Zero-framework, zero-React, zero-TypeScript, zero-npm vanilla ES modules** (15 modules) powered 100% by pure-Blood `prov_wasm` ABI v2 (`4.28 MiB` raw / `1.44 MiB` gz, 23 exports, 0 host imports); strict `APP_CSP` (`script-src 'self' 'wasm-unsafe-eval'`, zero `'unsafe-eval'`/`'unsafe-inline'`, `connect-src 'self'`); **32 Forensic Lab cards** (31 PNG map cards + live 256-bin Canvas histogram); live ELA/level sliders; split curtain; live Canvas 2D Loupe (pan/zoom/lock/arrow nudge RGB+Hex+YCbCr); draggable 4-corner Poster Rectify & Screenshot Crop drawers; Compare mode with synchronized dual loupe; 12-item in-memory Session Queue + Batch CSV/JSON drawer; local Scrubber + opt-in sensitive reveal; Light/Dark theme (`T`); keyboard shortcuts (`O/S/T/C/[/]/?/Esc`); PWA (`manifest.webmanifest`, `sw.js`, icons, `launchQueue`) | `prov_web` SPA tests (CSP, allowlisted assets, traversal block, honest 503) + Playwright Chromium E2E on `/app` |
+| **Why thin vanilla JS over `prov_wasm` for `/app`** | — | Empirical GitHub & Blood ecosystem audit: **`pkg/ui.web`** is an immediate-mode canvas host without File API, downloads, Canvas pixel readback, or ONNX; **`anomalyco/blood-web`** is a 2-day-old MIT pre-alpha missing File/clipboard/download/ONNX bridges. All inspection/forensics/export logic still runs in Blood Wasm; JS is only the DOM/file/Canvas host | `docs/BLOOD-FEEDBACK.md` §6 |
+| **Audited OpenSSL 3 C2PA** | C2PA WASM (`7.99 MiB`) + browser WebCrypto/Worker | Pluggable **`C2paCrypto`** service in `prov_c2pa` with **`PureBloodCrypto` default** (keeping `prov_wasm` zero-import) and audited **`OpenSslC2paCrypto`** wired into **both `prov_cli` and `prov_web`**, unlocking live **ECDSA P-521 (`ES512`, COSE `-36`)** C2PA verification and **RFC 3161 TSA** verification (real P-521 C2PA fixture + `signed-photo.jpg` DigiCert TSA) | `prov_openssl` 11 tests + `prov_c2pa` crypto-service tests; live `doctor` ES512 selftest |
+| **Native Layer 4 Visual AI Models** | Opt-in WebGPU/WASM ONNX (`ViT-384 v10` + `SigLIP2-SRM v7`, 106 MiB) | **`prov_visual`** (`caps: []`): pure-Blood Pillow-parity bicubic 440→384 preprocessing + ImageNet NCHW + sigmoid/log-odds ensemble + multi-crop + poster views + 3×3 hotspots; **`prov_onnx`**: zero-`std.Unsafe` C11 `dlopen("libonnxruntime.so")` C API v30 shim. Wired **opt-in only** via `prov_cli inspect --visual-ai / --deep-visual / --poster-visual` + `prov_cli doctor`. Real live fixture inference verified on `ViT-384 v10` & `SigLIP2-SRM v7` when `libonnxruntime.so.1.30.0` + weights exist; graceful `Unavailable` fallback otherwise; **CC-BY-NC-4.0 weights never committed**; never overrides C2PA; never claims calibrated probabilities | `prov_visual` 9 tests + `prov_onnx` 3 tests + `prov_cli` visual-clue tests; live E2E recorded with ONNX Runtime 1.30.0 |
+| **MV3 Browser Extension (`extension/`)** | Unpacked MV3 extension (TS/Vite build) | Manifest V3 Chrome/Edge extension powered by pure-Blood `prov_wasm` ABI v2 (`script-src 'self' 'wasm-unsafe-eval'` CSP, zero `innerHTML`, per-hop redirect SSRF validation, IPv4-mapped IPv6 blocking, binary-safe pre-capped `data:` decoding); 10 MiB cap, local-only C2PA + metadata quick inspect, opt-in hover pill, popup drag/drop/paste | **`13/13` live Node Wasm tests** (`extension/test_extension.mjs`) |
+| **Terminal UI (`prov_tui`)** | Not present | 100% pure-Blood 5-tab Swiss terminal inspector (`pkg/tui`) with Unicode histogram canvas and opt-in sensitive reveal | `prov_tui` 8 tests at `80×24`, `120×36`, `120×40` + VT100 wire test |
+| **Native AVIF (`prov_avif`)** | Browser decode only | Zero-`std.Unsafe` C11 `dlopen("libheif.so.1")` AV1/AVIF pixel decoder + clean AVIF→PNG/JPEG re-encode; structural AVIF metadata/C2PA works everywhere, pixel decode container/local with graceful fallback | `prov_avif` 7 tests; coded AVIF fixture deep forensics + scrub tests |
+| **Container & Cloud Deployment** | Cloudflare Workers + Durable Objects (`wrangler`, pnpm/Vite build) | Multi-stage **`Dockerfile`** builds both native ELF and `prov_wasm.wasm`, stages `/app` client/PWA assets, non-root `uid=10001`, `/health`; live **Azure App Service Linux Free F1** at `https://slop-check-blood.azurewebsites.net` (`/` and `/app`) | `Dockerfile`; live `/health` and route smoke checks |
+| **Remote Providers** | Implemented (fail-closed) OpenAI/Google/Turnstile + Durable Object quota | Fail-closed OpenAI/Google/Turnstile adapters with 8 activation gates, 5 req/60s rate limit, Turnstile replay protection, atomic quota with durable `PROV_QUOTA_STATE_PATH` (fail-closed on corrupt/unreadable/unwritable state), exact `Origin`/`Sec-Fetch-Site` checks | `prov_web` B1.8 + quota persistence tests with stubbed transports |
+
+### 8.3 Verified Test & Lint Results (`blood-rewrite` @ `5bf62ce`)
+
+| Check | Command | Result |
+|---|---|---|
+| Type & capability check | `blood check --frozen` | `ok: check` |
+| Static lint | `blood lint` | **`0` lint findings** |
+| Full uncached workspace suite | `BLOOD_NO_VERDICT_CACHE=1 blood test` | **`225/225` passed** (`executed=225 passed=225 failed=0 skipped=0 refused=0`) across 13 packages; live ONNX Runtime `libonnxruntime.so.1.30.0` fixture inference verified on `ViT-384 v10` / `SigLIP2-SRM v7` when library + weights are present, with graceful `Unavailable` otherwise |
+| MV3 extension suite | `PROV_WASM_PATH=... node --test extension/test_extension.mjs` | **`13/13` passed** live Node Wasm tests |
+| Browser E2E | Playwright Chromium across `/` and `/app` | **`0` console, page, network, or external errors** |
+
+### 8.4 Remaining Deliberate Differences / Trade-offs
+
+1. **`/app` `connect-src 'self'` (fail-closed direct URL input):** Cross-origin URL fetching from the browser is intentionally blocked by CSP, so direct URL input fails closed with an honest download-and-drop instruction rather than weakening the policy. `/` and CLI `url` keep their offline URL validation/guidance.
+2. **On-device browser ORT Web weights are not bundled on public F1:** CC-BY-NC-4.0 model weights are never committed or shipped in the public free-tier Azure deployment per licensing and `AGENTS.md` policy. Native CLI users can opt in locally with `--visual-ai` / `--deep-visual` / `--poster-visual` plus their own `libonnxruntime.so` and weights under `public/models`.
+3. **Azure App Service F1 Linux lacks `libheif1`:** AVIF pixel decoding (deep pixel forensics and AVIF→PNG/JPEG re-encode) is container/local only; on F1, structural AVIF container/metadata/C2PA inspection still works and pixel-dependent layers skip cleanly with explicit honesty.
+4. **Audited OpenSSL 3 is native-only:** `prov_cli` and the `prov_web` server use audited `OpenSslC2paCrypto` for `ES512`/P-521 and RFC 3161 TSA verification. The zero-import `prov_wasm` core and browser extension keep `PureBloodCrypto` (`pkg/tls` is unaudited and lacks P-521), reporting unsupported/incomplete honestly rather than faking verification.
+5. **Two web front ends, two privacy models:** `/app` runs locally in the browser over zero-import Wasm with no image upload; `/` remains the zero-JS server-submit workbench (local-only zero-egress when run on loopback/private host). `/` stays `script-src 'none'`; `/app`, the PWA service worker, and MV3 extension necessarily use thin vanilla JS hosts.
+6. **Remote cloud detectors remain disabled by default:** OpenAI Content Provenance, Google Verify AI, and Turnstile stay fail-closed on the public deployment until all approval/credential/quota gates are satisfied; no paid services are enabled.
+7. **Cloudflare edge vs. Azure F1/native POSIX:** `master` deploys to Cloudflare Workers + Durable Objects; Blood targets a native Linux/POSIX server, container, CLI, TUI, and WASI/Wasm (currently Azure App Service Linux Free F1).

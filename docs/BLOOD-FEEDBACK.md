@@ -15,7 +15,7 @@
 
 We replaced an incumbent TypeScript / React 19 / Vite+ / Cloudflare Workers / 8 MiB C2PA-WASM application (`146,438` LOC total, `1.2 GiB` `node_modules`) with a **zero-JavaScript, 11-package Blood workspace**:
 
-- **Scale:** **76,098 LOC** of Blood across **85 `.blood` files** (`58,767` src + `17,331` tests) plus **3 audited C11 FFI shims** (`2,034` LOC) = **78,132 LOC total** (`0` tracked `.js/.ts/.tsx/.mjs/.cjs` files; **16** locked first-party Blood `pkg/*` packages pinned by BLAKE3 hash in `package.lock`).
+- **Scale:** **76,098 LOC** of Blood across **85 `.blood` files** (`58,767` src + `17,331` tests) plus **3 audited C11 FFI shims** (`2,034` LOC) = **78,132 LOC total** (`0` tracked `.js/.ts/.tsx/.mjs/.cjs` files at this 11-package commit; the later full-parity wave at `5bf62ce` adds thin vanilla ES-module hosts for `/app`, PWA, and the MV3 extension — see §6; **16** locked first-party Blood `pkg/*` packages pinned by BLAKE3 hash in `package.lock`).
 - **Verification:** `blood check --frozen` (`ok`), `blood lint` (`0 lint findings`), `BLOOD_NO_VERDICT_CACHE=1 blood test` (**`191/191` passing**, `0` failed/skipped/refused).
 - **Shipped targets from one workspace:**
   1. **Native CLI (`prov_cli`):** `inspect`, `batch`, `compare`, `scrub`, `url`, `rectify`, `crop-screenshot`, `bench`, `tui`, `doctor`, `serve` — **`6.79 MiB` (`7,121,032 B`)** release ELF (`3.96 MiB` before adding Bucket 2 TUI/AVIF/OpenSSL/24-map forensics).
@@ -210,3 +210,13 @@ This was our single sharpest real-world production failure when going from local
 - Crypto & TLS: `#1856` (PR `#10913` P-521), `#7885` (`RS256` PKCS#1 sign), `#8304`, `#10317`, `#10561`, `#11684`
 - `pkg/image` metadata (ICC/Exif/XMP): `#6064`
 - Compiler / Linux / language ergonomics: `#5427` (`const` regex bake cost), `#2551` (Linux `ld.lld` / GCC runtime), `#1476` (static `musl`), `#2625` (labeled args), `#1482` (HashDoS lint), `#3162` / `#9471` (`dyn` / DI docs), `#2832` / `#10596` (aliases), `#9783` (`blood test --repeat`)
+
+---
+
+## 6. Addendum — Full-Parity Wave (29 December 2026, `blood-rewrite` @ `5bf62ce`)
+
+The full-parity wave expanded the workspace from 11 to **13 Blood packages** (adding `prov_visual` and `prov_onnx`, now `115` `.blood` files / `88,662` LOC + `4` C11 shims / `3,054` LOC), with **`225/225`** uncached tests passing, **`0`** lint findings, a pure-Blood `prov_wasm` ABI v2 cdylib (**`4.28 MiB` raw / `1.44 MiB` gz, `23` `prov_wasm_*` exports, `0` host imports**), an MV3 extension (`13/13` live Node Wasm tests), and a thin vanilla ES-module SPA/PWA at `/app`. Three additional verified Blood `v0.0.26` DX/ecosystem observations from this wave:
+
+- **a) `*_spec.blood` files are silently test-only:** A source file named `*_spec.blood` is treated by Blood as a test-only file and silently excluded from non-test builds. This caused the visual model-spec module to be renamed to `models.blood` (`packages/prov_visual/models.blood`). The naming convention should be documented explicitly (or flagged with a non-test-use diagnostic).
+- **b) Positional CLI targets and multi-entry builds:** `blood test <pkg>` and `blood build <entry>` take positional targets and reject `--package` (e.g. `blood test prov_c2pa`, not `blood test --package prov_c2pa`). Multi-entry packages require an explicit entrypoint such as `prov_cli.main` or a directory path; `blood build prov_wasm --target wasm32-unknown-unknown --emit cdylib ...` works because `prov_wasm` declares `entry: "prov_wasm.main"`. Clearer help text showing both forms would reduce trial-and-error.
+- **c) Browser SPA ecosystem status:** `pkg/ui.web` is an immediate-mode canvas host without File API, downloads, Canvas pixel readback, or ONNX bridges; `anomalyco/blood-web` is a promising MIT-licensed pre-alpha (two days old at audit time) still missing File/clipboard/download/ONNX bridges. A standard Blood Wasm DOM/File/Blob bridge would eliminate the remaining thin vanilla JS host for `/app`, the PWA service worker, and the MV3 extension while keeping all inspection/forensics/export logic in Blood Wasm.
