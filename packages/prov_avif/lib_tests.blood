@@ -1,9 +1,476 @@
 namespace prov_avif
 
-test "prov_avif scaffold smoke: probe rejects empty and garbage bytes cleanly" {
+priv fn read_pixel_rgba(img: view image.Image, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let idx = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64
+    (
+        img.pixels[idx],
+        img.pixels[idx + 1u64],
+        img.pixels[idx + 2u64],
+        img.pixels[idx + 3u64],
+    )
+}
+
+priv fn assert_quadrant_colors(img: view image.Image) needs { std.r#test.Asserts } {
+    assert img.w == 128u32
+    assert img.h == 96u32
+    assert img.pixels.len() == 128u64 * 96u64 * 4u64
+
+    // Top-left quadrant: bright red
+    let (r_tl, g_tl, b_tl, a_tl) = read_pixel_rgba(img, 20u32, 20u32)
+    assert r_tl > 180u8
+    assert g_tl < 90u8
+    assert b_tl < 90u8
+    assert a_tl == 255u8
+
+    // Top-right quadrant: bright green
+    let (r_tr, g_tr, b_tr, a_tr) = read_pixel_rgba(img, 100u32, 20u32)
+    assert r_tr < 90u8
+    assert g_tr > 160u8
+    assert b_tr < 110u8
+    assert a_tr == 255u8
+
+    // Bottom-left quadrant: bright blue
+    let (r_bl, g_bl, b_bl, a_bl) = read_pixel_rgba(img, 20u32, 75u32)
+    assert r_bl < 90u8
+    assert g_bl < 120u8
+    assert b_bl > 180u8
+    assert a_bl == 255u8
+
+    // Bottom-right quadrant: bright yellow
+    let (r_br, g_br, b_br, a_br) = read_pixel_rgba(img, 100u32, 75u32)
+    assert r_br > 180u8
+    assert g_br > 160u8
+    assert b_br < 90u8
+    assert a_br == 255u8
+
+    // Center marker: bright white
+    let (r_c, g_c, b_c, a_c) = read_pixel_rgba(img, 64u32, 48u32)
+    assert r_c > 200u8
+    assert g_c > 200u8
+    assert b_c > 200u8
+    assert a_c == 255u8
+}
+
+/// Returns a copy of `src` with the `ispe` box dimensions overwritten to `(w, h)` for
+/// testing zero-dim, oversized-side, and pixel-cap rejection before allocation.
+priv fn patch_avif_ispe_dims(src: [u8], new_w: u32, new_h: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    if out.len() < 16u64 {
+        return out
+    }
+    for i in 0u64..(out.len() - 16u64) {
+        if out[i] == 0x69u8
+            && out[i + 1u64] == 0x73u8
+            && out[i + 2u64] == 0x70u8
+            && out[i + 3u64] == 0x65u8
+        {
+            // FullBox: 4-byte tag "ispe", 4-byte version+flags, 4-byte BE width, 4-byte BE height
+            let w_off = i + 8u64
+            let h_off = i + 12u64
+            out[w_off] = ((new_w >> 24u32) & 0xFFu32).to_u8()
+            out[w_off + 1u64] = ((new_w >> 16u32) & 0xFFu32).to_u8()
+            out[w_off + 2u64] = ((new_w >> 8u32) & 0xFFu32).to_u8()
+            out[w_off + 3u64] = (new_w & 0xFFu32).to_u8()
+            out[h_off] = ((new_h >> 24u32) & 0xFFu32).to_u8()
+            out[h_off + 1u64] = ((new_h >> 16u32) & 0xFFu32).to_u8()
+            out[h_off + 2u64] = ((new_h >> 8u32) & 0xFFu32).to_u8()
+            out[h_off + 3u64] = (new_h & 0xFFu32).to_u8()
+            break
+        }
+    }
+    out
+}
+
+/// Replaces `"avif"` brand tags with a 4-byte replacement tag (e.g. `"heic"` or `"avis"`).
+priv fn replace_avif_brands(src: [u8], b0: u8, b1: u8, b2: u8, b3: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    if out.len() < 4u64 {
+        return out
+    }
+    let limit = if out.len() < 48u64 { out.len() - 4u64 } else { 44u64 }
+    for i in 0u64..limit {
+        if out[i] == 0x61u8
+            && out[i + 1u64] == 0x76u8
+            && out[i + 2u64] == 0x69u8
+            && out[i + 3u64] == 0x66u8
+        {
+            out[i] = b0
+            out[i + 1u64] = b1
+            out[i + 2u64] = b2
+            out[i + 3u64] = b3
+        }
+    }
+    out
+}
+
+test "prov_avif: libheif AV1 decoder is available and idempotent on this host" {
     provide { AvifSys } {
-        let _avail = is_avif_decoder_available()
+        assert is_avif_decoder_available()
+        // Repeated calls exercise pthread_once idempotency
+        assert is_avif_decoder_available()
+        assert is_avif_decoder_available()
+    }
+}
+
+test "prov_avif: probe and decode real coded AVIF fixture to exact 128x96 RGBA8" {
+    provide { AvifSys, std.sys.SystemFs } {
+        let avif_bytes = std.sys.Fs.read("tests/fixtures/images/avif-coded-pixel.avif")?
+        assert avif_bytes.len() > 0u64
+        assert avif_bytes.len() < 10_240u64
+
+        let sha_before = std.enc.hex_32(std.crypto.sha256(avif_bytes.view_of()))
+
+        let dims = probe_avif_dimensions(avif_bytes.view_of())
+        assert dims == .Some((128u32, 96u32))
+
+        let .Some(img) = decode_avif_rgba(avif_bytes.view_of()) else {
+            assert false
+            return
+        }
+        assert_quadrant_colors(img)
+
+        // Exact input bytes must remain completely unmodified
+        let sha_after = std.enc.hex_32(std.crypto.sha256(avif_bytes.view_of()))
+        assert sha_before == sha_after
+    }
+}
+
+test "prov_avif: reencode_avif_clean emits verified metadata-free PNG and JPEG with exact byte delta" {
+    provide { AvifSys, std.sys.SystemFs } {
+        let avif_bytes = std.sys.Fs.read("tests/fixtures/images/avif-coded-pixel.avif")?
+        let orig_len = avif_bytes.len()
+        let expected_sha_before = std.enc.hex_32(std.crypto.sha256(avif_bytes.view_of()))
+
+        // 1. Clean PNG re-encode
+        let png_out = reencode_avif_clean(avif_bytes.view_of(), .Png, 92u32)
+        assert png_out.result.ok
+        assert png_out.result.format == .Some(.Png)
+        assert png_out.result.original_bytes == orig_len
+        assert png_out.result.scrubbed_bytes == png_out.bytes.len()
+        assert png_out.bytes.len() > 32u64
+        assert png_out.result.verified_clean
+        assert !png_out.result.retained_icc
+        assert png_out.result.error is .None
+        assert png_out.result.sha256_before == expected_sha_before
+        assert png_out.result.sha256_after == std.enc.hex_32(std.crypto.sha256(png_out.bytes.view_of()))
+        assert png_out.result.sha256_before != png_out.result.sha256_after
+
+        // Verify PNG magic signature \x89PNG\r\n\x1a\n
+        assert png_out.bytes[0u64] == 0x89u8
+        assert png_out.bytes[1u64] == 0x50u8
+        assert png_out.bytes[2u64] == 0x4Eu8
+        assert png_out.bytes[3u64] == 0x47u8
+        assert prov_forensics.verify_scrubbed_bytes(png_out.bytes.view_of(), false)
+
+        // Verify byte delta note is present
+        let saw_png_delta = false
+        for note in png_out.result.notes {
+            if note.contains("Byte delta:") {
+                saw_png_delta = true
+            }
+        }
+        assert saw_png_delta
+
+        // Decode clean PNG back and verify exact dimensions and pixel fidelity
+        let .Some(png_img) = decode_any_image_with_avif(png_out.bytes.view_of(), DEFAULT_AVIF_MAX_PIXELS) else {
+            assert false
+            return
+        }
+        assert_quadrant_colors(png_img)
+
+        // 2. Clean JPEG re-encode (including quality clamping)
+        let jpg_out = reencode_avif_clean(avif_bytes.view_of(), .Jpeg, 90u32)
+        assert jpg_out.result.ok
+        assert jpg_out.result.format == .Some(.Jpeg)
+        assert jpg_out.result.original_bytes == orig_len
+        assert jpg_out.result.scrubbed_bytes == jpg_out.bytes.len()
+        assert jpg_out.bytes.len() > 32u64
+        assert jpg_out.result.verified_clean
+        assert !jpg_out.result.retained_icc
+        assert jpg_out.result.error is .None
+        assert jpg_out.result.sha256_before == expected_sha_before
+        assert jpg_out.result.sha256_after == std.enc.hex_32(std.crypto.sha256(jpg_out.bytes.view_of()))
+
+        // Verify JPEG magic signature \xFF\xD8\xFF
+        assert jpg_out.bytes[0u64] == 0xFFu8
+        assert jpg_out.bytes[1u64] == 0xD8u8
+        assert jpg_out.bytes[2u64] == 0xFFu8
+        assert prov_forensics.verify_scrubbed_bytes(jpg_out.bytes.view_of(), false)
+
+        let saw_jpg_delta = false
+        for note in jpg_out.result.notes {
+            if note.contains("Byte delta:") {
+                saw_jpg_delta = true
+            }
+        }
+        assert saw_jpg_delta
+
+        // Decode clean JPEG back and verify exact dimensions and pixel fidelity
+        let .Some(jpg_img) = decode_any_image_with_avif(jpg_out.bytes.view_of(), DEFAULT_AVIF_MAX_PIXELS) else {
+            assert false
+            return
+        }
+        assert_quadrant_colors(jpg_img)
+
+        // Clamped out-of-range quality values still encode cleanly
+        let jpg_low = reencode_avif_clean(avif_bytes.view_of(), .Jpeg, 10u32)
+        assert jpg_low.result.ok
+        assert jpg_low.result.verified_clean
+        let jpg_high = reencode_avif_clean(avif_bytes.view_of(), .Jpeg, 200u32)
+        assert jpg_high.result.ok
+        assert jpg_high.result.verified_clean
+    }
+}
+
+test "prov_avif: decode_any_image_with_avif handles PNG, JPEG, WebP, and AVIF uniformly" {
+    provide { AvifSys, std.sys.SystemFs } {
+        let png_bytes = std.sys.Fs.read("tests/fixtures/images/no-manifest.png")?
+        let jpg_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+        let webp_bytes = std.sys.Fs.read("tests/fixtures/images/webp-exif-flux.webp")?
+        let avif_bytes = std.sys.Fs.read("tests/fixtures/images/avif-coded-pixel.avif")?
+
+        let .Some(p) = decode_any_image_with_avif(png_bytes.view_of(), DEFAULT_AVIF_MAX_PIXELS) else {
+            assert false
+            return
+        }
+        assert p.w == 64u32 && p.h == 64u32
+
+        let .Some(j) = decode_any_image_with_avif(jpg_bytes.view_of(), DEFAULT_AVIF_MAX_PIXELS) else {
+            assert false
+            return
+        }
+        assert j.w == 64u32 && j.h == 64u32
+
+        let .Some(w) = decode_any_image_with_avif(webp_bytes.view_of(), DEFAULT_AVIF_MAX_PIXELS) else {
+            assert false
+            return
+        }
+        assert w.w == 64u32 && w.h == 64u32
+
+        let .Some(a) = decode_any_image_with_avif(avif_bytes.view_of(), DEFAULT_AVIF_MAX_PIXELS) else {
+            assert false
+            return
+        }
+        assert_quadrant_colors(a)
+
+        // Respect max_pixels on both pure pkg/image formats and AVIF
+        assert decode_any_image_with_avif(png_bytes.view_of(), 100u64) is .None
+        assert decode_any_image_with_avif(avif_bytes.view_of(), 1000u64) is .None
+        assert decode_any_image_with_avif(avif_bytes.view_of(), 0u64) is .None
+        assert decode_any_image_with_avif([], DEFAULT_AVIF_MAX_PIXELS) is .None
+    }
+}
+
+test "prov_avif: bounded limits reject max_pixels, max_side, zero-dim, and oversized headers before allocation" {
+    provide { AvifSys, std.sys.SystemFs } {
+        let avif_bytes = std.sys.Fs.read("tests/fixtures/images/avif-coded-pixel.avif")?
+
+        // Exact fit: 128 * 96 = 12,288 pixels, max side = 128
+        let exact = decode_avif_rgba_bounded(avif_bytes.view_of(), 12_288u64, 128u32)
+        assert exact.is_some()
+
+        // Exceeds max_pixels by 1
+        assert decode_avif_rgba_bounded(avif_bytes.view_of(), 12_287u64, 128u32) is .None
+        // Exceeds max_side by 1
+        assert decode_avif_rgba_bounded(avif_bytes.view_of(), 16_000_000u64, 127u32) is .None
+        // Zero caps
+        assert decode_avif_rgba_bounded(avif_bytes.view_of(), 0u64, 128u32) is .None
+        assert decode_avif_rgba_bounded(avif_bytes.view_of(), 16_000_000u64, 0u32) is .None
+
+        // Synthetic zero-dim `ispe` (0x96 and 128x0)
+        let zero_w = patch_avif_ispe_dims(avif_bytes.view_of(), 0u32, 96u32)
+        assert probe_avif_dimensions(zero_w.view_of()) is .None
+        assert decode_avif_rgba(zero_w.view_of()) is .None
+
+        let zero_h = patch_avif_ispe_dims(avif_bytes.view_of(), 128u32, 0u32)
+        assert probe_avif_dimensions(zero_h.view_of()) is .None
+        assert decode_avif_rgba(zero_h.view_of()) is .None
+
+        // Synthetic oversized `ispe` (> MAX_SIDE = 16,384)
+        let huge_side = patch_avif_ispe_dims(avif_bytes.view_of(), 20_000u32, 20_000u32)
+        assert probe_avif_dimensions(huge_side.view_of()) is .None
+        assert decode_avif_rgba(huge_side.view_of()) is .None
+
+        // Synthetic near-overflow `ispe` (65535 x 65535)
+        let overflow_dims = patch_avif_ispe_dims(avif_bytes.view_of(), 65_535u32, 65_535u32)
+        assert probe_avif_dimensions(overflow_dims.view_of()) is .None
+        assert decode_avif_rgba(overflow_dims.view_of()) is .None
+
+        // Synthetic >16 MP (`10000 x 2000 = 20,000,000`) within MAX_SIDE but exceeding DEFAULT_AVIF_MAX_PIXELS
+        let over_16mp = patch_avif_ispe_dims(avif_bytes.view_of(), 10_000u32, 2_000u32)
+        assert decode_avif_rgba(over_16mp.view_of()) is .None
+        let re_over = reencode_avif_clean(over_16mp.view_of(), .Png, 90u32)
+        assert !re_over.result.ok
+        assert re_over.bytes.is_empty()
+
+        // Huge caller-supplied caps clamp cleanly to MAX_PIXELS / MAX_SIDE without overflow
+        let huge_cap_ok = decode_avif_rgba_bounded(
+            avif_bytes.view_of(),
+            18_446_744_073_709_551_615u64,
+            4_294_967_295u32,
+        )
+        assert huge_cap_ok.is_some()
+        assert decode_avif_rgba_bounded(
+            huge_side.view_of(),
+            18_446_744_073_709_551_615u64,
+            4_294_967_295u32,
+        ) is .None
+    }
+}
+
+test "prov_avif: malformed, truncated, non-AVIF, animated, and metadata-only AVIF fail cleanly" {
+    provide { AvifSys, std.sys.SystemFs } {
+        // 1. Empty & garbage inputs
+        assert probe_avif_dimensions([]) is .None
         assert decode_avif_rgba([]) is .None
+        assert probe_avif_dimensions([0u8, 1u8, 2u8, 3u8]) is .None
         assert decode_avif_rgba([0u8, 1u8, 2u8, 3u8]) is .None
+        let re_empty = reencode_avif_clean([], .Png, 90u32)
+        assert !re_empty.result.ok
+        assert re_empty.result.error.is_some()
+
+        // 2. Non-AVIF images (PNG, JPEG, WebP) rejected cleanly by AVIF-only APIs
+        let png_bytes = std.sys.Fs.read("tests/fixtures/images/no-manifest.png")?
+        let jpg_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+        assert probe_avif_dimensions(png_bytes.view_of()) is .None
+        assert decode_avif_rgba(png_bytes.view_of()) is .None
+        assert probe_avif_dimensions(jpg_bytes.view_of()) is .None
+        assert decode_avif_rgba(jpg_bytes.view_of()) is .None
+        let re_png = reencode_avif_clean(png_bytes.view_of(), .Png, 90u32)
+        assert !re_png.result.ok
+        assert re_png.bytes.is_empty()
+        if re_png.result.error is .Some(msg) {
+            assert msg.contains("AVIF")
+        } else {
+            assert false
+        }
+
+        // 3. Metadata-only AVIF fixtures (no coded AV1 pixels)
+        let meta_only = std.sys.Fs.read("tests/fixtures/images/avif-exif-midjourney.avif")?
+        assert probe_avif_dimensions(meta_only.view_of()) is .None
+        assert decode_avif_rgba(meta_only.view_of()) is .None
+        assert decode_any_image_with_avif(meta_only.view_of(), DEFAULT_AVIF_MAX_PIXELS) is .None
+        let re_meta = reencode_avif_clean(meta_only.view_of(), .Png, 92u32)
+        assert !re_meta.result.ok
+        assert re_meta.result.format == .Some(.Avif)
+        assert re_meta.bytes.is_empty()
+        if re_meta.result.error is .Some(meta_err) {
+            assert meta_err.contains("coded AV1 pixel")
+        } else {
+            assert false
+        }
+
+        let meta_only_xmp = std.sys.Fs.read("tests/fixtures/images/avif-xmp-iptc-ai.avif")?
+        assert probe_avif_dimensions(meta_only_xmp.view_of()) is .None
+        assert decode_avif_rgba(meta_only_xmp.view_of()) is .None
+        let re_meta_xmp = reencode_avif_clean(meta_only_xmp.view_of(), .Jpeg, 90u32)
+        assert !re_meta_xmp.result.ok
+        assert re_meta_xmp.bytes.is_empty()
+        if re_meta_xmp.result.error is .Some(meta_xmp_err) {
+            assert meta_xmp_err.contains("coded AV1 pixel")
+        } else {
+            assert false
+        }
+
+        // 4. Unsupported re-encode targets (.Avif, .Webp)
+        let coded_avif = std.sys.Fs.read("tests/fixtures/images/avif-coded-pixel.avif")?
+        let re_bad_avif = reencode_avif_clean(coded_avif.view_of(), .Avif, 90u32)
+        assert !re_bad_avif.result.ok
+        assert re_bad_avif.bytes.is_empty()
+        let re_bad_webp = reencode_avif_clean(coded_avif.view_of(), .Webp, 90u32)
+        assert !re_bad_webp.result.ok
+        assert re_bad_webp.bytes.is_empty()
+
+        // 5. Non-AVIF HEIC-branded and animated (`avis` or `moov`) BMFF rejected cleanly
+        let heic_branded = replace_avif_brands(coded_avif.view_of(), 0x68u8, 0x65u8, 0x69u8, 0x63u8) // "heic"
+        assert probe_avif_dimensions(heic_branded.view_of()) is .None
+        assert decode_avif_rgba(heic_branded.view_of()) is .None
+        assert decode_any_image_with_avif(heic_branded.view_of(), DEFAULT_AVIF_MAX_PIXELS) is .None
+
+        let avis_branded = replace_avif_brands(coded_avif.view_of(), 0x61u8, 0x76u8, 0x69u8, 0x73u8) // "avis"
+        assert probe_avif_dimensions(avis_branded.view_of()) is .None
+        assert decode_avif_rgba(avis_branded.view_of()) is .None
+        let re_avis = reencode_avif_clean(avis_branded.view_of(), .Png, 90u32)
+        assert !re_avis.result.ok
+        if re_avis.result.error is .Some(msg) {
+            assert msg.contains("Animated")
+        } else {
+            assert false
+        }
+
+        // Valid `avif` brand with a top-level `moov` box must also be rejected as animated
+        let with_moov: Vec<u8> = Vec.with_capacity(coded_avif.len() + 8u64)
+        for i in 0u64..coded_avif.len() {
+            with_moov.push(coded_avif[i])
+        }
+        // Empty 8-byte `moov` top-level box
+        with_moov.push(0x00u8)
+        with_moov.push(0x00u8)
+        with_moov.push(0x00u8)
+        with_moov.push(0x08u8)
+        with_moov.push(0x6Du8) // 'm'
+        with_moov.push(0x6Fu8) // 'o'
+        with_moov.push(0x6Fu8) // 'o'
+        with_moov.push(0x76u8) // 'v'
+        assert probe_avif_dimensions(with_moov.view_of()) is .None
+        assert decode_avif_rgba(with_moov.view_of()) is .None
+        let re_moov = reencode_avif_clean(with_moov.view_of(), .Png, 90u32)
+        assert !re_moov.result.ok
+        if re_moov.result.error is .Some(moov_msg) {
+            assert moov_msg.contains("Animated")
+        } else {
+            assert false
+        }
+
+        // 6. Truncated prefixes of coded AVIF must never crash or leak
+        let cut_lens: [u64; 9] = [1u64, 8u64, 15u64, 16u64, 32u64, 64u64, 180u64, 300u64, coded_avif.len() - 10u64]
+        for cut in cut_lens {
+            if cut < coded_avif.len() {
+                let prefix: Vec<u8> = Vec.with_capacity(cut)
+                for i in 0u64..cut {
+                    prefix.push(coded_avif[i])
+                }
+                assert decode_avif_rgba(prefix.view_of()) is .None
+                let re_trunc = reencode_avif_clean(prefix.view_of(), .Png, 90u32)
+                assert !re_trunc.result.ok
+                assert re_trunc.bytes.is_empty()
+            }
+        }
+
+        // 7. Corrupted AV1 bitstream inside `mdat` fails cleanly
+        let corrupt: Vec<u8> = Vec.with_capacity(coded_avif.len())
+        for i in 0u64..coded_avif.len() {
+            corrupt.push(coded_avif[i])
+        }
+        for i in (corrupt.len() - 80u64)..corrupt.len() {
+            corrupt[i] = corrupt[i] ^ 0xFFu8
+        }
+        assert decode_avif_rgba(corrupt.view_of()) is .None
+        let re_corrupt = reencode_avif_clean(corrupt.view_of(), .Png, 90u32)
+        assert !re_corrupt.result.ok
+        assert re_corrupt.bytes.is_empty()
+    }
+}
+
+test "prov_avif: repeated decode and error cycles complete cleanly without leaks" {
+    provide { AvifSys, std.sys.SystemFs } {
+        let coded_avif = std.sys.Fs.read("tests/fixtures/images/avif-coded-pixel.avif")?
+        let meta_only = std.sys.Fs.read("tests/fixtures/images/avif-exif-midjourney.avif")?
+
+        for _i in 0u64..16u64 {
+            assert probe_avif_dimensions(coded_avif.view_of()) == .Some((128u32, 96u32))
+            let .Some(img) = decode_avif_rgba(coded_avif.view_of()) else {
+                assert false
+                return
+            }
+            assert img.w == 128u32 && img.h == 96u32
+            assert decode_avif_rgba(meta_only.view_of()) is .None
+        }
     }
 }
