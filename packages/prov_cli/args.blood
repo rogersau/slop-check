@@ -7,6 +7,7 @@ pub enum InspectFormat {
     Text
     Json
     Markdown
+    Html
 }
 
 @derive(Copy, Eq, Show)
@@ -47,6 +48,8 @@ pub struct InspectArgs {
     pub deep: bool = false
     pub reveal_sensitive: bool = false
     pub trust_pem: Option<str> = .None
+    pub verdict_card: Option<str> = .None
+    pub maps_dir: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -64,6 +67,8 @@ pub struct CompareArgs {
     pub json: bool = false
     pub deep: bool = false
     pub trust_pem: Option<str> = .None
+    pub diff_png: Option<str> = .None
+    pub gain: u32 = 5u32
 }
 
 @derive(Eq, Show)
@@ -74,6 +79,19 @@ pub struct ScrubArgs {
     pub keep_color_profile: bool = false
     pub format: Option<prov_types.ImageFormat> = .None
     pub quality: u32 = 92u32
+}
+
+@derive(Eq, Show)
+pub struct RectifyArgs {
+    pub input: str
+    pub output: str
+    pub weights: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct CropScreenshotArgs {
+    pub input: str
+    pub output: str
 }
 
 @derive(Eq, Show)
@@ -107,6 +125,8 @@ pub enum CliCommand {
     Batch(BatchArgs)
     Compare(CompareArgs)
     Scrub(ScrubArgs)
+    Rectify(RectifyArgs)
+    CropScreenshot(CropScreenshotArgs)
     Url(UrlArgs)
     Bench(BenchArgs)
     Serve(ServeArgs)
@@ -121,10 +141,12 @@ pub fn usage_text() -> str {
 image-provenance (${prov_types.APP_VERSION}) — local-first, zero-JS image provenance inspector
 
 Usage:
-  image-provenance inspect <file> [--json | --md | --text] [--deep] [--reveal-sensitive] [--trust-pem <path>]
+  image-provenance inspect <file> [--json | --md | --html | --text] [--deep] [--reveal-sensitive] [--trust-pem <path>] [--verdict-card <out.svg>] [--maps-dir <dir>]
   image-provenance batch <file1> [file2 ...] [--csv | --json] [--deep] [--trust-pem <path>]
-  image-provenance compare <fileA> <fileB> [--json] [--deep] [--trust-pem <path>]
+  image-provenance compare <fileA> <fileB> [--json] [--deep] [--trust-pem <path>] [--diff-png <out.png>] [--gain 1|5|15]
   image-provenance scrub <input> <output> [--mode lossless|reencode] [--keep-color-profile] [--format png|jpeg] [--quality <50-100>]
+  image-provenance rectify <file> <out.png> [--weights <path>]
+  image-provenance crop-screenshot <file> <out.png>
   image-provenance url <url> [--json]
   image-provenance bench [--runs N] [--mode parity|c2pa|deep] [--trust-pem <path>] [--json] [files...]
   image-provenance serve [--host 127.0.0.1] [--port 8080] [--trust-pem <path>] [--examples-dir <path>]
@@ -133,7 +155,7 @@ Usage:
 
 Notes:
   - Exact received bytes are preserved unmodified; local checks make zero network requests.
-  - Default output and --json strictly redact GPS coordinates, prompts, and personal metadata.
+  - Default output, --json, --html, and --verdict-card strictly redact GPS coordinates, prompts, and personal metadata.
   - Use --reveal-sensitive with --text or --md for explicit opt-in local-only reveal.
 """
 }
@@ -191,6 +213,8 @@ priv fn parse_inspect_args(args: [str]) -> Result<CliCommand, str> {
     let deep = false
     let reveal_sensitive = false
     let trust_pem: Option<str> = .None
+    let verdict_card: Option<str> = .None
+    let maps_dir: Option<str> = .None
     let after_dd = false
 
     let i = 1u64
@@ -211,6 +235,9 @@ priv fn parse_inspect_args(args: [str]) -> Result<CliCommand, str> {
             } else if flag == "--md" || flag == "--markdown" {
                 if inline_val.is_some() { return .Err("$flag does not take a value") }
                 format = .Markdown
+            } else if flag == "--html" {
+                if inline_val.is_some() { return .Err("$flag does not take a value") }
+                format = .Html
             } else if flag == "--text" {
                 if inline_val.is_some() { return .Err("$flag does not take a value") }
                 format = .Text
@@ -224,6 +251,14 @@ priv fn parse_inspect_args(args: [str]) -> Result<CliCommand, str> {
                 let v = take_flag_value(args, flag, inline_val, mut i)?
                 if v.trim().is_empty() { return .Err("--trust-pem requires a non-empty path") }
                 trust_pem = .Some(move v)
+            } else if flag == "--verdict-card" {
+                let v = take_flag_value(args, flag, inline_val, mut i)?
+                if v.trim().is_empty() { return .Err("--verdict-card requires a non-empty output SVG path") }
+                verdict_card = .Some(move v)
+            } else if flag == "--maps-dir" {
+                let v = take_flag_value(args, flag, inline_val, mut i)?
+                if v.trim().is_empty() { return .Err("--maps-dir requires a non-empty output directory path") }
+                maps_dir = .Some(move v)
             } else {
                 return .Err("unknown inspect option '$raw'")
             }
@@ -245,6 +280,8 @@ priv fn parse_inspect_args(args: [str]) -> Result<CliCommand, str> {
         deep
         reveal_sensitive
         trust_pem: move trust_pem
+        verdict_card: move verdict_card
+        maps_dir: move maps_dir
     }))
 }
 
@@ -305,6 +342,8 @@ priv fn parse_compare_args(args: [str]) -> Result<CliCommand, str> {
     let json = false
     let deep = false
     let trust_pem: Option<str> = .None
+    let diff_png: Option<str> = .None
+    let gain = 5u32
     let after_dd = false
 
     let i = 1u64
@@ -329,6 +368,17 @@ priv fn parse_compare_args(args: [str]) -> Result<CliCommand, str> {
                 let v = take_flag_value(args, flag, inline_val, mut i)?
                 if v.trim().is_empty() { return .Err("--trust-pem requires a non-empty path") }
                 trust_pem = .Some(move v)
+            } else if flag == "--diff-png" {
+                let v = take_flag_value(args, flag, inline_val, mut i)?
+                if v.trim().is_empty() { return .Err("--diff-png requires a non-empty output PNG path") }
+                diff_png = .Some(move v)
+            } else if flag == "--gain" {
+                let v = take_flag_value(args, flag, inline_val, mut i)?
+                let g = parse_u64_strict(v, "--gain")?
+                if g != 1u64 && g != 5u64 && g != 15u64 {
+                    return .Err("--gain must be 1, 5, or 15")
+                }
+                gain = g.to_u32()
             } else {
                 return .Err("unknown compare option '$raw'")
             }
@@ -347,6 +397,8 @@ priv fn parse_compare_args(args: [str]) -> Result<CliCommand, str> {
         json
         deep
         trust_pem: move trust_pem
+        diff_png: move diff_png
+        gain
     }))
 }
 
@@ -420,6 +472,80 @@ priv fn parse_scrub_args(args: [str]) -> Result<CliCommand, str> {
         keep_color_profile
         format
         quality
+    }))
+}
+
+priv fn parse_rectify_args(args: [str]) -> Result<CliCommand, str> {
+    let pos: Vec<str> = []
+    let weights: Option<str> = .None
+    let after_dd = false
+
+    let i = 1u64
+    while i < args.len() {
+        let raw = args[i]
+        if !after_dd && raw == "--" {
+            after_dd = true
+            i = i + 1u64
+            continue
+        }
+        if !after_dd && raw.starts_with("-") {
+            let (flag, inline_val) = split_flag_eq(raw)
+            if flag == "--help" || flag == "-h" {
+                return .Ok(.Help)
+            } else if flag == "--weights" {
+                let v = take_flag_value(args, flag, inline_val, mut i)?
+                if v.trim().is_empty() { return .Err("--weights requires a non-empty path") }
+                weights = .Some(move v)
+            } else {
+                return .Err("unknown rectify option '$raw'")
+            }
+        } else {
+            pos.push(raw.clone())
+        }
+        i = i + 1u64
+    }
+
+    if pos.len() != 2u64 {
+        return .Err("rectify requires <file> <out.png>")
+    }
+    .Ok(.Rectify(RectifyArgs {
+        input: pos[0u64].clone()
+        output: pos[1u64].clone()
+        weights: move weights
+    }))
+}
+
+priv fn parse_crop_screenshot_args(args: [str]) -> Result<CliCommand, str> {
+    let pos: Vec<str> = []
+    let after_dd = false
+
+    let i = 1u64
+    while i < args.len() {
+        let raw = args[i]
+        if !after_dd && raw == "--" {
+            after_dd = true
+            i = i + 1u64
+            continue
+        }
+        if !after_dd && raw.starts_with("-") {
+            let (flag, _) = split_flag_eq(raw)
+            if flag == "--help" || flag == "-h" {
+                return .Ok(.Help)
+            } else {
+                return .Err("unknown crop-screenshot option '$raw'")
+            }
+        } else {
+            pos.push(raw.clone())
+        }
+        i = i + 1u64
+    }
+
+    if pos.len() != 2u64 {
+        return .Err("crop-screenshot requires <file> <out.png>")
+    }
+    .Ok(.CropScreenshot(CropScreenshotArgs {
+        input: pos[0u64].clone()
+        output: pos[1u64].clone()
     }))
 }
 
@@ -592,6 +718,12 @@ pub fn parse_cli_args(args: [str]) -> Result<CliCommand, str> {
     }
     if cmd == "scrub" {
         return parse_scrub_args(args)
+    }
+    if cmd == "rectify" {
+        return parse_rectify_args(args)
+    }
+    if cmd == "crop-screenshot" {
+        return parse_crop_screenshot_args(args)
     }
     if cmd == "url" {
         return parse_url_args(args)

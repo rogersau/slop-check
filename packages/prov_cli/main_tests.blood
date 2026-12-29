@@ -549,6 +549,7 @@ test "e2e 32-fixture parity: fast local pipeline and prod-anchor C2PA pipeline m
         let jpeg_fp_count = 0u32
         let gps_count = 0u32
         let prompt_file_count = 0u32
+        let phash_populated_count = 0u32
 
         for idx in 0u64..cases.len() {
             let c = cases[idx]
@@ -582,6 +583,8 @@ test "e2e 32-fixture parity: fast local pipeline and prod-anchor C2PA pipeline m
             assert parity_res.report.privacy_summary.risk_level == c.privacy_risk
             assert parity_res.report.generator_attribution.status == c.gen_status
             assert parity_res.report.c2pa_report is .None
+            assert parity_res.report.perceptual_hashes is .None
+            assert parity_res.report.watermark_report is .None
 
             if parity_res.report.image_info is .Some(info) {
                 assert info.format == c.format
@@ -640,19 +643,40 @@ test "e2e 32-fixture parity: fast local pipeline and prod-anchor C2PA pipeline m
             } else {
                 std.r#test.fail_msg("missing c2pa_report in FullWithC2pa mode on ${c.path}")
             }
+            // Default `inspect` (FullWithC2pa) populates watermarks on every fixture & perceptual hashes
+            // on every decodable image (<= 16 MP, non-AVIF, valid pixel bitstream).
+            assert c2pa_res.report.watermark_report.is_some()
+            if c2pa_res.report.perceptual_hashes.is_some() {
+                phash_populated_count = phash_populated_count + 1u32
+            }
+            if !c.preview_ok || c.format == .Avif {
+                assert c2pa_res.report.perceptual_hashes is .None
+            }
+            if c.path.starts_with("public/examples/")
+                || c.path == "tests/fixtures/images/no-manifest.png"
+                || c.path == "tests/fixtures/images/jpeg-stripped-1080.jpg"
+                || c.path == "tests/fixtures/images/png-retina-screenshot.png"
+            {
+                assert c2pa_res.report.perceptual_hashes.is_some()
+            }
 
-            // (C) Redaction & negative-caveat invariants across JSON / Text / Markdown
+            // (C) Redaction & negative-caveat invariants across JSON / Text / Markdown / HTML
             let json_out = render_inspect_output(c2pa_res, .Json, false)
             let text_out = render_inspect_output(c2pa_res, .Text, false)
             let md_out = render_inspect_output(c2pa_res, .Markdown, false)
+            let html_out = render_inspect_output(c2pa_res, .Html, false)
             assert json_out.contains(prov_types.NEGATIVE_CAVEAT)
             assert text_out.contains(prov_types.NEGATIVE_CAVEAT)
             assert md_out.contains(prov_types.NEGATIVE_CAVEAT)
+            assert html_out.contains("<!doctype html>")
+            assert html_out.contains(prov_types.NEGATIVE_CAVEAT)
+            assert !html_out.contains("<script")
 
             for secret in c.redaction_secrets {
                 assert !json_out.contains(secret)
                 assert !text_out.contains(secret)
                 assert !md_out.contains(secret)
+                assert !html_out.contains(secret)
             }
         }
 
@@ -663,6 +687,7 @@ test "e2e 32-fixture parity: fast local pipeline and prod-anchor C2PA pipeline m
         assert jpeg_fp_count == 10u32
         assert gps_count == 1u32
         assert prompt_file_count == 6u32
+        assert phash_populated_count >= 18u32
     }
 }
 
@@ -960,6 +985,13 @@ test "cli arg parser: all subcommands, flags, inline values, and error rejection
     assert parse_cli_args(["-V"]) == .Ok(.Version)
     assert version_text().contains("0.1.0-blood")
     assert usage_text().contains("inspect")
+    assert usage_text().contains("--html")
+    assert usage_text().contains("--verdict-card")
+    assert usage_text().contains("--maps-dir")
+    assert usage_text().contains("--diff-png")
+    assert usage_text().contains("--gain")
+    assert usage_text().contains("rectify")
+    assert usage_text().contains("crop-screenshot")
     assert usage_text().contains("bench")
 
     // inspect
@@ -974,6 +1006,12 @@ test "cli arg parser: all subcommands, flags, inline values, and error rejection
         reveal_sensitive: true
         trust_pem: .Some("custom.pem")
     }))
+    assert parse_cli_args(["inspect", "a.png", "--html", "--verdict-card", "card.svg", "--maps-dir=maps"]) == .Ok(.Inspect(InspectArgs {
+        file: "a.png"
+        format: .Html
+        verdict_card: .Some("card.svg")
+        maps_dir: .Some("maps")
+    }))
     assert parse_cli_args(["inspect", "--md", "a.png"]) == .Ok(.Inspect(InspectArgs {
         file: "a.png"
         format: .Markdown
@@ -981,6 +1019,8 @@ test "cli arg parser: all subcommands, flags, inline values, and error rejection
     assert parse_cli_args(["inspect"]).is_err()
     assert parse_cli_args(["inspect", "a.png", "b.png"]).is_err()
     assert parse_cli_args(["inspect", "a.png", "--bogus"]).is_err()
+    assert parse_cli_args(["inspect", "a.png", "--verdict-card"]).is_err()
+    assert parse_cli_args(["inspect", "a.png", "--maps-dir="]).is_err()
 
     // batch
     assert parse_cli_args(["batch", "a.png", "b.jpg", "--json", "--deep"]) == .Ok(.Batch(BatchArgs {
@@ -1000,8 +1040,43 @@ test "cli arg parser: all subcommands, flags, inline values, and error rejection
         file_b: "b.jpg"
         json: true
         deep: true
+        gain: 5u32
     }))
+    assert parse_cli_args(["compare", "a.jpg", "b.jpg", "--diff-png", "diff.png", "--gain", "15"]) == .Ok(.Compare(CompareArgs {
+        file_a: "a.jpg"
+        file_b: "b.jpg"
+        diff_png: .Some("diff.png")
+        gain: 15u32
+    }))
+    assert parse_cli_args(["compare", "a.jpg", "b.jpg", "--diff-png=d.png", "--gain=1"]) == .Ok(.Compare(CompareArgs {
+        file_a: "a.jpg"
+        file_b: "b.jpg"
+        diff_png: .Some("d.png")
+        gain: 1u32
+    }))
+    assert parse_cli_args(["compare", "a.jpg", "b.jpg", "--gain", "7"]).is_err()
     assert parse_cli_args(["compare", "only-one.jpg"]).is_err()
+
+    // rectify
+    assert parse_cli_args(["rectify", "poster.jpg", "out.png"]) == .Ok(.Rectify(RectifyArgs {
+        input: "poster.jpg"
+        output: "out.png"
+    }))
+    assert parse_cli_args(["rectify", "poster.jpg", "out.png", "--weights=custom.bin"]) == .Ok(.Rectify(RectifyArgs {
+        input: "poster.jpg"
+        output: "out.png"
+        weights: .Some("custom.bin")
+    }))
+    assert parse_cli_args(["rectify", "only-one.jpg"]).is_err()
+    assert parse_cli_args(["rectify", "a.jpg", "b.png", "--weights"]).is_err()
+
+    // crop-screenshot
+    assert parse_cli_args(["crop-screenshot", "shot.png", "cropped.png"]) == .Ok(.CropScreenshot(CropScreenshotArgs {
+        input: "shot.png"
+        output: "cropped.png"
+    }))
+    assert parse_cli_args(["crop-screenshot", "only-one.png"]).is_err()
+    assert parse_cli_args(["crop-screenshot", "a.png", "b.png", "--bogus"]).is_err()
 
     // scrub
     assert parse_cli_args(["scrub", "in.jpg", "out.jpg", "--mode", "lossless", "--keep-color-profile"]) == .Ok(.Scrub(ScrubArgs {
@@ -1303,6 +1378,582 @@ test "bench subcommand: monotonic Clock benchmark across parity, c2pa, and deep 
             assert run_cli(["--help"]) == 0u8
             assert run_cli(["inspect", "public/examples/signed-photo.jpg", "--json"]) == 0u8
             assert run_cli(["inspect", "public/examples/signed-photo.jpg", "--trust-pem", "does-not-exist.pem"]) == 1u8
+        }
+    }
+}
+
+// ============================================================================
+// 5. Bucket 1 CLI E2E Tests: --html, --verdict-card, --maps-dir, --diff-png,
+//    rectify, crop-screenshot, eval_epoch_secs, and Deep Dead-Wiring Closure
+// ============================================================================
+
+priv fn is_png_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 16u64
+        && bytes[0u64] == 0x89u8
+        && bytes[1u64] == 0x50u8
+        && bytes[2u64] == 0x4Eu8
+        && bytes[3u64] == 0x47u8
+        && bytes[4u64] == 0x0Du8
+        && bytes[5u64] == 0x0Au8
+        && bytes[6u64] == 0x1Au8
+        && bytes[7u64] == 0x0Au8
+}
+
+priv fn clamp_u8_test(v: f64) -> u8 {
+    if v <= 0.0 {
+        0u8
+    } else if v >= 255.0 {
+        255u8
+    } else {
+        std.f64.round(v).to_u8()
+    }
+}
+
+priv fn build_synthetic_phone_screenshot_png() -> Vec<u8> fails { image.Error } {
+    let w = 320u64
+    let h = 680u64
+    let pix: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let rng = 998877u64
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let r = 16u8
+            let g = 18u8
+            let b = 22u8
+            if (y >= 14u64 && y <= 24u64) || (y >= 62u64 && y <= 74u64) {
+                if (x >= 20u64 && x <= 300u64) && ((x / 8u64) & 1u64) == 0u64 && (x % 36u64) < 20u64 {
+                    r = 235u8
+                    g = 235u8
+                    b = 240u8
+                }
+            }
+            if y >= 136u64 && y < 496u64 && x >= 16u64 && x < 304u64 {
+                rng = (rng * 1_664_525u64 + 1_013_904_223u64) & 0xFFFF_FFFFu64
+                let n = ((rng >> 18u64) & 31u64).to_f64()
+                let xf = (x - 16u64).to_f64() / 288.0
+                let yf = (y - 136u64).to_f64() / 360.0
+                r = clamp_u8_test(75.0 + 135.0 * xf + 25.0 * std.f64.sin(yf * 8.0) + n)
+                g = clamp_u8_test(60.0 + 120.0 * yf + 30.0 * std.f64.cos(xf * 7.0) + n)
+                b = clamp_u8_test(185.0 - 110.0 * xf + 20.0 * std.f64.sin((xf + yf) * 6.0) + n)
+            }
+            if (y >= 530u64 && y <= 544u64) || (y >= 625u64 && y <= 639u64) {
+                if (x >= 24u64 && x <= 296u64) && ((x / 10u64) & 1u64) == 0u64 && (x % 42u64) < 22u64 {
+                    r = 225u8
+                    g = 225u8
+                    b = 232u8
+                }
+            }
+            pix.push(r)
+            pix.push(g)
+            pix.push(b)
+            pix.push(255u8)
+        }
+    }
+    let img = image.Image { w: 320u32, h: 680u32, pixels: move pix }
+    image.png_encode(img)?
+}
+
+priv fn build_synthetic_cmyk_recapture_png() -> Vec<u8> fails { image.Error } {
+    let w = 320u64
+    let h = 320u64
+    let pix: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let freq = 0.19
+    let a15 = (15.0 * std.f64.PI) / 180.0
+    let a45 = (45.0 * std.f64.PI) / 180.0
+    let a75 = (75.0 * std.f64.PI) / 180.0
+    let tau = 2.0 * std.f64.PI
+
+    for y in 0u64..h {
+        let yf = y.to_f64()
+        for x in 0u64..w {
+            let xf = x.to_f64()
+            let ramp = 18.0 * (xf / w.to_f64() - 0.5) + 12.0 * (yf / h.to_f64() - 0.5)
+            let base = 128.0 + 48.0 * std.f64.sin(xf * 0.03) * std.f64.cos(yf * 0.03) + ramp
+            let k_dot = 26.0 * std.f64.cos(tau * freq * (xf * std.f64.cos(a45) + yf * std.f64.sin(a45)))
+            let cb_dot = 24.0 * std.f64.cos(tau * freq * (xf * std.f64.cos(a15) + yf * std.f64.sin(a15)))
+            let cr_dot = 24.0 * std.f64.cos(tau * freq * (xf * std.f64.cos(a75) + yf * std.f64.sin(a75)))
+            let yv = std.num.clamp<f64>(base + k_dot, 22.0, 232.0)
+            pix.push(clamp_u8_test(yv + 1.402 * cr_dot))
+            pix.push(clamp_u8_test(yv - 0.344136 * cb_dot - 0.714136 * cr_dot))
+            pix.push(clamp_u8_test(yv + 1.772 * cb_dot))
+            pix.push(255u8)
+        }
+    }
+    let img = image.Image { w: 320u32, h: 320u32, pixels: move pix }
+    image.png_encode(img)?
+}
+
+priv fn build_synthetic_poster_on_wall_png() -> Vec<u8> fails { image.Error } {
+    let w = 320u32
+    let h = 240u32
+    let pix: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u64..h.to_u64() {
+        for x in 0u64..w.to_u64() {
+            let in_poster = x >= 60u64 && x < 260u64 && y >= 36u64 && y < 204u64
+            if in_poster {
+                let in_art = x >= 80u64 && x < 240u64 && y >= 56u64 && y < 184u64
+                if in_art {
+                    let xf = (x - 80u64).to_f64()
+                    let yf = (y - 56u64).to_f64()
+                    let r = clamp_u8_test(110.0 + 70.0 * std.f64.sin(xf * 0.08))
+                    let g = clamp_u8_test(100.0 + 70.0 * std.f64.cos(yf * 0.08))
+                    let b = clamp_u8_test(160.0 - 40.0 * std.f64.sin((xf + yf) * 0.05))
+                    pix.push(r)
+                    pix.push(g)
+                    pix.push(b)
+                } else {
+                    pix.push(240u8)
+                    pix.push(238u8)
+                    pix.push(232u8)
+                }
+            } else {
+                pix.push(36u8)
+                pix.push(38u8)
+                pix.push(44u8)
+            }
+            pix.push(255u8)
+        }
+    }
+    let img = image.Image { w, h, pixels: move pix }
+    image.png_encode(img)?
+}
+
+/// Injects an EXIF APP1 block with an embedded IFD1 JPEG thumbnail into an existing JPEG.
+priv fn build_jpeg_with_embedded_exif_thumb(base_jpeg: [u8], thumb_jpeg: [u8]) -> Vec<u8> {
+    let tiff = std.bytes.Bytes.new()
+    // Little-endian TIFF header ("II", 42, IFD0 offset = 8)
+    tiff.push_byte(0x49u8)
+    tiff.push_byte(0x49u8)
+    tiff.push_u16_le(42u16)
+    tiff.push_u32_le(8u32)
+    // IFD0: 1 entry (Orientation = 1), next IFD1 offset = 8 + 2 + 12 + 4 = 26
+    tiff.push_u16_le(1u16)
+    tiff.push_u16_le(0x0112u16)
+    tiff.push_u16_le(3u16)
+    tiff.push_u32_le(1u32)
+    tiff.push_u16_le(1u16)
+    tiff.push_u16_le(0u16)
+    tiff.push_u32_le(26u32)
+    // IFD1 at offset 26: 2 entries (JPEGInterchangeFormat=0x0201, JPEGInterchangeFormatLength=0x0202)
+    // Thumb data begins at 26 + 2 + 24 + 4 = 56
+    let thumb_off = 56u32
+    let thumb_len = thumb_jpeg.len().to_u32()
+    tiff.push_u16_le(2u16)
+    tiff.push_u16_le(0x0201u16)
+    tiff.push_u16_le(4u16)
+    tiff.push_u32_le(1u32)
+    tiff.push_u32_le(thumb_off)
+    tiff.push_u16_le(0x0202u16)
+    tiff.push_u16_le(4u16)
+    tiff.push_u32_le(1u32)
+    tiff.push_u32_le(thumb_len)
+    tiff.push_u32_le(0u32)
+    tiff.push_bytes(thumb_jpeg)
+    let tiff_vec = std.bytes.Bytes.into_vec(move tiff)
+
+    let out = std.bytes.Bytes.with_capacity(base_jpeg.len() + tiff_vec.len() + 12u64)
+    // SOI
+    out.push_byte(0xFFu8)
+    out.push_byte(0xD8u8)
+    // APP1 EXIF segment
+    let seg_len = (2u64 + 6u64 + tiff_vec.len()).to_u16()
+    out.push_byte(0xFFu8)
+    out.push_byte(0xE1u8)
+    out.push_u16_be(seg_len)
+    out.push_str("Exif")
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_bytes(tiff_vec.view_of())
+    // Rest of base JPEG after SOI
+    if base_jpeg.len() > 2u64 {
+        out.push_bytes(base_jpeg[2u64..base_jpeg.len()])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "e2e C2PA eval_epoch_secs & verified sigTst precedence in pipeline" {
+    provide { std.sys.SystemFs } {
+        let test_pem = std.sys.Fs.read("tests/fixtures/trust/test-roots.pem")?
+        let test_snap = trust_snapshot_from_pem(test_pem.view_of(), "tests/fixtures/trust/test-roots.pem")
+
+        // 1. ai-claim-test-root.png (valid 2022..2030, no sigTst):
+        //    valid in 2026 -> Trusted; expired in 2031 -> Invalid with signingCredential.expired!
+        let ai_img = std.sys.Fs.read("tests/fixtures/images/ai-claim-test-root.png")?
+        let o_2026 = full_with_c2pa_options()
+        o_2026.trust_snapshot = .Some(test_snap.clone())
+        o_2026.eval_epoch_secs = .Some(1_798_500_000i64)
+        let r_2026 = match analyze_image_bytes(ai_img.view_of(), test_pem.view_of(), o_2026) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        if r_2026.report.c2pa_report is .Some(c) {
+            assert c.trust_status == .Trusted
+        } else { assert false }
+
+        let o_2031 = full_with_c2pa_options()
+        o_2031.trust_snapshot = .Some(test_snap.clone())
+        o_2031.eval_epoch_secs = .Some(1_924_992_000i64)
+        let r_2031 = match analyze_image_bytes(ai_img.view_of(), test_pem.view_of(), o_2031) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        if r_2031.report.c2pa_report is .Some(c) {
+            assert c.trust_status == .Invalid
+            let saw_expired = false
+            for code in c.validation_codes.failure {
+                if code == "signingCredential.expired" { saw_expired = true }
+            }
+            assert saw_expired
+        } else { assert false }
+
+        // 2. signed-photo.jpg (verified RFC 3161 sigTst from 2023): overrides eval_epoch_secs = 2035!
+        let sp_img = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+        let o_2035 = full_with_c2pa_options()
+        o_2035.trust_snapshot = .Some(move test_snap)
+        o_2035.eval_epoch_secs = .Some(2_051_222_400i64)
+        let r_2035 = match analyze_image_bytes(sp_img.view_of(), test_pem.view_of(), o_2035) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        if r_2035.report.c2pa_report is .Some(c) {
+            assert c.trust_status == .Trusted
+            let saw_ts = false
+            for code in c.validation_codes.success {
+                if code == "timeStamp.validated" { saw_ts = true }
+            }
+            assert saw_ts
+        } else { assert false }
+    }
+}
+
+test "e2e deep pipeline dead-wiring closure: channels, copy-move, PosterQuadNet, real RecaptureContext & ScreenshotContext" {
+    provide { std.sys.SystemFs } {
+        let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
+        let weights = load_optional_poster_quad_weights(.None)
+        assert weights.is_some()
+
+        // 1. signed-photo.jpg with bundled poster-quad-v1.bin weights
+        let sp = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+        let opts_sp = full_with_deep_forensics_options()
+        opts_sp.poster_quad_weights = weights.clone()
+        let res_sp = match analyze_image_bytes(sp.view_of(), prod_pem.view_of(), opts_sp) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert res_sp.report.perceptual_hashes.is_some()
+        assert res_sp.report.watermark_report.is_some()
+        assert res_sp.report.pixel_forensics.is_some()
+        assert res_sp.channel_forensics.is_some()
+        assert res_sp.copy_move.is_some()
+        assert res_sp.recapture.is_some()
+        assert res_sp.screenshot_crop.is_some()
+        assert res_sp.poster_quad.is_some()
+
+        // 2. Graceful fallback when poster-quad weights are absent
+        let opts_no_w = full_with_deep_forensics_options()
+        opts_no_w.poster_quad_weights = .None
+        let res_no_w = match analyze_image_bytes(sp.view_of(), prod_pem.view_of(), opts_no_w) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert res_no_w.poster_quad is .None
+        assert res_no_w.channel_forensics.is_some()
+        assert res_no_w.copy_move.is_some()
+        assert res_no_w.recapture.is_some()
+        assert res_no_w.screenshot_crop.is_some()
+
+        // 3. Synthetic CMYK halftone print recapture -> real RecaptureContext wired into Layer 3 fusion!
+        let cmyk_png = build_synthetic_cmyk_recapture_png()?
+        assert is_png_magic(cmyk_png.view_of())
+        let opts_rec = full_with_deep_forensics_options()
+        opts_rec.poster_quad_weights = weights.clone()
+        let res_rec = match analyze_image_bytes(cmyk_png.view_of(), prod_pem.view_of(), opts_rec) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        if res_rec.recapture is .Some(rc) {
+            assert rc.likelihood_tier == "likely-print-recapture"
+            assert rc.surface_classification == "likely-print"
+        } else { assert false }
+        let saw_recapture_layer = false
+        for layer in res_rec.report.signal_fusion.layers {
+            if layer.id == .PixelForensics {
+                assert layer.caveat.contains("Recapture cues describe the capture medium")
+                for dr in layer.detail_rows {
+                    if dr.label == "Capture medium" {
+                        saw_recapture_layer = true
+                    }
+                }
+            }
+        }
+        assert saw_recapture_layer
+
+        // 4. Synthetic phone social-feed screenshot -> real ScreenshotContext wired into Layer 3 fusion!
+        let shot_png = build_synthetic_phone_screenshot_png()?
+        assert is_png_magic(shot_png.view_of())
+        let opts_shot = full_with_deep_forensics_options()
+        opts_shot.poster_quad_weights = move weights
+        let res_shot = match analyze_image_bytes(shot_png.view_of(), prod_pem.view_of(), opts_shot) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        if res_shot.screenshot_crop is .Some(sc) {
+            assert sc.detected
+            assert sc.kind == "social-feed" || sc.kind == "mixed-chrome"
+        } else { assert false }
+        let saw_shot_layer = false
+        for layer in res_shot.report.signal_fusion.layers {
+            if layer.id == .PixelForensics {
+                assert layer.caveat.contains("Phone screenshots strip digital history")
+                for dr in layer.detail_rows {
+                    if dr.label == "Capture medium" {
+                        saw_shot_layer = true
+                    }
+                }
+            }
+        }
+        assert saw_shot_layer
+    }
+}
+
+test "e2e inspect --html, --verdict-card, and --maps-dir (PNG maps + EXIF thumbnail + zero GPS/prompt leakage)" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Null } {
+            let tmp = std.r#test.TempDir.with_prefix("prov-cli-exports")?
+            let base = tmp.path()
+            defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+            // 1. --html & --verdict-card on Leica GPS JPEG (even with --reveal-sensitive, zero GPS leaks!)
+            let leica_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+            let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
+            let leica_opts = full_with_c2pa_options()
+            leica_opts.reveal_sensitive = true
+            let leica_res = match analyze_image_bytes(leica_bytes.view_of(), prod_pem.view_of(), leica_opts) {
+                .Ok(r) => r
+                .Err(_) => { assert false; return }
+            }
+            let html_out = render_inspect_output(leica_res, .Html, true)
+            assert html_out.contains("<!doctype html>")
+            assert html_out.contains("@media print")
+            assert html_out.contains(prov_types.NEGATIVE_CAVEAT)
+            assert !html_out.contains("<script")
+            assert !html_out.contains("javascript:")
+            assert !html_out.contains("-33.868611")
+            assert !html_out.contains("151.209167")
+
+            // Prompt fixture in --html -> zero prompt text leakage
+            let prompt_bytes = std.sys.Fs.read("tests/fixtures/images/metadata-params.png")?
+            let prompt_res = match analyze_image_bytes(prompt_bytes.view_of(), prod_pem.view_of(), full_with_c2pa_options()) {
+                .Ok(r) => r
+                .Err(_) => { assert false; return }
+            }
+            let prompt_html = render_inspect_output(prompt_res, .Html, true)
+            assert prompt_html.contains("<!doctype html>")
+            assert !prompt_html.contains("__pwned")
+            assert !prompt_html.contains("<script")
+
+            // CLI run_cli: --html + --verdict-card + --maps-dir on signed-photo.jpg
+            let card_path = std.path.join(base, "verdict-card.svg")
+            let maps_path = std.path.join(base, "forensic-maps")
+            let rc1 = run_cli([
+                "inspect"
+                "public/examples/signed-photo.jpg"
+                "--html"
+                "--verdict-card"
+                card_path.clone()
+                "--maps-dir"
+                maps_path.clone()
+            ])
+            assert rc1 == 0u8
+
+            // Verify 1200x630 Swiss Verdict Card SVG written cleanly with zero JS and zero raw filenames
+            let svg_text = std.sys.Fs.read_text(card_path)?
+            assert svg_text.contains("<svg")
+            assert svg_text.contains("width=\"1200\"")
+            assert svg_text.contains("height=\"630\"")
+            assert svg_text.contains(prov_types.NEGATIVE_CAVEAT)
+            assert !svg_text.contains("<script")
+            assert !svg_text.contains("signed-photo.jpg")
+
+            // Verify Leica GPS verdict card never leaks GPS even when --reveal-sensitive is passed
+            let leica_card = std.path.join(base, "leica-card.svg")
+            let rc_leica = run_cli([
+                "inspect"
+                "tests/fixtures/images/jpeg-camera-leica-gps.jpg"
+                "--text"
+                "--reveal-sensitive"
+                "--verdict-card"
+                leica_card.clone()
+            ])
+            assert rc_leica == 0u8
+            let leica_svg = std.sys.Fs.read_text(leica_card)?
+            assert leica_svg.contains("width=\"1200\"")
+            assert !leica_svg.contains("-33.868611")
+            assert !leica_svg.contains("151.209167")
+
+            // Verify EVERY required crisp PNG forensic visual map file in --maps-dir!
+            let expected_pngs: Vec<str> = [
+                "ela.png"
+                "noise.png"
+                "fft.png"
+                "channel_r.png"
+                "channel_g.png"
+                "channel_b.png"
+                "channel_y.png"
+                "channel_cb.png"
+                "channel_cr.png"
+                "sobel.png"
+                "gradient.png"
+                "copy_move.png"
+                "ghost.png"
+                "levels_shadows.png"
+                "levels_midtones.png"
+                "levels_highlights.png"
+                "bitplane_0.png"
+                "bitplane_1.png"
+                "bitplane_2.png"
+                "bitplane_3.png"
+                "bitplane_4.png"
+                "bitplane_5.png"
+                "bitplane_6.png"
+                "bitplane_7.png"
+            ]
+            for fname in expected_pngs {
+                let fp = std.path.join(maps_path, fname)
+                assert std.sys.Fs.exists(fp)?
+                let png_bytes = std.sys.Fs.read(fp)?
+                assert is_png_magic(png_bytes.view_of())
+            }
+
+            // Verify exif_thumb.jpg is also written when an embedded EXIF thumbnail is present!
+            let stripped_jpg = std.sys.Fs.read("tests/fixtures/images/jpeg-stripped-1080.jpg")?
+            let small_thumb_jpg = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+            let with_thumb = build_jpeg_with_embedded_exif_thumb(stripped_jpg.view_of(), small_thumb_jpg.view_of())
+            let thumb_input = std.path.join(base, "with-exif-thumb.jpg")
+            std.sys.Fs.write(thumb_input, with_thumb)?
+            let maps_thumb_dir = std.path.join(base, "maps-with-thumb")
+            let rc_thumb = run_cli([
+                "inspect"
+                thumb_input
+                "--json"
+                "--maps-dir"
+                maps_thumb_dir.clone()
+            ])
+            assert rc_thumb == 0u8
+            let exif_thumb_out = std.path.join(maps_thumb_dir, "exif_thumb.jpg")
+            assert std.sys.Fs.exists(exif_thumb_out)?
+            let extracted_thumb = std.sys.Fs.read(exif_thumb_out)?
+            assert extracted_thumb.len() == small_thumb_jpg.len()
+            assert extracted_thumb[0u64] == 0xFFu8 && extracted_thumb[1u64] == 0xD8u8
+        }
+    }
+}
+
+test "e2e compare --diff-png --gain, rectify [--weights], and crop-screenshot subcommands" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Null } {
+            let tmp = std.r#test.TempDir.with_prefix("prov-cli-visual")?
+            let base = tmp.path()
+            defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+            // 1. compare --diff-png <out.png> --gain 15 (and --gain 1)
+            let diff_15 = std.path.join(base, "diff-15x.png")
+            let rc_cmp15 = run_cli([
+                "compare"
+                "public/examples/signed-photo.jpg"
+                "public/examples/unmarked-photo.png"
+                "--diff-png"
+                diff_15.clone()
+                "--gain"
+                "15"
+            ])
+            assert rc_cmp15 == 0u8
+            assert std.sys.Fs.exists(diff_15)?
+            let diff15_bytes = std.sys.Fs.read(diff_15)?
+            assert is_png_magic(diff15_bytes.view_of())
+
+            let diff_1 = std.path.join(base, "diff-1x.png")
+            let rc_cmp1 = run_cli([
+                "compare"
+                "public/examples/signed-photo.jpg"
+                "public/examples/unmarked-photo.png"
+                "--json"
+                "--diff-png"
+                diff_1.clone()
+                "--gain"
+                "1"
+            ])
+            assert rc_cmp1 == 0u8
+            let diff1_bytes = std.sys.Fs.read(diff_1)?
+            assert is_png_magic(diff1_bytes.view_of())
+            // Different gain produces distinct amplified heatmap pixels
+            assert prov_formats.sha256_hex(diff15_bytes.view_of()) != prov_formats.sha256_hex(diff1_bytes.view_of())
+
+            // 2. rectify <file> <out.png> (default bundled weights + explicit --weights + bad --weights rejection)
+            let poster_in = std.path.join(base, "poster-wall.png")
+            let poster_bytes = build_synthetic_poster_on_wall_png()?
+            assert is_png_magic(poster_bytes.view_of())
+            let poster_sha_before = prov_formats.sha256_hex(poster_bytes.view_of())
+            std.sys.Fs.write(poster_in, poster_bytes)?
+
+            let rect_out_default = std.path.join(base, "rectified-default.png")
+            let rc_rect1 = run_cli(["rectify", poster_in.clone(), rect_out_default.clone()])
+            assert rc_rect1 == 0u8
+            assert std.sys.Fs.exists(rect_out_default)?
+            let rect1_bytes = std.sys.Fs.read(rect_out_default)?
+            assert is_png_magic(rect1_bytes.view_of())
+            // Input file untouched
+            let poster_after = std.sys.Fs.read(poster_in)?
+            assert prov_formats.sha256_hex(poster_after.view_of()) == poster_sha_before
+
+            let rect_out_explicit = std.path.join(base, "rectified-explicit.png")
+            let rc_rect2 = run_cli([
+                "rectify"
+                poster_in.clone()
+                rect_out_explicit.clone()
+                "--weights"
+                DEFAULT_POSTER_QUAD_WEIGHTS_PATH
+            ])
+            assert rc_rect2 == 0u8
+            let rect2_bytes = std.sys.Fs.read(rect_out_explicit)?
+            assert is_png_magic(rect2_bytes.view_of())
+
+            // Explicit missing weights path fails closed (non-zero, no output written)
+            let rect_bad_out = std.path.join(base, "rectified-should-fail.png")
+            let rc_rect_bad = run_cli([
+                "rectify"
+                poster_in
+                rect_bad_out.clone()
+                "--weights"
+                "does-not-exist-weights.bin"
+            ])
+            assert rc_rect_bad == 1u8
+            assert !std.sys.Fs.exists(rect_bad_out)?
+
+            // 3. crop-screenshot <file> <out.png>: positive detection crops & writes valid PNG;
+            //    negative detection (normal camera photo) exits cleanly (0) without writing output!
+            let shot_in = std.path.join(base, "phone-shot.png")
+            let shot_bytes = build_synthetic_phone_screenshot_png()?
+            assert is_png_magic(shot_bytes.view_of())
+            std.sys.Fs.write(shot_in, shot_bytes)?
+
+            let shot_out = std.path.join(base, "phone-cropped.png")
+            let rc_crop_ok = run_cli(["crop-screenshot", shot_in, shot_out.clone()])
+            assert rc_crop_ok == 0u8
+            assert std.sys.Fs.exists(shot_out)?
+            let cropped_bytes = std.sys.Fs.read(shot_out)?
+            assert is_png_magic(cropped_bytes.view_of())
+            if prov_forensics.probe_dimensions(cropped_bytes.view_of()) is .Some((cw, ch)) {
+                assert cw > 0u32 && ch > 0u32
+                assert ch < 680u32
+            } else {
+                assert false
+            }
+
+            // Normal photo (no phone/social chrome): clean exit 0, no output file written
+            let no_crop_out = std.path.join(base, "not-a-screenshot.png")
+            let rc_crop_none = run_cli(["crop-screenshot", "public/examples/signed-photo.jpg", no_crop_out.clone()])
+            assert rc_crop_none == 0u8
+            assert !std.sys.Fs.exists(no_crop_out)?
         }
     }
 }

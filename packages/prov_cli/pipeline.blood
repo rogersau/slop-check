@@ -21,10 +21,15 @@ pub fn pipeline_mode_str(mode: PipelineMode) -> str {
     }
 }
 
+pub const DEFAULT_POSTER_QUAD_WEIGHTS_PATH: str = "assets/weights/poster-quad-v1.bin"
+
 pub struct PipelineOptions {
     pub mode: PipelineMode = .FullWithC2pa
     pub scan_id: str = "cli-local"
     pub scanned_at_utc: str = ""
+    /// Optional explicit UTC Unix epoch seconds for C2PA X.509 certificate validity checks.
+    /// Verified RFC 3161 `sigTst`/`sigTst2` timestamps inside the C2PA signature always take precedence.
+    pub eval_epoch_secs: Option<i64> = .None
     pub input_method: str = "file"
     pub include_perceptual_hashes: bool = false
     pub reveal_sensitive: bool = false
@@ -33,6 +38,9 @@ pub struct PipelineOptions {
     /// unless `reveal_sensitive` is explicitly true.
     pub bench_include_sensitive: bool = false
     pub trust_snapshot: Option<prov_types.C2paTrustSnapshot> = .None
+    /// Optional `PQNT` v1 PosterQuadNet-v1 weight bytes (`assets/weights/poster-quad-v1.bin`)
+    /// used in `FullWithDeepForensics` mode; falls back gracefully to Hough edge detection when absent.
+    pub poster_quad_weights: Option<Vec<u8>> = .None
 }
 
 pub fn fast_local_no_c2pa_options() -> PipelineOptions {
@@ -45,7 +53,7 @@ pub fn fast_local_no_c2pa_options() -> PipelineOptions {
 pub fn full_with_c2pa_options() -> PipelineOptions {
     PipelineOptions {
         mode: .FullWithC2pa
-        include_perceptual_hashes: false
+        include_perceptual_hashes: true
     }
 }
 
@@ -60,6 +68,116 @@ pub struct PipelineResult {
     pub report: prov_types.FullAnalysisReport
     pub sensitive: Option<prov_types.SensitiveLocalDetails> = .None
     pub can_preview: bool = true
+    pub channel_forensics: Option<prov_forensics.ChannelForensicsReport> = .None
+    pub copy_move: Option<prov_forensics.CopyMoveDetailedResult> = .None
+    pub recapture: Option<prov_forensics.RecaptureDetailedReport> = .None
+    pub screenshot_crop: Option<prov_forensics.ScreenshotCropResult> = .None
+    pub poster_quad: Option<prov_forensics.HybridPosterQuadResult> = .None
+}
+
+/// Returns current wall-clock UTC Unix epoch seconds via `std.sys.Clock`.
+pub fn current_utc_epoch_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+/// Best-effort loader for `assets/weights/poster-quad-v1.bin`.
+/// Returns `.None` gracefully if the weights file is absent or unreadable.
+pub fn load_optional_poster_quad_weights(path_opt: Option<str>) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let target = match path_opt {
+        .Some(p) => p.clone()
+        .None => DEFAULT_POSTER_QUAD_WEIGHTS_PATH
+    }
+    try {
+        let data = std.sys.Fs.read(target)?
+        if data.is_empty() {
+            .None
+        } else {
+            .Some(move data)
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn decode_bounded_for_deep_forensics(bytes: [u8]) -> Option<image.Image> {
+    let caps = image.Caps { max_pixels: prov_types.PREVIEW_PIXEL_LIMIT, max_chunks: 4096u64 }
+    let .Some(hdr) = image.probe(bytes, caps) else { return .None }
+    if hdr.w == 0u32 || hdr.h == 0u32 { return .None }
+    if hdr.w > prov_types.MAX_SIDE || hdr.h > prov_types.MAX_SIDE { return .None }
+    let pixels = hdr.w.to_u64() * hdr.h.to_u64()
+    if pixels > prov_types.PREVIEW_PIXEL_LIMIT || pixels > prov_types.MAX_PIXELS { return .None }
+    try {
+        let decoded = image.decode(bytes, caps)?
+        .Some(move decoded)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+}
+
+/// Maps `prov_forensics.RecaptureDetailedReport` into `prov_domain.RecaptureContext`
+/// for Layer 3 signal fusion (capture-medium context only — never an AI trigger).
+pub fn map_recapture_context(rc: prov_forensics.RecaptureDetailedReport) -> Option<prov_domain.RecaptureContext> {
+    let likelihood = if rc.likelihood_tier == "likely-print-recapture" {
+        prov_domain.RecaptureLikelihood.LikelyPrintRecapture
+    } else if rc.likelihood_tier == "possible-print-or-screen" {
+        prov_domain.RecaptureLikelihood.PossiblePrintOrScreen
+    } else {
+        prov_domain.RecaptureLikelihood.None
+    }
+    if likelihood == .None {
+        return .None
+    }
+    let surface = if rc.surface_classification == "likely-print" {
+        prov_domain.RecaptureSurface.LikelyPrint
+    } else if rc.surface_classification == "likely-screen" {
+        prov_domain.RecaptureSurface.LikelyScreen
+    } else if rc.surface_classification == "ambiguous-print-or-screen" {
+        prov_domain.RecaptureSurface.AmbiguousPrintOrScreen
+    } else {
+        prov_domain.RecaptureSurface.None
+    }
+    .Some(prov_domain.RecaptureContext {
+        likelihood
+        surface
+        summary: rc.summary.clone()
+        screen_vs_print_note: rc.screen_vs_print_note.clone()
+    })
+}
+
+/// Maps `prov_forensics.ScreenshotCropResult` into `prov_domain.ScreenshotContext`
+/// for Layer 3 signal fusion (capture-medium context only — never an AI trigger).
+pub fn map_screenshot_context(sc: prov_forensics.ScreenshotCropResult) -> Option<prov_domain.ScreenshotContext> {
+    if !sc.detected {
+        return .None
+    }
+    let layout_kind = if sc.kind == "letterbox" {
+        prov_domain.ScreenshotLayoutKind.Letterbox
+    } else if sc.kind == "social-feed" {
+        prov_domain.ScreenshotLayoutKind.SocialFeed
+    } else if sc.kind == "mixed-chrome" {
+        prov_domain.ScreenshotLayoutKind.MixedChrome
+    } else {
+        prov_domain.ScreenshotLayoutKind.None
+    }
+    .Some(prov_domain.ScreenshotContext {
+        detected: true
+        layout_kind
+        removed_area_fraction: sc.removed_area_fraction
+        summary: sc.summary.clone()
+    })
+}
+
+/// Returns true when container forensic context contains a screenshot delivery clue.
+pub fn has_screenshot_delivery_clue(fc: prov_types.ForensicContext) -> bool {
+    for clue in fc.delivery_clues {
+        if clue.id == "retina-screenshot" || clue.id == "screenshot" {
+            return true
+        }
+    }
+    false
 }
 
 /// Builds a `C2paTrustSnapshot` describing the loaded PEM bundle.
@@ -107,12 +225,34 @@ pub fn analyze_image_bytes(
                 .Some(s) => s.clone()
                 .None => trust_snapshot_from_pem(trust_pem_bytes, "local-pem")
             }
-            let (c2pa_rep, c2pa_chk) = prov_c2pa.check_c2pa_with_snapshot(
-                opts.scan_id,
-                bytes,
-                trust_pem_bytes,
-                snap,
-            )
+            let eval_epoch_opt: Option<i64> = match opts.eval_epoch_secs {
+                .Some(ep) => .Some(ep)
+                .None => if !opts.scanned_at_utc.is_empty() {
+                    try {
+                        let ts = std.time.parse_rfc3339(opts.scanned_at_utc)?
+                        .Some(ts.ns / 1_000_000_000i64)
+                    } catch {
+                        std.Malformed { .. } => .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            let (c2pa_rep, c2pa_chk) = match eval_epoch_opt {
+                .Some(ep) => prov_c2pa.check_c2pa_with_snapshot_at_time(
+                    opts.scan_id,
+                    bytes,
+                    trust_pem_bytes,
+                    snap,
+                    ep,
+                )
+                .None => prov_c2pa.check_c2pa_with_snapshot(
+                    opts.scan_id,
+                    bytes,
+                    trust_pem_bytes,
+                    snap,
+                )
+            }
             checks.push(move c2pa_chk)
             checks.push(move meta_check)
             .Some(move c2pa_rep)
@@ -129,21 +269,86 @@ pub fn analyze_image_bytes(
     let jpeg_fingerprint = prov_formats.inspect_jpeg_fingerprint(bytes)
     let exif_thumbnail = prov_forensics.analyze_exif_thumbnail(bytes)
 
+    let is_full = opts.mode == .FullWithC2pa || opts.mode == .FullWithDeepForensics
     let run_deep = opts.mode == .FullWithDeepForensics
-    let phash_opt: Option<prov_types.PerceptualHashes> = if run_deep || opts.include_perceptual_hashes {
+
+    // Default `inspect` (FullWithC2pa) & `--deep` compute perceptual hashes and detect watermarks
+    // (matching `prov_web` and `master:local.worker.ts`), while `FastLocalNoC2pa` stays pixel-free.
+    let phash_opt: Option<prov_types.PerceptualHashes> = if is_full || opts.include_perceptual_hashes {
         prov_forensics.compute_perceptual_hashes(bytes)
     } else {
         .None
     }
-    let watermark_opt: Option<prov_types.WatermarkReport> = if run_deep {
+    let watermark_opt: Option<prov_types.WatermarkReport> = if is_full {
         .Some(prov_forensics.detect_watermarks(bytes))
     } else {
         .None
     }
-    let pixel_opt: Option<prov_types.PixelForensicsReport> = if run_deep {
-        .Some(prov_forensics.analyze_pixel_forensics(bytes))
-    } else {
-        .None
+
+    let pixel_opt: Option<prov_types.PixelForensicsReport> = .None
+    let channel_opt: Option<prov_forensics.ChannelForensicsReport> = .None
+    let copy_move_opt: Option<prov_forensics.CopyMoveDetailedResult> = .None
+    let recapture_opt: Option<prov_forensics.RecaptureDetailedReport> = .None
+    let screenshot_opt: Option<prov_forensics.ScreenshotCropResult> = .None
+    let poster_quad_opt: Option<prov_forensics.HybridPosterQuadResult> = .None
+    let recapture_ctx: Option<prov_domain.RecaptureContext> = .None
+    let screenshot_ctx: Option<prov_domain.ScreenshotContext> = .None
+
+    if run_deep {
+        match decode_bounded_for_deep_forensics(bytes) {
+            .Some(decoded) => {
+                let pf = prov_forensics.analyze_pixel_forensics_from_image(
+                    decoded,
+                    prov_forensics.PixelForensicsSourceInfo {
+                        orig_bytes: bytes.len()
+                        format: .Some(image_info.format)
+                    },
+                )
+                let ch = prov_forensics.analyze_channel_forensics(decoded)
+                let cm = prov_forensics.detect_copy_move_detailed_from_image(decoded, .Medium)
+
+                let quad_roi: Option<prov_forensics.PosterQuad> = .None
+                if opts.poster_quad_weights is .Some(wbytes) {
+                    if !wbytes.is_empty() {
+                        if prov_forensics.infer_poster_quad_from_bytes(bytes, wbytes.view_of()) is .Some(hq) {
+                            if hq.detected {
+                                quad_roi = .Some(hq.quad)
+                            }
+                            poster_quad_opt = .Some(move hq)
+                        }
+                    }
+                }
+                if quad_roi.is_none() {
+                    let hough = prov_forensics.detect_poster_quad(decoded)
+                    if hough.detected {
+                        quad_roi = .Some(hough.quad)
+                    }
+                }
+
+                let rc = prov_forensics.analyze_recapture_detailed(decoded, quad_roi)
+                let is_likely_print = rc.likelihood_tier == "likely-print-recapture"
+                recapture_ctx = map_recapture_context(rc)
+
+                let sc_opts = prov_forensics.ScreenshotCropOptions {
+                    source_width: .Some(image_info.width)
+                    source_height: .Some(image_info.height)
+                    has_camera_exif: forensic_context.camera.is_some()
+                    has_screenshot_profile: has_screenshot_delivery_clue(forensic_context)
+                    recapture_likely_print: is_likely_print
+                }
+                let sc = prov_forensics.detect_screenshot_crop_from_image(decoded, sc_opts)
+                screenshot_ctx = map_screenshot_context(sc)
+
+                pixel_opt = .Some(move pf)
+                channel_opt = .Some(move ch)
+                copy_move_opt = move cm
+                recapture_opt = .Some(move rc)
+                screenshot_opt = .Some(move sc)
+            }
+            .None => {
+                pixel_opt = .Some(prov_forensics.analyze_pixel_forensics(bytes))
+            }
+        }
     }
 
     let sensitive_opt: Option<prov_types.SensitiveLocalDetails> = if opts.reveal_sensitive {
@@ -172,12 +377,19 @@ pub fn analyze_image_bytes(
         watermark_report: move watermark_opt
         perceptual_hashes: move phash_opt
         pixel_forensics: move pixel_opt
+        recapture: move recapture_ctx
+        screenshot_context: move screenshot_ctx
     })
 
     .Ok(PipelineResult {
         report: move report
         sensitive: move sensitive_opt
         can_preview: preview_ok
+        channel_forensics: move channel_opt
+        copy_move: move copy_move_opt
+        recapture: move recapture_opt
+        screenshot_crop: move screenshot_opt
+        poster_quad: move poster_quad_opt
     })
 }
 

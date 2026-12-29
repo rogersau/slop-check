@@ -10,5 +10,6 @@ Package {
         Dep { name: "prov_forensics" }
         Dep { name: "prov_domain" }
         Dep { name: "prov_web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood }
     ]
 }

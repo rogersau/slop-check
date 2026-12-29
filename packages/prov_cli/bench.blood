@@ -175,10 +175,16 @@ pub fn run_benchmark(
     }
     opts.scan_id = "bench"
     opts.scanned_at_utc = ""
+    opts.eval_epoch_secs = if mode == .Parity { .None } else { .Some(current_utc_epoch_secs()) }
     opts.input_method = "file"
     opts.reveal_sensitive = false
     opts.bench_include_sensitive = mode == .Parity
     opts.trust_snapshot = move trust_snap
+    opts.poster_quad_weights = if mode == .Deep {
+        load_optional_poster_quad_weights(.None)
+    } else {
+        .None
+    }
 
     // 1. Cold pass (timed both per-image and total)
     let summaries: Vec<BenchImageSummary> = Vec.with_capacity(count)
