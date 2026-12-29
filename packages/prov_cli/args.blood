@@ -110,6 +110,20 @@ pub struct BenchArgs {
 }
 
 @derive(Eq, Show)
+pub struct TuiArgs {
+    pub file: str
+    pub trust_pem: Option<str> = .None
+    pub weights: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct DoctorArgs {
+    pub json: bool = false
+    pub trust_pem: Option<str> = .None
+    pub weights: Option<str> = .None
+}
+
+@derive(Eq, Show)
 pub struct ServeArgs {
     pub host: str = "127.0.0.1"
     pub port: u16 = 8080u16
@@ -129,6 +143,8 @@ pub enum CliCommand {
     CropScreenshot(CropScreenshotArgs)
     Url(UrlArgs)
     Bench(BenchArgs)
+    Tui(TuiArgs)
+    Doctor(DoctorArgs)
     Serve(ServeArgs)
 }
 
@@ -149,6 +165,8 @@ Usage:
   image-provenance crop-screenshot <file> <out.png>
   image-provenance url <url> [--json]
   image-provenance bench [--runs N] [--mode parity|c2pa|deep] [--trust-pem <path>] [--json] [files...]
+  image-provenance tui <file> [--trust-pem <path>] [--weights <path>]
+  image-provenance doctor [--json] [--trust-pem <path>] [--weights <path>]
   image-provenance serve [--host 127.0.0.1] [--port 8080] [--trust-pem <path>] [--examples-dir <path>]
   image-provenance --help | -h
   image-provenance --version | -V
@@ -650,6 +668,89 @@ priv fn parse_bench_args(args: [str]) -> Result<CliCommand, str> {
     }))
 }
 
+priv fn parse_tui_args(args: [str]) -> Result<CliCommand, str> {
+    let file_opt: Option<str> = .None
+    let trust_pem: Option<str> = .None
+    let weights: Option<str> = .None
+    let after_dd = false
+
+    let i = 1u64
+    while i < args.len() {
+        let raw = args[i]
+        if !after_dd && raw == "--" {
+            after_dd = true
+            i = i + 1u64
+            continue
+        }
+        if !after_dd && raw.starts_with("-") {
+            let (flag, inline_val) = split_flag_eq(raw)
+            if flag == "--help" || flag == "-h" {
+                return .Ok(.Help)
+            } else if flag == "--trust-pem" {
+                let v = take_flag_value(args, flag, inline_val, mut i)?
+                if v.trim().is_empty() { return .Err("--trust-pem requires a non-empty path") }
+                trust_pem = .Some(move v)
+            } else if flag == "--weights" {
+                let v = take_flag_value(args, flag, inline_val, mut i)?
+                if v.trim().is_empty() { return .Err("--weights requires a non-empty path") }
+                weights = .Some(move v)
+            } else {
+                return .Err("unknown tui option '$raw'")
+            }
+        } else {
+            if file_opt.is_some() {
+                return .Err("unexpected extra argument '$raw' (tui takes exactly one <file>)")
+            }
+            file_opt = .Some(raw.clone())
+        }
+        i = i + 1u64
+    }
+
+    let .Some(file) = file_opt else {
+        return .Err("tui requires <file>")
+    }
+    .Ok(.Tui(TuiArgs {
+        file: move file
+        trust_pem: move trust_pem
+        weights: move weights
+    }))
+}
+
+priv fn parse_doctor_args(args: [str]) -> Result<CliCommand, str> {
+    let json = false
+    let trust_pem: Option<str> = .None
+    let weights: Option<str> = .None
+
+    let i = 1u64
+    while i < args.len() {
+        let raw = args[i]
+        let (flag, inline_val) = split_flag_eq(raw)
+        if flag == "--help" || flag == "-h" {
+            return .Ok(.Help)
+        } else if flag == "--json" {
+            if inline_val.is_some() { return .Err("$flag does not take a value") }
+            json = true
+        } else if flag == "--trust-pem" {
+            let v = take_flag_value(args, flag, inline_val, mut i)?
+            if v.trim().is_empty() { return .Err("--trust-pem requires a non-empty path") }
+            trust_pem = .Some(move v)
+        } else if flag == "--weights" {
+            let v = take_flag_value(args, flag, inline_val, mut i)?
+            if v.trim().is_empty() { return .Err("--weights requires a non-empty path") }
+            weights = .Some(move v)
+        } else {
+            return .Err("unknown doctor option '$raw'")
+        }
+        i = i + 1u64
+    }
+
+    .Ok(.Doctor(DoctorArgs {
+        json
+        trust_pem: move trust_pem
+        weights: move weights
+    }))
+}
+
 priv fn parse_serve_args(args: [str]) -> Result<CliCommand, str> {
     let host = "127.0.0.1"
     let port = 8080u16
@@ -730,6 +831,12 @@ pub fn parse_cli_args(args: [str]) -> Result<CliCommand, str> {
     }
     if cmd == "bench" {
         return parse_bench_args(args)
+    }
+    if cmd == "tui" {
+        return parse_tui_args(args)
+    }
+    if cmd == "doctor" {
+        return parse_doctor_args(args)
     }
     if cmd == "serve" {
         return parse_serve_args(args)

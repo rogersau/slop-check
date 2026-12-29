@@ -99,6 +99,9 @@ pub struct HealthPayload {
     pub schema_version: u32 = prov_types.SCHEMA_VERSION
     pub zero_js: bool = true
     pub remote_enabled: bool = false
+    pub avif_decode: bool = false
+    pub openssl_available: bool = false
+    pub openssl_version: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -182,9 +185,12 @@ pub struct NdjsonRemoteCompleteEvent {
     pub caveat: str = prov_types.NEGATIVE_CAVEAT
 }
 
-pub fn handle_health(remote_enabled: bool = false) -> http.Response {
-    let body = HealthPayload { remote_enabled }
+pub fn handle_health_payload(body: HealthPayload) -> http.Response {
     apply_security_headers(http.Response.json(200u16, body), API_CSP)
+}
+
+pub fn handle_health(remote_enabled: bool = false) -> http.Response {
+    handle_health_payload(HealthPayload { remote_enabled })
 }
 
 pub fn handle_api_capabilities_with_env(remote_env: RemoteProviderEnv, now_utc: str) -> http.Response {
@@ -701,7 +707,7 @@ pub fn handle_api_check(
     now_ns: u64,
     now_utc: str,
     now_epoch_ms: i64 = 0i64,
-) -> http.Response needs { http.Client } {
+) -> http.Response needs { http.Client, prov_avif.AvifSys } {
     let any_rem = any_remote_provider_available(state.remote_env)
 
     // 1. Exact Origin and Sec-Fetch-Site enforcement before reading body bytes.

@@ -225,22 +225,62 @@ pub fn encode_image_data_url(mime: str, bytes: [u8]) -> Option<html.Url> {
     }
 }
 
-priv fn decode_bounded_for_forensics(bytes: [u8]) -> Option<image.Image> {
-    let caps = image.Caps { max_pixels: prov_types.PREVIEW_PIXEL_LIMIT, max_chunks: 4096u64 }
-    let .Some(hdr) = image.probe(bytes, caps) else { return .None }
-    if hdr.w == 0u32 || hdr.h == 0u32 { return .None }
-    if hdr.w > prov_types.MAX_SIDE || hdr.h > prov_types.MAX_SIDE { return .None }
-    let pixels = hdr.w.to_u64() * hdr.h.to_u64()
-    if pixels > prov_types.PREVIEW_PIXEL_LIMIT || pixels > prov_types.MAX_PIXELS { return .None }
-    try {
-        let decoded = image.decode(bytes, caps)?
-        .Some(move decoded)
-    } catch {
-        err => {
-            let _ = err
-            .None
-        }
+priv fn decode_bounded_for_forensics(bytes: [u8]) -> Option<image.Image> needs { prov_avif.AvifSys } {
+    prov_avif.decode_any_image_with_avif(bytes, prov_types.PREVIEW_PIXEL_LIMIT)
+}
+
+priv fn render_visual_bundle_for_image(
+    bytes: [u8],
+    decoded: view image.Image,
+    format: prov_types.ImageFormat,
+) -> Option<prov_forensics.ForensicVisualBundle> {
+    if format != .Avif {
+        return prov_forensics.render_forensic_visual_bundle(bytes)
     }
+    let ela = prov_forensics.render_ela_map_from_image(decoded, prov_forensics.ELA_JPEG_QUALITY)
+    let .Some(noise) = prov_forensics.render_noise_map_from_image(decoded) else { return .None }
+    let .Some(fft) = prov_forensics.render_fft_map_from_image(decoded) else { return .None }
+    let histogram = prov_forensics.compute_channel_histogram_256(decoded)
+
+    let .Some(ch_r) = prov_forensics.render_color_channel_png(decoded, .R, .Grayscale, 1.0) else { return .None }
+    let .Some(ch_g) = prov_forensics.render_color_channel_png(decoded, .G, .Grayscale, 1.0) else { return .None }
+    let .Some(ch_b) = prov_forensics.render_color_channel_png(decoded, .B, .Grayscale, 1.0) else { return .None }
+    let .Some(ch_y) = prov_forensics.render_color_channel_png(decoded, .Y, .Grayscale, 1.0) else { return .None }
+    let .Some(ch_cb) = prov_forensics.render_color_channel_png(decoded, .Cb, .Isolated, 2.0) else { return .None }
+    let .Some(ch_cr) = prov_forensics.render_color_channel_png(decoded, .Cr, .Isolated, 2.0) else { return .None }
+
+    let bit_planes: Vec<prov_forensics.BitPlaneMap> = Vec.with_capacity(8u64)
+    for b in 0u8..8u8 {
+        let .Some(bp) = prov_forensics.render_bit_plane_png(decoded, b, .Luma) else { return .None }
+        bit_planes.push(move bp)
+    }
+
+    let .Some(sobel) = prov_forensics.render_sobel_edges_png(decoded, .None) else { return .None }
+    let .Some(grad_png) = prov_forensics.render_luminance_gradient_png(decoded) else { return .None }
+    let copy_move = prov_forensics.detect_copy_move_detailed_from_image(decoded, .Medium)
+    let jpeg_ghost = prov_forensics.compute_jpeg_ghost_sweep(bytes)
+    let .Some(level_sweep) = prov_forensics.render_level_sweep_from_image(decoded) else { return .None }
+
+    .Some(prov_forensics.ForensicVisualBundle {
+        width: noise.width
+        height: noise.height
+        ela: move ela
+        noise: move noise
+        fft: move fft
+        histogram: move histogram
+        channel_r_png: move ch_r
+        channel_g_png: move ch_g
+        channel_b_png: move ch_b
+        channel_y_png: move ch_y
+        channel_cb_png: move ch_cb
+        channel_cr_png: move ch_cr
+        bit_planes: move bit_planes
+        sobel: move sobel
+        luminance_gradient_png: move grad_png
+        copy_move: move copy_move
+        jpeg_ghost: move jpeg_ghost
+        level_sweep: move level_sweep
+    })
 }
 
 priv fn map_recapture_detailed_context(rc: prov_forensics.RecaptureDetailedReport) -> Option<prov_domain.RecaptureContext> {
@@ -302,7 +342,7 @@ pub fn run_local_inspection(
     scanned_at_utc: str,
     eval_epoch_secs: i64 = 0i64,
     poster_quad_weights: Option<[u8]> = .None,
-) -> Result<InspectionBundle, prov_types.ValidationError> {
+) -> Result<InspectionBundle, prov_types.ValidationError> needs { prov_avif.AvifSys } {
     // 1. Authoritative magic-byte & dimension validation before anything else.
     let info = prov_formats.validate_image_bytes(bytes)?
 
@@ -325,8 +365,23 @@ pub fn run_local_inspection(
         .Some(tb) => encode_image_data_url("image/jpeg", tb.view_of())
         .None => .None
     }
-    let phashes = prov_forensics.compute_perceptual_hashes(bytes)
-    let watermarks = prov_forensics.detect_watermarks(bytes)
+    let decoded_opt = decode_bounded_for_forensics(bytes)
+    let phashes: Option<prov_types.PerceptualHashes> = if info.format == .Avif {
+        match decoded_opt {
+            .Some(decoded) => prov_forensics.compute_perceptual_hashes_from_image(decoded)
+            .None => .None
+        }
+    } else {
+        prov_forensics.compute_perceptual_hashes(bytes)
+    }
+    let watermarks: prov_types.WatermarkReport = if info.format == .Avif {
+        match decoded_opt {
+            .Some(decoded) => prov_forensics.detect_watermarks_from_image(decoded)
+            .None => prov_forensics.detect_watermarks(bytes)
+        }
+    } else {
+        prov_forensics.detect_watermarks(bytes)
+    }
 
     let pixel_opt: Option<prov_types.PixelForensicsReport> = .None
     let channel_opt: Option<prov_forensics.ChannelForensicsReport> = .None
@@ -348,12 +403,18 @@ pub fn run_local_inspection(
         false
     }
 
-    // 4b. Bounded decode for geometry, recapture, screenshot crop, and optional deep visual forensics.
-    if decode_bounded_for_forensics(bytes) is .Some(decoded) {
+    // 4b. Bounded decode (including native libheif AV1 decode for coded AVIF) for geometry,
+    // recapture, screenshot crop, and optional deep visual forensics.
+    if decoded_opt is .Some(decoded) {
         // Hybrid PosterQuadNet (using bundled weights when present, graceful fallback to edge/Hough).
         let region_quad: Option<prov_forensics.PosterQuad> = match poster_quad_weights {
-            .Some(wb) => match prov_forensics.infer_poster_quad_from_bytes(bytes, wb) {
-                .Some(hq) => {
+            .Some(wb) => match prov_forensics.parse_poster_quad_weights(wb) {
+                .Some(parsed_w) => {
+                    let hq = prov_forensics.detect_poster_quad_hybrid(
+                        decoded,
+                        parsed_w,
+                        prov_forensics.PosterQuadNetOptions {},
+                    )
                     let q_opt: Option<prov_forensics.PosterQuad> = if hq.detected {
                         .Some(hq.quad)
                     } else {
@@ -432,7 +493,7 @@ pub fn run_local_inspection(
             channel_opt = .Some(move ch)
             copy_move_opt = .Some(move cm)
             recapture_opt = .Some(move rc)
-            visual_bundle_opt = prov_forensics.render_forensic_visual_bundle(bytes)
+            visual_bundle_opt = render_visual_bundle_for_image(bytes, decoded, info.format)
         }
     } else if opts.deep_forensics {
         pixel_opt = .Some(prov_forensics.analyze_pixel_forensics(bytes))
@@ -564,7 +625,7 @@ pub fn run_local_compare(
     threshold: u8 = 1u8,
     eval_epoch_secs: i64 = 0i64,
     poster_quad_weights: Option<[u8]> = .None,
-) -> Result<CompareBundle, prov_types.ValidationError> {
+) -> Result<CompareBundle, prov_types.ValidationError> needs { prov_avif.AvifSys } {
     let opts = InspectOptions {
         deep_forensics: false
         reveal_sensitive: false
@@ -573,7 +634,16 @@ pub fn run_local_compare(
     let a = run_local_inspection(bytes_a, opts, trust_pem, trust_snapshot, scan_id_a, scanned_at_utc, eval_epoch_secs, poster_quad_weights)?
     let b = run_local_inspection(bytes_b, opts, trust_pem, trust_snapshot, scan_id_b, scanned_at_utc, eval_epoch_secs, poster_quad_weights)?
     let eff_gain = if gain == 1u32 || gain == 5u32 || gain == 15u32 { gain } else { 5u32 }
-    let pd_det_opt = prov_forensics.diff_images_detailed(bytes_a, bytes_b, eff_gain, threshold)
+    let pd_det_opt: Option<prov_forensics.PixelDiffDetailedResult> = match prov_forensics.diff_images_detailed(bytes_a, bytes_b, eff_gain, threshold) {
+        .Some(det) => .Some(move det)
+        .None => match (
+            prov_avif.decode_any_image_with_avif(bytes_a, prov_types.PREVIEW_PIXEL_LIMIT),
+            prov_avif.decode_any_image_with_avif(bytes_b, prov_types.PREVIEW_PIXEL_LIMIT),
+        ) {
+            (.Some(ia), .Some(ib)) => prov_forensics.diff_rasters_detailed(ia, ib, eff_gain, threshold)
+            _ => .None
+        }
+    }
     let pd_opt: Option<prov_forensics.PixelDiffReport> = match pd_det_opt {
         .Some(det) => .Some(det.report.clone())
         .None => prov_forensics.diff_images(bytes_a, bytes_b)
@@ -614,7 +684,7 @@ pub fn run_local_batch(
     scanned_at_utc: str,
     eval_epoch_secs: i64 = 0i64,
     poster_quad_weights: Option<[u8]> = .None,
-) -> BatchInspectionBundle {
+) -> BatchInspectionBundle needs { prov_avif.AvifSys } {
     let items: Vec<prov_types.BatchItemSummary> = []
     let counts = prov_domain.BatchExportCounts {}
     let limit = std.num.min<u64>(files.len(), MAX_BATCH_FILES)

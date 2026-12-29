@@ -2,12 +2,15 @@ Package {
     name: "prov_web"
     version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi {}
     deps: [
         Dep { name: "prov_types" }
         Dep { name: "prov_formats" }
         Dep { name: "prov_c2pa", caps: [.Fs] }
         Dep { name: "prov_forensics" }
         Dep { name: "prov_domain" }
+        Dep { name: "prov_avif", allow_ffi: true }
+        Dep { name: "prov_openssl", allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "html", source: .Blood }
         Dep { name: "image", source: .Blood }

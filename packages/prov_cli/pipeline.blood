@@ -99,22 +99,8 @@ pub fn load_optional_poster_quad_weights(path_opt: Option<str>) -> Option<Vec<u8
     }
 }
 
-priv fn decode_bounded_for_deep_forensics(bytes: [u8]) -> Option<image.Image> {
-    let caps = image.Caps { max_pixels: prov_types.PREVIEW_PIXEL_LIMIT, max_chunks: 4096u64 }
-    let .Some(hdr) = image.probe(bytes, caps) else { return .None }
-    if hdr.w == 0u32 || hdr.h == 0u32 { return .None }
-    if hdr.w > prov_types.MAX_SIDE || hdr.h > prov_types.MAX_SIDE { return .None }
-    let pixels = hdr.w.to_u64() * hdr.h.to_u64()
-    if pixels > prov_types.PREVIEW_PIXEL_LIMIT || pixels > prov_types.MAX_PIXELS { return .None }
-    try {
-        let decoded = image.decode(bytes, caps)?
-        .Some(move decoded)
-    } catch {
-        err => {
-            let _ = err
-            .None
-        }
-    }
+priv fn decode_bounded_for_deep_forensics(bytes: [u8]) -> Option<image.Image> needs { prov_avif.AvifSys } {
+    prov_avif.decode_any_image_with_avif(bytes, prov_types.PREVIEW_PIXEL_LIMIT)
 }
 
 /// Maps `prov_forensics.RecaptureDetailedReport` into `prov_domain.RecaptureContext`
@@ -207,7 +193,7 @@ pub fn analyze_image_bytes(
     bytes: [u8],
     trust_pem_bytes: [u8],
     opts: PipelineOptions,
-) -> Result<PipelineResult, prov_types.ValidationError> {
+) -> Result<PipelineResult, prov_types.ValidationError> needs { prov_avif.AvifSys } {
     let image_info = prov_formats.validate_image_bytes(bytes)?
     let sha256 = prov_formats.sha256_hex(bytes)
     let preview_ok = prov_formats.can_preview(image_info)
@@ -273,14 +259,35 @@ pub fn analyze_image_bytes(
     let run_deep = opts.mode == .FullWithDeepForensics
 
     // Default `inspect` (FullWithC2pa) & `--deep` compute perceptual hashes and detect watermarks
-    // (matching `prov_web` and `master:local.worker.ts`), while `FastLocalNoC2pa` stays pixel-free.
+    // (matching `prov_web` and `master:local.worker.ts`), including native libheif AV1 decode for
+    // coded AVIF images, while `FastLocalNoC2pa` stays pixel-free.
+    let decoded_avif_opt: Option<image.Image> = if image_info.format == .Avif && (is_full || opts.include_perceptual_hashes) {
+        prov_avif.decode_avif_rgba(bytes)
+    } else {
+        .None
+    }
+
     let phash_opt: Option<prov_types.PerceptualHashes> = if is_full || opts.include_perceptual_hashes {
-        prov_forensics.compute_perceptual_hashes(bytes)
+        if image_info.format == .Avif {
+            match decoded_avif_opt {
+                .Some(img) => prov_forensics.compute_perceptual_hashes_from_image(img)
+                .None => .None
+            }
+        } else {
+            prov_forensics.compute_perceptual_hashes(bytes)
+        }
     } else {
         .None
     }
     let watermark_opt: Option<prov_types.WatermarkReport> = if is_full {
-        .Some(prov_forensics.detect_watermarks(bytes))
+        if image_info.format == .Avif {
+            match decoded_avif_opt {
+                .Some(img) => .Some(prov_forensics.detect_watermarks_from_image(img))
+                .None => .Some(prov_forensics.detect_watermarks(bytes))
+            }
+        } else {
+            .Some(prov_forensics.detect_watermarks(bytes))
+        }
     } else {
         .None
     }
@@ -295,7 +302,12 @@ pub fn analyze_image_bytes(
     let screenshot_ctx: Option<prov_domain.ScreenshotContext> = .None
 
     if run_deep {
-        match decode_bounded_for_deep_forensics(bytes) {
+        let decoded_deep: Option<image.Image> = if image_info.format == .Avif {
+            move decoded_avif_opt
+        } else {
+            decode_bounded_for_deep_forensics(bytes)
+        }
+        match decoded_deep {
             .Some(decoded) => {
                 let pf = prov_forensics.analyze_pixel_forensics_from_image(
                     decoded,
@@ -310,7 +322,12 @@ pub fn analyze_image_bytes(
                 let quad_roi: Option<prov_forensics.PosterQuad> = .None
                 if opts.poster_quad_weights is .Some(wbytes) {
                     if !wbytes.is_empty() {
-                        if prov_forensics.infer_poster_quad_from_bytes(bytes, wbytes.view_of()) is .Some(hq) {
+                        if prov_forensics.parse_poster_quad_weights(wbytes.view_of()) is .Some(parsed_w) {
+                            let hq = prov_forensics.detect_poster_quad_hybrid(
+                                decoded,
+                                parsed_w,
+                                prov_forensics.PosterQuadNetOptions {},
+                            )
                             if hq.detected {
                                 quad_roi = .Some(hq.quad)
                             }

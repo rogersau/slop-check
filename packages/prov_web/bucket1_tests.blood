@@ -205,7 +205,7 @@ test "prov_web B1.1 strict CSP: style-src 'self', zero unsafe-inline, zero <styl
 
     provide { std.sys.SystemFs, FixedTestClock(40_000_000_000u64) } {
         let state = make_test_state()
-        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let home = http.call(http.Method.Get, "/")
             assert home.status == 200u16
             assert_resp_security_headers(home, HTML_CSP)
@@ -239,7 +239,7 @@ test "prov_web B1.2 forensic visual PNG gallery, 256-bin SVG histogram, JPEG Gho
         }
         assert fallback_st.poster_quad_weights_bytes.is_none()
 
-        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let res = http.call(http.Method.Get, "/sample?name=signed-photo.jpg&deep_forensics=1")
             assert res.status == 200u16
             assert_resp_security_headers(res, HTML_CSP)
@@ -285,7 +285,7 @@ test "prov_web B1.2 EXIF thumbnail side-by-side + orientation_adjusted badge + s
 
         let phone_png = make_synthetic_phone_screenshot_png()
 
-        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let bnd = "ExifCropBoundary"
 
             // 1. EXIF Orientation 6 + IFD1 thumbnail JPEG -> side-by-side thumbnail + orientation_adjusted badge
@@ -333,7 +333,7 @@ test "prov_web B1.3 POST /compare: amplified Pixel Diff Heatmap PNG with 1x / 5x
         let png_a = image.png_encode(img_a)?
         let png_b = image.png_encode(image.Image { w: 128u32, h: 96u32, pixels: move mod_pix })?
 
-        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let bnd = "CmpGainBoundary"
             let body15 = build_multipart_compare_with_gain(bnd, png_a.view_of(), png_b.view_of(), .Some("15"))
             let req15 = http.TestReq.post("/compare")
@@ -367,7 +367,7 @@ test "prov_web B1.4 exports & Verdict Card SVG: GET/POST attachments, origin gua
         let gps_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
         let params_bytes = std.sys.Fs.read("tests/fixtures/images/metadata-params.png")?
 
-        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             // 1. GET /export/* with allowlisted sample
             let r_json = http.call(http.Method.Get, "/export/json?sample=signed-photo.jpg")
             assert r_json.status == 200u16
@@ -444,7 +444,7 @@ test "prov_web B1.5 POST /batch: anonymized summary table, CSV/JSON attachments,
         let params_bytes = std.sys.Fs.read("tests/fixtures/images/metadata-params.png")?
         let batch_cfg = http.Config { max_body: MAX_BATCH_BODY_BYTES }
 
-        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let bnd = "BatchBoundary55"
             let files: [(str, str, [u8]); 3] = [
                 ("private-trip-01.jpg", "image/jpeg", signed_bytes.view_of())
@@ -526,7 +526,7 @@ test "prov_web B1.6 /scrub upgraded: reencode_png, reencode_jpeg, summary view &
         let gps_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
         let avif_bytes = std.sys.Fs.read("tests/fixtures/images/avif-exif-midjourney.avif")?
 
-        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let bnd = "ScrubUpgradedBnd"
 
             // 1. Re-encode to clean PNG
@@ -565,7 +565,7 @@ test "prov_web B1.6 /scrub upgraded: reencode_png, reencode_jpeg, summary view &
             assert hsum.contains("Byte Delta")
             assert hsum.contains("Removed Container Blocks")
 
-            // 4. Honest AVIF refusal in re-encode mode too
+            // 4. Honest refusal on metadata-only AVIF (no coded AV1 pixels) in re-encode mode
             let mp_avif = build_multipart_single_file(bnd, "image", "mj.avif", "image/avif", avif_bytes.view_of(), [("mode", "reencode_png")])
             let res_avif = http.call_req(
                 http.TestReq.post("/scrub").header("Content-Type", "multipart/form-data; boundary=$bnd").body_bytes(mp_avif.view_of()),
@@ -575,7 +575,7 @@ test "prov_web B1.6 /scrub upgraded: reencode_png, reencode_jpeg, summary view &
             let havif = res_avif.body_text()?
             assert_strict_csp_and_zero_js(havif)
             assert havif.contains("AVIF")
-            assert havif.contains("pkg/image")
+            assert havif.contains("AV1") || havif.contains("pixel") || havif.contains("metadata-only")
         }
     }
 }
@@ -585,7 +585,7 @@ test "prov_web B1.7 opt-in ContainerExplorer printable strings: omitted by defau
         let state = make_test_state()
         let params_bytes = std.sys.Fs.read("tests/fixtures/images/metadata-params.png")?
 
-        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let bnd = "PrintStringsBnd"
 
             // Default scan: 100% omitted
@@ -723,7 +723,7 @@ test "prov_web B1.8 reverse-proxy env config, ?deep=1 / X-Deep-Forensics, 8-poin
         let local_st = make_test_state()
         local_st.allowed_origins = ["https://checker.example"]
         local_st.trust_proxy_headers = true
-        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move local_st) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move local_st) } {
             let req_deep = http.TestReq.post("/api/check?mode=local&deep=1")
                 .header("Origin", "https://checker.example")
                 .header("Sec-Fetch-Site", "same-origin")
@@ -769,7 +769,7 @@ test "prov_web B1.8 reverse-proxy env config, ?deep=1 / X-Deep-Forensics, 8-poin
         let oa_st = make_test_state()
         oa_st.trust_proxy_headers = true
         oa_st.remote_env = valid_oa_env
-        provide { http.Client.Stub(move oa_stub_cfg), ProvWebApp(move oa_st) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(move oa_stub_cfg), ProvWebApp(move oa_st) } {
             // Capabilities reflects OpenAI available + Turnstile site_key
             let caps_res = http.call(http.Method.Get, "/api/capabilities")
             assert caps_res.status == 200u16
@@ -876,7 +876,7 @@ test "prov_web B1.8 reverse-proxy env config, ?deep=1 / X-Deep-Forensics, 8-poin
         let go_st = make_test_state()
         go_st.trust_proxy_headers = true
         go_st.remote_env = valid_google_env
-        provide { http.Client.Stub(move go_stub_cfg), ProvWebApp(move go_st) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(move go_stub_cfg), ProvWebApp(move go_st) } {
             let r_g1 = http.TestReq.post("/api/check")
                 .host("checker.example")
                 .header("X-Providers", "google-watermark-check")
@@ -907,6 +907,87 @@ test "prov_web B1.8 reverse-proxy env config, ?deep=1 / X-Deep-Forensics, 8-poin
             let ans_g2 = http.call_req(r_g2, test_http_cfg())
             assert ans_g2.status == 200u16
             assert http.ClientStubCtrl.request_count() == 5u64
+        }
+    }
+}
+
+test "prov_web B2 native AVIF pixel forensics, AVIF->PNG clean re-encode scrub, and OpenSSL 3 /health" {
+    provide { std.sys.SystemFs, FixedTestClock(55_000_000_000u64) } {
+        let state = make_test_state()
+        let coded_avif = std.sys.Fs.read("tests/fixtures/images/avif-coded-pixel.avif")?
+        let meta_only_avif = std.sys.Fs.read("tests/fixtures/images/avif-exif-midjourney.avif")?
+
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            // 1. GET /health advertises live native capabilities (avif_decode, openssl_available, openssl_version)
+            let hres = http.call_req(http.TestReq.get("/health"), test_http_cfg())
+            assert hres.status == 200u16
+            let hjson = hres.body_text()?
+            assert hjson.contains("\"zero_js\":true")
+            assert hjson.contains("\"avif_decode\":true")
+            assert hjson.contains("\"openssl_available\":true")
+            assert hjson.contains("\"openssl_version\":\"OpenSSL 3")
+
+            // 2. Direct run_local_inspection on coded AVIF runs real pixel forensics + visual maps
+            let st2 = make_test_state()
+            let bundle = match run_local_inspection(
+                coded_avif.view_of(),
+                InspectOptions { deep_forensics: true, reveal_sensitive: false, input_method: "file" },
+                st2.trust_pem_bytes.view_of(),
+                st2.trust_snapshot,
+                "b2-avif-web",
+                "2026-12-29T00:00:00Z",
+                1_767_000_000i64,
+                .None,
+            ) {
+                .Ok(b) => move b
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert bundle.report.perceptual_hashes.is_some()
+            assert bundle.report.pixel_forensics.is_some()
+            assert bundle.channel_forensics.is_some()
+            assert bundle.visual_bundle.is_some()
+
+            // 3. POST /inspect (deep_forensics=1) on coded AVIF renders PNG forensic heatmaps in strict-CSP HTML
+            let bnd = "B2AvifWebBnd"
+            let mp_ins = build_multipart_single_file(bnd, "image", "coded.avif", "image/avif", coded_avif.view_of(), [("deep_forensics", "1")])
+            let r_ins = http.call_req(
+                http.TestReq.post("/inspect").header("Content-Type", "multipart/form-data; boundary=$bnd").body_bytes(mp_ins.view_of()),
+                test_http_cfg(),
+            )
+            assert r_ins.status == 200u16
+            let html_ins = r_ins.body_text()?
+            assert_strict_csp_and_zero_js(html_ins)
+            assert html_ins.contains("data:image/png;base64,")
+
+            // 4. POST /scrub (mode=reencode_png) on coded AVIF returns verified-clean PNG!
+            let mp_re = build_multipart_single_file(bnd, "image", "coded.avif", "image/avif", coded_avif.view_of(), [("mode", "reencode_png")])
+            let r_re = http.call_req(
+                http.TestReq.post("/scrub").header("Content-Type", "multipart/form-data; boundary=$bnd").body_bytes(mp_re.view_of()),
+                test_http_cfg(),
+            )
+            assert r_re.status == 200u16
+            assert r_re.content_type() is .Some(ct) && ct == "image/png"
+            assert r_re.header("x-scrub-verified-clean") is .Some(vc) && vc == "true"
+            assert r_re.body.len() > 8u64 && r_re.body[0u64] == 0x89u8 && r_re.body[1u64] == 0x50u8
+            assert prov_forensics.verify_scrubbed_bytes(r_re.body.view_of(), false)
+
+            // 5. POST /scrub (mode=lossless) on coded AVIF and (mode=reencode_png) on metadata-only AVIF stay honestly 422
+            let mp_lossless = build_multipart_single_file(bnd, "image", "coded.avif", "image/avif", coded_avif.view_of(), [("mode", "lossless")])
+            let r_ll = http.call_req(
+                http.TestReq.post("/scrub").header("Content-Type", "multipart/form-data; boundary=$bnd").body_bytes(mp_lossless.view_of()),
+                test_http_cfg(),
+            )
+            assert r_ll.status == 422u16
+
+            let mp_meta = build_multipart_single_file(bnd, "image", "meta.avif", "image/avif", meta_only_avif.view_of(), [("mode", "reencode_png")])
+            let r_meta = http.call_req(
+                http.TestReq.post("/scrub").header("Content-Type", "multipart/form-data; boundary=$bnd").body_bytes(mp_meta.view_of()),
+                test_http_cfg(),
+            )
+            assert r_meta.status == 422u16
         }
     }
 }

@@ -261,14 +261,67 @@ pub fn render_inspect_output(
     }
 }
 
+priv fn render_visual_bundle_with_avif(bytes: [u8]) -> Option<prov_forensics.ForensicVisualBundle> needs { prov_avif.AvifSys } {
+    if prov_forensics.render_forensic_visual_bundle(bytes) is .Some(b) {
+        return .Some(move b)
+    }
+    let .Some(decoded) = prov_avif.decode_avif_rgba(bytes) else {
+        return .None
+    }
+    let ela = prov_forensics.render_ela_map_from_image(decoded, prov_forensics.ELA_JPEG_QUALITY)
+    let .Some(noise) = prov_forensics.render_noise_map_from_image(decoded) else { return .None }
+    let .Some(fft) = prov_forensics.render_fft_map_from_image(decoded) else { return .None }
+    let histogram = prov_forensics.compute_channel_histogram_256(decoded)
+
+    let .Some(ch_r) = prov_forensics.render_color_channel_png(decoded, .R, .Grayscale, 1.0) else { return .None }
+    let .Some(ch_g) = prov_forensics.render_color_channel_png(decoded, .G, .Grayscale, 1.0) else { return .None }
+    let .Some(ch_b) = prov_forensics.render_color_channel_png(decoded, .B, .Grayscale, 1.0) else { return .None }
+    let .Some(ch_y) = prov_forensics.render_color_channel_png(decoded, .Y, .Grayscale, 1.0) else { return .None }
+    let .Some(ch_cb) = prov_forensics.render_color_channel_png(decoded, .Cb, .Isolated, 2.0) else { return .None }
+    let .Some(ch_cr) = prov_forensics.render_color_channel_png(decoded, .Cr, .Isolated, 2.0) else { return .None }
+
+    let bit_planes: Vec<prov_forensics.BitPlaneMap> = Vec.with_capacity(8u64)
+    for b in 0u8..8u8 {
+        let .Some(bp) = prov_forensics.render_bit_plane_png(decoded, b, .Luma) else { return .None }
+        bit_planes.push(move bp)
+    }
+
+    let .Some(sobel) = prov_forensics.render_sobel_edges_png(decoded, .None) else { return .None }
+    let .Some(grad_png) = prov_forensics.render_luminance_gradient_png(decoded) else { return .None }
+    let copy_move = prov_forensics.detect_copy_move_detailed_from_image(decoded, .Medium)
+    let jpeg_ghost = prov_forensics.compute_jpeg_ghost_sweep(bytes)
+    let .Some(level_sweep) = prov_forensics.render_level_sweep_from_image(decoded) else { return .None }
+
+    .Some(prov_forensics.ForensicVisualBundle {
+        width: noise.width
+        height: noise.height
+        ela: move ela
+        noise: move noise
+        fft: move fft
+        histogram: move histogram
+        channel_r_png: move ch_r
+        channel_g_png: move ch_g
+        channel_b_png: move ch_b
+        channel_y_png: move ch_y
+        channel_cb_png: move ch_cb
+        channel_cr_png: move ch_cr
+        bit_planes: move bit_planes
+        sobel: move sobel
+        luminance_gradient_png: move grad_png
+        copy_move: move copy_move
+        jpeg_ghost: move jpeg_ghost
+        level_sweep: move level_sweep
+    })
+}
+
 /// Renders visual forensic PNG maps + optional embedded EXIF thumbnail into `dir_path`.
 /// Returns the list of written filenames on success.
 pub fn write_forensic_maps_dir(
     bytes: [u8],
     dir_path: str,
-) -> Result<Vec<str>, str> needs { std.sys.Fs } {
-    let .Some(bundle) = prov_forensics.render_forensic_visual_bundle(bytes) else {
-        return .Err("could not decode image pixels within safety bounds to render forensic visual maps (AVIF or >16 MP images are not decoded)")
+) -> Result<Vec<str>, str> needs { std.sys.Fs, prov_avif.AvifSys } {
+    let .Some(bundle) = render_visual_bundle_with_avif(bytes) else {
+        return .Err("could not decode image pixels within safety bounds to render forensic visual maps (metadata-only AVIF or >16 MP images cannot be decoded)")
     }
 
     try {
@@ -347,7 +400,7 @@ pub fn write_forensic_maps_dir(
 
 priv fn cmd_inspect(
     args: InspectArgs,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys } {
     let img_bytes = match load_file_bytes(args.file) {
         .Ok(b) => b
         .Err(msg) => {
@@ -431,7 +484,7 @@ priv fn cmd_inspect(
 
 priv fn cmd_batch(
     args: BatchArgs,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys } {
     let (trust_pem, trust_label) = match load_trust_pem(args.trust_pem) {
         .Ok(pair) => pair
         .Err(msg) => {
@@ -496,7 +549,7 @@ priv fn cmd_batch(
 
 priv fn cmd_compare(
     args: CompareArgs,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys } {
     let bytes_a = match load_file_bytes(args.file_a) {
         .Ok(b) => b
         .Err(msg) => {
@@ -566,12 +619,21 @@ priv fn cmd_compare(
         }
     }
 
-    let detailed_diff_opt = prov_forensics.diff_images_detailed(
+    let detailed_diff_opt: Option<prov_forensics.PixelDiffDetailedResult> = match prov_forensics.diff_images_detailed(
         bytes_a.view_of(),
         bytes_b.view_of(),
         args.gain,
         0u8,
-    )
+    ) {
+        .Some(det) => .Some(move det)
+        .None => match (
+            prov_avif.decode_any_image_with_avif(bytes_a.view_of(), prov_types.PREVIEW_PIXEL_LIMIT),
+            prov_avif.decode_any_image_with_avif(bytes_b.view_of(), prov_types.PREVIEW_PIXEL_LIMIT),
+        ) {
+            (.Some(ia), .Some(ib)) => prov_forensics.diff_rasters_detailed(ia, ib, args.gain, 0u8)
+            _ => .None
+        }
+    }
     let pixel_diff_opt: Option<prov_forensics.PixelDiffReport> = match detailed_diff_opt {
         .Some(det) => {
             if args.diff_png is .Some(diff_path) {
@@ -622,7 +684,7 @@ priv fn cmd_compare(
 
 priv fn cmd_scrub(
     args: ScrubArgs,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, prov_avif.AvifSys } {
     let input_bytes = match load_file_bytes(args.input) {
         .Ok(b) => b
         .Err(msg) => {
@@ -649,7 +711,11 @@ priv fn cmd_scrub(
                 .Some(f) => f
                 .None => if info.format == .Jpeg { prov_types.ImageFormat.Jpeg } else { prov_types.ImageFormat.Png }
             }
-            prov_forensics.scrub_reencode(input_bytes.view_of(), target, args.quality)
+            if info.format == .Avif {
+                prov_avif.reencode_avif_clean(input_bytes.view_of(), target, args.quality)
+            } else {
+                prov_forensics.scrub_reencode(input_bytes.view_of(), target, args.quality)
+            }
         }
     }
 
@@ -899,7 +965,7 @@ priv fn cmd_url(args: UrlArgs) -> u8 needs { std.sys.Stdio } {
 
 priv fn cmd_bench(
     args: BenchArgs,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys } {
     let target_files = if args.files.is_empty() {
         default_corpus_paths()
     } else {
@@ -947,6 +1013,130 @@ priv fn cmd_bench(
     }
 }
 
+@derive(std.Json, Eq, Show)
+pub struct DoctorReport {
+    pub ok: bool
+    pub app_version: str = prov_types.APP_VERSION
+    pub zero_js: bool = true
+    pub avif_decode_available: bool = false
+    pub openssl_available: bool = false
+    pub openssl_version: str = ""
+    pub openssl_es512_selftest: bool = false
+    pub trust_pem_ok: bool = false
+    pub trust_pem_path: str = DEFAULT_TRUST_PEM_PATH
+    pub trust_pem_certs: u32 = 0u32
+    pub poster_quad_weights_ok: bool = false
+    pub poster_quad_weights_path: str = DEFAULT_POSTER_QUAD_WEIGHTS_PATH
+}
+
+/// Runs runtime diagnostics checking OpenSSL 3 ES512/P-521, native libheif AVIF decode,
+/// bundled C2PA trust store, and PosterQuadNet INT8 weights.
+pub fn evaluate_doctor(
+    trust_pem_opt: Option<str>,
+    weights_opt: Option<str>,
+) -> DoctorReport needs { std.sys.Fs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+    let avif_ok = prov_avif.is_avif_decoder_available()
+    let ossl_ok = prov_openssl.openssl_available()
+    let ossl_ver = prov_openssl.openssl_version_string()
+    let es512_ok = if ossl_ok { prov_openssl.selftest_es512_openssl() } else { false }
+
+    let fallback_trust_path = match trust_pem_opt {
+        .Some(p) => p.clone()
+        .None => DEFAULT_TRUST_PEM_PATH
+    }
+    let (trust_ok, trust_path, trust_certs): (bool, str, u32) = match load_trust_pem(trust_pem_opt) {
+        .Ok((bytes, path)) => (true, path, prov_c2pa.parse_pem_certificate_count(bytes.view_of()))
+        .Err(_) => (false, move fallback_trust_path, 0u32)
+    }
+
+    let weights_path = match weights_opt {
+        .Some(p) => p.clone()
+        .None => DEFAULT_POSTER_QUAD_WEIGHTS_PATH
+    }
+    let weights_ok = match load_optional_poster_quad_weights(weights_opt) {
+        .Some(wb) => prov_forensics.verify_poster_quad_weights_bytes(wb.view_of())
+        .None => false
+    }
+
+    let all_ok = ossl_ok && es512_ok && avif_ok && trust_ok && weights_ok
+    DoctorReport {
+        ok: all_ok
+        avif_decode_available: avif_ok
+        openssl_available: ossl_ok
+        openssl_version: move ossl_ver
+        openssl_es512_selftest: es512_ok
+        trust_pem_ok: trust_ok
+        trust_pem_path: move trust_path
+        trust_pem_certs: trust_certs
+        poster_quad_weights_ok: weights_ok
+        poster_quad_weights_path: move weights_path
+    }
+}
+
+pub fn format_doctor_text(r: DoctorReport) -> str {
+    let lines: Vec<str> = [
+        "image-provenance doctor (${r.app_version})"
+        "  zero_js:             ${if r.zero_js { "ok (0 bytes JS)" } else { "no" }}"
+        "  avif_decode:         ${if r.avif_decode_available { "ok (libheif.so.1 AV1)" } else { "unavailable (fallback active)" }}"
+        "  openssl:             ${if r.openssl_available { "ok (${r.openssl_version})" } else { "unavailable" }}"
+        "  openssl_es512:       ${if r.openssl_es512_selftest { "ok (P-521 verified)" } else { "failed" }}"
+        "  c2pa_trust_pem:      ${if r.trust_pem_ok { "ok (${r.trust_pem_certs} certs, ${r.trust_pem_path})" } else { "missing/invalid (${r.trust_pem_path})" }}"
+        "  poster_quad_weights: ${if r.poster_quad_weights_ok { "ok (${r.poster_quad_weights_path})" } else { "missing/invalid (${r.poster_quad_weights_path})" }}"
+        "overall: ${if r.ok { "healthy" } else { "degraded" }}"
+    ]
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn cmd_doctor(
+    args: DoctorArgs,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+    let rep = evaluate_doctor(args.trust_pem, args.weights)
+    let rendered = if args.json {
+        "${std.json.encode_pretty(rep)}\n"
+    } else {
+        format_doctor_text(rep)
+    }
+    match write_stdout(rendered) {
+        .Ok(()) => if rep.ok { 0u8 } else { 1u8 }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_tui(
+    args: TuiArgs,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Env,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let img_bytes = match load_file_bytes(args.file) {
+        .Ok(b) => b
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    let (trust_pem, _) = match load_trust_pem(args.trust_pem) {
+        .Ok(pair) => pair
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    let weights_vec = load_optional_poster_quad_weights(args.weights)
+    match weights_vec {
+        .Some(wb) => prov_tui.run_inspector_tui(args.file, img_bytes.view_of(), trust_pem.view_of(), .Some(wb.view_of()))
+        .None => prov_tui.run_inspector_tui(args.file, img_bytes.view_of(), trust_pem.view_of(), .None)
+    }
+}
+
 priv fn cmd_serve(
     args: ServeArgs,
 ) -> u8 needs {
@@ -957,6 +1147,8 @@ priv fn cmd_serve(
     std.sys.Random,
     std.sys.Stdio,
     std.sys.Env,
+    prov_avif.AvifSys,
+    prov_openssl.OpenSslSys,
 } {
     let cfg = prov_web.WebConfig {
         host: args.host.clone()
@@ -985,6 +1177,12 @@ pub fn run_cli(
     std.sys.Random,
     std.sys.Stdio,
     std.sys.Env,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    prov_avif.AvifSys,
+    prov_openssl.OpenSslSys,
 } {
     let parsed = match parse_cli_args(args) {
         .Ok(c) => c
@@ -1003,11 +1201,21 @@ pub fn run_cli(
                 1u8
             }
         }
-        .Version => match write_stdout(version_text()) {
-            .Ok(()) => 0u8
-            .Err(msg) => {
-                std.sys.Stdio.eprintln("error: $msg")
-                1u8
+        .Version => {
+            let avif_s = if prov_avif.is_avif_decoder_available() { "yes" } else { "no" }
+            let ossl_s = if prov_openssl.openssl_available() {
+                prov_openssl.openssl_version_string()
+            } else {
+                "unavailable"
+            }
+            let base_ver = version_text().trim()
+            let text = "$base_ver (avif_decode: $avif_s, openssl: $ossl_s)\n"
+            match write_stdout(text) {
+                .Ok(()) => 0u8
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    1u8
+                }
             }
         }
         .Inspect(a) => cmd_inspect(a)
@@ -1018,6 +1226,8 @@ pub fn run_cli(
         .CropScreenshot(a) => cmd_crop_screenshot(a)
         .Url(a) => cmd_url(a)
         .Bench(a) => cmd_bench(a)
+        .Tui(a) => cmd_tui(a)
+        .Doctor(a) => cmd_doctor(a)
         .Serve(a) => cmd_serve(a)
     }
 }
@@ -1031,6 +1241,15 @@ pub fn main() -> u8 needs {
     std.sys.Stdio,
     std.sys.Env,
 } {
-    let args = std.os.args()
-    run_cli(args.view_of())
+    provide {
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        prov_avif.AvifSys,
+        prov_openssl.OpenSslSys,
+    } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
 }

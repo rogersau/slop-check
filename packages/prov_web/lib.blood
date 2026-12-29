@@ -108,7 +108,7 @@ priv fn handle_inspect(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { std.sys.Clock } {
+) -> http.Response needs { std.sys.Clock, prov_avif.AvifSys } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
         .Ok(f) => move f
@@ -161,7 +161,7 @@ priv fn handle_sample(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, prov_avif.AvifSys } {
     let params = parse_query_params(req.query())
     let raw_name = form_field(params.view_of(), "name") ?? ""
     let .Some(safe_name) = resolve_sample_filename(raw_name) else {
@@ -255,7 +255,7 @@ priv fn handle_compare(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response {
+) -> http.Response needs { prov_avif.AvifSys } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
         .Ok(f) => move f
@@ -300,7 +300,7 @@ priv fn scrub_download_ext(fmt: prov_types.ImageFormat) -> str {
     }
 }
 
-priv fn handle_scrub(req: http.Request, state: WebState) -> http.Response {
+priv fn handle_scrub(req: http.Request, state: WebState) -> http.Response needs { prov_avif.AvifSys } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
         .Ok(f) => move f
@@ -310,7 +310,7 @@ priv fn handle_scrub(req: http.Request, state: WebState) -> http.Response {
         }
     }
     let .Some(img_part) = form.find_part("image") else {
-        return html_error(400u16, "No image received", "Missing File", "Choose a JPEG, PNG, or WebP image to scrub.")
+        return html_error(400u16, "No image received", "Missing File", "Choose a JPEG, PNG, WebP, or AVIF image to scrub.")
     }
     if img_part.data.is_empty() {
         return html_error(400u16, "Empty image file", "Validation Error", "That file is empty.")
@@ -318,33 +318,48 @@ priv fn handle_scrub(req: http.Request, state: WebState) -> http.Response {
     if img_part.data.len() > prov_types.MAX_BYTES {
         return html_error(413u16, "Image too large", "Too Large", "That image exceeds the 10 MiB limit.")
     }
-    if prov_formats.validate_image_bytes(img_part.data.view_of()) is .Err(ve) {
-        let st = match ve.code {
-            .TooLarge => 413u16
-            .Unsupported | .Animation => 415u16
-            .Dimensions | .Malformed => 422u16
-            .Empty | .ReadFailed => 400u16
+    let img_info = match prov_formats.validate_image_bytes(img_part.data.view_of()) {
+        .Ok(ii) => ii
+        .Err(ve) => {
+            let st = match ve.code {
+                .TooLarge => 413u16
+                .Unsupported | .Animation => 415u16
+                .Dimensions | .Malformed => 422u16
+                .Empty | .ReadFailed => 400u16
+            }
+            return html_error(st, "Image could not be scrubbed", "Validation Error", ve.message, ve.tip)
         }
-        return html_error(st, "Image could not be scrubbed", "Validation Error", ve.message, ve.tip)
     }
     let keep_icc = form.checkbox_enabled("keep_icc")
     let show_summary = form.checkbox_enabled("summary")
     let raw_mode = std.text.ascii_lower_str((form.text_field("mode") ?? "lossless").trim())
 
     let (mode_label, out, verify_keep_icc): (str, prov_types.ScrubOutput, bool) = if raw_mode == "reencode_png" {
-        ("Re-encode clean PNG", prov_forensics.scrub_reencode(img_part.data.view_of(), .Png, 92u32), false)
+        let scrubbed = if img_info.format == .Avif {
+            prov_avif.reencode_avif_clean(img_part.data.view_of(), .Png, 92u32)
+        } else {
+            prov_forensics.scrub_reencode(img_part.data.view_of(), .Png, 92u32)
+        }
+        ("Re-encode clean PNG", move scrubbed, false)
     } else if raw_mode == "reencode_jpeg" {
-        ("Re-encode clean JPEG (Q92)", prov_forensics.scrub_reencode(img_part.data.view_of(), .Jpeg, 92u32), false)
+        let scrubbed = if img_info.format == .Avif {
+            prov_avif.reencode_avif_clean(img_part.data.view_of(), .Jpeg, 92u32)
+        } else {
+            prov_forensics.scrub_reencode(img_part.data.view_of(), .Jpeg, 92u32)
+        }
+        ("Re-encode clean JPEG (Q92)", move scrubbed, false)
     } else {
         ("Lossless byte strip", prov_forensics.scrub_lossless_with(img_part.data.view_of(), keep_icc), keep_icc)
     }
 
     if !out.result.ok {
         let msg = out.result.error ?? "Metadata scrubbing is not supported for this file."
-        let tip = if out.result.format == .Some(.Avif) {
-            "Lossless byte-level stripping supports JPEG, PNG, and WebP. Pure-Blood pkg/image does not yet include an AV1/AVIF pixel decoder for re-encoding either — convert AVIF externally to PNG, JPEG, or WebP first."
+        let tip = if img_info.format == .Avif && raw_mode == "lossless" {
+            "Lossless byte-level stripping supports JPEG, PNG, and WebP. For coded still AVIF files, select Re-encode clean PNG or Re-encode clean JPEG instead."
+        } else if img_info.format == .Avif {
+            "This AVIF container could not be decoded into clean pixels (it may be metadata-only or libheif AV1 decoding may be unavailable)."
         } else {
-            "Choose a JPEG, PNG, or WebP file within the 10 MiB / 16 MP re-encode bounds."
+            "Choose a JPEG, PNG, WebP, or coded AVIF file within the 10 MiB / 16 MP re-encode bounds."
         }
         return html_error(
             422u16,
@@ -390,7 +405,7 @@ priv fn handle_batch(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response {
+) -> http.Response needs { prov_avif.AvifSys } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart_with_limits(ct, req.body_bytes(), MAX_BATCH_BODY_BYTES, MAX_BATCH_PARTS) {
         .Ok(f) => move f
@@ -487,7 +502,7 @@ priv fn handle_export_get(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { std.sys.Fs, prov_avif.AvifSys } {
     let params = parse_query_params(req.query())
     let raw_sample = form_field(params.view_of(), "sample") ?? (form_field(params.view_of(), "name") ?? "")
     let .Some(safe_name) = resolve_sample_filename(raw_sample) else {
@@ -538,7 +553,7 @@ priv fn handle_export_post(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response {
+) -> http.Response needs { prov_avif.AvifSys } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
         .Ok(f) => move f
@@ -591,7 +606,13 @@ priv fn handle_url_check(req: http.Request) -> http.Response {
 
 /// Full zero-JavaScript `http.App` layer backed by `WebState`, thread-safe `KeyedLimiter`,
 /// atomic daily quota / replay store, and `http.Client` for gated remote provider checks.
-pub layer ProvWebApp(move state: WebState): http.App needs { std.sys.Fs, std.sys.Clock, http.Client } {
+pub layer ProvWebApp(move state: WebState): http.App needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    http.Client,
+    prov_avif.AvifSys,
+    prov_openssl.OpenSslSys,
+} {
     let store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>> = create_runtime_store()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -623,7 +644,12 @@ pub layer ProvWebApp(move state: WebState): http.App needs { std.sys.Fs, std.sys
                     .with_content_type("text/css; charset=utf-8")
                 apply_security_headers(move res, API_CSP)
             }
-            ROUTE_HEALTH => handle_health(any_remote_provider_available(state.remote_env))
+            ROUTE_HEALTH => handle_health_payload(HealthPayload {
+                remote_enabled: any_remote_provider_available(state.remote_env)
+                avif_decode: prov_avif.is_avif_decoder_available()
+                openssl_available: prov_openssl.openssl_available()
+                openssl_version: prov_openssl.openssl_version_string()
+            })
             ROUTE_API_CAPABILITIES => handle_api_capabilities_with_env(state.remote_env, now_utc)
             ROUTE_API_CHECK => handle_api_check(req, state, store, std.sys.Clock.now(), now_utc, eval_epoch_ms)
             ROUTE_INSPECT => {
@@ -720,6 +746,8 @@ pub fn serve_web(
     std.sys.Random,
     std.sys.Stdio,
     std.sys.Env,
+    prov_avif.AvifSys,
+    prov_openssl.OpenSslSys,
 } {
     let addr = match parse_bind_addr(config.host) {
         .Ok(a) => a

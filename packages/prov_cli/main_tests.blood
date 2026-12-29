@@ -532,7 +532,7 @@ priv fn all_32_oracle_cases() -> Vec<OracleExpect> {
 // ============================================================================
 
 test "e2e 32-fixture parity: fast local pipeline and prod-anchor C2PA pipeline match golden_oracle.json" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
         let cases = all_32_oracle_cases()
         assert cases.len() == 32u64
         assert default_corpus_paths().len() == 32u64
@@ -692,7 +692,7 @@ test "e2e 32-fixture parity: fast local pipeline and prod-anchor C2PA pipeline m
 }
 
 test "e2e C2PA parity: all 6 C2PA PNG fixtures + signed-photo.jpg with test roots vs prod anchors" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
         let test_pem = std.sys.Fs.read("tests/fixtures/trust/test-roots.pem")?
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
         assert prov_c2pa.parse_pem_certificate_count(test_pem.view_of()) == 2u32
@@ -854,7 +854,7 @@ test "e2e C2PA parity: all 6 C2PA PNG fixtures + signed-photo.jpg with test root
 // ============================================================================
 
 test "privacy invariant: Leica GPS and 6/6 prompt fixtures redacted by default/JSON, revealed only with --reveal-sensitive" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
 
         // 1. jpeg-camera-leica-gps.jpg -> Shot on LEICA M11-P, High privacy, Sydney coords opt-in only
@@ -938,7 +938,7 @@ test "privacy invariant: Leica GPS and 6/6 prompt fixtures redacted by default/J
 }
 
 test "deep forensics pipeline: C2PA + pHash/dHash + watermarks + pixel forensics across formats & >16MP safe skip" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
 
         // JPEG with C2PA (signed-photo.jpg)
@@ -1132,7 +1132,7 @@ test "cli arg parser: all subcommands, flags, inline values, and error rejection
 // ============================================================================
 
 test "compare subcommand: identical bytes, signed vs scrubbed C2PA strip, and distinct images" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
         let sp = std.sys.Fs.read("public/examples/signed-photo.jpg")?
         let scrubbed = prov_forensics.scrub_lossless(sp.view_of())
@@ -1189,7 +1189,7 @@ test "compare subcommand: identical bytes, signed vs scrubbed C2PA strip, and di
 }
 
 test "batch subcommand: anonymized CSV/JSON exports and validation error handling" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
         let paths: Vec<str> = [
             "tests/fixtures/images/metadata-ai-tool.png"
@@ -1236,7 +1236,15 @@ test "batch subcommand: anonymized CSV/JSON exports and validation error handlin
 }
 
 test "scrub subcommand: round-trip disk write, byte deltas, clean verify, reencode, and AVIF rejection" {
-    provide { std.sys.Host } {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        prov_avif.AvifSys,
+        prov_openssl.OpenSslSys,
+    } {
         provide { std.sys.Stdio.Null } {
         let tmp = std.r#test.TempDir.with_prefix("prov-cli-scrub")?
         let base = tmp.path()
@@ -1313,7 +1321,15 @@ test "url subcommand: strictly offline validation and social platform download g
     assert !bad_creds.ok
     assert bad_creds.error_code == .Some(.CredentialsNotAllowed)
 
-    provide { std.sys.Host } {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        prov_avif.AvifSys,
+        prov_openssl.OpenSslSys,
+    } {
         provide { std.sys.Stdio.Null } {
             assert run_cli(["url", "https://x.com/user/status/12345", "--json"]) == 0u8
             assert run_cli(["url", "http://localhost:8080/a.png"]) == 1u8
@@ -1322,7 +1338,15 @@ test "url subcommand: strictly offline validation and social platform download g
 }
 
 test "bench subcommand: monotonic Clock benchmark across parity, c2pa, and deep modes + JSON schema" {
-    provide { std.sys.Host } {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        prov_avif.AvifSys,
+        prov_openssl.OpenSslSys,
+    } {
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
         let sample_files: Vec<str> = [
             "tests/fixtures/images/no-manifest.png"
@@ -1571,7 +1595,7 @@ priv fn build_jpeg_with_embedded_exif_thumb(base_jpeg: [u8], thumb_jpeg: [u8]) -
 }
 
 test "e2e C2PA eval_epoch_secs & verified sigTst precedence in pipeline" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
         let test_pem = std.sys.Fs.read("tests/fixtures/trust/test-roots.pem")?
         let test_snap = trust_snapshot_from_pem(test_pem.view_of(), "tests/fixtures/trust/test-roots.pem")
 
@@ -1626,7 +1650,7 @@ test "e2e C2PA eval_epoch_secs & verified sigTst precedence in pipeline" {
 }
 
 test "e2e deep pipeline dead-wiring closure: channels, copy-move, PosterQuadNet, real RecaptureContext & ScreenshotContext" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
         let weights = load_optional_poster_quad_weights(.None)
         assert weights.is_some()
@@ -1716,7 +1740,15 @@ test "e2e deep pipeline dead-wiring closure: channels, copy-move, PosterQuadNet,
 }
 
 test "e2e inspect --html, --verdict-card, and --maps-dir (PNG maps + EXIF thumbnail + zero GPS/prompt leakage)" {
-    provide { std.sys.Host } {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        prov_avif.AvifSys,
+        prov_openssl.OpenSslSys,
+    } {
         provide { std.sys.Stdio.Null } {
             let tmp = std.r#test.TempDir.with_prefix("prov-cli-exports")?
             let base = tmp.path()
@@ -1849,7 +1881,15 @@ test "e2e inspect --html, --verdict-card, and --maps-dir (PNG maps + EXIF thumbn
 }
 
 test "e2e compare --diff-png --gain, rectify [--weights], and crop-screenshot subcommands" {
-    provide { std.sys.Host } {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        prov_avif.AvifSys,
+        prov_openssl.OpenSslSys,
+    } {
         provide { std.sys.Stdio.Null } {
             let tmp = std.r#test.TempDir.with_prefix("prov-cli-visual")?
             let base = tmp.path()
@@ -1954,6 +1994,85 @@ test "e2e compare --diff-png --gain, rectify [--weights], and crop-screenshot su
             let rc_crop_none = run_cli(["crop-screenshot", "public/examples/signed-photo.jpg", no_crop_out.clone()])
             assert rc_crop_none == 0u8
             assert !std.sys.Fs.exists(no_crop_out)?
+        }
+    }
+}
+
+test "e2e B2 cli args (tui & doctor), doctor diagnostics, coded AVIF deep forensics & clean re-encode scrub" {
+    // 1. CLI arg parser coverage for `tui` and `doctor`
+    let tui_parsed = parse_cli_args(["tui", "public/examples/signed-photo.jpg", "--trust-pem", "assets/trust/c2pa-trust-list.pem", "--weights", "assets/weights/poster-quad-v1.bin"])
+    assert tui_parsed == .Ok(.Tui(TuiArgs {
+        file: "public/examples/signed-photo.jpg"
+        trust_pem: .Some("assets/trust/c2pa-trust-list.pem")
+        weights: .Some("assets/weights/poster-quad-v1.bin")
+    }))
+    assert parse_cli_args(["tui"]) is .Err(_)
+    assert parse_cli_args(["doctor", "--json"]) == .Ok(.Doctor(DoctorArgs { json: true }))
+    assert usage_text().contains("tui <file>")
+    assert usage_text().contains("doctor [--json]")
+
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        prov_avif.AvifSys,
+        prov_openssl.OpenSslSys,
+    } {
+        provide { std.sys.Stdio.Null } {
+            // 2. Doctor verifies OpenSSL 3 ES512/P-521, native AVIF libheif decode, trust PEM & PosterQuadNet weights
+            let doc = evaluate_doctor(.None, .None)
+            assert doc.ok
+            assert doc.zero_js
+            assert doc.avif_decode_available
+            assert doc.openssl_available
+            assert doc.openssl_version.contains("OpenSSL 3")
+            assert doc.openssl_es512_selftest
+            assert doc.trust_pem_ok && doc.trust_pem_certs >= 30u32
+            assert doc.poster_quad_weights_ok
+            assert run_cli(["doctor", "--json"]) == 0u8
+            assert run_cli(["--version"]) == 0u8
+
+            // 3. Coded AVIF deep forensics runs real pHash, watermarks, pixel forensics & channels!
+            let coded_avif = std.sys.Fs.read("tests/fixtures/images/avif-coded-pixel.avif")?
+            let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
+            let avif_res = match analyze_image_bytes(
+                coded_avif.view_of(),
+                prod_pem.view_of(),
+                full_with_deep_forensics_options(),
+            ) {
+                .Ok(r) => move r
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+            assert avif_res.report.perceptual_hashes.is_some()
+            assert avif_res.report.pixel_forensics.is_some()
+            assert avif_res.channel_forensics.is_some()
+
+            // 4. Coded AVIF re-encode scrub produces verified-clean PNG; lossless & metadata-only AVIF honestly refuse
+            let tmp = std.r#test.TempDir.with_prefix("prov-cli-b2-avif")?
+            let base = tmp.path()
+            defer { std.r#test.TempDir.close_quiet(move tmp) }
+
+            let out_png = std.path.join(base, "coded-clean.png")
+            let rc_re = run_cli(["scrub", "tests/fixtures/images/avif-coded-pixel.avif", out_png.clone(), "--mode", "reencode", "--format", "png"])
+            assert rc_re == 0u8
+            let clean_png = std.sys.Fs.read(out_png)?
+            assert is_png_magic(clean_png.view_of())
+            assert prov_forensics.verify_scrubbed_bytes(clean_png.view_of(), false)
+
+            let out_ll = std.path.join(base, "coded-lossless.avif")
+            let rc_ll = run_cli(["scrub", "tests/fixtures/images/avif-coded-pixel.avif", out_ll.clone(), "--mode", "lossless"])
+            assert rc_ll != 0u8
+            assert !std.sys.Fs.exists(out_ll)?
+
+            let out_meta = std.path.join(base, "meta-only.png")
+            let rc_meta = run_cli(["scrub", "tests/fixtures/images/avif-exif-midjourney.avif", out_meta.clone(), "--mode", "reencode", "--format", "png"])
+            assert rc_meta != 0u8
+            assert !std.sys.Fs.exists(out_meta)?
         }
     }
 }

@@ -3,13 +3,18 @@ Package {
     version: "0.1.0"
     entry: "prov_cli.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
     deps: [
         Dep { name: "prov_types" }
         Dep { name: "prov_formats" }
         Dep { name: "prov_c2pa", caps: [.Fs] }
         Dep { name: "prov_forensics" }
         Dep { name: "prov_domain" }
-        Dep { name: "prov_web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "prov_avif", allow_ffi: true }
+        Dep { name: "prov_openssl", allow_ffi: true }
+        Dep { name: "prov_tui", caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "prov_web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "image", source: .Blood }
     ]
 }
