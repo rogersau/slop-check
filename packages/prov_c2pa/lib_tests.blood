@@ -233,12 +233,13 @@ test "example: signed-photo.jpg APP11 reassembly, PS256 4096-bit verify, ingredi
         let prod_pem = read_fixture_bytes("assets/trust/c2pa-trust-list.pem")?
         let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
 
-        // Against production trust list: real C2PA test cert -> ValidUntrusted (sig + hash verified!)
+        // Against production trust list: real C2PA test cert -> ValidUntrusted (sig + hash + sigTst verified!)
         let (r_prod, c_prod) = check_c2pa("scan-signed-photo-prod", img, prod_pem)
         assert r_prod.manifest_present
         assert r_prod.active_label == .Some("contentauth:urn:uuid:04cdf4ec-f713-4e47-a8d6-7af56501ce4b")
         assert r_prod.trust_status == .ValidUntrusted
         assert contains_str(r_prod.validation_codes.success, "claimSignature.validated")
+        assert contains_str(r_prod.validation_codes.success, "timeStamp.validated")
         assert contains_str(r_prod.validation_codes.success, "assertion.dataHash.match")
         assert contains_str(r_prod.validation_codes.success, "assertion.hashedURI.match")
         assert contains_str(r_prod.validation_codes.failure, "signingCredential.untrusted")
@@ -279,6 +280,7 @@ test "example: signed-photo.jpg APP11 reassembly, PS256 4096-bit verify, ingredi
         assert r_test.manifest_present
         assert r_test.trust_status == .Trusted
         assert contains_str(r_test.validation_codes.success, "claimSignature.validated")
+        assert contains_str(r_test.validation_codes.success, "timeStamp.validated")
         assert contains_str(r_test.validation_codes.success, "assertion.dataHash.match")
         assert contains_str(r_test.validation_codes.success, "signingCredential.trusted")
         assert r_test.validation_codes.failure.is_empty()
@@ -460,47 +462,59 @@ test "c2pa.actions.v2 templates: wildcard, exact template, and explicit action p
     assert acts[2].ai_related
 }
 
-test "ingredient ancestor traversal: AI ancestor emits ingredient scope + cycle guard + partial history" {
-    let anc_a = ParsedManifestData {
-        label: .Some("urn:uuid:anc-a")
-        actions: [
-            prov_types.C2paAction {
-                action: "c2pa.created"
-                digital_source_type: .Some(AI_GEN_URI)
-                ai_related: true
-                scope: .Generation
-            }
-        ]
-        ingredient_refs: [
-            // Cycle back to active manifest must terminate safely
-            IngredientRef { title: .Some("cycle"), active_manifest_label: .Some("urn:uuid:active") }
-        ]
+test "ingredient ancestor traversal: real signed AI ancestor verified + cycle guard + partial history" {
+    provide { std.sys.SystemFs } {
+        // Use the real, cryptographically signed manifest from ai-claim-test-root.png as an ancestor!
+        let ai_png = read_fixture_bytes("tests/fixtures/images/ai-claim-test-root.png")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+        let ext_ai = extract_container_c2pa(ai_png)
+        assert ext_ai.has_jumbf
+        let parsed_ai = parse_jumbf_boxes(ext_ai.jumbf_bytes)
+        let .Some(sidx) = find_c2pa_store_box(parsed_ai.boxes) else { assert false; return }
+        let anc_mbox = parsed_ai.boxes[sidx].children[1]
+        let anc_a = parse_manifest_data(anc_mbox, ext_ai.jumbf_bytes, ai_png, ext_ai.excluded_ranges, false)
+        let anc_lbl = anc_a.label.clone() ?? ""
+        assert !anc_lbl.is_empty()
+        // Add a cycle ref back to active manifest to verify cycle termination
+        anc_a.ingredient_refs.push(IngredientRef {
+            title: .Some("cycle")
+            active_manifest_label: .Some("urn:uuid:active")
+        })
+        let active_m = ParsedManifestData {
+            label: .Some("urn:uuid:active")
+            ingredient_refs: [
+                IngredientRef {
+                    title: .Some("source-ai.png")
+                    relationship: .Some("componentOf")
+                    active_manifest_label: .Some(anc_lbl)
+                }
+                IngredientRef {
+                    title: .Some("missing-external.png")
+                    relationship: .Some("componentOf")
+                    active_manifest_label: .Some("urn:uuid:not-in-store")
+                }
+            ]
+        }
+        let refs = active_m.ingredient_refs.clone()
+        let all: Vec<ParsedManifestData> = [move anc_a, move active_m]
+        let res = resolve_ingredients(
+            .Some("urn:uuid:active"),
+            refs,
+            all,
+            ext_ai.jumbf_bytes,
+            test_pem,
+            DEFAULT_EVAL_EPOCH_SECS
+        )
+        assert res.failure_codes.is_empty()
+        assert res.ingredients.len() == 2
+        assert res.ingredients[0].ai_related
+        assert res.ingredients[0].digital_source_type == .Some(AI_GEN_URI)
+        assert !res.ingredients[1].ai_related
+        assert res.history_is_partial
+        assert res.ingredient_findings.len() == 1
+        assert res.ingredient_findings[0].validation == .Trusted
+        assert std.text.contains(res.ingredient_findings[0].field_path, "c2pa.ingredients[0]->manifest.actions[0]")
     }
-    let active_m = ParsedManifestData {
-        label: .Some("urn:uuid:active")
-        ingredient_refs: [
-            IngredientRef {
-                title: .Some("source-ai.png")
-                relationship: .Some("componentOf")
-                active_manifest_label: .Some("urn:uuid:anc-a")
-            }
-            IngredientRef {
-                title: .Some("missing-external.png")
-                relationship: .Some("componentOf")
-                active_manifest_label: .Some("urn:uuid:not-in-store")
-            }
-        ]
-    }
-    let refs = active_m.ingredient_refs.clone()
-    let all: Vec<ParsedManifestData> = [move anc_a, move active_m]
-    let res = resolve_ingredients(.Some("urn:uuid:active"), refs, all)
-    assert res.ingredients.len() == 2
-    assert res.ingredients[0].ai_related
-    assert res.ingredients[0].digital_source_type == .Some(AI_GEN_URI)
-    assert !res.ingredients[1].ai_related
-    assert res.history_is_partial
-    assert res.ingredient_findings.len() == 1
-    assert std.text.contains(res.ingredient_findings[0].field_path, "c2pa.ingredients[0]->manifest.actions[0]")
 }
 
 test "ES512 / P-521 reports honest unsupported algorithm without faking verification" {
