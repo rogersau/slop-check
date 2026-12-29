@@ -1,14 +1,653 @@
 namespace prov_formats
 
-test "prov_formats smoke: sha256 and xml/regex link" {
+priv fn make_test_png(width: u32, height: u32, extra_chunks: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    // IHDR (13 bytes)
+    out.push_u32_be(13u32)
+    out.push_bytes(b"IHDR")
+    out.push_u32_be(width)
+    out.push_u32_be(height)
+    out.push_byte(8u8) // bit depth
+    out.push_byte(2u8) // color type RGB
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_be(0u32) // dummy CRC
+    for chunk in extra_chunks {
+        out.push_u32_be(chunk.1.len().to_u32())
+        out.push_str(chunk.0)
+        out.push_bytes(chunk.1)
+        out.push_u32_be(0u32)
+    }
+    // Minimal IDAT + IEND
+    out.push_u32_be(0u32)
+    out.push_bytes(b"IDAT")
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_bytes(b"IEND")
+    out.push_u32_be(0u32)
+    out.into_vec()
+}
+
+priv fn make_test_jpeg_with_dqt(
+    width: u16,
+    height: u16,
+    progressive: bool,
+    h0: u8,
+    v0: u8,
+    h1: u8,
+    v1: u8,
+    luma_q: [u16; 64],
+    chroma_q: Option<[u16; 64]>,
+    extra_segments: Vec<(u8, Vec<u8>)>,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0xffu8)
+    out.push_byte(0xd8u8)
+
+    for seg in extra_segments {
+        out.push_byte(0xffu8)
+        out.push_byte(seg.0)
+        out.push_u16_be((seg.1.len() + 2u64).to_u16())
+        out.push_bytes(seg.1)
+    }
+
+    // DQT 0 (luma in zigzag order)
+    out.push_byte(0xffu8)
+    out.push_byte(0xdbu8)
+    out.push_u16_be(67u16)
+    out.push_byte(0x00u8)
+    for k in 0u64..64u64 {
+        out.push_byte(luma_q[JPEG_ZIGZAG_TO_NATURAL[k]].to_u8())
+    }
+
+    if chroma_q is .Some(cq) {
+        out.push_byte(0xffu8)
+        out.push_byte(0xdbu8)
+        out.push_u16_be(67u16)
+        out.push_byte(0x01u8)
+        for k in 0u64..64u64 {
+            out.push_byte(cq[JPEG_ZIGZAG_TO_NATURAL[k]].to_u8())
+        }
+    }
+
+    // SOF0 or SOF2
+    out.push_byte(0xffu8)
+    out.push_byte(if progressive { 0xc2u8 } else { 0xc0u8 })
+    let num_comp: u8 = if h1 == 0u8 { 1u8 } else { 3u8 }
+    let sof_len = 8u16 + num_comp.to_u16() * 3u16
+    out.push_u16_be(sof_len)
+    out.push_byte(8u8)
+    out.push_u16_be(height)
+    out.push_u16_be(width)
+    out.push_byte(num_comp)
+    out.push_byte(1u8)
+    out.push_byte((h0 << 4u8) | v0)
+    out.push_byte(0u8)
+    if num_comp == 3u8 {
+        let chroma_id: u8 = if chroma_q.is_some() { 1u8 } else { 0u8 }
+        out.push_byte(2u8)
+        out.push_byte((h1 << 4u8) | v1)
+        out.push_byte(chroma_id)
+        out.push_byte(3u8)
+        out.push_byte((h1 << 4u8) | v1)
+        out.push_byte(chroma_id)
+    }
+
+    // Minimal SOS + EOI
+    out.push_byte(0xffu8)
+    out.push_byte(0xdau8)
+    out.push_u16_be(4u16)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0xffu8)
+    out.push_byte(0xd9u8)
+    out.into_vec()
+}
+
+priv fn make_webp_vp8x(width: u32, height: u32, animated: bool, extra_chunks: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(b"WEBP")
+    // VP8X (10 bytes payload)
+    body.push_bytes(b"VP8X")
+    body.push_u32_le(10u32)
+    body.push_byte(if animated { 0x02u8 } else { 0x00u8 })
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    let wm1 = width - 1u32
+    let hm1 = height - 1u32
+    body.push_byte((wm1 & 0xffu32).to_u8())
+    body.push_byte(((wm1 >> 8u32) & 0xffu32).to_u8())
+    body.push_byte(((wm1 >> 16u32) & 0xffu32).to_u8())
+    body.push_byte((hm1 & 0xffu32).to_u8())
+    body.push_byte(((hm1 >> 8u32) & 0xffu32).to_u8())
+    body.push_byte(((hm1 >> 16u32) & 0xffu32).to_u8())
+    for ch in extra_chunks {
+        body.push_str(ch.0)
+        body.push_u32_le(ch.1.len().to_u32())
+        body.push_bytes(ch.1)
+        if ch.1.len() % 2u64 == 1u64 {
+            body.push_byte(0u8)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"RIFF")
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+test "sha256 and basic validation limits" {
     assert sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     assert validate_non_empty(b"abc").is_ok()
     assert validate_non_empty(b"").is_err()
-    let sc = xml.Scanner.new()
-    sc.push(b"<a/>")
-    sc.finish()
-    let _ = sc.next()?
-    let pat = regex.pike_unicode("ai")?
-    let w = pat.work()
-    assert regex.captures(pat, mut w, "openai").is_some()
+
+    let empty_res = validate_image_bytes(b"")
+    assert empty_res is .Err(e) && (e.code is .Empty)
+
+    // Oversized dimensions (> 16,384 px side)
+    let wide_png = make_test_png(16_385u32, 10u32, [])
+    let wide_res = validate_image_bytes(wide_png)
+    assert wide_res is .Err(e) && (e.code is .Dimensions)
+
+    // Oversized pixel count (> 40 MP)
+    let huge_png = make_test_png(8000u32, 6000u32, [])
+    let huge_res = validate_image_bytes(huge_png)
+    assert huge_res is .Err(e) && (e.code is .Dimensions)
+
+    // 18 MP passes validation, preview skipped
+    let mp18 = make_test_png(6000u32, 3000u32, [])
+    let mp18_info = validate_image_bytes(mp18)?
+    assert mp18_info.width == 6000u32 && mp18_info.height == 3000u32
+    assert !can_preview(mp18_info)
+
+    // Zero dimension -> Malformed
+    let z_png = make_test_png(0u32, 64u32, [])
+    assert validate_image_bytes(z_png) is .Err(e) && (e.code is .Malformed)
+
+    // Animated PNG (acTL) -> Animation
+    let actl: Vec<u8> = [0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8]
+    let apng = make_test_png(64u32, 64u32, [("acTL", actl)])
+    assert validate_image_bytes(apng) is .Err(e) && (e.code is .Animation)
+
+    // Animated WebP (VP8X animation bit) -> Animation
+    let awebp = make_webp_vp8x(64u32, 64u32, true, [])
+    assert validate_image_bytes(awebp) is .Err(e) && (e.code is .Animation)
+
+    // Still WebP VP8X -> Ok
+    let swebp = make_webp_vp8x(320u32, 240u32, false, [])
+    let swebp_info = validate_image_bytes(swebp)?
+    assert (swebp_info.format is .Webp) && swebp_info.width == 320u32 && swebp_info.height == 240u32
+    assert can_preview(swebp_info)
+}
+
+test "unsupported formats detection and guidance" {
+    // GIF
+    let gif_res = validate_image_bytes(b"GIF89a\x01\x00\x01\x00\x00\x00\x00;")
+    assert gif_res is .Err(e) && (e.code is .Unsupported) && (e.detected_format is .Some(.Gif)) && e.tip.is_some()
+
+    // PDF
+    let pdf_res = validate_image_bytes(b"%PDF-1.7\n1 0 obj\n")
+    assert pdf_res is .Err(e) && (e.code is .Unsupported) && (e.detected_format is .Some(.Pdf))
+
+    // SVG bare & with BOM + xml prolog
+    let svg_res = validate_image_bytes(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\"></svg>")
+    assert svg_res is .Err(e) && (e.code is .Unsupported) && (e.detected_format is .Some(.Svg))
+    let svg_bom = validate_image_bytes(b"\xef\xbb\xbf<?xml version=\"1.0\"?><svg/>")
+    assert svg_bom is .Err(e) && (e.detected_format is .Some(.Svg))
+    // HTML must NOT be misclassified as SVG
+    let html_res = validate_image_bytes(b"<!DOCTYPE html><html><body><svg></svg></body></html>")
+    assert html_res is .Err(e) && (e.code is .Unsupported) && e.detected_format.is_none()
+
+    // HEIC ftyp
+    let heic = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"
+    assert validate_image_bytes(heic) is .Err(e) && (e.detected_format is .Some(.Heic))
+
+    // MP4 & MOV & WebM video
+    let mp4 = b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom"
+    assert validate_image_bytes(mp4) is .Err(e) && (e.detected_format is .Some(.Video))
+    let mov = b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  "
+    assert validate_image_bytes(mov) is .Err(e) && (e.detected_format is .Some(.Video))
+    let webm = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\x82\x84webm"
+    assert validate_image_bytes(webm) is .Err(e) && (e.detected_format is .Some(.Video))
+
+    // TIFF LE & BE
+    assert validate_image_bytes(b"II*\x00\x08\x00\x00\x00") is .Err(e) && (e.detected_format is .Some(.Tiff))
+    assert validate_image_bytes(b"MM\x00*\x00\x00\x00\x08") is .Err(e) && (e.detected_format is .Some(.Tiff))
+
+    // BMP with valid 40-byte DIB header
+    let bmp = std.bytes.Bytes.new()
+    bmp.push_bytes(b"BM")
+    bmp.push_u32_le(58u32)
+    bmp.push_u32_le(0u32)
+    bmp.push_u32_le(54u32)
+    bmp.push_u32_le(40u32)
+    assert validate_image_bytes(bmp.view_of()) is .Err(e) && (e.detected_format is .Some(.Bmp))
+
+    // Fallback unknown binary
+    let rand_res = validate_image_bytes(b"NOT_AN_IMAGE_AT_ALL_12345")
+    assert rand_res is .Err(e) && (e.code is .Unsupported) && e.detected_format.is_none()
+}
+
+test "url validation and social platform guidance" {
+    // Reject empty, insecure, creds, non-standard port, IPv4/IPv6, private/local
+    assert validate_image_url("   ") is .Err(e) && (e.code is .Empty)
+    assert validate_image_url("http://example.com/a.jpg") is .Err(e) && (e.code is .InsecureScheme)
+    assert validate_image_url("javascript:alert(1)") is .Err(e) && (e.code is .InvalidSyntax)
+    assert validate_image_url("https://user:pass@cdn.example.com/a.jpg") is .Err(e) && (e.code is .CredentialsNotAllowed)
+    assert validate_image_url("https://cdn.example.com:8443/a.jpg") is .Err(e) && (e.code is .NonStandardPort)
+    assert validate_image_url("https://127.0.0.1/a.jpg") is .Err(e) && (e.code is .IpLiteralNotAllowed)
+    assert validate_image_url("https://[::1]/a.jpg") is .Err(e) && (e.code is .IpLiteralNotAllowed)
+    assert validate_image_url("https://localhost/a.jpg") is .Err(e) && (e.code is .PrivateOrLocalHost)
+    assert validate_image_url("https://printer.local/a.jpg") is .Err(e) && (e.code is .PrivateOrLocalHost)
+    assert validate_image_url("https://intranet/a.jpg") is .Err(e) && (e.code is .PrivateOrLocalHost)
+
+    // Allow direct HTTPS CDN hosts with zero social guidance
+    let ok_cdn = validate_image_url("https://pbs.twimg.com/media/abc.jpg")?
+    assert ok_cdn.host == "pbs.twimg.com" && ok_cdn.guidance.is_none()
+    let ok_reddit_cdn = validate_image_url("https://i.redd.it/xyz.png")?
+    assert ok_reddit_cdn.guidance.is_none()
+    let ok_443 = validate_image_url("https://images.unsplash.com:443/photo.jpg")?
+    assert ok_443.guidance.is_none()
+
+    // Social platforms return guidance
+    let x_url = validate_image_url("https://x.com/user/status/12345")?
+    assert x_url.guidance is .Some(g) && (g.platform is .X)
+    let ig_url = validate_image_url("https://www.instagram.com/p/abc/")?
+    assert ig_url.guidance is .Some(g) && (g.platform is .Instagram)
+    let tt_url = validate_image_url("https://vm.tiktok.com/ZM123/")?
+    assert tt_url.guidance is .Some(g) && (g.platform is .TikTok)
+    let rd_url = validate_image_url("https://old.reddit.com/r/pics/comments/1/a/")?
+    assert rd_url.guidance is .Some(g) && (g.platform is .Reddit)
+    let pin_url = validate_image_url("https://au.pinterest.com/pin/123/")?
+    assert pin_url.guidance is .Some(g) && (g.platform is .Pinterest)
+    let wa_url = validate_image_url("https://wa.me/123456789")?
+    assert wa_url.guidance is .Some(g) && (g.platform is .WhatsApp)
+    let bsky_url = validate_image_url("https://bsky.app/profile/alice.bsky.social/post/123")?
+    assert bsky_url.guidance is .Some(g) && (g.platform is .Bluesky)
+}
+
+test "all 11 curated metadata rules compile and enforce priority and redaction" {
+    assert compiled_rule_count() == 11u64
+
+    let entries: Vec<prov_types.MetadataEntry> = [
+        // #1 iptc-ai-generation
+        prov_types.MetadataEntry {
+            source: .JpegXmp
+            key: "iptcExt:DigitalSourceType"
+            value: "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
+            field_path: "jpeg-xmp:iptcExt:DigitalSourceType"
+        },
+        // #2 iptc-ai-edit
+        prov_types.MetadataEntry {
+            source: .WebpXmp
+            key: "iptcExt:DigitalSourceType"
+            value: "http://cv.iptc.org/newscodes/digitalsourcetype/compositeWithTrainedAlgorithmicMedia"
+            field_path: "webp-xmp:iptcExt:DigitalSourceType"
+        },
+        // #3 iptc-capture
+        prov_types.MetadataEntry {
+            source: .JpegXmp
+            key: "iptcExt:DigitalSourceType"
+            value: "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture"
+            field_path: "jpeg-xmp:iptcExt:DigitalSourceType"
+        },
+        // #4 iptc-ai-credit-edit
+        prov_types.MetadataEntry {
+            source: .JpegIptc
+            key: "iptc:Credit"
+            value: "Edited with Generative AI"
+            field_path: "jpeg-iptc:iptc:Credit"
+        },
+        // #5 iptc-ai-credit
+        prov_types.MetadataEntry {
+            source: .JpegIptc
+            key: "iptc:Credit"
+            value: "Made with Google AI"
+            field_path: "jpeg-iptc:iptc:Credit"
+        },
+        // #6 generator-tool: Adobe Firefly MUST match #6 before #10 edit-tool!
+        prov_types.MetadataEntry {
+            source: .PngText
+            key: "Software"
+            value: "Adobe Firefly Image 3"
+            field_path: "png-text:Software"
+        },
+        // #6 generator-tool: DALL·E with middle dot U+00B7
+        prov_types.MetadataEntry {
+            source: .PngText
+            key: "Software"
+            value: "DALL·E 3"
+            field_path: "png-text:Software"
+        },
+        // #7 png-parameters (redacted)
+        prov_types.MetadataEntry {
+            source: .PngText
+            key: "parameters"
+            value: ""
+            field_path: "png-text:parameters"
+            redacted: true
+        },
+        // #8 png-workflow (redacted)
+        prov_types.MetadataEntry {
+            source: .PngText
+            key: "workflow"
+            value: ""
+            field_path: "png-text:workflow"
+            redacted: true
+        },
+        // #9 ai-generator-chunk (redacted)
+        prov_types.MetadataEntry {
+            source: .PngText
+            key: "invokeai_metadata"
+            value: ""
+            field_path: "png-text:invokeai_metadata"
+            redacted: true
+        },
+        // #10 edit-tool (non-AI control)
+        prov_types.MetadataEntry {
+            source: .JpegExif
+            key: "Software"
+            value: "Adobe Photoshop 26.0"
+            field_path: "jpeg-exif:Software"
+        },
+        // #11 unsigned-software catch-all
+        prov_types.MetadataEntry {
+            source: .PngXmp
+            key: "xmp:CreatorTool"
+            value: "f-spot version 0.5.0.3"
+            field_path: "png-xmp:xmp:CreatorTool"
+        },
+    ]
+
+    let (matches, findings) = evaluate_metadata_rules(entries)
+    assert matches.len() == 12u64
+    assert findings.len() == 12u64
+
+    assert matches[0u64].rule_id == "iptc-ai-generation" && matches[0u64].ai_signal && (matches[0u64].scope is .Generation)
+    assert matches[1u64].rule_id == "iptc-ai-edit" && matches[1u64].ai_signal && (matches[1u64].scope is .Edit)
+    assert matches[2u64].rule_id == "iptc-capture" && !matches[2u64].ai_signal && (matches[2u64].scope is .Capture)
+    assert matches[3u64].rule_id == "iptc-ai-credit-edit" && matches[3u64].ai_signal && (matches[3u64].scope is .Edit)
+    assert matches[4u64].rule_id == "iptc-ai-credit" && matches[4u64].ai_signal && (matches[4u64].scope is .Generation)
+    assert matches[5u64].rule_id == "generator-tool" && matches[5u64].ai_signal
+    assert matches[6u64].rule_id == "generator-tool" && matches[6u64].ai_signal
+    assert matches[7u64].rule_id == "png-parameters" && matches[7u64].ai_signal && matches[7u64].tool_name.is_none()
+    assert matches[8u64].rule_id == "png-workflow" && matches[8u64].ai_signal && matches[8u64].tool_name.is_none()
+    assert matches[9u64].rule_id == "ai-generator-chunk" && matches[9u64].ai_signal && matches[9u64].tool_name.is_none()
+    assert matches[10u64].rule_id == "edit-tool" && !matches[10u64].ai_signal && (matches[10u64].scope is .Edit)
+    assert matches[11u64].rule_id == "unsigned-software" && !matches[11u64].ai_signal && (matches[11u64].scope is .Unknown)
+}
+
+test "png zTXt bounded inflate, bomb cap, and XMP security rules" {
+    // 1. Valid compressed zTXt Software chunk
+    let zpayload = std.bytes.Bytes.new()
+    zpayload.push_bytes(b"Software\x00\x00")
+    let deflated = std.compress.deflate.deflate_zlib(b"ComfyUI 1.0")
+    zpayload.push_bytes(deflated)
+    let png_z = make_test_png(32u32, 32u32, [("zTXt", zpayload.into_vec())])
+    let meta_z = parse_metadata(png_z)
+    assert meta_z.entries.len() == 1u64
+    assert meta_z.entries[0u64].value == "ComfyUI 1.0"
+    assert meta_z.findings.len() == 1u64 && meta_z.findings[0u64].ai_related
+
+    // 2. Decompression bomb (> 1 MiB) bounded cleanly without OOM
+    let big_raw = std.bytes.Bytes.zeroed(1_100_000u64)
+    let bomb_z = std.bytes.Bytes.new()
+    bomb_z.push_bytes(b"parameters\x00\x00")
+    bomb_z.push_bytes(std.compress.deflate.deflate_zlib(big_raw.view_of()))
+    let png_bomb = make_test_png(32u32, 32u32, [("zTXt", bomb_z.into_vec())])
+    let meta_bomb = parse_metadata(png_bomb)
+    assert meta_bomb.truncated
+    assert meta_bomb.entries.is_empty()
+
+    // 3. XMP XXE / DOCTYPE declaration rejected
+    let xxe_itxt = std.bytes.Bytes.new()
+    xxe_itxt.push_bytes(b"XML:com.adobe.xmp\x00\x00\x00\x00\x00<!DOCTYPE foo [<!ENTITY xxe \"secret\">]><rdf:RDF/>")
+    let png_xxe = make_test_png(32u32, 32u32, [("iTXt", xxe_itxt.into_vec())])
+    let meta_xxe = parse_metadata(png_xxe)
+    assert meta_xxe.entries.is_empty()
+    assert !meta_xxe.limitations.is_empty()
+
+    // 4. XMP entity reference rejected
+    let ent_itxt = std.bytes.Bytes.new()
+    ent_itxt.push_bytes(b"XML:com.adobe.xmp\x00\x00\x00\x00\x00<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"><rdf:Description rdf:about=\"\" xmp:CreatorTool=\"Mid&amp;journey\"/></rdf:RDF>")
+    let png_ent = make_test_png(32u32, 32u32, [("iTXt", ent_itxt.into_vec())])
+    let meta_ent = parse_metadata(png_ent)
+    assert meta_ent.entries.is_empty()
+
+    // 5. PNG ComfyUI graph, NovelAI Comment, Midjourney Description redaction & classification
+    let comfy_t = std.bytes.Bytes.new()
+    comfy_t.push_bytes(b"prompt\x00{\"1\":{\"class_type\":\"KSampler\",\"inputs\":{\"seed\":42,\"secret\":\"<script>pwn</script>\"}}}")
+    let novel_t = std.bytes.Bytes.new()
+    novel_t.push_bytes(b"Comment\x00{\"uc\":\"lowres\",\"steps\":28,\"sampler\":\"k_euler\",\"scale\":6.5,\"prompt\":\"SECRET_NAI\"}")
+    let mj_t = std.bytes.Bytes.new()
+    mj_t.push_bytes(b"Description\x00SECRET_MJ Job ID: 12345678-1234-1234-1234-1234567890ab")
+    let png_ai = make_test_png(32u32, 32u32, [
+        ("tEXt", comfy_t.into_vec()),
+        ("tEXt", novel_t.into_vec()),
+        ("tEXt", mj_t.into_vec()),
+    ])
+    let meta_ai = parse_metadata(png_ai)
+    assert meta_ai.entries.len() == 3u64
+    assert meta_ai.redacted_prompt_count == 3u32
+    assert meta_ai.entries[0u64].key == "prompt:comfyui-graph" && meta_ai.entries[0u64].redacted && meta_ai.entries[0u64].value == ""
+    assert meta_ai.entries[1u64].key == "Comment:novelai-params" && meta_ai.entries[1u64].redacted && meta_ai.entries[1u64].value == ""
+    assert meta_ai.entries[2u64].key == "Description:midjourney-job" && meta_ai.entries[2u64].redacted && meta_ai.entries[2u64].value == ""
+    let json_out = std.json.encode(meta_ai)
+    assert !json_out.contains("KSampler") && !json_out.contains("SECRET_NAI") && !json_out.contains("SECRET_MJ") && !json_out.contains("<script>")
+}
+
+test "container trailing bytes, printable strings, and jpeg dqt fingerprint" {
+    // Trailing ZIP appended after PNG IEND
+    let base_png = make_test_png(32u32, 32u32, [])
+    let png_with_zip = std.bytes.Bytes.from_vec(move base_png)
+    let end_off = png_with_zip.len()
+    png_with_zip.push_bytes(b"PK\x03\x04hidden_secret_payload_12345")
+    let cs = inspect_container_structure(png_with_zip.view_of())
+    assert cs.format is .Png
+    assert cs.trailing_bytes == 31u64
+    assert cs.trailing_offset is .Some(o) && o == end_off
+    assert cs.printable_strings.is_empty() // opt-in only!
+    assert identify_trailing_signature(b"PK\x03\x04abc") == "ZIP archive (PK\\x03\\x04)"
+
+    // Opt-in printable strings finds trailing payload first
+    let strings = extract_printable_strings(png_with_zip.view_of(), 6u64, 50u64, 1_048_576u64, 200u64, true)
+    let found_hidden = for item in strings {
+        if item.text.contains("hidden_secret_payload") {
+            break true
+        }
+    } else {
+        false
+    }
+    assert found_hidden
+
+    // Standard Annex-K JPEG Q85 4:2:0 baseline vs Q60 progressive
+    let l85 = build_standard_quant_table(.Luminance, 85u32, true)
+    let c85 = build_standard_quant_table(.Chrominance, 85u32, true)
+    let jpg85 = make_test_jpeg_with_dqt(640u16, 480u16, false, 2u8, 2u8, 1u8, 1u8, l85, .Some(c85), [])
+    let fp85 = inspect_jpeg_fingerprint(jpg85)
+    assert fp85 is .Some(fp) && (fp.estimated_quality is .Some(85u32)) && (fp.subsampling is .S420) && (fp.encoder_hint is .SoftwareLibjpegPillow) && !fp.is_progressive && fp.quant_table_count == 2u32
+
+    let l60 = build_standard_quant_table(.Luminance, 60u32, true)
+    let c60 = build_standard_quant_table(.Chrominance, 60u32, true)
+    let jpg60 = make_test_jpeg_with_dqt(640u16, 480u16, true, 2u8, 1u8, 1u8, 1u8, l60, .Some(c60), [])
+    let fp60 = inspect_jpeg_fingerprint(jpg60)
+    assert fp60 is .Some(fp) && (fp.estimated_quality is .Some(60u32)) && (fp.subsampling is .S422) && (fp.encoder_hint is .RecompressedLowQuality) && fp.is_progressive
+}
+
+test "workspace fixture fs read check" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("tests/fixtures/images/no-manifest.png")?
+        assert data.len() == 12420u64
+        assert sha256_hex(data) == "3883ded45e3230e120d4b0c1f94fc724271ca876b841ed03344f9feed819ed52"
+    }
+}
+
+priv fn make_xmp_png(xmp_body: str) -> Vec<u8> {
+    let itxt = std.bytes.Bytes.new()
+    itxt.push_bytes(b"XML:com.adobe.xmp\x00\x00\x00\x00\x00")
+    itxt.push_str(xmp_body)
+    make_test_png(32u32, 32u32, [("iTXt", itxt.into_vec())])
+}
+
+test "xmp depth cap, custom prefix, child elements, multi-root, and resource scope" {
+    // 1. Custom IPTC Ext prefix + child element CreatorTool + self-closing rdf:resource DigitalSourceType
+    let custom_xmp = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:ie=\"http://iptc.org/std/Iptc4xmpExt/2008-02-29/\"><rdf:Description rdf:about=\"\"><xmp:CreatorTool>Midjourney v6</xmp:CreatorTool><ie:DigitalSourceType rdf:resource=\"http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia\"/></rdf:Description></rdf:RDF></x:xmpmeta>"
+    let meta = parse_metadata(make_xmp_png(custom_xmp))
+    assert meta.entries.len() == 2u64
+    assert meta.entries[0u64].key == "xmp:CreatorTool" && meta.entries[0u64].value == "Midjourney v6"
+    assert meta.entries[1u64].key == "iptcExt:DigitalSourceType"
+    assert meta.findings.len() == 2u64
+    assert meta.findings[0u64].ai_related && meta.findings[1u64].ai_related
+
+    // 2. Depth > 128 rejected cleanly with XMP depth limit reached
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">")
+    for _i in 0u64..135u64 {
+        deep.push_str("<a>")
+    }
+    for _i in 0u64..135u64 {
+        deep.push_str("</a>")
+    }
+    deep.push_str("</rdf:RDF>")
+    let deep_meta = parse_metadata(make_xmp_png(deep.into_str_lossy()))
+    assert deep_meta.truncated
+    let hit_depth = for lim in deep_meta.limitations {
+        if lim == "XMP depth limit reached" { break true }
+    } else {
+        false
+    }
+    assert hit_depth
+
+    // 3. Multiple roots rejected
+    let multi = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/>"
+    let multi_meta = parse_metadata(make_xmp_png(multi))
+    assert multi_meta.entries.is_empty()
+    assert !multi_meta.limitations.is_empty()
+
+    // 4. Non-empty rdf:about does not extract as main description and records partial limitation
+    let scoped = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"><rdf:Description rdf:about=\"uuid:other\" xmp:CreatorTool=\"Midjourney\"/></rdf:RDF>"
+    let scoped_meta = parse_metadata(make_xmp_png(scoped))
+    assert scoped_meta.entries.is_empty()
+    assert scoped_meta.truncated
+
+    // 5. Entry limit cap (64)
+    let many_chunks: Vec<(str, Vec<u8>)> = []
+    for i in 0u64..70u64 {
+        let b = std.bytes.Bytes.new()
+        b.push_str("Software")
+        b.push_byte(0u8)
+        b.push_str("Tool ${i}")
+        many_chunks.push(("tEXt", b.into_vec()))
+    }
+    let many_png = make_test_png(16u32, 16u32, many_chunks)
+    let many_meta = parse_metadata(many_png)
+    assert many_meta.entries.len() == 64u64
+    assert many_meta.truncated
+}
+
+test "exif pii redaction, jpeg double-compression heuristics, webp c2pa, avif irot, and utf16 strings" {
+    // 1. EXIF PII tag (Artist 0x013b) redacted from safe_inventory and sets has_pii
+    let tiff = std.bytes.Bytes.new()
+    tiff.push_bytes(b"Exif\x00\x00")
+    tiff.push_bytes(b"MM\x00*\x00\x00\x00\x08")
+    tiff.push_u16_be(1u16) // 1 entry in IFD0
+    // Tag 0x013b (Artist), type 2 (ASCII), count 16, offset 26
+    tiff.push_u16_be(0x013bu16)
+    tiff.push_u16_be(2u16)
+    tiff.push_u32_be(16u32)
+    tiff.push_u32_be(26u32)
+    tiff.push_u32_be(0u32) // next IFD = 0
+    tiff.push_bytes(b"SECRET_AUTHOR_1\x00")
+
+    // Also include mismatched luma Q90 / chroma Q60 for double-compression detection
+    let l90 = build_standard_quant_table(.Luminance, 90u32, true)
+    let c60 = build_standard_quant_table(.Chrominance, 60u32, true)
+    let jpg = make_test_jpeg_with_dqt(64u16, 64u16, false, 2u8, 2u8, 1u8, 1u8, l90, .Some(c60), [(0xe1u8, tiff.into_vec())])
+    let res = analyze_formats(jpg, .None)?
+    assert res.metadata.has_personal_info
+    assert res.forensic_context.has_pii
+    let fc_json = std.json.encode(res.forensic_context)
+    assert !fc_json.contains("SECRET_AUTHOR_1")
+    assert fc_json.contains(REDACTED_VALUE)
+
+    let chk = build_metadata_check_result("scan-1", res.metadata, 2u64)
+    assert chk.checker_id == "local-metadata" && (chk.status is .Completed)
+
+    let .Some(fp) = res.jpeg_fingerprint else {
+        std.r#test.fail_msg("expected jpeg fingerprint")
+        return
+    }
+    assert fp.notes.len() >= 2u64
+    let saw_mismatch = for n in fp.notes {
+        if n.contains("different Annex-K qualities") { break true }
+    } else {
+        false
+    }
+    assert saw_mismatch
+
+    // 2. WebP C2PA chunk marker detection
+    let c2pa_webp = make_webp_vp8x(64u32, 64u32, false, [("C2PA", [1u8, 2u8, 3u8, 4u8])])
+    let wcs = inspect_container_structure(c2pa_webp)
+    assert (wcs.format is .Webp) && wcs.has_c2pa_marker
+
+    // 3. AVIF irot 90-degree rotation swaps dimensions & avis rejects as animation
+    let avif_rot = std.bytes.Bytes.new()
+    // ftyp (20 bytes)
+    avif_rot.push_u32_be(20u32)
+    avif_rot.push_bytes(b"ftypavif\x00\x00\x00\x00avif")
+    // ipco containing ispe (20 bytes: 100x200) + irot (9 bytes: angle=1) -> ipco = 37B, iprp = 45B, meta = 45+12 = 57B
+    avif_rot.push_u32_be(57u32)
+    avif_rot.push_bytes(b"meta\x00\x00\x00\x00")
+    avif_rot.push_u32_be(45u32)
+    avif_rot.push_bytes(b"iprp")
+    avif_rot.push_u32_be(37u32)
+    avif_rot.push_bytes(b"ipco")
+    avif_rot.push_u32_be(20u32)
+    avif_rot.push_bytes(b"ispe\x00\x00\x00\x00")
+    avif_rot.push_u32_be(100u32)
+    avif_rot.push_u32_be(200u32)
+    avif_rot.push_u32_be(9u32)
+    avif_rot.push_bytes(b"irot")
+    avif_rot.push_byte(1u8)
+    let rot_info = validate_image_bytes(avif_rot.view_of())?
+    assert (rot_info.format is .Avif) && rot_info.width == 200u32 && rot_info.height == 100u32
+
+    // Animated AVIF (avis brand)
+    let avif_anim = std.bytes.Bytes.new()
+    avif_anim.push_u32_be(20u32)
+    avif_anim.push_bytes(b"ftypavis\x00\x00\x00\x00avif")
+    avif_anim.push_u32_be(48u32)
+    avif_anim.push_bytes(b"meta\x00\x00\x00\x00")
+    avif_anim.push_u32_be(36u32)
+    avif_anim.push_bytes(b"iprp")
+    avif_anim.push_u32_be(28u32)
+    avif_anim.push_bytes(b"ipco")
+    avif_anim.push_u32_be(20u32)
+    avif_anim.push_bytes(b"ispe\x00\x00\x00\x00")
+    avif_anim.push_u32_be(64u32)
+    avif_anim.push_u32_be(64u32)
+    assert validate_image_bytes(avif_anim.view_of()) is .Err(e) && (e.code is .Animation)
+
+    // 4. UTF-16LE printable string detection in metadata zone
+    let utf16_comment = std.bytes.Bytes.new()
+    utf16_comment.push_bytes(b"\xff\xfe")
+    let msg = "HELLO_UTF16"
+    for i in 0u64..msg.len() {
+        utf16_comment.push_byte(msg.byte(i))
+        utf16_comment.push_byte(0u8)
+    }
+    let l80 = build_standard_quant_table(.Luminance, 80u32, true)
+    let jpg_u16 = make_test_jpeg_with_dqt(32u16, 32u16, false, 1u8, 1u8, 0u8, 0u8, l80, .None, [(0xfeu8, utf16_comment.into_vec())])
+    let pstrings = extract_printable_strings(jpg_u16, 6u64, 50u64, 65_536u64, 200u64, true)
+    let found_u16 = for item in pstrings {
+        if item.encoding == "utf-16le" && item.text == "HELLO_UTF16" { break true }
+    } else {
+        false
+    }
+    assert found_u16
+    let fp_gray = inspect_jpeg_fingerprint(jpg_u16)
+    assert fp_gray is .Some(gfp) && (gfp.subsampling is .Grayscale)
 }

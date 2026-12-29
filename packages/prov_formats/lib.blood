@@ -1,7 +1,10 @@
 namespace prov_formats
 
-/// Placeholder entry point for container sniffing, metadata, EXIF/XMP/IPTC,
-/// JPEG fingerprinting, container structure, and sensitive local inspection.
+/// Pure, zero-I/O image container acquisition, validation, bounded metadata extraction,
+/// curated rule evaluation, forensic context inspection, container structure tree,
+/// and JPEG DQT fingerprinting for image-provenance.
+///
+/// Exact received bytes are always borrowed read-only and never mutated.
 pub fn sha256_hex(bytes: [u8]) -> str {
     std.enc.hex_32(std.crypto.sha256(bytes))
 }
@@ -20,4 +23,38 @@ pub fn validate_non_empty(bytes: [u8]) -> Result<u64, prov_types.ValidationError
         })
     }
     .Ok(bytes.len)
+}
+
+@derive(std.Json, Show)
+pub struct LocalFormatAnalysis {
+    pub sha256: str
+    pub image_info: prov_types.ImageInfo
+    pub can_preview: bool
+    pub metadata: prov_types.MetadataSummary
+    pub forensic_context: prov_types.ForensicContext
+    pub container_structure: prov_types.ContainerStructure
+    pub jpeg_fingerprint: Option<prov_types.JpegFingerprint> = .None
+}
+
+/// Runs the complete pure byte-level format & metadata analysis pipeline on exact received bytes.
+pub fn analyze_formats(
+    bytes: [u8],
+    c2pa: Option<prov_types.C2paReport>,
+) -> Result<LocalFormatAnalysis, prov_types.ValidationError> {
+    let info = validate_image_bytes(bytes)?
+    let digest = sha256_hex(bytes)
+    let preview_ok = can_preview(info)
+    let meta = parse_metadata(bytes)
+    let fc = inspect_forensic_context(bytes, info, meta, c2pa)
+    let cs = inspect_container_structure(bytes)
+    let jf = inspect_jpeg_fingerprint(bytes)
+    .Ok(LocalFormatAnalysis {
+        sha256: digest
+        image_info: info
+        can_preview: preview_ok
+        metadata: meta
+        forensic_context: fc
+        container_structure: cs
+        jpeg_fingerprint: jf
+    })
 }

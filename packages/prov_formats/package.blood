@@ -2,6 +2,7 @@ Package {
     name: "prov_formats"
     version: "0.1.0"
     caps: []
+    test_caps: [.Fs]
     deps: [
         Dep { name: "prov_types" }
         Dep { name: "xml", source: .Blood }
