@@ -177,21 +177,20 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
         <>
           <div className="sunny-copy">
             <h1 id="hero-title">
-              Was AI
-              <br />
+              Was AI{" "}
               <span className="sunny-underline">
                 involved?
                 <CoralUnderline className="sunny-swoosh" />
               </span>
             </h1>
-            <p className="sunny-drop-hint sunny-subtitle">
-              Check photos, screenshots, or posters for AI clues — free and 100% private on your
-              device.
+            <p className="sunny-subtitle">
+              Drop any photo, screenshot, or poster to see if AI made or edited it — free and 100%
+              private on your device.
             </p>
             <div className="sunny-cta-row">
               <button
                 type="button"
-                className="button-primary"
+                className="button-primary sunny-pick-btn"
                 onClick={() => inputRef.current?.click()}
               >
                 <PictureIcon />
@@ -215,7 +214,29 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
               )}
             </p>
           </div>
-          <SunnyMascot className="sunny-mascot" />
+          <div className="sunny-hero-side">
+            <SunnyMascot className="sunny-mascot" />
+            <ol className="hero-steps" aria-label="How checking works">
+              <li>
+                <span className="hero-step-num" aria-hidden="true">
+                  1
+                </span>
+                <span>Pick or drop a picture</span>
+              </li>
+              <li>
+                <span className="hero-step-num" aria-hidden="true">
+                  2
+                </span>
+                <span>Instant tag &amp; privacy check</span>
+              </li>
+              <li>
+                <span className="hero-step-num" aria-hidden="true">
+                  3
+                </span>
+                <span>Optional on-device AI scan</span>
+              </li>
+            </ol>
+          </div>
         </>
       )}
       <input

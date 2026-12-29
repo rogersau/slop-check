@@ -53,10 +53,24 @@ import {
 } from "./useDetectionLayers";
 import { VerdictCardButton } from "./VerdictCardButton";
 import { VisualModelPanel } from "./VisualModelPanel";
-import { DownloadIcon, InfoIcon, RefreshIcon, SunnyMascot } from "./icons";
+import {
+  AlertIcon,
+  BrandMark,
+  CheckIcon,
+  CopyIcon,
+  DownloadIcon,
+  EyeIcon,
+  InfoIcon,
+  LockIcon,
+  PinIcon,
+  RefreshIcon,
+  ShieldIcon,
+  SlidersIcon,
+} from "./icons";
 import "./App.css";
 
 export type DetailMode = "simple" | "technical";
+type ResultTab = "overview" | "privacy" | "guide" | "technical";
 
 export type ResultViewProps = {
   state: ScanState;
@@ -192,6 +206,27 @@ export function ResultView({
     [onDetailModeChange],
   );
 
+  const [simpleSubTabState, setSimpleSubTabState] = useState<{
+    scanId: string | null;
+    tab: "overview" | "privacy" | "guide";
+  }>({ scanId: state.scanId, tab: "overview" });
+
+  const simpleSubTab =
+    simpleSubTabState.scanId === state.scanId ? simpleSubTabState.tab : "overview";
+  const activeTab: ResultTab = detailMode === "technical" ? "technical" : simpleSubTab;
+
+  const selectTab = useCallback(
+    (tab: ResultTab) => {
+      if (tab === "technical") {
+        setDetailMode("technical");
+      } else {
+        setSimpleSubTabState({ scanId: state.scanId, tab });
+        setDetailMode("simple");
+      }
+    },
+    [setDetailMode, state.scanId],
+  );
+
   const [copyState, setCopyState] = useState<
     "idle" | "copied" | "copied-chat" | "copied-md" | "card-saved" | "manual"
   >("idle");
@@ -212,9 +247,11 @@ export function ResultView({
   const evidenceHeading = useRef<HTMLHeadingElement>(null);
   const forensicLabRef = useRef<HTMLDivElement>(null);
   const visualPanelRef = useRef<HTMLDivElement>(null);
+  const metadataAnchorRef = useRef<HTMLDivElement>(null);
+  const reportsAnchorRef = useRef<HTMLDivElement>(null);
+  const workbenchRef = useRef<HTMLDivElement>(null);
   const posterDrawerRef = useRef<HTMLDivElement>(null);
   const screenshotDrawerRef = useRef<HTMLDivElement>(null);
-  const privacyDetailsRef = useRef<HTMLDetailsElement>(null);
   const pendingScrollRef = useRef<FusionLayerId | null>(null);
 
   const { info, localCheck } = state;
@@ -316,18 +353,25 @@ export function ResultView({
   }, [handleOpenScreenshotDrawer, screenshotDrawerOpen, setScreenshotDrawerOpen]);
 
   const handleOpenPrivacyScrubber = useCallback(() => {
-    const details = privacyDetailsRef.current;
-    if (details) {
-      details.open = true;
-      requestAnimationFrame(() => {
-        const behavior: ScrollBehavior =
-          typeof window !== "undefined" &&
-          window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
-            ? "auto"
-            : "smooth";
-        details.scrollIntoView({ behavior, block: "nearest" });
-      });
-    }
+    selectTab("privacy");
+    requestAnimationFrame(() => {
+      const behavior: ScrollBehavior =
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+          ? "auto"
+          : "smooth";
+      workbenchRef.current?.scrollIntoView({ behavior, block: "start" });
+    });
+  }, [selectTab]);
+
+  const scrollToElement = useCallback((el: HTMLElement | null) => {
+    if (!el) return;
+    const behavior: ScrollBehavior =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+        ? "auto"
+        : "smooth";
+    el.scrollIntoView({ behavior, block: "start" });
   }, []);
 
   const canAutoStraightenPoster =
@@ -862,26 +906,21 @@ export function ResultView({
     !showRecaptureBanner &&
     screenshotCrop !== null;
 
-  // Deduplicate Smart Action Cards against the primary visual CTA already shown inside Sunny's bubble.
-  const simpleActionCards = useMemo(() => {
+  // Keep Overview calm: show only the single highest-value follow-up action card
+  // (e.g., Deep Scan second opinion or GPS alert — never a stacked wall of boxes).
+  const overviewActionCards = useMemo(() => {
     if (!plainExplanation || checking) return [];
-    const primaryInBubble = new Set<ActionCardId>();
-    if (showTopVisualPrompt) {
-      primaryInBubble.add("run-visual-scan");
-      if (showScreenshotBanner) primaryInBubble.add("crop-screenshot");
-      if (canAutoStraightenPoster || showRecaptureBanner) primaryInBubble.add("straighten-poster");
-    }
-    return plainExplanation.actionCards.filter((card) => !primaryInBubble.has(card.id));
-  }, [
-    canAutoStraightenPoster,
-    checking,
-    plainExplanation,
-    showRecaptureBanner,
-    showScreenshotBanner,
-    showTopVisualPrompt,
-  ]);
+    const primaryInBubble = new Set<ActionCardId>([
+      "run-visual-scan",
+      "crop-screenshot",
+      "straighten-poster",
+      "messaging-stripped-tip",
+      "verify-source-tip",
+    ]);
+    return plainExplanation.actionCards.filter((card) => !primaryInBubble.has(card.id)).slice(0, 2);
+  }, [checking, plainExplanation]);
 
-  const showSpotterChecklist =
+  const showSpotterHint =
     !checking &&
     (unifiedVerdict?.kind === "no-signals" ||
       fusion?.tier === "possible-ai-signals" ||
@@ -1066,37 +1105,58 @@ export function ResultView({
       data-outcome={state.status}
       data-detail-mode={detailMode}
     >
-      {/* Sunny Unified Top Verdict */}
+      {/* 3-Second Traffic-Light Verdict Hero */}
       <div className="sunny-reply">
         <div className="sunny-friend">
-          <div className="sunny-polaroid">
+          <div className="result-photo-card">
             {state.previewUrl && info ? (
               <ImagePreview src={state.previewUrl} width={info.width} height={info.height} />
             ) : (
               <p className="preview-skipped">Preview skipped (large image) — checks still ran.</p>
             )}
           </div>
-          <SunnyMascot className="sunny-friend-mascot" />
+          {info ? (
+            <p className="result-photo-meta">
+              <span>{info.format.toUpperCase()}</span>
+              <span aria-hidden="true">·</span>
+              <span>{formatDimensions(info.width, info.height)}</span>
+              <span aria-hidden="true">·</span>
+              <span>{formatBytes(info.bytes)}</span>
+            </p>
+          ) : null}
         </div>
 
         {unifiedVerdict ? (
-          <div className={`sunny-speech headline headline-${unifiedVerdict.kind}`}>
+          <div
+            className={`sunny-speech headline headline-${unifiedVerdict.kind}`}
+            data-tone={unifiedVerdict.tone}
+          >
             {!checking ? (
               <span className="visually-hidden" role="status" aria-live="polite">
                 {unifiedVerdict.title}. {unifiedVerdict.detail}
               </span>
             ) : null}
             <div className="speech-meta">
-              <span className="source-label">{sourceKindLabel(state.source?.kind)}</span>
               {unifiedVerdict.pillLabel ? (
                 <span
                   className="verdict-pill"
                   data-kind={unifiedVerdict.kind}
                   data-tone={unifiedVerdict.tone}
                 >
-                  {unifiedVerdict.pillLabel}
+                  {unifiedVerdict.tone === "verified" ? (
+                    <CheckIcon className="verdict-pill-icon" />
+                  ) : unifiedVerdict.tone === "ai" ||
+                    unifiedVerdict.tone === "conflict" ||
+                    unifiedVerdict.tone === "caution" ? (
+                    <AlertIcon className="verdict-pill-icon" />
+                  ) : (
+                    <InfoIcon className="verdict-pill-icon" />
+                  )}
+                  <span>{unifiedVerdict.pillLabel}</span>
                 </span>
               ) : null}
+              <span className="source-label">{sourceKindLabel(state.source?.kind)}</span>
+              <BrandMark className="verdict-brand-mark" />
             </div>
             <h3>{unifiedVerdict.title}</h3>
             <p className="speech-answer">{unifiedVerdict.detail}</p>
@@ -1117,9 +1177,6 @@ export function ResultView({
             ) : null}
 
             {forensicView ? <ForensicLedger summary={forensicView} /> : null}
-            {deliveryClues.length > 0 ? (
-              <EmptyDiagnostic clues={deliveryClues} detailMode={detailMode} />
-            ) : null}
 
             {showTopVisualPrompt ? (
               <div className="sunny-ai-cta">
@@ -1154,18 +1211,20 @@ export function ResultView({
                   </div>
                 ) : (
                   <>
-                    <p className="sunny-ai-cta-copy">
-                      {canAutoStraightenPoster
-                        ? posterTrimmedPct > 0
-                          ? `Printed poster detected — we’ll automatically straighten the artwork (trimming ${posterTrimmedPct}% border/text) and reduce print dots before scanning on your device.`
-                          : "Printed poster detected — we’ll automatically straighten the poster and reduce print dots before scanning on your device."
-                        : showScreenshotBanner
-                          ? "Phone screenshot detected — we’ll automatically crop out the app bars before scanning pixels on your device."
-                          : unifiedVerdict.kind === "no-signals"
-                            ? "No tags left in this file — scan the pixels directly with our on-device AI model."
-                            : "Want a second check? Scan the pixels directly with our on-device AI model."}
-                    </p>
-                    <div className="sunny-ai-cta-actions">
+                    <div className="sunny-ai-cta-main">
+                      <p className="sunny-ai-cta-copy">
+                        {canAutoStraightenPoster
+                          ? posterTrimmedPct > 0
+                            ? `Printed poster found — straightens artwork (${posterTrimmedPct}% border trimmed) before scanning on your device.`
+                            : "Printed poster found — straightens and de-screens before scanning on your device."
+                          : showScreenshotBanner
+                            ? "Phone screenshot found — crops out app bars before scanning on your device."
+                            : deliveryClues.length > 0
+                              ? "Social apps & screenshots usually strip hidden tags. Scan the picture itself privately on your device."
+                              : unifiedVerdict.kind === "no-signals"
+                                ? "No hidden tags were found — scan the picture itself privately on your device."
+                                : "Want a second check? Scan the picture itself privately on your device."}
+                      </p>
                       <button
                         type="button"
                         className="button-primary sunny-ai-cta-btn"
@@ -1177,44 +1236,38 @@ export function ResultView({
                             ? "Auto-crop & scan with AI"
                             : "Scan pixels with AI"}
                       </button>
-                      {!showRecaptureBanner ? (
-                        <button
-                          type="button"
-                          className="sunny-poster-link"
-                          aria-expanded={posterDrawerOpen}
-                          onClick={handleTogglePosterDrawer}
-                        >
-                          {posterQuad?.detected
-                            ? "Photo of a printed poster? (corners found)"
-                            : "Photo of a printed poster?"}
-                        </button>
-                      ) : null}
-                      {!showScreenshotBanner ? (
-                        <button
-                          type="button"
-                          className="sunny-poster-link"
-                          aria-expanded={screenshotDrawerOpen}
-                          onClick={handleToggleScreenshotDrawer}
-                        >
-                          Crop screenshot?
-                        </button>
-                      ) : null}
                     </div>
+                    {!showRecaptureBanner || !showScreenshotBanner ? (
+                      <div className="sunny-helper-chips">
+                        {!showScreenshotBanner ? (
+                          <button
+                            type="button"
+                            className="sunny-poster-link"
+                            aria-expanded={screenshotDrawerOpen}
+                            onClick={handleToggleScreenshotDrawer}
+                          >
+                            Crop screenshot?
+                          </button>
+                        ) : null}
+                        {!showRecaptureBanner ? (
+                          <button
+                            type="button"
+                            className="sunny-poster-link"
+                            aria-expanded={posterDrawerOpen}
+                            onClick={handleTogglePosterDrawer}
+                          >
+                            {posterQuad?.detected
+                              ? "Photo of a printed poster? (corners found)"
+                              : "Photo of a printed poster?"}
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </>
                 )}
               </div>
             ) : !checking && Boolean(state.bytes && state.scanId) && !showRecaptureBanner ? (
-              <div className="sunny-poster-entry">
-                <button
-                  type="button"
-                  className="sunny-poster-link"
-                  aria-expanded={posterDrawerOpen}
-                  onClick={handleTogglePosterDrawer}
-                >
-                  {visualController.result?.scanMode === "printed-poster"
-                    ? "Photo of a printed poster? Adjust corners & re-scan"
-                    : "Photo of a printed poster?"}
-                </button>
+              <div className="sunny-helper-chips sunny-poster-entry">
                 {!showScreenshotBanner ? (
                   <button
                     type="button"
@@ -1227,6 +1280,16 @@ export function ResultView({
                       : "Crop screenshot?"}
                   </button>
                 ) : null}
+                <button
+                  type="button"
+                  className="sunny-poster-link"
+                  aria-expanded={posterDrawerOpen}
+                  onClick={handleTogglePosterDrawer}
+                >
+                  {visualController.result?.scanMode === "printed-poster"
+                    ? "Photo of a printed poster? Adjust corners & re-scan"
+                    : "Photo of a printed poster?"}
+                </button>
               </div>
             ) : null}
           </div>
@@ -1326,39 +1389,46 @@ export function ResultView({
         </p>
       ) : null}
 
-      {/* Primary Action Bar */}
+      {/* Calm Action Bar — 2 clear primary buttons + quiet secondary exports */}
       <div className="actions">
-        {!checking &&
-        (state.failure || local?.c2paError || local?.metadataError || state.hashError) ? (
-          <button type="button" className="button" onClick={onRetryLocal}>
-            <RefreshIcon />
-            Retry local checks
-          </button>
-        ) : null}
-        <button type="button" className="button-primary" onClick={onReset}>
-          <RefreshIcon />
-          Check another image
-        </button>
-        {!checking && evidence && headline && coverage ? (
-          <>
-            <button type="button" className="button" onClick={onCopyChatSummary}>
-              Copy for chat
+        <div className="actions-primary">
+          {!checking &&
+          (state.failure || local?.c2paError || local?.metadataError || state.hashError) ? (
+            <button type="button" className="button" onClick={onRetryLocal}>
+              <RefreshIcon />
+              Retry local checks
             </button>
-            {verdictCardInput ? (
-              <VerdictCardButton
-                input={verdictCardInput}
-                label="Download summary card"
-                onSaved={() => setCopyState("card-saved")}
-              />
-            ) : null}
-            <button type="button" className="button" onClick={onCopySummary}>
+          ) : null}
+          <button type="button" className="button-primary" onClick={onReset}>
+            <RefreshIcon />
+            Check another image
+          </button>
+          {!checking && evidence && headline && coverage ? (
+            <>
+              <button type="button" className="button" onClick={onCopyChatSummary}>
+                <CopyIcon />
+                Copy for chat
+              </button>
+              {verdictCardInput ? (
+                <VerdictCardButton
+                  input={verdictCardInput}
+                  label="Save card"
+                  onSaved={() => setCopyState("card-saved")}
+                />
+              ) : null}
+            </>
+          ) : null}
+        </div>
+        {!checking && evidence && headline && coverage ? (
+          <div className="actions-quiet" aria-label="More export options">
+            <button type="button" className="action-subtle-btn" onClick={onCopySummary}>
               Copy summary
             </button>
-            <button type="button" className="button" onClick={onReadableReport}>
+            <button type="button" className="action-subtle-btn" onClick={onReadableReport}>
               <DownloadIcon />
               Save readable report
             </button>
-          </>
+          </div>
         ) : null}
       </div>
 
@@ -1399,61 +1469,88 @@ export function ResultView({
         </div>
       ) : null}
 
-      {/* Simple / Technical Detail Switch + Structured Breakdown */}
-      <div className="sunny-details-stack">
+      {/* Clean 4-Tab Workbench (Overview · Privacy & Clean · Spot AI Guide · Technical) */}
+      <div ref={workbenchRef} className="sunny-details-stack">
         {fusion ? (
-          <div className="detail-mode-bar">
-            <h4 className="detail-mode-heading">What we checked</h4>
-            <div className="view-switch detail-mode-switch" role="group" aria-label="Detail view">
+          <nav className="workbench-tabs" aria-label="Result sections">
+            <button
+              type="button"
+              className="workbench-tab"
+              aria-pressed={activeTab === "overview"}
+              onClick={() => selectTab("overview")}
+            >
+              <ShieldIcon />
+              <span>Overview</span>
+            </button>
+            {!checking && state.bytes ? (
               <button
                 type="button"
-                aria-pressed={detailMode === "simple"}
-                onClick={() => setDetailMode("simple")}
+                className="workbench-tab"
+                aria-pressed={activeTab === "privacy"}
+                onClick={() => selectTab("privacy")}
               >
-                Simple
+                <LockIcon />
+                <span>Privacy &amp; Clean</span>
+                {hasGpsTag ? (
+                  <span className="workbench-tab-badge" aria-label="Location tag found">
+                    GPS
+                  </span>
+                ) : null}
               </button>
-              <button
-                type="button"
-                aria-pressed={detailMode === "technical"}
-                onClick={() => setDetailMode("technical")}
-              >
-                Technical
-              </button>
-            </div>
-          </div>
+            ) : null}
+            <button
+              type="button"
+              className="workbench-tab"
+              aria-pressed={activeTab === "guide"}
+              onClick={() => selectTab("guide")}
+            >
+              <EyeIcon />
+              <span>Spot AI Guide</span>
+            </button>
+            <button
+              type="button"
+              className="workbench-tab"
+              aria-pressed={activeTab === "technical"}
+              onClick={() => selectTab("technical")}
+            >
+              <SlidersIcon />
+              <span>Technical</span>
+            </button>
+          </nav>
         ) : null}
 
-        {fusion ? (
-          <SignalBreakdown
-            summary={fusion}
-            mode={detailMode}
-            hideBanner
-            showTrustLadder
-            afterList={
-              showCompactVisualCard && state.bytes && state.scanId ? (
-                <VisualModelPanel
-                  blob={state.bytes}
-                  scanId={state.scanId}
-                  compact
-                  controller={visualController}
-                  onRun={defaultVisualRun}
-                  onRunDeep={deepVisualRun}
-                />
-              ) : null
-            }
-            pixelRunning={pixelController.phase === "running"}
-            visualRunning={visualController.status === "running"}
-            onRunPixelForensics={pixelController.trigger}
-            onRunVisualModel={defaultVisualRun}
-            onInspectLayer={handleInspectLayer}
-          />
-        ) : null}
+        {activeTab === "overview" ? (
+          <div className="workbench-panel">
+            {fusion ? (
+              <SignalBreakdown
+                summary={fusion}
+                mode="simple"
+                hideBanner
+                showTrustLadder
+                afterList={
+                  showCompactVisualCard && state.bytes && state.scanId ? (
+                    <VisualModelPanel
+                      blob={state.bytes}
+                      scanId={state.scanId}
+                      compact
+                      controller={visualController}
+                      onRun={defaultVisualRun}
+                      onRunDeep={deepVisualRun}
+                    />
+                  ) : null
+                }
+                pixelRunning={pixelController.phase === "running"}
+                visualRunning={visualController.status === "running"}
+                onRunPixelForensics={pixelController.trigger}
+                onRunVisualModel={defaultVisualRun}
+                onInspectLayer={handleInspectLayer}
+              />
+            ) : null}
 
-        {detailMode === "simple" ? (
-          <>
-            {simpleActionCards.length > 0 ? (
+            {overviewActionCards.length > 0 ? (
               <ActionCards
-                cards={simpleActionCards}
+                cards={overviewActionCards}
+                hideHeading
                 handlers={{
                   "run-visual-scan": defaultVisualRun,
                   "run-deep-scan": deepVisualRun,
@@ -1471,44 +1568,140 @@ export function ResultView({
               />
             ) : null}
 
-            {showSpotterChecklist ? <AiSpotterChecklist scanId={state.scanId} /> : null}
-
-            {!checking && state.bytes ? (
-              <details
-                ref={privacyDetailsRef}
-                className="privacy-scrubber-disclosure"
-                data-has-gps={hasGpsTag ? "true" : undefined}
-              >
-                <summary>
-                  <span>Privacy &amp; clean copy</span>
-                  {hasGpsTag ? (
-                    <span className="privacy-disclosure-badge">Location tag found</span>
-                  ) : null}
-                </summary>
-                <div className="privacy-scrubber-disclosure-body">
-                  <PrivacyScrubberCard
-                    blob={state.bytes}
-                    sourceMime={info?.mime}
-                    forensics={local?.forensics}
-                    metadata={local?.metadata}
-                    c2pa={local?.c2pa}
-                    compact
-                  />
-                </div>
-              </details>
+            {hasGpsTag && !overviewActionCards.some((c) => c.id === "gps-privacy-scrubber") ? (
+              <div className="overview-nudge overview-nudge-warn">
+                <PinIcon />
+                <p>
+                  <strong>GPS location tag found</strong> in this photo. Strip metadata before
+                  sharing publicly.
+                </p>
+                <button
+                  type="button"
+                  className="button button-small"
+                  onClick={() => selectTab("privacy")}
+                >
+                  Clean copy
+                </button>
+              </div>
             ) : null}
 
             {remoteCheckSection}
-            <button
-              type="button"
-              className="technical-switch-cta"
-              onClick={() => setDetailMode("technical")}
-            >
-              Show heatmaps, raw evidence &amp; technical details →
-            </button>
-          </>
+
+            <div className="overview-footer-links">
+              {showSpotterHint ? (
+                <button
+                  type="button"
+                  className="overview-link-btn"
+                  onClick={() => selectTab("guide")}
+                >
+                  <EyeIcon />
+                  <span>Not sure? Check with your own eyes (6-point guide) →</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="overview-link-btn"
+                onClick={() => selectTab("technical")}
+              >
+                <SlidersIcon />
+                <span>Open Forensic Lab, heatmaps &amp; raw evidence →</span>
+              </button>
+            </div>
+          </div>
+        ) : activeTab === "privacy" ? (
+          <div className="workbench-panel">
+            {!checking && state.bytes ? (
+              <PrivacyScrubberCard
+                blob={state.bytes}
+                sourceMime={info?.mime}
+                forensics={local?.forensics}
+                metadata={local?.metadata}
+                c2pa={local?.c2pa}
+              />
+            ) : (
+              <p className="workbench-empty">Finish reading the image to inspect privacy tags.</p>
+            )}
+          </div>
+        ) : activeTab === "guide" ? (
+          <div className="workbench-panel">
+            {deliveryClues.length > 0 ? (
+              <EmptyDiagnostic clues={deliveryClues} detailMode="simple" />
+            ) : (
+              <section className="guide-context-card" aria-labelledby="guide-why-heading">
+                <h4 id="guide-why-heading">Why digital tags are often missing</h4>
+                <ul className="guide-context-list">
+                  <li>
+                    <strong>Social media &amp; messaging apps</strong> (WhatsApp, Messenger,
+                    Instagram, Facebook, X) usually strip camera details and AI tags automatically.
+                  </li>
+                  <li>
+                    <strong>Screenshots &amp; photos of screens</strong> create a brand-new image
+                    file with none of the original history attached.
+                  </li>
+                  <li>
+                    <strong>Tip:</strong> When tags are missing, run the free{" "}
+                    <strong>Visual AI scan</strong> above and use the visual checklist below
+                    together.
+                  </li>
+                </ul>
+              </section>
+            )}
+            <AiSpotterChecklist defaultOpen scanId={state.scanId} />
+          </div>
         ) : (
-          <>
+          <div className="workbench-panel workbench-panel-technical">
+            <nav className="tech-jump-nav" aria-label="Jump to technical section">
+              <button
+                type="button"
+                className="tech-jump-pill"
+                onClick={() => scrollToElement(forensicLabRef.current)}
+              >
+                Forensic Lab
+              </button>
+              <button
+                type="button"
+                className="tech-jump-pill"
+                onClick={() => scrollToElement(visualPanelRef.current)}
+              >
+                Visual AI
+              </button>
+              <button
+                type="button"
+                className="tech-jump-pill"
+                onClick={() => scrollToElement(evidenceHeading.current)}
+              >
+                Evidence
+              </button>
+              <button
+                type="button"
+                className="tech-jump-pill"
+                onClick={() => scrollToElement(metadataAnchorRef.current)}
+              >
+                Journey &amp; Metadata
+              </button>
+              <button
+                type="button"
+                className="tech-jump-pill"
+                onClick={() => scrollToElement(reportsAnchorRef.current)}
+              >
+                JSON &amp; Raw
+              </button>
+            </nav>
+
+            {fusion ? (
+              <SignalBreakdown
+                summary={fusion}
+                mode="technical"
+                hideBanner
+                showTrustLadder
+                pixelRunning={pixelController.phase === "running"}
+                visualRunning={visualController.status === "running"}
+                onRunPixelForensics={pixelController.trigger}
+                onRunVisualModel={defaultVisualRun}
+                onInspectLayer={handleInspectLayer}
+              />
+            ) : null}
+
             {state.bytes && info && state.scanId ? (
               <div
                 ref={forensicLabRef}
@@ -1715,24 +1908,16 @@ export function ResultView({
               </section>
             ) : null}
 
-            {!checking && state.bytes ? (
-              <PrivacyScrubberCard
-                blob={state.bytes}
-                sourceMime={info?.mime}
-                forensics={local?.forensics}
-                metadata={local?.metadata}
-                c2pa={local?.c2pa}
-              />
-            ) : null}
-
-            {!checking && (local?.c2pa || local?.forensics || local?.metadata) ? (
-              <ImageJourney
-                c2pa={local?.c2pa}
-                forensics={local?.forensics}
-                metadata={local?.metadata}
-                collapsible
-              />
-            ) : null}
+            <div ref={metadataAnchorRef} className="detection-layer-anchor">
+              {!checking && (local?.c2pa || local?.forensics || local?.metadata) ? (
+                <ImageJourney
+                  c2pa={local?.c2pa}
+                  forensics={local?.forensics}
+                  metadata={local?.metadata}
+                  collapsible
+                />
+              ) : null}
+            </div>
 
             {!checking && (local?.forensics?.metadataInventory?.length ?? 0) > 0 ? (
               <MetadataTable entries={local?.forensics?.metadataInventory ?? []} />
@@ -1740,7 +1925,7 @@ export function ResultView({
 
             {remoteCheckSection}
 
-            <div className="sunny-accordions">
+            <div ref={reportsAnchorRef} className="sunny-accordions detection-layer-anchor">
               {local?.c2pa?.manifestPresent ? <CredentialChecks report={local.c2pa} /> : null}
               {history ? <RecordedHistory history={history} /> : null}
               {local || localCheck?.status !== "completed" ? (
@@ -1780,7 +1965,7 @@ export function ResultView({
                 </details>
               ) : null}
             </div>
-          </>
+          </div>
         )}
       </div>
     </article>

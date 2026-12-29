@@ -570,47 +570,51 @@
   color: var(--muted);
 }
 
-/* ---------- Simple Mode 4-Row Checklist ---------- */
+/* ---------- Simple Mode Unified 4-Row Scorecard Card ---------- */
 .signal-simple-list {
   list-style: none;
   margin: 0;
   padding: 0;
   display: grid;
-  gap: 8px;
+  border-radius: var(--radius-md);
+  background: var(--bubble);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-soft);
+  overflow: hidden;
 }
 
 .signal-simple-row {
   display: grid;
-  gap: 6px;
-  padding: 13px 15px;
-  border-radius: var(--radius-md);
+  gap: 5px;
+  padding: 14px 16px;
   background: var(--bubble);
-  border: 1.5px solid var(--line);
+}
+
+.signal-simple-row + .signal-simple-row {
+  border-top: 1px solid var(--line);
 }
 
 .signal-simple-row[data-status="ai-verified"] {
-  border-color: var(--v-ai-bd);
-  box-shadow: inset 3px 0 0 var(--v-ai-fg);
+  box-shadow: inset 4px 0 0 var(--v-ai-bar);
+  background: color-mix(in srgb, var(--v-ai-bg) 35%, var(--bubble));
 }
 
 .signal-simple-row[data-status="ai-clue"] {
-  border-color: var(--v-ai-bd);
-  border-style: dashed;
+  box-shadow: inset 4px 0 0 var(--v-ai-bar);
 }
 
 .signal-simple-row[data-status="authentic-signal"] {
-  border-color: var(--v-ok-bd);
-  box-shadow: inset 3px 0 0 var(--v-ok-fg);
+  box-shadow: inset 4px 0 0 var(--v-ok-bar);
+  background: color-mix(in srgb, var(--v-ok-bg) 35%, var(--bubble));
 }
 
 .signal-simple-row[data-status="anomaly"],
 .signal-simple-row[data-status="error"] {
-  border-color: var(--v-warn-bd);
-  box-shadow: inset 3px 0 0 var(--v-warn-fg);
+  box-shadow: inset 4px 0 0 var(--v-warn-bar);
 }
 
 .signal-simple-row[data-status="inconclusive"] {
-  border-color: var(--v-caution-bd);
+  box-shadow: inset 4px 0 0 var(--v-caution-bar);
 }
 
 .signal-simple-top {

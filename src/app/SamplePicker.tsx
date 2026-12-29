@@ -54,7 +54,7 @@ export function SamplePicker({ onSelect }: SamplePickerProps) {
     <section className="sample-picker" aria-labelledby="sample-picker-heading">
       <div className="sample-header">
         <h2 id="sample-picker-heading" className="sample-strip-label">
-          Or try an example:
+          Try a sample photo
         </h2>
         <p className="sample-picker-disclosure">Bundled samples checked locally.</p>
       </div>

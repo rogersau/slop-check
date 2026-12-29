@@ -328,15 +328,15 @@ function TrustLadder() {
       <div className="trust-ladder-grid">
         <div className="trust-ladder-item" data-level="proof">
           <span className="trust-ladder-tag">Proof</span>
-          <p>Verified digital signatures &amp; official provider watermarks.</p>
+          <p>Verified digital signatures &amp; official watermarks.</p>
         </div>
         <div className="trust-ladder-item" data-level="clue">
           <span className="trust-ladder-tag">Clues</span>
-          <p>File tags, pixel heatmaps &amp; AI scans — helpful leads, never final proof.</p>
+          <p>File tags, heatmaps &amp; AI scans — helpful leads, not proof.</p>
         </div>
         <div className="trust-ladder-item" data-level="limit">
-          <span className="trust-ladder-tag">Important</span>
-          <p className="caveat">Screenshots &amp; social apps strip history. {NEGATIVE_CAVEAT}</p>
+          <span className="trust-ladder-tag">Keep in mind</span>
+          <p className="caveat">{NEGATIVE_CAVEAT}</p>
         </div>
       </div>
     </aside>

@@ -60,7 +60,7 @@ import {
   type VisualScanStatus,
 } from "./useDetectionLayers";
 import { useKeyboardShortcuts } from "./useKeyboardShortcuts";
-import { AlertIcon, BrandMark, InfoIcon, LockIcon, PlusIcon } from "./icons";
+import { AlertIcon, BrandMark, CheckIcon, InfoIcon, LockIcon, PlusIcon } from "./icons";
 import "./App.css";
 
 const MAX_SESSION_ITEMS = 12;
@@ -1337,7 +1337,11 @@ export default function App() {
           <div
             id="compact-intake-fields"
             className={`intake-fields${
-              hasActiveSurface && !mobileIntakeOpen ? " intake-fields-mobile-collapsed" : ""
+              hasActiveSurface
+                ? mobileIntakeOpen
+                  ? ""
+                  : " intake-fields-mobile-collapsed"
+                : " intake-card"
             }`}
           >
             <DropZone
@@ -1354,6 +1358,23 @@ export default function App() {
               hideSocialGuidance={Boolean(showScanErrorBanner || inputError)}
             />
           </div>
+
+          {!hasActiveSurface ? (
+            <ul className="landing-trust-bar" aria-label="Privacy and capability highlights">
+              <li>
+                <LockIcon />
+                <span>Stays on your device — never uploaded</span>
+              </li>
+              <li>
+                <CheckIcon />
+                <span>Free, instant &amp; no account needed</span>
+              </li>
+              <li>
+                <InfoIcon />
+                <span>Checks signatures, metadata, privacy &amp; pixels</span>
+              </li>
+            </ul>
+          ) : null}
 
           {activeScanState.source?.kind === "paste" ? (
             <p className="clipboard-warning">

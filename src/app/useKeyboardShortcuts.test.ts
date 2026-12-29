@@ -148,7 +148,7 @@ describe("Wave 2B-1 landing, URL, sample & dialog SSR contracts", () => {
     expect(html).toContain('id="image-input"');
     expect(html).toContain("Choose image");
     expect(html).toContain(
-      "Check photos, screenshots, or posters for AI clues — free and 100% private on your device.",
+      "Drop any photo, screenshot, or poster to see if AI made or edited it — free and 100% private on your device.",
     );
     expect(html).not.toContain("style=");
   });

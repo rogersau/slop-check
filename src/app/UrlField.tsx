@@ -40,7 +40,7 @@ export function UrlField({
             inputMode="url"
             autoComplete="off"
             spellCheck={false}
-            placeholder="https://example.com/image.jpg"
+            placeholder="https://example.com/photo.jpg"
             aria-describedby={showSocialGuidance ? "url-help url-social-guidance" : "url-help"}
             value={value}
             onChange={(event) => onChange(event.target.value)}
@@ -51,7 +51,8 @@ export function UrlField({
         </button>
       </div>
       <p id="url-help" className="field-help">
-        Direct image links only. If blocked, download and drop the file.
+        Works on direct image links — for Instagram, Facebook, or X posts, save the photo and drop
+        it above.
       </p>
       {showSocialGuidance && socialGuidance ? (
         <p
