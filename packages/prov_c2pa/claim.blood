@@ -1518,7 +1518,7 @@ priv fn verify_ancestor_manifest(
     jumbf_bytes: [u8],
     trust_pem_bytes: [u8],
     eval_epoch_secs: i64
-) -> AncestorVerifyOutcome {
+) -> AncestorVerifyOutcome needs { C2paCrypto } {
     let out = AncestorVerifyOutcome { validation: .Incomplete }
 
     // 1. Verify claim structure & assertion hashes on the embedded ancestor manifest
@@ -1577,7 +1577,7 @@ priv fn verify_ancestor_manifest(
     } else {
         let sig_slice = jumbf_bytes[ancestor.sig_cbor_start..ancestor.sig_cbor_end]
         let claim_slice = jumbf_bytes[ancestor.claim_cbor_start..ancestor.claim_cbor_end]
-        let vres = verify_cose_and_chain_at(sig_slice, claim_slice, trust_pem_bytes, eval_epoch_secs)
+        let vres = verify_cose_and_chain_at_with_crypto(sig_slice, claim_slice, trust_pem_bytes, eval_epoch_secs)
 
         if vres.unsupported_detail is .Some(ud) {
             out.limitations.push(ud)
@@ -1688,6 +1688,26 @@ priv fn resolve_ingredients(
     trust_pem_bytes: [u8],
     eval_epoch_secs: i64
 ) -> IngredientResolution {
+    provide { C2paCrypto = PureBloodCrypto } {
+        resolve_ingredients_with_crypto(
+            active_label,
+            active_refs,
+            all_manifests,
+            jumbf_bytes,
+            trust_pem_bytes,
+            eval_epoch_secs
+        )
+    }
+}
+
+priv fn resolve_ingredients_with_crypto(
+    active_label: Option<str>,
+    active_refs: [IngredientRef],
+    all_manifests: [ParsedManifestData],
+    jumbf_bytes: [u8],
+    trust_pem_bytes: [u8],
+    eval_epoch_secs: i64
+) -> IngredientResolution needs { C2paCrypto } {
     let res = IngredientResolution {}
 
     for ing_idx in 0..active_refs.len() {
@@ -1791,7 +1811,7 @@ priv fn walk_ancestor_manifest(
     mut first_ai_dst: Option<str>,
     mut seen_paths: Vec<str>,
     mut res: IngredientResolution
-) {
+) needs { C2paCrypto } {
     if depth > MAX_INGREDIENT_DEPTH || vec_contains_str(visited, manifest_label) {
         return
     }

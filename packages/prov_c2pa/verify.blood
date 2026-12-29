@@ -802,40 +802,85 @@ priv fn strip_ascii_ws(src: [u8]) -> Vec<u8> {
     out.into_vec()
 }
 
-priv fn verify_cert_issued_by(child: OwnedCert, issuer: OwnedCert) -> (bool, bool) {
+priv fn cose_alg_to_c2pa(a: CoseAlg) -> Option<C2paSigAlg> {
+    match a {
+        .Es256 => .Some(.Es256)
+        .Es384 => .Some(.Es384)
+        .Es512 => .Some(.Es512)
+        .Ps256 => .Some(.Ps256)
+        .Ps384 => .Some(.Ps384)
+        .Ps512 => .Some(.Ps512)
+        .Ed25519 => .Some(.Ed25519)
+        .Rs256 => .Some(.Rs256)
+        .Rs384 => .Some(.Rs384)
+        .Rs512 => .Some(.Rs512)
+        .Unknown => .None
+    }
+}
+
+priv fn cert_sig_alg_to_c2pa(kind: CertSigAlgKind) -> Option<C2paSigAlg> {
+    match kind {
+        .Supported { alg: tls_alg } => {
+            match tls_alg {
+                tls.SigAlg.RsaPkcs1 { hash: .Sha256 } => .Some(.Rs256)
+                tls.SigAlg.RsaPkcs1 { hash: .Sha384 } => .Some(.Rs384)
+                tls.SigAlg.RsaPkcs1 { hash: .Sha512 } => .Some(.Rs512)
+                tls.SigAlg.RsaPss { hash: .Sha256 } => .Some(.Ps256)
+                tls.SigAlg.RsaPss { hash: .Sha384 } => .Some(.Ps384)
+                tls.SigAlg.RsaPss { hash: .Sha512 } => .Some(.Ps512)
+                tls.SigAlg.Ecdsa { hash: .Sha256 } => .Some(.Es256)
+                tls.SigAlg.Ecdsa { hash: .Sha384 } => .Some(.Es384)
+                tls.SigAlg.Ecdsa { hash: .Sha512 } => .Some(.Es512)
+                tls.SigAlg.Ed25519 => .Some(.Ed25519)
+                tls.SigAlg.RsaPkcs1Sha1 => .None
+                tls.SigAlg.EcdsaSha1 => .None
+            }
+        }
+        .EcdsaSha512P521 => .Some(.Es512)
+        .Unsupported => .None
+    }
+}
+
+priv fn es512_x509_unsupported_detail() -> str needs { C2paCrypto } {
+    if C2paCrypto.is_audited_backend() {
+        let backend = C2paCrypto.backend_name()
+        "Certificate chain or timestamp uses ECDSA P-521 (ES512), which is not supported by cryptographic backend $backend."
+    } else {
+        "Certificate chain uses an algorithm/curve (e.g., P-521) not supported by pure-Blood pkg/tls."
+    }
+}
+
+priv fn verify_cert_issued_by(child: OwnedCert, issuer: OwnedCert) -> (bool, bool) needs { C2paCrypto } {
     // Returns (verified_ok, unsupported_curve_or_alg)
     let child_issuer_der = span_slice(child.der, child.parsed.issuer_der_span)
     let parent_subject_der = span_slice(issuer.der, issuer.parsed.subject_der_span)
     if !std.bytes.eq(child_issuer_der, parent_subject_der) {
         return (false, false)
     }
-    let key = match issuer.parsed.pub_key {
-        .Supported { key } => key
-        .UnsupportedP521 => return (false, true)
+    match issuer.parsed.pub_key {
+        .Supported { key: _ } => {}
+        .UnsupportedP521 => {
+            if !C2paCrypto.supports_es512() {
+                return (false, true)
+            }
+        }
         .UnsupportedOther => return (false, true)
     }
-    let sig_alg = match child.parsed.sig_alg {
-        .Supported { alg } => alg
-        .EcdsaSha512P521 => return (false, true)
-        .Unsupported => return (false, true)
+    let .Some(c2pa_alg) = cert_sig_alg_to_c2pa(child.parsed.sig_alg) else {
+        return (false, true)
     }
+    if c2pa_alg == .Es512 && !C2paCrypto.supports_es512() {
+        return (false, true)
+    }
+    let issuer_spki = span_slice(issuer.der, issuer.parsed.spki_der_span)
     let tbs = span_slice(child.der, child.parsed.tbs_span)
     let sig = span_slice(child.der, child.parsed.sig_span)
-    let ok = try { verify_sig_bool(sig_alg, key, issuer.der, tbs, sig)? } catch {
-        tls.BadSignature {} => false
+    match C2paCrypto.verify_x509_signature(c2pa_alg, issuer_spki, tbs, sig) {
+        .Valid => (true, false)
+        .Invalid => (false, false)
+        .Unsupported(_) => (false, true)
+        .Error(_) => (false, false)
     }
-    (ok, false)
-}
-
-priv fn verify_sig_bool(
-    alg: tls.SigAlg,
-    key: tls.PublicKey,
-    key_src: [u8],
-    msg: [u8],
-    sig: [u8]
-) -> bool fails { tls.BadSignature } {
-    tls.verify_signature(alg, key, key_src, msg, sig)?
-    true
 }
 
 priv fn cert_matches_anchor(cert: OwnedCert, anchor: OwnedCert) -> bool {
@@ -866,6 +911,17 @@ priv fn verify_cose_and_chain_at(
     trust_pem_bytes: [u8],
     eval_epoch_secs: i64
 ) -> CoseVerifyResult {
+    provide { C2paCrypto = PureBloodCrypto } {
+        verify_cose_and_chain_at_with_crypto(sig_cbor, claim_cbor, trust_pem_bytes, eval_epoch_secs)
+    }
+}
+
+priv fn verify_cose_and_chain_at_with_crypto(
+    sig_cbor: [u8],
+    claim_cbor: [u8],
+    trust_pem_bytes: [u8],
+    eval_epoch_secs: i64
+) -> CoseVerifyResult needs { C2paCrypto } {
     let doc_opt: Option<cbor.Doc> = try { .Some(cbor.Doc.parse_with(sig_cbor, cbor_safe_opts())?) } catch {
         cbor.Error { at: _, fault: _ } => .None
     }
@@ -1136,90 +1192,64 @@ priv fn verify_cose_and_chain_at(
     }
 }
 
+priv fn es512_cose_unsupported_detail() -> str needs { C2paCrypto } {
+    if C2paCrypto.is_audited_backend() {
+        let backend = C2paCrypto.backend_name()
+        "COSE ES512 (ECDSA P-521) is not supported by cryptographic backend $backend."
+    } else {
+        "COSE ES512 (ECDSA P-521) is not supported by pure-Blood pkg/tls; signature cannot be verified."
+    }
+}
+
 priv fn verify_cose_sig(
     cose_alg: CoseAlg,
     leaf: OwnedCert,
     sig_structure: [u8],
     sig_raw: [u8]
-) -> (SigVerifyOutcome, Option<str>) {
-    if cose_alg == .Es512 {
-        return (.UnsupportedAlgorithm, .Some("COSE ES512 (ECDSA P-521) is not supported by pure-Blood pkg/tls; signature cannot be verified."))
+) -> (SigVerifyOutcome, Option<str>) needs { C2paCrypto } {
+    if cose_alg == .Es512 && !C2paCrypto.supports_es512() {
+        return (.UnsupportedAlgorithm, .Some(es512_cose_unsupported_detail()))
     }
-    let pub_key = match leaf.parsed.pub_key {
-        .Supported { key } => key
-        .UnsupportedP521 => return (.UnsupportedAlgorithm, .Some("Leaf certificate uses ECDSA P-521, which is not supported by pure-Blood pkg/tls."))
+    let .Some(c2pa_alg) = cose_alg_to_c2pa(cose_alg) else {
+        return (.UnsupportedAlgorithm, .Some("Unrecognized COSE signature algorithm."))
+    }
+    match leaf.parsed.pub_key {
+        .Supported { key: _ } => {}
+        .UnsupportedP521 => {
+            if !(cose_alg == .Es512 && C2paCrypto.supports_es512()) {
+                return (.UnsupportedAlgorithm, .Some("Leaf certificate uses ECDSA P-521, which is not supported by the configured cryptographic backend."))
+            }
+        }
         .UnsupportedOther => return (.UnsupportedAlgorithm, .Some("Leaf certificate uses an unsupported public key algorithm."))
     }
 
+    // COSE ECDSA signatures are fixed-width IEEE P1363 `(r || s)` values.
     match cose_alg {
         .Es256 => {
-            if !(pub_key is tls.PublicKey.P256 { point: _ }) {
+            if sig_raw.len() != 64u64 {
                 return (.InvalidSignature, .None)
             }
-            let .Some(der_sig) = ecdsa_p1363_to_der(sig_raw, 32) else {
-                return (.InvalidSignature, .None)
-            }
-            let ok = try { verify_sig_bool(tls.SigAlg.Ecdsa { hash: .Sha256 }, pub_key, leaf.der, sig_structure, der_sig)? } catch {
-                tls.BadSignature {} => false
-            }
-            if ok { (.Valid, .None) } else { (.InvalidSignature, .None) }
         }
         .Es384 => {
-            if !(pub_key is tls.PublicKey.P384 { point: _ }) {
+            if sig_raw.len() != 96u64 {
                 return (.InvalidSignature, .None)
             }
-            let .Some(der_sig) = ecdsa_p1363_to_der(sig_raw, 48) else {
+        }
+        .Es512 => {
+            if sig_raw.len() != 132u64 {
                 return (.InvalidSignature, .None)
             }
-            let ok = try { verify_sig_bool(tls.SigAlg.Ecdsa { hash: .Sha384 }, pub_key, leaf.der, sig_structure, der_sig)? } catch {
-                tls.BadSignature {} => false
-            }
-            if ok { (.Valid, .None) } else { (.InvalidSignature, .None) }
         }
-        .Ps256 => {
-            let ok = try { verify_sig_bool(tls.SigAlg.RsaPss { hash: .Sha256 }, pub_key, leaf.der, sig_structure, sig_raw)? } catch {
-                tls.BadSignature {} => false
-            }
-            if ok { (.Valid, .None) } else { (.InvalidSignature, .None) }
-        }
-        .Ps384 => {
-            let ok = try { verify_sig_bool(tls.SigAlg.RsaPss { hash: .Sha384 }, pub_key, leaf.der, sig_structure, sig_raw)? } catch {
-                tls.BadSignature {} => false
-            }
-            if ok { (.Valid, .None) } else { (.InvalidSignature, .None) }
-        }
-        .Ps512 => {
-            let ok = try { verify_sig_bool(tls.SigAlg.RsaPss { hash: .Sha512 }, pub_key, leaf.der, sig_structure, sig_raw)? } catch {
-                tls.BadSignature {} => false
-            }
-            if ok { (.Valid, .None) } else { (.InvalidSignature, .None) }
-        }
-        .Ed25519 => {
-            let ok = try { verify_sig_bool(tls.SigAlg.Ed25519, pub_key, leaf.der, sig_structure, sig_raw)? } catch {
-                tls.BadSignature {} => false
-            }
-            if ok { (.Valid, .None) } else { (.InvalidSignature, .None) }
-        }
-        .Rs256 => {
-            let ok = try { verify_sig_bool(tls.SigAlg.RsaPkcs1 { hash: .Sha256 }, pub_key, leaf.der, sig_structure, sig_raw)? } catch {
-                tls.BadSignature {} => false
-            }
-            if ok { (.Valid, .None) } else { (.InvalidSignature, .None) }
-        }
-        .Rs384 => {
-            let ok = try { verify_sig_bool(tls.SigAlg.RsaPkcs1 { hash: .Sha384 }, pub_key, leaf.der, sig_structure, sig_raw)? } catch {
-                tls.BadSignature {} => false
-            }
-            if ok { (.Valid, .None) } else { (.InvalidSignature, .None) }
-        }
-        .Rs512 => {
-            let ok = try { verify_sig_bool(tls.SigAlg.RsaPkcs1 { hash: .Sha512 }, pub_key, leaf.der, sig_structure, sig_raw)? } catch {
-                tls.BadSignature {} => false
-            }
-            if ok { (.Valid, .None) } else { (.InvalidSignature, .None) }
-        }
-        .Es512 => (.UnsupportedAlgorithm, .Some("COSE ES512 (ECDSA P-521) is not supported."))
-        .Unknown => (.UnsupportedAlgorithm, .Some("Unrecognized COSE signature algorithm."))
+        .Ps256 | .Ps384 | .Ps512 | .Ed25519 | .Rs256 | .Rs384 | .Rs512 => {}
+        .Unknown => return (.UnsupportedAlgorithm, .Some("Unrecognized COSE signature algorithm."))
+    }
+
+    let leaf_spki = span_slice(leaf.der, leaf.parsed.spki_der_span)
+    match C2paCrypto.verify_cose_signature(c2pa_alg, leaf_spki, sig_structure, sig_raw) {
+        .Valid => (.Valid, .None)
+        .Invalid => (.InvalidSignature, .None)
+        .Unsupported(detail) => (.UnsupportedAlgorithm, .Some(detail))
+        .Error(detail) => (.InvalidSignature, .Some("Cryptographic backend error while verifying COSE_Sign1 signature: $detail"))
     }
 }
 
@@ -1247,7 +1277,7 @@ priv fn verify_x509_chain(
     chain: [OwnedCert],
     anchors: [OwnedCert],
     eval_epoch_secs: i64
-) -> (ChainVerifyOutcome, Option<str>, Option<str>) {
+) -> (ChainVerifyOutcome, Option<str>, Option<str>) needs { C2paCrypto } {
     if chain.is_empty() {
         return (.NoCertChain, .None, .None)
     }
@@ -1362,7 +1392,7 @@ priv fn verify_x509_chain(
             let (ok, unsup) = verify_cert_issued_by(cur, issuer)
             if !ok {
                 if unsup {
-                    return (.UnsupportedAnchorOrCurve, .None, .Some("Certificate chain uses an algorithm/curve (e.g., P-521) not supported by pure-Blood pkg/tls."))
+                    return (.UnsupportedAnchorOrCurve, .None, .Some(es512_x509_unsupported_detail()))
                 }
                 return (.InvalidCertOrChain, .Some("Certificate chain signature verification failed."), .None)
             }
@@ -1376,6 +1406,10 @@ priv fn verify_x509_chain(
         return (.Expired, .Some("Trust anchor certificate is expired or not yet valid at the evaluation timestamp."), .None)
     }
     if saw_unsupported_anchor {
+        if C2paCrypto.is_audited_backend() {
+            let backend = C2paCrypto.backend_name()
+            return (.UnsupportedAnchorOrCurve, .None, .Some("Matching trust anchor uses an algorithm/curve not supported by cryptographic backend $backend."))
+        }
         return (.UnsupportedAnchorOrCurve, .None, .Some("Matching trust anchor uses an unsupported curve (e.g., ECDSA P-521)."))
     }
     (.ValidUntrusted, .None, .None)
@@ -1411,7 +1445,7 @@ priv fn verify_sigtst(
     prot_raw: [u8],
     claim_cbor: [u8],
     sig_raw: [u8]
-) -> TimestampVerifyOutcome {
+) -> TimestampVerifyOutcome needs { C2paCrypto } {
     let v1_opt = doc.get_text(unprot_id, src, "sigTst")
     let v2_opt = doc.get_text(unprot_id, src, "sigTst2")
     if v1_opt is .None && v2_opt is .None {
@@ -1458,7 +1492,7 @@ priv fn verify_sigtst_container(
     prot_raw: [u8],
     claim_cbor: [u8],
     sig_raw: [u8]
-) -> TimestampVerifyOutcome {
+) -> TimestampVerifyOutcome needs { C2paCrypto } {
     if doc.kind(tm) == .Bytes {
         let .Some(inner_bytes) = doc.as_bytes(tm, src) else {
             return .Mismatch { detail: "Malformed sigTst/sigTst2 CBOR byte string." }
@@ -1550,7 +1584,7 @@ priv fn verify_rfc3161_token(
     prot_raw: [u8],
     claim_cbor: [u8],
     sig_raw: [u8]
-) -> TimestampVerifyOutcome {
+) -> TimestampVerifyOutcome needs { C2paCrypto } {
     if der.is_empty() || der.len() > 65_536 {
         return .Mismatch { detail: "RFC 3161 timestamp token is empty or exceeds size limit." }
     }
@@ -1696,7 +1730,7 @@ priv fn verify_tsa_internal_chain(
     leaf_idx: u64,
     tsa_certs: [OwnedCert],
     gen_time_epoch: i64
-) -> (bool, bool) {
+) -> (bool, bool) needs { C2paCrypto } {
     // Returns (ok, saw_unsupported_alg)
     let cur_idx = leaf_idx
     let depth: u64 = 0
@@ -1765,7 +1799,7 @@ priv fn verify_rfc3161_token_inner(
     prot_raw: [u8],
     claim_cbor: [u8],
     sig_raw: [u8]
-) -> TimestampVerifyOutcome fails { tls.BadDer } {
+) -> TimestampVerifyOutcome needs { C2paCrypto } fails { tls.BadDer } {
     let top = tls.DerReader.new(der)
     let outer = top.expect(der, DER_TAG_SEQ)?
     top.finish()?
@@ -2039,24 +2073,23 @@ priv fn verify_rfc3161_token_inner(
             return .Mismatch { detail: "TSA signing certificate was not valid at TSTInfo genTime." }
         }
 
-        let tsa_pub_key = match tsa_cert.parsed.pub_key {
-            .Supported { key } => key
+        let .Some(cms_sig_alg) = cert_sig_alg_to_c2pa(cms_sig_alg_kind) else {
+            saw_unsupported_alg = true
+            continue
+        }
+        if cms_sig_alg == .Es512 && !C2paCrypto.supports_es512() {
+            saw_unsupported_alg = true
+            continue
+        }
+        match tsa_cert.parsed.pub_key {
+            .Supported { key: _ } => {}
             .UnsupportedP521 => {
-                saw_unsupported_alg = true
-                continue
+                if !(cms_sig_alg == .Es512 && C2paCrypto.supports_es512()) {
+                    saw_unsupported_alg = true
+                    continue
+                }
             }
             .UnsupportedOther => {
-                saw_unsupported_alg = true
-                continue
-            }
-        }
-        let cms_sig_alg = match cms_sig_alg_kind {
-            .Supported { alg } => alg
-            .EcdsaSha512P521 => {
-                saw_unsupported_alg = true
-                continue
-            }
-            .Unsupported => {
                 saw_unsupported_alg = true
                 continue
             }
@@ -2067,11 +2100,16 @@ priv fn verify_rfc3161_token_inner(
         } else {
             tst_info_der
         }
-        let cms_ok = try { verify_sig_bool(cms_sig_alg, tsa_pub_key, tsa_cert.der, verify_input, cms_sig_bytes)? } catch {
-            tls.BadSignature {} => false
-        }
-        if !cms_ok {
-            return .Mismatch { detail: "CMS SignerInfo cryptographic signature verification failed." }
+        let tsa_spki = span_slice(tsa_cert.der, tsa_cert.parsed.spki_der_span)
+        match C2paCrypto.verify_x509_signature(cms_sig_alg, tsa_spki, verify_input, cms_sig_bytes) {
+            .Valid => {}
+            .Unsupported(_) => {
+                saw_unsupported_alg = true
+                continue
+            }
+            .Invalid | .Error(_) => {
+                return .Mismatch { detail: "CMS SignerInfo cryptographic signature verification failed." }
+            }
         }
 
         let (tsa_chain_ok, tsa_chain_unsup) = verify_tsa_internal_chain(tsa_idx, tsa_certs, gen_time_epoch)

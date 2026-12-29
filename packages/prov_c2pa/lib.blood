@@ -12,6 +12,19 @@ const SIG_NOT_IDENTITY_CAVEAT: str = "A valid signature shows the record hasn't 
 const NO_MANIFEST_CAVEAT_1: str = "No signed record was found in this image. That doesn't prove it wasn't edited or that it's human-made."
 const NO_MANIFEST_CAVEAT_2: str = "Missing information isn't proof of anything."
 
+priv fn crypto_caveat() -> str needs { C2paCrypto } {
+    if C2paCrypto.is_audited_backend() {
+        let backend = C2paCrypto.backend_name()
+        if backend.is_empty() {
+            "Cryptographic signature verification uses an audited cryptographic backend; a valid signature only shows the record hasn't changed and doesn't establish trusted signer identity or prove who created it."
+        } else {
+            "Cryptographic signature verification uses audited backend $backend; a valid signature only shows the record hasn't changed and doesn't establish trusted signer identity or prove who created it."
+        }
+    } else {
+        PURE_BLOOD_CRYPTO_CAVEAT.clone()
+    }
+}
+
 /// Returns an empty not-present C2PA report with mandatory offline/negative caveats.
 pub fn empty_report() -> prov_types.C2paReport {
     let report = prov_types.C2paReport {
@@ -32,7 +45,17 @@ pub fn empty_report() -> prov_types.C2paReport {
 /// Analyzes exact received image bytes for C2PA Content Credentials against supplied PEM trust anchors.
 /// Pure in-memory verification: zero filesystem and zero network egress.
 pub fn analyze_c2pa(image_bytes: [u8], trust_pem_bytes: [u8]) -> prov_types.C2paReport {
-    analyze_c2pa_with_snapshot(image_bytes, trust_pem_bytes, prov_types.C2paTrustSnapshot {})
+    provide { C2paCrypto = PureBloodCrypto } {
+        analyze_c2pa_with_crypto(image_bytes, trust_pem_bytes)
+    }
+}
+
+/// Analyzes exact received image bytes using the provided `C2paCrypto` backend.
+pub fn analyze_c2pa_with_crypto(
+    image_bytes: [u8],
+    trust_pem_bytes: [u8]
+) -> prov_types.C2paReport needs { C2paCrypto } {
+    analyze_c2pa_with_snapshot_with_crypto(image_bytes, trust_pem_bytes, prov_types.C2paTrustSnapshot {})
 }
 
 /// Analyzes exact received image bytes at an explicit UTC Unix epoch timestamp (seconds).
@@ -43,7 +66,18 @@ pub fn analyze_c2pa_at_time(
     trust_pem_bytes: [u8],
     eval_epoch_secs: i64
 ) -> prov_types.C2paReport {
-    analyze_c2pa_with_snapshot_at_time(
+    provide { C2paCrypto = PureBloodCrypto } {
+        analyze_c2pa_at_time_with_crypto(image_bytes, trust_pem_bytes, eval_epoch_secs)
+    }
+}
+
+/// Analyzes exact received image bytes at an explicit UTC Unix epoch timestamp using `C2paCrypto`.
+pub fn analyze_c2pa_at_time_with_crypto(
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    eval_epoch_secs: i64
+) -> prov_types.C2paReport needs { C2paCrypto } {
+    analyze_c2pa_with_snapshot_at_time_with_crypto(
         image_bytes,
         trust_pem_bytes,
         prov_types.C2paTrustSnapshot {},
@@ -57,8 +91,24 @@ pub fn analyze_c2pa_with_snapshot(
     trust_pem_bytes: [u8],
     trust_snapshot: prov_types.C2paTrustSnapshot
 ) -> prov_types.C2paReport {
+    provide { C2paCrypto = PureBloodCrypto } {
+        analyze_c2pa_with_snapshot_with_crypto(image_bytes, trust_pem_bytes, trust_snapshot)
+    }
+}
+
+/// Analyzes exact received image bytes with an explicit trust-snapshot descriptor using `C2paCrypto`.
+pub fn analyze_c2pa_with_snapshot_with_crypto(
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    trust_snapshot: prov_types.C2paTrustSnapshot
+) -> prov_types.C2paReport needs { C2paCrypto } {
     let eval_epoch_secs = eval_epoch_from_snapshot(trust_snapshot)
-    analyze_c2pa_with_snapshot_at_time(image_bytes, trust_pem_bytes, trust_snapshot, eval_epoch_secs)
+    analyze_c2pa_with_snapshot_at_time_with_crypto(
+        image_bytes,
+        trust_pem_bytes,
+        trust_snapshot,
+        eval_epoch_secs
+    )
 }
 
 /// Analyzes exact received image bytes with both an explicit trust-snapshot descriptor and
@@ -69,6 +119,24 @@ pub fn analyze_c2pa_with_snapshot_at_time(
     trust_snapshot: prov_types.C2paTrustSnapshot,
     eval_epoch_secs: i64
 ) -> prov_types.C2paReport {
+    provide { C2paCrypto = PureBloodCrypto } {
+        analyze_c2pa_with_snapshot_at_time_with_crypto(
+            image_bytes,
+            trust_pem_bytes,
+            trust_snapshot,
+            eval_epoch_secs
+        )
+    }
+}
+
+/// Analyzes exact received image bytes with an explicit trust-snapshot descriptor, UTC Unix epoch
+/// evaluation timestamp, and pluggable `C2paCrypto` backend.
+pub fn analyze_c2pa_with_snapshot_at_time_with_crypto(
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    trust_snapshot: prov_types.C2paTrustSnapshot,
+    eval_epoch_secs: i64
+) -> prov_types.C2paReport needs { C2paCrypto } {
     let container = extract_container_c2pa(image_bytes)
 
     if !container.has_jumbf {
@@ -109,7 +177,7 @@ pub fn analyze_c2pa_with_snapshot_at_time(
                 "A C2PA container segment was found, but its JUMBF manifest store could not be parsed."
                 OFFLINE_NO_NET_CAVEAT
                 SIG_NOT_IDENTITY_CAVEAT
-                PURE_BLOOD_CRYPTO_CAVEAT
+                crypto_caveat()
             ]
         }
         report.findings = build_findings(report, [])
@@ -137,7 +205,7 @@ pub fn analyze_c2pa_with_snapshot_at_time(
                 "The manifest store contained no usable active manifest, so its history could not be interpreted."
                 OFFLINE_NO_NET_CAVEAT
                 SIG_NOT_IDENTITY_CAVEAT
-                PURE_BLOOD_CRYPTO_CAVEAT
+                crypto_caveat()
             ]
         }
         report.findings = build_findings(report, [])
@@ -162,7 +230,7 @@ pub fn analyze_c2pa_with_snapshot_at_time(
 
     let active = parsed_manifests[active_pos]
     let active_label = active.label.clone()
-    let ing_res = resolve_ingredients(
+    let ing_res = resolve_ingredients_with_crypto(
         active_label,
         active.ingredient_refs,
         parsed_manifests,
@@ -262,7 +330,7 @@ pub fn analyze_c2pa_with_snapshot_at_time(
     } else {
         let sig_slice = container.jumbf_bytes[active.sig_cbor_start..active.sig_cbor_end]
         let claim_slice = container.jumbf_bytes[active.claim_cbor_start..active.claim_cbor_end]
-        let vres = verify_cose_and_chain_at(sig_slice, claim_slice, trust_pem_bytes, eval_epoch_secs)
+        let vres = verify_cose_and_chain_at_with_crypto(sig_slice, claim_slice, trust_pem_bytes, eval_epoch_secs)
         signature_info = vres.signature_info
         if vres.unsupported_detail is .Some(ud) {
             limitations.push(ud)
@@ -363,7 +431,7 @@ pub fn analyze_c2pa_with_snapshot_at_time(
     }
     limitations.push(OFFLINE_NO_NET_CAVEAT.clone())
     limitations.push(SIG_NOT_IDENTITY_CAVEAT.clone())
-    limitations.push(PURE_BLOOD_CRYPTO_CAVEAT.clone())
+    limitations.push(crypto_caveat())
 
     let trust_status = derive_trust_status(active_label, codes, saw_unsupported_crypto)
     let claim_generators: Vec<str> = if active.claim is .Some(c) {
@@ -397,7 +465,18 @@ pub fn check_c2pa(
     image_bytes: [u8],
     trust_pem_bytes: [u8]
 ) -> (prov_types.C2paReport, prov_types.CheckResult) {
-    check_c2pa_with_snapshot(scan_id, image_bytes, trust_pem_bytes, prov_types.C2paTrustSnapshot {})
+    provide { C2paCrypto = PureBloodCrypto } {
+        check_c2pa_with_crypto(scan_id, image_bytes, trust_pem_bytes)
+    }
+}
+
+/// Runs C2PA analysis using `C2paCrypto` and returns `(C2paReport, CheckResult)`.
+pub fn check_c2pa_with_crypto(
+    scan_id: str,
+    image_bytes: [u8],
+    trust_pem_bytes: [u8]
+) -> (prov_types.C2paReport, prov_types.CheckResult) needs { C2paCrypto } {
+    check_c2pa_with_snapshot_with_crypto(scan_id, image_bytes, trust_pem_bytes, prov_types.C2paTrustSnapshot {})
 }
 
 /// Runs C2PA analysis with an explicit trust-snapshot descriptor and returns `(C2paReport, CheckResult)`.
@@ -407,8 +486,26 @@ pub fn check_c2pa_with_snapshot(
     trust_pem_bytes: [u8],
     trust_snapshot: prov_types.C2paTrustSnapshot
 ) -> (prov_types.C2paReport, prov_types.CheckResult) {
+    provide { C2paCrypto = PureBloodCrypto } {
+        check_c2pa_with_snapshot_with_crypto(scan_id, image_bytes, trust_pem_bytes, trust_snapshot)
+    }
+}
+
+/// Runs C2PA analysis with an explicit trust-snapshot descriptor using `C2paCrypto`.
+pub fn check_c2pa_with_snapshot_with_crypto(
+    scan_id: str,
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    trust_snapshot: prov_types.C2paTrustSnapshot
+) -> (prov_types.C2paReport, prov_types.CheckResult) needs { C2paCrypto } {
     let eval_epoch_secs = eval_epoch_from_snapshot(trust_snapshot)
-    check_c2pa_with_snapshot_at_time(scan_id, image_bytes, trust_pem_bytes, trust_snapshot, eval_epoch_secs)
+    check_c2pa_with_snapshot_at_time_with_crypto(
+        scan_id,
+        image_bytes,
+        trust_pem_bytes,
+        trust_snapshot,
+        eval_epoch_secs
+    )
 }
 
 /// Runs C2PA analysis at an explicit UTC Unix epoch timestamp and returns `(C2paReport, CheckResult)`.
@@ -418,7 +515,19 @@ pub fn check_c2pa_at_time(
     trust_pem_bytes: [u8],
     eval_epoch_secs: i64
 ) -> (prov_types.C2paReport, prov_types.CheckResult) {
-    check_c2pa_with_snapshot_at_time(
+    provide { C2paCrypto = PureBloodCrypto } {
+        check_c2pa_at_time_with_crypto(scan_id, image_bytes, trust_pem_bytes, eval_epoch_secs)
+    }
+}
+
+/// Runs C2PA analysis at an explicit UTC Unix epoch timestamp using `C2paCrypto`.
+pub fn check_c2pa_at_time_with_crypto(
+    scan_id: str,
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    eval_epoch_secs: i64
+) -> (prov_types.C2paReport, prov_types.CheckResult) needs { C2paCrypto } {
+    check_c2pa_with_snapshot_at_time_with_crypto(
         scan_id,
         image_bytes,
         trust_pem_bytes,
@@ -435,7 +544,31 @@ pub fn check_c2pa_with_snapshot_at_time(
     trust_snapshot: prov_types.C2paTrustSnapshot,
     eval_epoch_secs: i64
 ) -> (prov_types.C2paReport, prov_types.CheckResult) {
-    let report = analyze_c2pa_with_snapshot_at_time(image_bytes, trust_pem_bytes, trust_snapshot, eval_epoch_secs)
+    provide { C2paCrypto = PureBloodCrypto } {
+        check_c2pa_with_snapshot_at_time_with_crypto(
+            scan_id,
+            image_bytes,
+            trust_pem_bytes,
+            trust_snapshot,
+            eval_epoch_secs
+        )
+    }
+}
+
+/// Runs C2PA analysis with explicit trust-snapshot, UTC Unix epoch timestamp, and `C2paCrypto`.
+pub fn check_c2pa_with_snapshot_at_time_with_crypto(
+    scan_id: str,
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    trust_snapshot: prov_types.C2paTrustSnapshot,
+    eval_epoch_secs: i64
+) -> (prov_types.C2paReport, prov_types.CheckResult) needs { C2paCrypto } {
+    let report = analyze_c2pa_with_snapshot_at_time_with_crypto(
+        image_bytes,
+        trust_pem_bytes,
+        trust_snapshot,
+        eval_epoch_secs
+    )
     let reason_code: Option<str> = if !report.manifest_present && report.remote_manifest_referenced {
         .Some("remote_manifest_blocked")
     } else if !report.manifest_present && report.trust_status == .Incomplete {

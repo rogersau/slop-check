@@ -1,0 +1,451 @@
+namespace prov_c2pa
+
+// Tests for the pluggable `C2paCrypto` verification service, the built-in
+// `PureBloodCrypto` layer, and mock audited / ES512 / fail-closed providers.
+
+priv const MOCK_AUDITED_PURE: u32 = 1u32
+priv const MOCK_AUDITED_ES512: u32 = 2u32
+priv const MOCK_REJECT_COSE_INVALID: u32 = 3u32
+priv const MOCK_REJECT_COSE_ERROR: u32 = 4u32
+priv const MOCK_REJECT_X509_INVALID: u32 = 5u32
+priv const MOCK_ERROR_X509: u32 = 6u32
+
+priv shareable service CryptoProbe {
+    fn cose_calls() -> u64;
+    fn x509_calls() -> u64;
+    fn supports_calls() -> u64;
+    fn audited_calls() -> u64;
+    fn backend_calls() -> u64;
+}
+
+priv layer MockCryptoLayer(mode: u32): C2paCrypto, CryptoProbe {
+    let cose_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let x509_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let supports_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let audited_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let backend_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn verify_cose_signature(
+        alg: C2paSigAlg,
+        pubkey_spki_der: [u8],
+        message: [u8],
+        signature: [u8]
+    ) -> C2paSigVerifyOutcome {
+        let _ = cose_count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        if mode == MOCK_REJECT_COSE_INVALID {
+            return .Invalid
+        }
+        if mode == MOCK_REJECT_COSE_ERROR {
+            return .Error("mock COSE backend error")
+        }
+        if alg == .Es512 {
+            if mode == MOCK_AUDITED_ES512 {
+                return .Valid
+            }
+            return .Unsupported("mock backend does not support ES512.")
+        }
+        pure_verify_cose_signature(alg, pubkey_spki_der, message, signature)
+    }
+
+    fn verify_x509_signature(
+        alg: C2paSigAlg,
+        issuer_spki_der: [u8],
+        tbs_der: [u8],
+        signature_der: [u8]
+    ) -> C2paSigVerifyOutcome {
+        let _ = x509_count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        if mode == MOCK_REJECT_X509_INVALID {
+            return .Invalid
+        }
+        if mode == MOCK_ERROR_X509 {
+            return .Error("mock X.509 backend error")
+        }
+        if alg == .Es512 {
+            if mode == MOCK_AUDITED_ES512 {
+                return .Valid
+            }
+            return .Unsupported("mock backend does not support ES512.")
+        }
+        pure_verify_x509_signature(alg, issuer_spki_der, tbs_der, signature_der)
+    }
+
+    fn supports_es512() -> bool {
+        let _ = supports_count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        mode == MOCK_AUDITED_ES512
+    }
+
+    fn is_audited_backend() -> bool {
+        let _ = audited_count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        mode == MOCK_AUDITED_PURE || mode == MOCK_AUDITED_ES512
+    }
+
+    fn backend_name() -> str {
+        let _ = backend_count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        if mode == MOCK_AUDITED_PURE {
+            "mock-audited"
+        } else if mode == MOCK_AUDITED_ES512 {
+            "mock-audited-es512"
+        } else {
+            "mock-test-backend"
+        }
+    }
+
+    fn cose_calls() -> u64 { std.sync.Atomic.load(cose_count, std.sync.Ordering.Acquire) }
+    fn x509_calls() -> u64 { std.sync.Atomic.load(x509_count, std.sync.Ordering.Acquire) }
+    fn supports_calls() -> u64 { std.sync.Atomic.load(supports_count, std.sync.Ordering.Acquire) }
+    fn audited_calls() -> u64 { std.sync.Atomic.load(audited_count, std.sync.Ordering.Acquire) }
+    fn backend_calls() -> u64 { std.sync.Atomic.load(backend_count, std.sync.Ordering.Acquire) }
+}
+
+priv fn test_p521_spki_der() -> Vec<u8> {
+    let point = std.bytes.Bytes.zeroed(133u64)
+    point.set(0u64, 0x04u8)
+    test_der_seq([
+        test_der_seq([test_der_oid(OID_EC_PUBLIC_KEY), test_der_oid(OID_CURVE_P521)]),
+        test_der_bitstring(point.view_of(), 0u8)
+    ])
+}
+
+priv fn test_ed25519_spki_der(seed: [u8; 32]) -> Vec<u8> {
+    let pub_bytes = std.crypto.ed25519_public(seed)
+    test_der_seq([test_der_ed25519_alg(), test_der_bitstring(pub_bytes, 0u8)])
+}
+
+priv fn test_ecdsa_sha512_alg() -> Vec<u8> {
+    test_der_seq([test_der_oid(OID_ECDSA_SHA512)])
+}
+
+priv fn test_mint_custom_sigalg_cert(
+    serial: u64,
+    issuer_cn: str,
+    issuer_o: str,
+    subject_cn: str,
+    subject_o: str,
+    not_before_der: Vec<u8>,
+    not_after_der: Vec<u8>,
+    spki_der: Vec<u8>,
+    sig_alg_der: Vec<u8>,
+    extensions: Vec<Vec<u8>>,
+    dummy_sig_len: u64
+) -> Vec<u8> {
+    let ver = test_der_ctx(0u8, true, test_der_int_u64(2u64))
+    let ser = test_der_int_u64(serial)
+    let alg_for_tbs = sig_alg_der.clone()
+    let issuer = test_der_name(issuer_cn, issuer_o)
+    let validity = test_der_seq([not_before_der.clone(), not_after_der.clone()])
+    let subject = test_der_name(subject_cn, subject_o)
+    let tbs_parts: Vec<Vec<u8>> = [
+        move ver,
+        move ser,
+        move alg_for_tbs,
+        move issuer,
+        move validity,
+        move subject,
+        spki_der.clone()
+    ]
+    if !extensions.is_empty() {
+        let ext_seq = test_der_seq(extensions)
+        tbs_parts.push(test_der_ctx(3u8, true, ext_seq))
+    }
+    let tbs = test_der_seq(tbs_parts)
+    let dummy_sig = std.bytes.Bytes.zeroed(dummy_sig_len)
+    test_der_seq([move tbs, sig_alg_der.clone(), test_der_bitstring(dummy_sig.view_of(), 0u8)])
+}
+
+priv fn test_build_cose_with_raw_sig(
+    claim: [u8],
+    chain_ders: [Vec<u8>],
+    cose_alg: i64,
+    sig_raw: [u8]
+) -> Vec<u8> {
+    let penc = cbor.Encoder.new()
+    penc.map(2)
+    penc.u64(1u64)
+    penc.i64(cose_alg)
+    penc.u64(33u64)
+    penc.array(chain_ders.len())
+    for c in chain_ders {
+        penc.bytes(c)
+    }
+    let prot_raw = penc.finish()
+    let senc = cbor.Encoder.new()
+    senc.tag(18u64)
+    senc.array(4)
+    senc.bytes(prot_raw)
+    senc.map(0)
+    senc.null()
+    senc.bytes(sig_raw)
+    senc.finish()
+}
+
+priv fn test_p521_leaf_cert_der() -> Vec<u8> {
+    let spki = test_p521_spki_der()
+    let alg = test_ecdsa_sha512_alg()
+    test_mint_custom_sigalg_cert(
+        10u64,
+        "P521 Root",
+        "TestCA",
+        "P521 Leaf",
+        "TestSigner",
+        test_der_utctime("240101000000Z"),
+        test_der_utctime("320101000000Z"),
+        spki,
+        alg,
+        [test_ext_basic_constraints(false, .None)],
+        132u64
+    )
+}
+
+test "crypto service: default PureBloodCrypto metadata and ES512 fail-closed" {
+    provide { C2paCrypto = PureBloodCrypto } {
+        assert !C2paCrypto.supports_es512()
+        assert !C2paCrypto.is_audited_backend()
+        assert C2paCrypto.backend_name() == "blood-pure-tls"
+
+        let spki = test_p521_spki_der()
+        let sig132 = std.bytes.Bytes.zeroed(132u64)
+        let out = C2paCrypto.verify_cose_signature(
+            .Es512,
+            spki.view_of(),
+            b"message",
+            sig132.view_of()
+        )
+        assert out is .Unsupported(_)
+        let xout = C2paCrypto.verify_x509_signature(
+            .Es512,
+            spki.view_of(),
+            b"tbs",
+            sig132.view_of()
+        )
+        assert xout is .Unsupported(_)
+    }
+
+    let leaf = test_p521_leaf_cert_der()
+    let sig132 = std.bytes.Bytes.zeroed(132u64)
+    let cose = test_build_cose_with_raw_sig(b"claim", [leaf], -36i64, sig132.view_of())
+    let vres = verify_cose_and_chain_at(cose, b"claim", b"", DEFAULT_EVAL_EPOCH_SECS)
+    assert vres.sig_outcome == .UnsupportedAlgorithm
+    assert vres.unsupported_detail is .Some(_)
+    if vres.unsupported_detail is .Some(detail) {
+        assert std.text.contains(detail, "ES512") || std.text.contains(detail, "P-521")
+    }
+}
+
+test "crypto service: mock audited provider invoked for COSE, X.509 and TSA, updates caveat" {
+    provide { std.sys.SystemFs } {
+        let signed_jpg = read_fixture_bytes("public/examples/signed-photo.jpg")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+        let ai_png = read_fixture_bytes("tests/fixtures/images/ai-claim-test-root.png")?
+
+        provide { MockCryptoLayer(MOCK_AUDITED_PURE) } {
+            let rep = analyze_c2pa_with_crypto(signed_jpg, test_pem)
+            assert rep.manifest_present
+            assert rep.trust_status == .Trusted
+            assert contains_str(rep.validation_codes.success, "claimSignature.validated")
+            assert contains_str(rep.validation_codes.success, "timeStamp.validated")
+            assert contains_str(rep.validation_codes.success, "signingCredential.trusted")
+            assert any_str_contains(rep.limitations, "mock-audited")
+            assert any_str_contains(rep.limitations, "audited backend")
+            assert any_str_contains(rep.limitations, "doesn't establish trusted signer identity")
+            assert !any_str_contains(rep.limitations, "pre-alpha")
+            assert !any_str_contains(rep.limitations, "unaudited")
+            assert CryptoProbe.cose_calls() > 0u64
+            assert CryptoProbe.x509_calls() > 0u64
+            assert CryptoProbe.audited_calls() > 0u64
+            assert CryptoProbe.backend_calls() > 0u64
+
+            let rep_ai = analyze_c2pa_with_crypto(ai_png, test_pem)
+            assert rep_ai.manifest_present
+            assert rep_ai.trust_status == .Trusted
+            assert any_str_contains(rep_ai.limitations, "mock-audited")
+            assert !any_str_contains(rep_ai.limitations, "pre-alpha")
+        }
+    }
+}
+
+test "crypto service: TSA and X.509 rejection fails closed through C2paCrypto" {
+    provide { std.sys.SystemFs } {
+        let signed_jpg = read_fixture_bytes("public/examples/signed-photo.jpg")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+        let ai_png = read_fixture_bytes("tests/fixtures/images/ai-claim-test-root.png")?
+
+        // Rejecting X.509 signatures also rejects RFC 3161 TSA CMS SignerInfo verification.
+        provide { MockCryptoLayer(MOCK_REJECT_X509_INVALID) } {
+            let rep = analyze_c2pa_with_crypto(signed_jpg, test_pem)
+            assert rep.manifest_present
+            assert rep.trust_status == .Invalid
+            assert contains_str(rep.validation_codes.failure, "timeStamp.mismatch")
+            assert !contains_str(rep.validation_codes.success, "timeStamp.validated")
+            assert !contains_str(rep.validation_codes.success, "signingCredential.trusted")
+            assert CryptoProbe.cose_calls() > 0u64
+            assert CryptoProbe.x509_calls() > 0u64
+            if rep.signature is .Some(si) {
+                assert si.time is .None
+            }
+        }
+
+        // Backend Error outcome from X.509 verification must also fail closed (never validate TSA).
+        provide { MockCryptoLayer(MOCK_ERROR_X509) } {
+            let rep = analyze_c2pa_with_crypto(signed_jpg, test_pem)
+            assert rep.trust_status == .Invalid
+            assert contains_str(rep.validation_codes.failure, "timeStamp.mismatch")
+            assert !contains_str(rep.validation_codes.success, "timeStamp.validated")
+            assert CryptoProbe.x509_calls() > 0u64
+        }
+
+        // Invalid COSE rejection fails claimSignature and never reaches chain verification.
+        provide { MockCryptoLayer(MOCK_REJECT_COSE_INVALID) } {
+            let rep = analyze_c2pa_with_crypto(ai_png, test_pem)
+            assert rep.trust_status == .Invalid
+            assert contains_str(rep.validation_codes.failure, "claimSignature.mismatch")
+            assert !contains_str(rep.validation_codes.success, "claimSignature.validated")
+            assert CryptoProbe.cose_calls() > 0u64
+            assert CryptoProbe.x509_calls() == 0u64
+        }
+
+        // Backend Error outcome from COSE verification must also fail closed.
+        provide { MockCryptoLayer(MOCK_REJECT_COSE_ERROR) } {
+            let rep = analyze_c2pa_with_crypto(ai_png, test_pem)
+            assert rep.trust_status == .Invalid
+            assert contains_str(rep.validation_codes.failure, "claimSignature.mismatch")
+            assert !contains_str(rep.validation_codes.success, "claimSignature.validated")
+            assert CryptoProbe.cose_calls() > 0u64
+            assert any_str_contains(rep.limitations, "mock COSE backend error")
+        }
+    }
+}
+
+test "crypto service: ES512 COSE routes only when supports_es512 true and checks 132-byte r||s" {
+    let leaf = test_p521_leaf_cert_der()
+    let sig132 = std.bytes.Bytes.zeroed(132u64)
+    let cose_ok = test_build_cose_with_raw_sig(b"claim", [leaf.clone()], -36i64, sig132.view_of())
+    let sig_bad = std.bytes.Bytes.zeroed(130u64)
+    let cose_bad = test_build_cose_with_raw_sig(b"claim", [leaf], -36i64, sig_bad.view_of())
+
+    // supports_es512 == false: fail closed before invoking provider for ES512.
+    provide { MockCryptoLayer(MOCK_AUDITED_PURE) } {
+        let vres = verify_cose_and_chain_at_with_crypto(cose_ok, b"claim", b"", DEFAULT_EVAL_EPOCH_SECS)
+        assert vres.sig_outcome == .UnsupportedAlgorithm
+        assert vres.unsupported_detail is .Some(_)
+        assert CryptoProbe.supports_calls() > 0u64
+        assert CryptoProbe.cose_calls() == 0u64
+    }
+
+    // supports_es512 == true: exact 132-byte P-521 signature routes to provider and validates.
+    provide { MockCryptoLayer(MOCK_AUDITED_ES512) } {
+        let vres = verify_cose_and_chain_at_with_crypto(cose_ok, b"claim", b"", DEFAULT_EVAL_EPOCH_SECS)
+        assert vres.sig_outcome == .Valid
+        assert vres.chain_outcome == .ValidUntrusted
+        assert CryptoProbe.supports_calls() > 0u64
+        assert CryptoProbe.cose_calls() == 1u64
+    }
+
+    // Wrong raw P-521 signature length is rejected before provider invocation.
+    provide { MockCryptoLayer(MOCK_AUDITED_ES512) } {
+        let vres_bad = verify_cose_and_chain_at_with_crypto(cose_bad, b"claim", b"", DEFAULT_EVAL_EPOCH_SECS)
+        assert vres_bad.sig_outcome == .InvalidSignature
+        assert CryptoProbe.cose_calls() == 0u64
+    }
+}
+
+test "crypto service: X.509 ecdsa-with-SHA512 / P-521 routing is gated by supports_es512" {
+    let leaf_seed = test_seed(81u8)
+    let root_spki = test_p521_spki_der()
+    let root_alg = test_ecdsa_sha512_alg()
+    let root_cert = test_mint_custom_sigalg_cert(
+        1u64,
+        "P521 Root",
+        "TestCA",
+        "P521 Root",
+        "TestCA",
+        test_der_utctime("220101000000Z"),
+        test_der_utctime("350101000000Z"),
+        root_spki,
+        root_alg,
+        [test_ext_basic_constraints(true, .None), test_ext_key_usage(0x04u8, 2u8)],
+        132u64
+    )
+    let leaf_spki = test_ed25519_spki_der(leaf_seed)
+    let leaf_alg = test_ecdsa_sha512_alg()
+    let leaf_cert = test_mint_custom_sigalg_cert(
+        2u64,
+        "P521 Root",
+        "TestCA",
+        "P521 Signed Leaf",
+        "TestSigner",
+        test_der_utctime("240101000000Z"),
+        test_der_utctime("320101000000Z"),
+        leaf_spki,
+        leaf_alg,
+        [
+            test_ext_basic_constraints(false, .None),
+            test_ext_key_usage(0x80u8, 7u8),
+            test_ext_eku(OID_EKU_EMAIL_PROTECTION, false)
+        ],
+        132u64
+    )
+    let cose = test_build_ed25519_cose(b"claim", [leaf_cert], leaf_seed, .None, .None, false)
+    let root_pem = test_pem_from_ders([root_cert])
+
+    // Pure wrapper (supports_es512 false) reports unsupported anchor/curve.
+    let v_pure = verify_cose_and_chain_at(cose, b"claim", root_pem, DEFAULT_EVAL_EPOCH_SECS)
+    assert v_pure.sig_outcome == .Valid
+    assert v_pure.chain_outcome == .UnsupportedAnchorOrCurve
+
+    // Mock supports_es512 false: X.509 ES512 verification is never invoked.
+    provide { MockCryptoLayer(MOCK_AUDITED_PURE) } {
+        let v_gated = verify_cose_and_chain_at_with_crypto(cose, b"claim", root_pem, DEFAULT_EVAL_EPOCH_SECS)
+        assert v_gated.sig_outcome == .Valid
+        assert v_gated.chain_outcome == .UnsupportedAnchorOrCurve
+        assert CryptoProbe.supports_calls() > 0u64
+        assert CryptoProbe.x509_calls() == 0u64
+    }
+
+    // Mock supports_es512 true: ecdsa-with-SHA512 / P-521 anchor signature routes and verifies.
+    provide { MockCryptoLayer(MOCK_AUDITED_ES512) } {
+        let v_ok = verify_cose_and_chain_at_with_crypto(cose, b"claim", root_pem, DEFAULT_EVAL_EPOCH_SECS)
+        assert v_ok.sig_outcome == .Valid
+        assert v_ok.chain_outcome == .Trusted
+        assert CryptoProbe.supports_calls() > 0u64
+        assert CryptoProbe.x509_calls() > 0u64
+    }
+}
+
+test "crypto service: *_with_crypto public wrappers preserve behavior and backend caveat" {
+    provide { std.sys.SystemFs } {
+        let img = read_fixture_bytes("tests/fixtures/images/ai-claim-test-root.png")?
+        let test_pem = read_fixture_bytes("tests/fixtures/trust/test-roots.pem")?
+        let snapshot = prov_types.C2paTrustSnapshot {}
+
+        provide { MockCryptoLayer(MOCK_AUDITED_PURE) } {
+            let r1 = analyze_c2pa_with_crypto(img, test_pem)
+            assert r1.trust_status == .Trusted
+            let r2 = analyze_c2pa_at_time_with_crypto(img, test_pem, DEFAULT_EVAL_EPOCH_SECS)
+            assert r2.trust_status == .Trusted
+            let r3 = analyze_c2pa_with_snapshot_with_crypto(img, test_pem, snapshot)
+            assert r3.trust_status == .Trusted
+            let r4 = analyze_c2pa_with_snapshot_at_time_with_crypto(img, test_pem, snapshot, DEFAULT_EVAL_EPOCH_SECS)
+            assert r4.trust_status == .Trusted
+            assert any_str_contains(r4.limitations, "mock-audited")
+
+            let (c1r, c1) = check_c2pa_with_crypto("scan-w1", img, test_pem)
+            assert c1r.trust_status == .Trusted
+            assert c1.status == .Completed
+            let (c2r, c2) = check_c2pa_with_snapshot_with_crypto("scan-w2", img, test_pem, snapshot)
+            assert c2r.trust_status == .Trusted
+            assert c2.status == .Completed
+            let (c3r, c3) = check_c2pa_at_time_with_crypto("scan-w3", img, test_pem, DEFAULT_EVAL_EPOCH_SECS)
+            assert c3r.trust_status == .Trusted
+            assert c3.status == .Completed
+            let (c4r, c4) = check_c2pa_with_snapshot_at_time_with_crypto(
+                "scan-w4",
+                img,
+                test_pem,
+                snapshot,
+                DEFAULT_EVAL_EPOCH_SECS
+            )
+            assert c4r.trust_status == .Trusted
+            assert c4.status == .Completed
+        }
+    }
+}
