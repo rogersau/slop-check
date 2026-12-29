@@ -6,6 +6,21 @@ namespace prov_web
 
 pub const HTML_CSP: str = "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src 'none'"
 pub const API_CSP: str = "default-src 'none'; script-src 'none'; frame-ancestors 'none'"
+// Strict interactive SPA CSP: same-origin ES modules + WebAssembly only.
+// Zero 'unsafe-eval', zero 'unsafe-inline', zero external origins.
+pub const APP_CSP: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; worker-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+// Emitted ONLY when remote providers AND Turnstile are explicitly configured.
+pub const APP_TURNSTILE_CSP: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' https://challenges.cloudflare.com; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' https://challenges.cloudflare.com; worker-src 'self'; font-src 'self'; frame-src https://challenges.cloudflare.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+
+/// Selects the strict interactive-app CSP. Turnstile origin is added only when
+/// remote providers are active AND Turnstile site/secret keys are configured.
+pub fn app_csp_for_state(state: WebState) -> str {
+    let ts = assess_turnstile_config(state.remote_env)
+    if any_remote_provider_available(state.remote_env) && ts.configured {
+        return APP_TURNSTILE_CSP.clone()
+    }
+    APP_CSP.clone()
+}
 pub const CONSENT_POLICY_VERSION: str = "2026-12-26-v2"
 pub const MAX_NDJSON_LINE_BYTES: u64 = 262_144u64
 pub const MAX_NDJSON_TOTAL_BYTES: u64 = 1_048_576u64

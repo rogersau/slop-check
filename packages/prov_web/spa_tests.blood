@@ -1,0 +1,209 @@
+namespace prov_web
+
+// Focused tests for the optional interactive SPA shell at `/app`, strict CSP
+// separation, allowlisted static assets, and path-traversal rejection.
+
+priv fn spa_load_state() -> WebState needs { std.sys.Fs } {
+    match load_web_state(WebConfig {}) {
+        .Ok(st) => move st
+        .Err(_) => {
+            assert false
+            WebState {}
+        }
+    }
+}
+
+priv fn spa_header_is(res: http.Response, name: str, expected: str) -> bool {
+    match res.header(name) {
+        .Some(v) => v == expected
+        .None => false
+    }
+}
+
+test "prov_web SPA: CSP constants, /app shell, and zero-JS / preserved" {
+    assert HTML_CSP == "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src 'none'"
+    assert API_CSP == "default-src 'none'; script-src 'none'; frame-ancestors 'none'"
+    assert HTML_CSP.contains("script-src 'none'")
+    assert APP_CSP == "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; worker-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+    assert APP_CSP.contains("'wasm-unsafe-eval'")
+    assert !APP_CSP.contains("'unsafe-eval'")
+    assert !APP_CSP.contains("unsafe-inline")
+    assert !APP_CSP.contains("https://")
+    assert !APP_CSP.contains("http://")
+    assert APP_TURNSTILE_CSP.contains("https://challenges.cloudflare.com")
+    assert !APP_TURNSTILE_CSP.contains("'unsafe-eval'")
+    assert !APP_TURNSTILE_CSP.contains("unsafe-inline")
+
+    provide { std.sys.SystemFs, FixedTestClock(3_000_000u64) } {
+        let default_state = spa_load_state()
+        assert app_csp_for_state(default_state) == APP_CSP
+
+        let configured_state = spa_load_state()
+        configured_state.remote_env = RemoteProviderEnv {
+            environment: "production"
+            openai_public_approved: true
+            openai_feature_flag: true
+            openai_api_key: "test-key"
+            openai_daily_quota: "5"
+            turnstile_site_key: "test-site-key"
+            turnstile_secret_key: "test-secret-key"
+        }
+        assert any_remote_provider_available(configured_state.remote_env)
+        assert app_csp_for_state(configured_state) == APP_TURNSTILE_CSP
+
+        let state = spa_load_state()
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            let home = http.call(http.Method.Get, "/")
+            assert home.status == 200u16
+            let home_body = std.bytes.to_str(home.body.as_bytes())?
+            assert spa_header_is(home, "content-security-policy", HTML_CSP)
+            assert home_body.contains("href=\"/app\"")
+            assert home_body.contains("Interactive App")
+            assert !home_body.contains("<script")
+
+            let app = http.call(http.Method.Get, "/app")
+            assert app.status == 200u16
+            assert spa_header_is(app, "content-security-policy", APP_CSP)
+            assert spa_header_is(app, "x-content-type-options", "nosniff")
+            assert spa_header_is(app, "cross-origin-resource-policy", "same-origin")
+            assert spa_header_is(app, "referrer-policy", "no-referrer")
+            let app_body = std.bytes.to_str(app.body.as_bytes())?
+            assert app_body.contains("href=\"/app/app.css\"")
+            assert app_body.contains("rel=\"stylesheet\"")
+            assert app_body.contains("href=\"/manifest.webmanifest\"")
+            assert app_body.contains("rel=\"manifest\"")
+            assert app_body.contains("href=\"/favicon.svg\"")
+            assert app_body.contains("/app/app.js")
+            assert app_body.contains("type=\"module\"")
+            assert app_body.contains("<noscript>")
+            assert app_body.contains("href=\"/\"")
+            assert app_body.contains("zero-JavaScript workbench")
+            assert !app_body.contains("style=\"")
+            assert !app_body.contains("style='")
+            assert !app_body.contains("<style")
+            assert !app_body.contains("<script>")
+            assert !std.text.ascii_lower_str(app_body).contains("onclick=")
+            assert !std.text.ascii_lower_str(app_body).contains("onload=")
+            assert !std.text.ascii_lower_str(app_body).contains("javascript:")
+        }
+    }
+}
+
+test "prov_web SPA: allowlisted static routes, MIME types, honest wasm 503, traversal blocked" {
+    provide { std.sys.SystemFs, FixedTestClock(4_000_000u64) } {
+        let state = spa_load_state()
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            let css = http.call(http.Method.Get, "/app/app.css")
+            assert css.status == 200u16
+            assert spa_header_is(css, "content-security-policy", APP_CSP)
+            assert spa_header_is(css, "x-content-type-options", "nosniff")
+            assert spa_header_is(css, "cross-origin-resource-policy", "same-origin")
+            assert spa_header_is(css, "referrer-policy", "no-referrer")
+            let css_ct = css.header("content-type") ?? ""
+            assert css_ct.contains("text/css")
+            assert css.body.as_bytes().len() > 1000u64
+
+            let js = http.call(http.Method.Get, "/app/app.js")
+            assert js.status == 200u16
+            assert spa_header_is(js, "content-security-policy", APP_CSP)
+            assert spa_header_is(js, "x-content-type-options", "nosniff")
+            let js_ct = js.header("content-type") ?? ""
+            assert js_ct.contains("text/javascript")
+            let js_body = std.bytes.to_str(js.body.as_bytes())?
+            assert js_body.contains("loadProvWasm")
+
+            let wasm_js = http.call(http.Method.Get, "/app/wasm.js")
+            assert wasm_js.status == 200u16
+            let wasm_js_body = std.bytes.to_str(wasm_js.body.as_bytes())?
+            assert wasm_js_body.contains("prov_wasm_inspect_json")
+
+            let pem = http.call(http.Method.Get, "/app/trust.pem")
+            assert pem.status == 200u16
+            let pem_ct = pem.header("content-type") ?? ""
+            assert pem_ct.contains("application/x-pem-file")
+            let pem_body = std.bytes.to_str(pem.body.as_bytes())?
+            assert pem_body.contains("BEGIN CERTIFICATE")
+            assert pem_body.contains("END CERTIFICATE")
+
+            let weights = http.call(http.Method.Get, "/app/poster-quad-v1.bin")
+            assert weights.status == 200u16
+            let weights_ct = weights.header("content-type") ?? ""
+            assert weights_ct.contains("application/octet-stream")
+            assert weights.body.as_bytes().len() > 100u64
+
+            let manifest = http.call(http.Method.Get, "/manifest.webmanifest")
+            assert manifest.status == 200u16
+            let man_ct = manifest.header("content-type") ?? ""
+            assert man_ct.contains("application/manifest+json")
+            let man_body = std.bytes.to_str(manifest.body.as_bytes())?
+            assert man_body.contains("\"start_url\": \"/app\"")
+            assert man_body.contains("\"scope\": \"/\"")
+            assert man_body.contains("file_handlers")
+
+            let sw = http.call(http.Method.Get, "/sw.js")
+            assert sw.status == 200u16
+            let sw_ct = sw.header("content-type") ?? ""
+            assert sw_ct.contains("text/javascript")
+            assert spa_header_is(sw, "cache-control", "no-cache")
+            assert spa_header_is(sw, "service-worker-allowed", "/")
+            let sw_body = std.bytes.to_str(sw.body.as_bytes())?
+            assert sw_body.contains("CACHE_NAME")
+            assert sw_body.contains("url.pathname.startsWith(\"/api/\")")
+
+            let favicon = http.call(http.Method.Get, "/favicon.svg")
+            assert favicon.status == 200u16
+            assert (favicon.header("content-type") ?? "").contains("image/svg+xml")
+            let icon = http.call(http.Method.Get, "/icons/icon-192.png")
+            assert icon.status == 200u16
+            assert (icon.header("content-type") ?? "").contains("image/png")
+            let apple = http.call(http.Method.Get, "/icons/apple-touch-icon.png")
+            assert apple.status == 200u16
+            assert (apple.header("content-type") ?? "").contains("image/png")
+
+            // Traversal, unknown names, and directory-style paths are rejected with 404.
+            let blocked_paths: [str; 8] = [
+                "/app/../AGENTS.md"
+                "/app/%2e%2e/AGENTS.md"
+                "/app/..%2fAGENTS.md"
+                "/icons/../AGENTS.md"
+                "/icons/%2e%2e%2fAGENTS.md"
+                "/app/unknown.js"
+                "/icons/unknown.png"
+                "/app/client/app.js"
+            ]
+            for blocked in blocked_paths {
+                let res = http.call(http.Method.Get, blocked)
+                assert res.status == 404u16
+                let body = std.bytes.to_str(res.body.as_bytes())?
+                assert !body.contains("# AGENTS.md")
+                assert !body.contains("Treat unfamiliar files")
+            }
+        }
+    }
+
+    // Missing Wasm fails honestly with 503 and build instructions.
+    provide { std.sys.SystemFs, FixedTestClock(4_100_000u64) } {
+        let state_no_wasm = spa_load_state()
+        state_no_wasm.wasm_path = .Some("assets/wasm/does-not-exist-test.wasm")
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state_no_wasm) } {
+            let wasm_res = http.call(http.Method.Get, "/app/prov_wasm.wasm")
+            assert wasm_res.status == 503u16
+            let wasm_body = std.bytes.to_str(wasm_res.body.as_bytes())?
+            assert wasm_body.contains("blood build prov_wasm")
+            assert spa_header_is(wasm_res, "cache-control", "no-store")
+        }
+    }
+
+    // Explicit wasm path override is served with application/wasm when present.
+    provide { std.sys.SystemFs, FixedTestClock(4_200_000u64) } {
+        let state_with_wasm = spa_load_state()
+        state_with_wasm.wasm_path = .Some("assets/weights/poster-quad-v1.bin")
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state_with_wasm) } {
+            let wasm_res = http.call(http.Method.Get, "/app/prov_wasm.wasm")
+            assert wasm_res.status == 200u16
+            assert (wasm_res.header("content-type") ?? "").contains("application/wasm")
+            assert spa_header_is(wasm_res, "x-content-type-options", "nosniff")
+            assert wasm_res.body.as_bytes().len() > 100u64
+        }
+    }
+}
