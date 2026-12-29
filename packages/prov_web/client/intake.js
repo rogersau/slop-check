@@ -451,7 +451,8 @@ export function createIntake(ctx) {
     if (/^https?:\/\//i.test(text)) {
       event.preventDefault();
       urlInput.value = text;
-      void handleUrlSubmit(text);
+      urlInput.focus();
+      ctx.onPasteNotice("Link pasted into the URL box. Click Check URL to validate it locally.");
     }
   });
 

@@ -117,7 +117,7 @@ priv fn handle_inspect(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { std.sys.Clock, prov_avif.AvifSys } {
+) -> http.Response needs { std.sys.Clock, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
         .Ok(f) => move f
@@ -177,7 +177,7 @@ priv fn handle_sample(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, prov_avif.AvifSys } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
     let params = parse_query_params(req.query())
     let raw_name = form_field(params.view_of(), "name") ?? ""
     let .Some(safe_name) = resolve_sample_filename(raw_name) else {
@@ -277,7 +277,7 @@ priv fn handle_compare(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { prov_avif.AvifSys } {
+) -> http.Response needs { prov_avif.AvifSys, prov_openssl.OpenSslSys } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
         .Ok(f) => move f
@@ -427,7 +427,7 @@ priv fn handle_batch(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { prov_avif.AvifSys } {
+) -> http.Response needs { prov_avif.AvifSys, prov_openssl.OpenSslSys } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart_with_limits(ct, req.body_bytes(), MAX_BATCH_BODY_BYTES, MAX_BATCH_PARTS) {
         .Ok(f) => move f
@@ -524,7 +524,7 @@ priv fn handle_export_get(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { std.sys.Fs, prov_avif.AvifSys } {
+) -> http.Response needs { std.sys.Fs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
     let params = parse_query_params(req.query())
     let raw_sample = form_field(params.view_of(), "sample") ?? (form_field(params.view_of(), "name") ?? "")
     let .Some(safe_name) = resolve_sample_filename(raw_sample) else {
@@ -581,7 +581,7 @@ priv fn handle_export_post(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { prov_avif.AvifSys } {
+) -> http.Response needs { prov_avif.AvifSys, prov_openssl.OpenSslSys } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
         .Ok(f) => move f

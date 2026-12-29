@@ -162,10 +162,18 @@ export function renderCompareView(container, ctx) {
     optionList(pairB),
   );
 
+  const MAX_COMPARE_BYTES = 10 * 1024 * 1024;
+
   async function handleUpload(slot, event) {
     const file = event.target.files && event.target.files[0];
     event.target.value = "";
     if (!file) return;
+    if (typeof file.size === "number" && file.size > MAX_COMPARE_BYTES) {
+      lastCompareError = `File exceeds the ${Math.round(MAX_COMPARE_BYTES / (1024 * 1024))} MB limit.`;
+      if (typeof ctx.forceRender === "function") ctx.forceRender();
+      else renderAll();
+      return;
+    }
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const id = await ctx.addBytes(bytes, file.name || "Selected image", "file", {

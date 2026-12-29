@@ -31,7 +31,8 @@ COPY packages/ ./packages/
 
 RUN mkdir -p /out \
     && blood pkg fetch \
-    && blood build --frozen --release -o /out/blood-provenance prov_cli.main
+    && blood build --frozen --release -o /out/blood-provenance prov_cli.main \
+    && blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib -o /out/prov_wasm.wasm prov_wasm
 
 # ---------------------------------------------------------------------------
 # Stage 2: Minimal Non-Root Runtime (Ubuntu 24.04)
@@ -52,9 +53,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY --from=builder /out/blood-provenance /app/blood-provenance
+COPY --from=builder /out/prov_wasm.wasm /app/assets/wasm/prov_wasm.wasm
 COPY assets/trust/c2pa-trust-list.pem /app/assets/trust/c2pa-trust-list.pem
 COPY assets/weights/poster-quad-v1.bin /app/assets/weights/poster-quad-v1.bin
-COPY public/examples/ /app/public/examples/
+COPY packages/prov_web/client/ /app/packages/prov_web/client/
+COPY public/ /app/public/
 
 RUN chown -R blood:blood /app \
     && chmod 0755 /app/blood-provenance
