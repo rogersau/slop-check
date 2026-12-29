@@ -1,0 +1,249 @@
+namespace prov_forensics
+
+// Pure 64-bit perceptual hashing (DCT pHash + gradient dHash), Hamming distance,
+// normalized similarity, and heuristic visual similarity banding.
+
+priv const PHASH_SIZE: u32 = 32u32
+priv const PHASH_PIXELS: u64 = 1024u64
+priv const DHASH_WIDTH: u32 = 9u32
+priv const DHASH_HEIGHT: u32 = 8u32
+priv const DHASH_PIXELS: u64 = 72u64
+priv const DCT_LOW_FREQ: u64 = 8u64
+priv const DCT_MAX_FREQ: u64 = 9u64
+priv const HASH_EPSILON: f64 = 0.000000001
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum PerceptualSimilarityBand {
+    NearIdentical
+    Similar
+    Partial
+    Different
+}
+
+@derive(std.Json, Show)
+pub struct PerceptualSimilarity {
+    pub band: PerceptualSimilarityBand
+    pub label: str
+    pub detail: str
+    pub phash_distance: u32
+    pub dhash_distance: Option<u32> = .None
+    pub normalized_similarity: f64
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    .None
+}
+
+priv fn popcount_nibble(n: u8) -> u32 {
+    let lut: [u32; 16] = [
+        0u32, 1u32, 1u32, 2u32, 1u32, 2u32, 2u32, 3u32,
+        1u32, 2u32, 2u32, 3u32, 2u32, 3u32, 3u32, 4u32,
+    ]
+    lut[(n & 0x0Fu8).to_u64()]
+}
+
+priv fn bits64_to_hex(bits: [u8; 64]) -> str {
+    let packed: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 {
+        let base = i * 8u64
+        let v: u8 = 0u8
+        for b in 0u64..8u64 {
+            v = (v << 1u8) | (bits[base + b] & 1u8)
+        }
+        packed[i] = v
+    }
+    std.enc.hex_str(packed)
+}
+
+/// Computes a 64-bit DCT perceptual hash (16 lowercase hex chars) from a 32x32
+/// grayscale luminance buffer. Extracts 64 low-frequency AC coefficients from the
+/// top-left 8x8 DCT block excluding DC (0,0) (substituting symmetric AC (8,8))
+/// and thresholds each coefficient against the median of the 64 AC values.
+pub fn compute_phash64(luma32x32: [f64]) -> str {
+    if luma32x32.len() < PHASH_PIXELS {
+        return "0000000000000000"
+    }
+
+    let inv_sqrt2 = 1.0 / std.f64.sqrt(2.0)
+    // Precompute 1D DCT-II cosine table for k = 0..8, n = 0..31
+    let cos_tbl: Vec<f64> = Vec.with_capacity(DCT_MAX_FREQ * 32u64)
+    for k in 0u64..DCT_MAX_FREQ {
+        let scale = if k == 0u64 { inv_sqrt2 } else { 1.0 }
+        let kf = k.to_f64()
+        for n in 0u64..32u64 {
+            let angle = (2.0 * n.to_f64() + 1.0) * kf * std.f64.PI / 64.0
+            cos_tbl.push(scale * std.f64.cos(angle))
+        }
+    }
+
+    // Stage 1: 1D DCT along each row for u = 0..8
+    let row_dct: Vec<f64> = Vec.with_capacity(32u64 * DCT_MAX_FREQ)
+    for y in 0u64..32u64 {
+        let row_off = y * 32u64
+        for u in 0u64..DCT_MAX_FREQ {
+            let cos_off = u * 32u64
+            let sum = 0.0
+            for x in 0u64..32u64 {
+                let raw = luma32x32[row_off + x]
+                let sample = if std.f64.is_finite(raw) { raw } else { 0.0 }
+                sum = sum + sample * cos_tbl[cos_off + x]
+            }
+            row_dct.push(sum)
+        }
+    }
+
+    // Stage 2: 1D DCT along columns for top-left 8x8 excluding DC (0,0) -> (8,8)
+    let ac: Vec<f64> = Vec.with_capacity(64u64)
+    for v in 0u64..DCT_LOW_FREQ {
+        for u in 0u64..DCT_LOW_FREQ {
+            let fv = if u == 0u64 && v == 0u64 { 8u64 } else { v }
+            let fu = if u == 0u64 && v == 0u64 { 8u64 } else { u }
+            let cos_off = fv * 32u64
+            let sum = 0.0
+            for y in 0u64..32u64 {
+                sum = sum + row_dct[y * DCT_MAX_FREQ + fu] * cos_tbl[cos_off + y]
+            }
+            let snapped = if std.f64.abs(sum) < HASH_EPSILON { 0.0 } else { sum }
+            ac.push(snapped)
+        }
+    }
+
+    // Threshold against median of the 64 AC coefficients
+    let sorted: Vec<f64> = Vec.with_capacity(64u64)
+    for i in 0u64..64u64 {
+        sorted.push(ac[i])
+    }
+    sort_f64_vec(mut sorted)
+    let median = 0.5 * (sorted[31u64] + sorted[32u64])
+
+    let bits: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        bits[i] = if ac[i] > median + HASH_EPSILON { 1u8 } else { 0u8 }
+    }
+    bits64_to_hex(bits)
+}
+
+/// Computes a 64-bit horizontal gradient difference hash (16 lowercase hex chars)
+/// from a 9x8 grayscale luminance buffer.
+pub fn compute_dhash64(luma9x8: [f64]) -> str {
+    if luma9x8.len() < DHASH_PIXELS {
+        return "0000000000000000"
+    }
+    let bits: [u8; 64] = [0u8; 64]
+    let idx = 0u64
+    for y in 0u64..8u64 {
+        let row_off = y * 9u64
+        for x in 0u64..8u64 {
+            let lraw = luma9x8[row_off + x]
+            let rraw = luma9x8[row_off + x + 1u64]
+            let left = if std.f64.is_finite(lraw) { lraw } else { 0.0 }
+            let right = if std.f64.is_finite(rraw) { rraw } else { 0.0 }
+            bits[idx] = if left > right + HASH_EPSILON { 1u8 } else { 0u8 }
+            idx = idx + 1u64
+        }
+    }
+    bits64_to_hex(bits)
+}
+
+/// Computes exact bitwise Hamming distance between two equal-length hex hash strings.
+pub fn hamming_distance_hex(hex_a: str, hex_b: str) -> Option<u32> {
+    let a = hex_a.trim()
+    let b = hex_b.trim()
+    if a.len() == 0u64 || a.len() != b.len() {
+        return .None
+    }
+    let dist = 0u32
+    for i in 0u64..a.len() {
+        let .Some(na) = parse_hex_nibble(a.byte(i)) else { return .None }
+        let .Some(nb) = parse_hex_nibble(b.byte(i)) else { return .None }
+        dist = dist + popcount_nibble(na ^ nb)
+    }
+    .Some(dist)
+}
+
+/// Normalized visual similarity in [0.0, 1.0] for a 64-bit Hamming distance.
+pub fn normalized_similarity(distance: u32) -> f64 {
+    let clamped = if distance > 64u32 { 64u32 } else { distance }
+    round_metric(1.0 - clamped.to_f64() / 64.0, 4u32)
+}
+
+/// Classifies perceptual hash Hamming distance into a plain-English heuristic band.
+/// Always framed as a heuristic visual clue, never cryptographic proof or probability.
+pub fn classify_perceptual_similarity(
+    phash_dist: u32,
+    dhash_dist: Option<u32>,
+) -> PerceptualSimilarity {
+    let p = if phash_dist > 64u32 { 64u32 } else { phash_dist }
+    let combined = match dhash_dist {
+        .Some(dv) => {
+            let d = if dv > 64u32 { 64u32 } else { dv }
+            p.to_f64() * 0.65 + d.to_f64() * 0.35
+        }
+        .None => p.to_f64()
+    }
+    let sim = round_metric(clamp_f64(1.0 - combined / 64.0, 0.0, 1.0), 4u32)
+
+    if combined <= 5.0 && p <= 6u32 {
+        return PerceptualSimilarity {
+            band: .NearIdentical
+            label: "Visually near-identical (heuristic clue)"
+            detail: "Perceptual hashes are very close — typical of the same image after resizing, format conversion, or re-saving. Heuristic visual clue only, not cryptographic proof."
+            phash_distance: p
+            dhash_distance: dhash_dist
+            normalized_similarity: sim
+        }
+    }
+    if combined <= 12.0 && p <= 14u32 {
+        return PerceptualSimilarity {
+            band: .Similar
+            label: "Visually similar (heuristic clue)"
+            detail: "Perceptual hashes share strong low-frequency structure — consistent with re-encoding, colour adjustments, or light edits to the same scene. Heuristic visual clue only."
+            phash_distance: p
+            dhash_distance: dhash_dist
+            normalized_similarity: sim
+        }
+    }
+    if combined <= 20.0 && p <= 22u32 {
+        return PerceptualSimilarity {
+            band: .Partial
+            label: "Partial visual overlap (heuristic clue)"
+            detail: "Perceptual hashes share some broad layout structure, which can happen after heavier edits, mild cropping, or unrelated scenes with similar lighting."
+            phash_distance: p
+            dhash_distance: dhash_dist
+            normalized_similarity: sim
+        }
+    }
+    PerceptualSimilarity {
+        band: .Different
+        label: "Visually different (heuristic clue)"
+        detail: "Perceptual hashes differ substantially. Heuristic visual clue only — heavy crops, rotations, mirroring, or framing changes can make two copies of the same photo appear different."
+        phash_distance: p
+        dhash_distance: dhash_dist
+        normalized_similarity: sim
+    }
+}
+
+/// Computes both 64-bit pHash and dHash from an already decoded RGBA8 image.
+pub fn compute_perceptual_hashes_from_image(img: view image.Image) -> Option<prov_types.PerceptualHashes> {
+    if img.w == 0u32 || img.h == 0u32 { return .None }
+    if img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 { return .None }
+    let full_luma = rgba_to_luma_f64(img.pixels.view_of(), img.w, img.h)
+    let luma32 = resample_luma_bilinear(full_luma.view_of(), img.w, img.h, PHASH_SIZE, PHASH_SIZE)
+    let luma9x8 = resample_luma_bilinear(full_luma.view_of(), img.w, img.h, DHASH_WIDTH, DHASH_HEIGHT)
+    .Some(prov_types.PerceptualHashes {
+        phash: compute_phash64(luma32.view_of())
+        dhash: compute_dhash64(luma9x8.view_of())
+        width: img.w
+        height: img.h
+    })
+}
+
+/// Decodes image bytes into a bounded derived raster and computes 64-bit pHash & dHash.
+/// Never mutates input bytes.
+pub fn compute_perceptual_hashes(bytes: [u8]) -> Option<prov_types.PerceptualHashes> {
+    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
+    compute_perceptual_hashes_from_image(img)
+}

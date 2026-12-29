@@ -1,0 +1,717 @@
+namespace prov_forensics
+
+// Pure metadata scrubbers:
+// 1. Lossless binary container metadata stripper for JPEG, PNG, and WebP
+//    (honestly rejects AVIF with re-encode guidance).
+// 2. Re-encode scrubber decoding via pkg/image and emitting clean metadata-free PNG/JPEG bytes.
+// Never mutates caller input bytes; post-verifies output bytes for clean metadata status.
+
+priv struct RawStripOutput {
+    bytes: Vec<u8>
+    removed_blocks: Vec<prov_types.RemovedMetadataBlock>
+    retained_icc: bool
+    c2pa_removed: bool
+}
+
+priv fn add_removed_block(mut blocks: Vec<prov_types.RemovedMetadataBlock>, name: str, count: u64) {
+    if count == 0u64 { return }
+    for i in 0u64..blocks.len() {
+        if blocks[i].name == name {
+            blocks[i].bytes_removed = blocks[i].bytes_removed + count
+            return
+        }
+    }
+    blocks.push(prov_types.RemovedMetadataBlock { name: name.clone(), bytes_removed: count })
+}
+
+priv fn detect_scrub_format(bytes: [u8]) -> Option<prov_types.ImageFormat> {
+    if bytes.len() >= 8u64
+        && bytes[0u64] == 0x89u8
+        && bytes[1u64] == 0x50u8
+        && bytes[2u64] == 0x4Eu8
+        && bytes[3u64] == 0x47u8
+        && bytes[4u64] == 0x0Du8
+        && bytes[5u64] == 0x0Au8
+        && bytes[6u64] == 0x1Au8
+        && bytes[7u64] == 0x0Au8
+    {
+        return .Some(.Png)
+    }
+    if bytes.len() >= 3u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xD8u8 && bytes[2u64] == 0xFFu8 {
+        return .Some(.Jpeg)
+    }
+    if bytes.len() >= 12u64
+        && starts_with_ascii(bytes, 0u64, "RIFF")
+        && starts_with_ascii(bytes, 8u64, "WEBP")
+    {
+        return .Some(.Webp)
+    }
+    if is_avif_bytes(bytes) {
+        return .Some(.Avif)
+    }
+    .None
+}
+
+// =========================================================================
+// 1. JPEG Lossless Container Scrubber
+// =========================================================================
+
+priv fn classify_jpeg_app1(payload: [u8]) -> str {
+    let exif_hdr: [u8; 6] = [0x45u8, 0x78u8, 0x69u8, 0x66u8, 0x00u8, 0x00u8]
+    if matches_bytes(payload, 0u64, exif_hdr) {
+        return "EXIF (APP1)"
+    }
+    if (starts_with_ascii(payload, 0u64, "http://ns.adobe.com/xap/1.0/") && payload.len() >= 29u64 && payload[28u64] == 0u8)
+        || (starts_with_ascii(payload, 0u64, "http://ns.adobe.com/xmp/extension/") && payload.len() >= 35u64 && payload[34u64] == 0u8)
+    {
+        return "XMP (APP1)"
+    }
+    "APP1 metadata"
+}
+
+priv fn strip_jpeg_lossless(src: [u8], keep_color_profile: bool) -> Result<RawStripOutput, str> {
+    if src.len() < 4u64 || src[0u64] != 0xFFu8 || src[1u64] != 0xD8u8 {
+        return .Err("Invalid JPEG header — could not strip metadata losslessly.")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_byte(0xFFu8)
+    out.push_byte(0xD8u8)
+
+    let removed: Vec<prov_types.RemovedMetadataBlock> = []
+    let retained_icc = false
+    let c2pa_removed = false
+    let seen_eoi = false
+
+    let offset = 2u64
+    let segments = 0u64
+
+    while offset < src.len() {
+        if segments >= 16_384u64 {
+            return .Err("JPEG structure exceeds safe marker limits.")
+        }
+        segments = segments + 1u64
+
+        if src[offset] != 0xFFu8 {
+            return .Err("Malformed JPEG marker boundary — could not strip losslessly.")
+        }
+
+        let marker_start = offset
+        while offset < src.len() && src[offset] == 0xFFu8 {
+            offset = offset + 1u64
+        }
+        if offset >= src.len() {
+            return .Err("Truncated JPEG marker — could not strip losslessly.")
+        }
+
+        let marker = src[offset]
+        offset = offset + 1u64
+
+        if marker == 0x00u8 {
+            return .Err("Unexpected stuffed JPEG marker outside scan data.")
+        }
+
+        if marker == 0xD9u8 {
+            out.push_byte(0xFFu8)
+            out.push_byte(0xD9u8)
+            seen_eoi = true
+            if offset < src.len() {
+                add_removed_block(mut removed, "Trailing data after EOI", src.len() - offset)
+            }
+            break
+        }
+
+        // Standalone markers (TEM, RST0..RST7)
+        if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) {
+            out.push_byte(0xFFu8)
+            out.push_byte(marker)
+            continue
+        }
+
+        let .Some(seg_len_u32) = read_u16_be(src, offset) else {
+            return .Err("Truncated JPEG segment length — could not strip losslessly.")
+        }
+        let seg_len = seg_len_u32.to_u64()
+        if seg_len < 2u64 || !can_read(src, offset, seg_len) {
+            return .Err("Truncated JPEG segment payload — could not strip losslessly.")
+        }
+
+        let seg_end = offset + seg_len
+        let payload = src[offset + 2u64..seg_end]
+        let total_seg_bytes = seg_end - marker_start
+
+        if marker == 0xDAu8 {
+            // SOS: preserve header + exact entropy-coded scan bytes verbatim
+            let pos = seg_end
+            while pos < src.len() {
+                if src[pos] != 0xFFu8 {
+                    pos = pos + 1u64
+                    continue
+                }
+                if pos + 1u64 >= src.len() {
+                    pos = src.len()
+                    break
+                }
+                let nxt = src[pos + 1u64]
+                if nxt == 0x00u8 || (nxt >= 0xD0u8 && nxt <= 0xD7u8) {
+                    pos = pos + 2u64
+                    continue
+                }
+                if nxt == 0xFFu8 {
+                    let k = pos + 1u64
+                    while k < src.len() && src[k] == 0xFFu8 { k = k + 1u64 }
+                    if k >= src.len() {
+                        pos = src.len()
+                        break
+                    }
+                    let resolved = src[k]
+                    if resolved == 0x00u8 || (resolved >= 0xD0u8 && resolved <= 0xD7u8) {
+                        pos = k + 1u64
+                        continue
+                    }
+                    break
+                }
+                break
+            }
+            out.push_byte(0xFFu8)
+            out.push_byte(0xDAu8)
+            out.push_bytes(src[offset..pos])
+            offset = pos
+            continue
+        }
+
+        if marker == 0xE1u8 {
+            add_removed_block(mut removed, classify_jpeg_app1(payload), total_seg_bytes)
+        } else if marker == 0xE2u8 {
+            let is_icc = starts_with_ascii(payload, 0u64, "ICC_PROFILE") && payload.len() >= 12u64 && payload[11u64] == 0u8
+            if is_icc && keep_color_profile {
+                out.push_byte(0xFFu8)
+                out.push_byte(marker)
+                out.push_bytes(src[offset..seg_end])
+                retained_icc = true
+            } else {
+                let lbl = if is_icc { "ICC color profile (APP2)" } else { "APP2 metadata" }
+                add_removed_block(mut removed, lbl, total_seg_bytes)
+            }
+        } else if marker == 0xEBu8 {
+            add_removed_block(mut removed, "C2PA / JUMBF (APP11)", total_seg_bytes)
+            c2pa_removed = true
+        } else if marker == 0xECu8 {
+            add_removed_block(mut removed, "APP12 metadata", total_seg_bytes)
+        } else if marker == 0xEDu8 {
+            add_removed_block(mut removed, "IPTC / Photoshop (APP13)", total_seg_bytes)
+        } else if marker == 0xFEu8 {
+            add_removed_block(mut removed, "Comment (COM)", total_seg_bytes)
+        } else if marker >= 0xE3u8 && marker <= 0xEFu8 && marker != 0xEEu8 {
+            let app_num = (marker - 0xE0u8).to_u64()
+            add_removed_block(mut removed, "APP${app_num} metadata", total_seg_bytes)
+        } else {
+            // Keep APP0 (JFIF), APP14 (Adobe transform), DQT, DHT, DAC, DRI, DNL, SOF* verbatim
+            out.push_byte(0xFFu8)
+            out.push_byte(marker)
+            out.push_bytes(src[offset..seg_end])
+        }
+
+        offset = seg_end
+    }
+
+    if !seen_eoi {
+        return .Err("JPEG image is missing its end-of-image marker (EOI).")
+    }
+
+    .Ok(RawStripOutput {
+        bytes: std.bytes.Bytes.into_vec(move out)
+        removed_blocks: move removed
+        retained_icc
+        c2pa_removed
+    })
+}
+
+// =========================================================================
+// 2. PNG Lossless Container Scrubber
+// =========================================================================
+
+priv fn is_png_color_chunk(t: str) -> bool {
+    t == "iCCP" || t == "sRGB" || t == "gAMA" || t == "cHRM" || t == "cICP" || t == "mDCV" || t == "cLLI"
+}
+
+priv fn is_png_keep_ancillary(t: str) -> bool {
+    t == "tRNS" || t == "bKGD" || t == "pHYs" || t == "sBIT" || t == "hIST" || t == "sPLT"
+}
+
+priv fn classify_png_removed_chunk(t: str, data: [u8]) -> str {
+    if t == "eXIf" { return "EXIF (eXIf)" }
+    if t == "tIME" { return "Timestamp (tIME)" }
+    if t == "caBX" { return "C2PA / JUMBF (caBX)" }
+    if t == "iCCP" { return "ICC color profile (iCCP)" }
+    if t == "sRGB" { return "Color space (sRGB)" }
+    if t == "gAMA" { return "Gamma (gAMA)" }
+    if t == "cHRM" { return "Chromaticity (cHRM)" }
+    if t == "cICP" || t == "mDCV" || t == "cLLI" { return "Color profile ($t)" }
+    if t == "iTXt" {
+        if find_byte(data, 0u8, 0u64, data.len()) is .Some(sep) {
+            if sep > 0u64 && sep <= 80u64 && slice_eq_ascii(data, 0u64, sep, "XML:com.adobe.xmp") {
+                return "XMP (iTXt)"
+            }
+        }
+        return "PNG text (iTXt)"
+    }
+    if t == "tEXt" { return "PNG text (tEXt)" }
+    if t == "zTXt" { return "PNG compressed text (zTXt)" }
+    "PNG $t"
+}
+
+priv fn strip_png_lossless(src: [u8], keep_color_profile: bool) -> Result<RawStripOutput, str> {
+    let png_sig: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    if !matches_bytes(src, 0u64, png_sig) {
+        return .Err("Invalid PNG signature — could not strip metadata losslessly.")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(png_sig)
+
+    let removed: Vec<prov_types.RemovedMetadataBlock> = []
+    let retained_icc = false
+    let c2pa_removed = false
+    let seen_ihdr = false
+    let seen_iend = false
+
+    let offset = 8u64
+    let chunks = 0u64
+
+    while offset < src.len() {
+        if chunks >= 65_536u64 {
+            return .Err("PNG chunk count exceeds safe limits.")
+        }
+        chunks = chunks + 1u64
+
+        if !can_read(src, offset, 12u64) {
+            return .Err("Truncated PNG chunk header — could not strip losslessly.")
+        }
+        let .Some(length) = read_u32_be(src, offset) else {
+            return .Err("Truncated PNG chunk header — could not strip losslessly.")
+        }
+        if length > src.len() - offset - 12u64 {
+            return .Err("Truncated PNG chunk payload — could not strip losslessly.")
+        }
+        let total_chunk = 12u64 + length
+        let ctype = bytes_to_lossy_str(src[offset + 4u64..offset + 8u64])
+        let data = src[offset + 8u64..offset + 8u64 + length]
+        let is_critical = ctype == "IHDR" || ctype == "PLTE" || ctype == "IDAT" || ctype == "IEND"
+            || ((src[offset + 4u64] & 0x20u8) == 0u8)
+
+        if ctype == "IHDR" { seen_ihdr = true }
+
+        if is_critical || is_png_keep_ancillary(ctype) {
+            out.push_bytes(src[offset..offset + total_chunk])
+        } else if is_png_color_chunk(ctype) {
+            if keep_color_profile {
+                out.push_bytes(src[offset..offset + total_chunk])
+                retained_icc = true
+            } else {
+                add_removed_block(mut removed, classify_png_removed_chunk(ctype, data), total_chunk)
+            }
+        } else {
+            if ctype == "caBX" { c2pa_removed = true }
+            add_removed_block(mut removed, classify_png_removed_chunk(ctype, data), total_chunk)
+        }
+
+        offset = offset + total_chunk
+
+        if ctype == "IEND" {
+            seen_iend = true
+            if offset < src.len() {
+                add_removed_block(mut removed, "Trailing data after IEND", src.len() - offset)
+            }
+            break
+        }
+    }
+
+    if !seen_ihdr || !seen_iend {
+        return .Err("PNG image is missing required IHDR or IEND chunks.")
+    }
+
+    .Ok(RawStripOutput {
+        bytes: std.bytes.Bytes.into_vec(move out)
+        removed_blocks: move removed
+        retained_icc
+        c2pa_removed
+    })
+}
+
+// =========================================================================
+// 3. WebP Lossless Container Scrubber
+// =========================================================================
+
+priv fn is_webp_metadata_chunk(t: str) -> bool {
+    t == "EXIF" || t == "XMP " || t == "C2PA" || t == "JUMB" || t == "JUMD"
+}
+
+priv fn classify_webp_removed_chunk(t: str) -> str {
+    if t == "EXIF" { return "EXIF (WebP)" }
+    if t == "XMP " { return "XMP (WebP)" }
+    if t == "C2PA" { return "C2PA (WebP)" }
+    if t == "JUMB" || t == "JUMD" { return "C2PA / JUMBF (WebP)" }
+    if t == "ICCP" { return "ICC color profile (ICCP)" }
+    "WebP ${t.trim()}"
+}
+
+priv struct KeptWebpChunk {
+    tag: str
+    data: Vec<u8>
+}
+
+priv fn strip_webp_lossless(src: [u8], keep_color_profile: bool) -> Result<RawStripOutput, str> {
+    if src.len() < 12u64
+        || !starts_with_ascii(src, 0u64, "RIFF")
+        || !starts_with_ascii(src, 8u64, "WEBP")
+    {
+        return .Err("Invalid WebP header — could not strip metadata losslessly.")
+    }
+
+    let .Some(declared_size) = read_u32_le(src, 4u64) else {
+        return .Err("Truncated WebP RIFF header — could not strip losslessly.")
+    }
+    if declared_size < 4u64 || declared_size > src.len() - 8u64 {
+        return .Err("Truncated WebP RIFF container — could not strip losslessly.")
+    }
+    let riff_end = 8u64 + declared_size
+
+    let removed: Vec<prov_types.RemovedMetadataBlock> = []
+    let kept: Vec<KeptWebpChunk> = []
+    let retained_icc = false
+    let c2pa_removed = false
+    let has_bitstream = false
+
+    let offset = 12u64
+    let chunks = 0u64
+
+    while offset < riff_end {
+        if chunks >= 16_384u64 {
+            return .Err("WebP chunk count exceeds safe limits.")
+        }
+        chunks = chunks + 1u64
+
+        if offset + 8u64 > riff_end {
+            return .Err("Truncated WebP chunk header — could not strip losslessly.")
+        }
+        let ctype = bytes_to_lossy_str(src[offset..offset + 4u64])
+        let .Some(chunk_len) = read_u32_le(src, offset + 4u64) else {
+            return .Err("Truncated WebP chunk length — could not strip losslessly.")
+        }
+        if chunk_len > riff_end - (offset + 8u64) {
+            return .Err("Truncated WebP chunk payload — could not strip losslessly.")
+        }
+        let pad = chunk_len & 1u64
+        let data_end = offset + 8u64 + chunk_len
+        let next_off = std.num.min<u64>(riff_end, data_end + pad)
+        let footprint = next_off - offset
+
+        if is_webp_metadata_chunk(ctype) {
+            if ctype == "C2PA" || ctype == "JUMB" || ctype == "JUMD" {
+                c2pa_removed = true
+            }
+            add_removed_block(mut removed, classify_webp_removed_chunk(ctype), footprint)
+        } else if ctype == "ICCP" {
+            if keep_color_profile {
+                let cp: Vec<u8> = Vec.with_capacity(8u64 + chunk_len + pad)
+                for i in offset..data_end { cp.push(src[i]) }
+                if pad == 1u64 { cp.push(0u8) }
+                kept.push(KeptWebpChunk { tag: move ctype, data: move cp })
+                retained_icc = true
+            } else {
+                add_removed_block(mut removed, classify_webp_removed_chunk(ctype), footprint)
+            }
+        } else {
+            if ctype == "VP8 " || ctype == "VP8L" { has_bitstream = true }
+            let cp: Vec<u8> = Vec.with_capacity(8u64 + chunk_len + pad)
+            for i in offset..data_end { cp.push(src[i]) }
+            if pad == 1u64 { cp.push(0u8) }
+            kept.push(KeptWebpChunk { tag: move ctype, data: move cp })
+        }
+
+        offset = next_off
+    }
+
+    if riff_end < src.len() {
+        add_removed_block(mut removed, "Trailing data after RIFF", src.len() - riff_end)
+    }
+
+    if !has_bitstream {
+        return .Err("WebP image is missing its image bitstream (VP8/VP8L).")
+    }
+
+    // Update VP8X bitmask flags cleanly on our private copy
+    for i in 0u64..kept.len() {
+        if kept[i].tag == "VP8X" && kept[i].data.len() >= 18u64 {
+            let flags = kept[i].data[8u64]
+            // Clear EXIF (bit 3 = 0x08) and XMP (bit 2 = 0x04)
+            flags = flags & 0xF3u8
+            if retained_icc {
+                flags = flags | 0x20u8
+            } else {
+                flags = flags & 0xDFu8
+            }
+            kept[i].data[8u64] = flags
+        }
+    }
+
+    let body_bytes: u64 = 4u64
+    for ch in kept {
+        body_bytes = body_bytes + ch.data.len()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(8u64 + body_bytes)
+    out.push_str("RIFF")
+    out.push_u32_le(body_bytes.to_u32())
+    out.push_str("WEBP")
+    for ch in kept {
+        out.push_bytes(ch.data.view_of())
+    }
+
+    .Ok(RawStripOutput {
+        bytes: std.bytes.Bytes.into_vec(move out)
+        removed_blocks: move removed
+        retained_icc
+        c2pa_removed
+    })
+}
+
+// =========================================================================
+// 4. Post-Scrub Clean Verification
+// =========================================================================
+
+/// Re-scans container bytes to confirm zero metadata, C2PA, GPS, prompt,
+/// comment, or trailing blocks remain.
+pub fn verify_scrubbed_bytes(bytes: [u8], keep_color_profile: bool) -> bool {
+    let .Some(fmt) = detect_scrub_format(bytes) else { return false }
+    match fmt {
+        .Jpeg => match strip_jpeg_lossless(bytes, keep_color_profile) {
+            .Ok(res) => res.removed_blocks.is_empty()
+            .Err(_) => false
+        }
+        .Png => match strip_png_lossless(bytes, keep_color_profile) {
+            .Ok(res) => res.removed_blocks.is_empty()
+            .Err(_) => false
+        }
+        .Webp => match strip_webp_lossless(bytes, keep_color_profile) {
+            .Ok(res) => res.removed_blocks.is_empty()
+            .Err(_) => false
+        }
+        .Avif => false
+    }
+}
+
+// =========================================================================
+// 5. Public Lossless & Re-encode Scrubber Entry Points
+// =========================================================================
+
+/// Losslessly strips embedded metadata segments/chunks from JPEG, PNG, or WebP
+/// without re-encoding image pixels. Rejects AVIF honestly with guidance.
+pub fn scrub_lossless_with(bytes: [u8], keep_color_profile: bool) -> prov_types.ScrubOutput {
+    let sha_before = sha256_hex(bytes)
+    if bytes.len() == 0u64 {
+        return prov_types.ScrubOutput {
+            bytes: []
+            result: prov_types.ScrubResult {
+                ok: false
+                sha256_before: sha_before
+                error: .Some("Cannot strip metadata from an empty image.")
+            }
+        }
+    }
+
+    let fmt_opt = detect_scrub_format(bytes)
+    let .Some(fmt) = fmt_opt else {
+        return prov_types.ScrubOutput {
+            bytes: []
+            result: prov_types.ScrubResult {
+                ok: false
+                original_bytes: bytes.len()
+                sha256_before: sha_before
+                error: .Some("Lossless binary metadata stripping supports JPEG, PNG, and WebP containers only.")
+            }
+        }
+    }
+
+    if fmt == .Avif {
+        return prov_types.ScrubOutput {
+            bytes: []
+            result: prov_types.ScrubResult {
+                ok: false
+                format: .Some(.Avif)
+                original_bytes: bytes.len()
+                sha256_before: sha_before
+                notes: ["AVIF stores metadata inside ISOBMFF item location tables (iloc/iinf); lossless byte stripping is not supported."]
+                error: .Some("Lossless binary metadata stripping is available for JPEG, PNG, and WebP. For AVIF images, use Re-encode clean copy instead.")
+            }
+        }
+    }
+
+    let stripped_res: Result<RawStripOutput, str> = match fmt {
+        .Jpeg => strip_jpeg_lossless(bytes, keep_color_profile)
+        .Png => strip_png_lossless(bytes, keep_color_profile)
+        .Webp => strip_webp_lossless(bytes, keep_color_profile)
+        .Avif => .Err("AVIF lossless scrub unsupported.")
+    }
+
+    match stripped_res {
+        .Err(msg) => prov_types.ScrubOutput {
+            bytes: []
+            result: prov_types.ScrubResult {
+                ok: false
+                format: .Some(fmt)
+                original_bytes: bytes.len()
+                sha256_before: sha_before
+                error: .Some(msg)
+            }
+        }
+        .Ok(raw) => {
+            let clean_len = raw.bytes.len()
+            let sha_after = sha256_hex(raw.bytes.view_of())
+            let verified = verify_scrubbed_bytes(raw.bytes.view_of(), keep_color_profile)
+            let notes: Vec<str> = []
+            if raw.c2pa_removed {
+                notes.push("Embedded C2PA Content Credentials were removed from this copy.")
+            }
+            if raw.retained_icc {
+                notes.push("Embedded color profile / ICC metadata was retained as requested.")
+            }
+            if verified {
+                notes.push("Verified clean: 0 metadata blocks remain in the scrubbed container.")
+            } else {
+                notes.push("Post-scrub container verification detected residual metadata blocks.")
+            }
+            prov_types.ScrubOutput {
+                bytes: move raw.bytes
+                result: prov_types.ScrubResult {
+                    ok: true
+                    format: .Some(fmt)
+                    original_bytes: bytes.len()
+                    scrubbed_bytes: clean_len
+                    removed_blocks: move raw.removed_blocks
+                    retained_icc: raw.retained_icc
+                    verified_clean: verified
+                    sha256_before: sha_before
+                    sha256_after: sha_after
+                    notes
+                }
+            }
+        }
+    }
+}
+
+/// Losslessly strips all metadata blocks (including color profile chunks by default,
+/// matching the incumbent privacy scrubber golden baseline).
+pub fn scrub_lossless(bytes: [u8]) -> prov_types.ScrubOutput {
+    scrub_lossless_with(bytes, false)
+}
+
+/// Re-encode scrubber: decodes pixels with bounded `image.Caps` and encodes a brand-new,
+/// metadata-free PNG or JPEG byte buffer. Never mutates original bytes.
+pub fn scrub_reencode(
+    bytes: [u8],
+    target: prov_types.ImageFormat,
+    quality: u32,
+) -> prov_types.ScrubOutput {
+    let sha_before = sha256_hex(bytes)
+    if bytes.len() == 0u64 {
+        return prov_types.ScrubOutput {
+            bytes: []
+            result: prov_types.ScrubResult {
+                ok: false
+                sha256_before: sha_before
+                error: .Some("Cannot re-encode an empty image.")
+            }
+        }
+    }
+
+    if target != .Png && target != .Jpeg {
+        return prov_types.ScrubOutput {
+            bytes: []
+            result: prov_types.ScrubResult {
+                ok: false
+                format: .Some(target)
+                original_bytes: bytes.len()
+                sha256_before: sha_before
+                error: .Some("Re-encode scrubber outputs clean PNG or JPEG copies; choose PNG or JPEG.")
+            }
+        }
+    }
+
+    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else {
+        return prov_types.ScrubOutput {
+            bytes: []
+            result: prov_types.ScrubResult {
+                ok: false
+                original_bytes: bytes.len()
+                sha256_before: sha_before
+                error: .Some("Could not decode image pixels within safe bounds (<= 16 MP, supported raster).")
+            }
+        }
+    }
+
+    let clamped_q = if quality < 50u32 { 50u32 } else if quality > 100u32 { 100u32 } else { quality }
+    let encoded: Result<Vec<u8>, str> = match target {
+        .Png => try {
+            let out = image.png_encode(img)?
+            .Ok(move out)
+        } catch {
+            err => {
+                let _ = err
+                .Err("Failed to encode clean PNG copy.")
+            }
+        }
+        .Jpeg => {
+            let flat = flatten_rgba_white(img)
+            try {
+                let out = image.jpeg_encode_420(flat, clamped_q)?
+                .Ok(move out)
+            } catch {
+                err => {
+                    let _ = err
+                    .Err("Failed to encode clean JPEG copy.")
+                }
+            }
+        }
+        _ => .Err("Unsupported re-encode target format.")
+    }
+
+    match encoded {
+        .Err(msg) => prov_types.ScrubOutput {
+            bytes: []
+            result: prov_types.ScrubResult {
+                ok: false
+                format: .Some(target)
+                original_bytes: bytes.len()
+                sha256_before: sha_before
+                error: .Some(msg)
+            }
+        }
+        .Ok(clean_bytes) => {
+            let clean_len = clean_bytes.len()
+            let sha_after = sha256_hex(clean_bytes.view_of())
+            let verified = verify_scrubbed_bytes(clean_bytes.view_of(), false)
+            let notes: Vec<str> = [
+                "Re-encoded pixels into a fresh metadata-free container; all EXIF, XMP, IPTC, PNG text, and C2PA credentials were dropped.",
+            ]
+            if verified {
+                notes.push("Verified clean: 0 metadata blocks remain in the re-encoded copy.")
+            }
+            prov_types.ScrubOutput {
+                bytes: move clean_bytes
+                result: prov_types.ScrubResult {
+                    ok: true
+                    format: .Some(target)
+                    original_bytes: bytes.len()
+                    scrubbed_bytes: clean_len
+                    retained_icc: false
+                    verified_clean: verified
+                    sha256_before: sha_before
+                    sha256_after: sha_after
+                    notes
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,778 @@
+namespace prov_forensics
+
+// Opt-in local-only sensitive metadata inspector:
+// - Full unredacted GPS coordinates (decimal lat/lon + DMS/altitude formatting helpers)
+// - Full unredacted AI generation prompts / workflows / parameters
+// - Author / device / serial PII fields
+//
+// PRIVACY INVARIANT: Must ONLY be invoked on explicit user reveal; NEVER packed
+// into default FullAnalysisReport JSON exports!
+
+priv const MAX_PROMPT_ITEMS: u64 = 16u64
+priv const MAX_DISPLAY_CHARS: u64 = 24_000u64
+
+// =========================================================================
+// 1. GPS Formatting Helpers (Decimal & DMS)
+// =========================================================================
+
+pub fn format_gps_decimal(gps: prov_types.GpsLocation) -> str {
+    let lat = std.text.fmt_f64_fixed(gps.latitude, 6u64)
+    let lon = std.text.fmt_f64_fixed(gps.longitude, 6u64)
+    "$lat, $lon"
+}
+
+priv fn format_coord_dms(val: f64, pos_hemi: str, neg_hemi: str) -> str {
+    let hemi = if val < 0.0 { neg_hemi } else { pos_hemi }
+    let abs_v = std.f64.abs(val)
+    let deg = std.f64.floor(abs_v).to_u64()
+    let min_f = (abs_v - deg.to_f64()) * 60.0
+    let min = std.f64.floor(min_f).to_u64()
+    let sec = round_metric((min_f - min.to_f64()) * 60.0, 1u32)
+    if sec >= 60.0 {
+        sec = 0.0
+        min = min + 1u64
+    }
+    if min >= 60u64 {
+        min = 0u64
+        deg = deg + 1u64
+    }
+    let min_s = if min < 10u64 { "0$min" } else { "$min" }
+    let sec_fixed = std.text.fmt_f64_fixed(sec, 1u64)
+    let sec_s = if sec < 10.0 { "0$sec_fixed" } else { sec_fixed }
+    "${deg}°${min_s}'${sec_s}\"${hemi}"
+}
+
+pub fn format_gps_dms(gps: prov_types.GpsLocation) -> str {
+    let lat_s = format_coord_dms(gps.latitude, "N", "S")
+    let lon_s = format_coord_dms(gps.longitude, "E", "W")
+    "$lat_s, $lon_s"
+}
+
+// =========================================================================
+// 2. TIFF / EXIF GPS, Prompt & PII Extraction
+// =========================================================================
+
+priv fn read_tiff_tag_bytes(tiff: [u8], entry_off: u64, le: bool, byte_len: u64) -> Option<(u64, u64)> {
+    if byte_len == 0u64 || byte_len > MAX_SENSITIVE_CHUNK_BYTES { return .None }
+    if byte_len <= 4u64 {
+        if !can_read(tiff, entry_off + 8u64, byte_len) { return .None }
+        return .Some((entry_off + 8u64, entry_off + 8u64 + byte_len))
+    }
+    let .Some(val_off) = read_u32_endian(tiff, entry_off + 8u64, le) else { return .None }
+    if !can_read(tiff, val_off, byte_len) { return .None }
+    .Some((val_off, val_off + byte_len))
+}
+
+priv fn read_rational_at(tiff: [u8], off: u64, le: bool, signed: bool) -> Option<f64> {
+    if !can_read(tiff, off, 8u64) { return .None }
+    if signed {
+        let .Some(num) = read_i32_endian(tiff, off, le) else { return .None }
+        let .Some(den) = read_i32_endian(tiff, off + 4u64, le) else { return .None }
+        if den == 0i64 { return .None }
+        return .Some(num.to_f64() / den.to_f64())
+    }
+    let .Some(num) = read_u32_endian(tiff, off, le) else { return .None }
+    let .Some(den) = read_u32_endian(tiff, off + 4u64, le) else { return .None }
+    if den == 0u64 { return .None }
+    .Some(num.to_f64() / den.to_f64())
+}
+
+priv fn read_rational_triple(tiff: [u8], entry_off: u64, le: bool, typ: u32) -> Option<(f64, f64, f64)> {
+    if typ != 5u32 && typ != 10u32 { return .None }
+    let .Some(val_off) = read_u32_endian(tiff, entry_off + 8u64, le) else { return .None }
+    if !can_read(tiff, val_off, 24u64) { return .None }
+    let signed = typ == 10u32
+    let .Some(a) = read_rational_at(tiff, val_off, le, signed) else { return .None }
+    let .Some(b) = read_rational_at(tiff, val_off + 8u64, le, signed) else { return .None }
+    let .Some(c) = read_rational_at(tiff, val_off + 16u64, le, signed) else { return .None }
+    .Some((a, b, c))
+}
+
+priv fn read_single_rational(tiff: [u8], entry_off: u64, le: bool, typ: u32) -> Option<f64> {
+    if typ != 5u32 && typ != 10u32 { return .None }
+    let .Some(val_off) = read_u32_endian(tiff, entry_off + 8u64, le) else { return .None }
+    read_rational_at(tiff, val_off, le, typ == 10u32)
+}
+
+priv fn decode_gps_from_tiff(tiff: [u8]) -> Option<prov_types.GpsLocation> {
+    if tiff.len() < 8u64 { return .None }
+    let le = tiff[0u64] == 0x49u8 && tiff[1u64] == 0x49u8
+    let be = tiff[0u64] == 0x4Du8 && tiff[1u64] == 0x4Du8
+    if !le && !be { return .None }
+    if read_u16_endian(tiff, 2u64, le) != .Some(42u32) { return .None }
+    let .Some(ifd0) = read_u32_endian(tiff, 4u64, le) else { return .None }
+    if !can_read(tiff, ifd0, 2u64) { return .None }
+
+    let count0 = (read_u16_endian(tiff, ifd0, le) ?? 0u32).to_u64()
+    let start0 = ifd0 + 2u64
+    let max0 = std.num.min<u64>(std.num.min<u64>(count0, (tiff.len() - start0) / 12u64), 256u64)
+
+    let gps_ptr: Option<u64> = .None
+    for i in 0u64..max0 {
+        let entry = start0 + i * 12u64
+        let tag = read_u16_endian(tiff, entry, le) ?? 0u32
+        let typ = read_u16_endian(tiff, entry + 2u64, le) ?? 0u32
+        let cnt = read_u32_endian(tiff, entry + 4u64, le) ?? 0u64
+        if tag == 0x8825u32 && typ == 4u32 && cnt == 1u64 {
+            if read_u32_endian(tiff, entry + 8u64, le) is .Some(ptr) {
+                if ptr != ifd0 && can_read(tiff, ptr, 2u64) {
+                    gps_ptr = .Some(ptr)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(gptr) = gps_ptr else { return .None }
+
+    let gcount = (read_u16_endian(tiff, gptr, le) ?? 0u32).to_u64()
+    let gstart = gptr + 2u64
+    let max_g = std.num.min<u64>(std.num.min<u64>(gcount, (tiff.len() - gstart) / 12u64), 128u64)
+
+    let lat_ref = ""
+    let lon_ref = ""
+    let lat_triple: Option<(f64, f64, f64)> = .None
+    let lon_triple: Option<(f64, f64, f64)> = .None
+    let alt_ref = 0u32
+    let alt_val: Option<f64> = .None
+
+    for i in 0u64..max_g {
+        let entry = gstart + i * 12u64
+        let tag = read_u16_endian(tiff, entry, le) ?? 0u32
+        let typ = read_u16_endian(tiff, entry + 2u64, le) ?? 0u32
+        let cnt = read_u32_endian(tiff, entry + 4u64, le) ?? 0u64
+
+        if tag == 0x0001u32 && typ == 2u32 && cnt >= 1u64 {
+            if read_tiff_tag_bytes(tiff, entry, le, std.num.min<u64>(cnt, 8u64)) is .Some((s, e)) {
+                lat_ref = std.text.ascii_upper_str(sanitize_multiline(bytes_to_lossy_str(tiff[s..e])))
+            }
+        } else if tag == 0x0002u32 && cnt >= 3u64 {
+            lat_triple = read_rational_triple(tiff, entry, le, typ)
+        } else if tag == 0x0003u32 && typ == 2u32 && cnt >= 1u64 {
+            if read_tiff_tag_bytes(tiff, entry, le, std.num.min<u64>(cnt, 8u64)) is .Some((s, e)) {
+                lon_ref = std.text.ascii_upper_str(sanitize_multiline(bytes_to_lossy_str(tiff[s..e])))
+            }
+        } else if tag == 0x0004u32 && cnt >= 3u64 {
+            lon_triple = read_rational_triple(tiff, entry, le, typ)
+        } else if tag == 0x0005u32 && (typ == 1u32 || typ == 3u32) && cnt >= 1u64 {
+            alt_ref = if typ == 1u32 {
+                tiff[entry + 8u64].to_u32()
+            } else {
+                read_u16_endian(tiff, entry + 8u64, le) ?? 0u32
+            }
+        } else if tag == 0x0006u32 && cnt >= 1u64 {
+            alt_val = read_single_rational(tiff, entry, le, typ)
+        }
+    }
+
+    let .Some((ld, lm, ls)) = lat_triple else { return .None }
+    let .Some((od, om, os)) = lon_triple else { return .None }
+
+    let lat = std.f64.abs(ld) + lm / 60.0 + ls / 3600.0
+    let lon = std.f64.abs(od) + om / 60.0 + os / 3600.0
+    if lat_ref == "S" || ld < 0.0 { lat = -std.f64.abs(lat) }
+    if lon_ref == "W" || od < 0.0 { lon = -std.f64.abs(lon) }
+
+    if !std.f64.is_finite(lat) || !std.f64.is_finite(lon) || std.f64.abs(lat) > 90.0 || std.f64.abs(lon) > 180.0 {
+        return .None
+    }
+
+    let altitude_m: Option<f64> = match alt_val {
+        .Some(av) if std.f64.is_finite(av) => {
+            let signed_alt = if alt_ref == 1u32 { -std.f64.abs(av) } else { av }
+            .Some(round_metric(signed_alt, 1u32))
+        }
+        _ => .None
+    }
+
+    .Some(prov_types.GpsLocation {
+        latitude: lat
+        longitude: lon
+        altitude_m
+        source: "exif"
+    })
+}
+
+// =========================================================================
+// 3. XMP GPS & Tag Value Extraction (pure bounded XML scanning)
+// =========================================================================
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try {
+        let v = std.num.parse_f64(s.trim())?
+        if std.f64.is_finite(v) { .Some(v) } else { .None }
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+}
+
+priv fn parse_xmp_coordinate(raw: str) -> Option<f64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let last = s.byte(s.len() - 1u64)
+    let hemi_neg = last == 83u8 || last == 115u8 || last == 87u8 || last == 119u8
+    let has_hemi = hemi_neg || last == 78u8 || last == 110u8 || last == 69u8 || last == 101u8
+    let body = if has_hemi { s[0u64..s.len() - 1u64].trim() } else { s }
+
+    // DMS format: "33,52.1S" or "33,52,6.5S"
+    if body.contains(",") {
+        let parts = body.split(",")
+        if parts.len() >= 2u64 {
+            let .Some(deg) = parse_f64_opt(parts[0u64]) else { return .None }
+            let .Some(min) = parse_f64_opt(parts[1u64]) else { return .None }
+            let sec = if parts.len() >= 3u64 { parse_f64_opt(parts[2u64]) ?? 0.0 } else { 0.0 }
+            let dec = std.f64.abs(deg) + min / 60.0 + sec / 3600.0
+            return .Some(if hemi_neg || deg < 0.0 { -std.f64.abs(dec) } else { dec })
+        }
+    }
+
+    let .Some(v) = parse_f64_opt(body) else { return .None }
+    .Some(if hemi_neg { -std.f64.abs(v) } else { v })
+}
+
+priv fn find_xmp_local_value(xml: str, local_name: str) -> Option<str> {
+    let lower_xml = std.text.ascii_lower_str(xml)
+    let lower_key = std.text.ascii_lower_str(local_name)
+    let klen = lower_key.len()
+    let pos = 0u64
+
+    while pos < lower_xml.len() {
+        let found: Option<u64> = try {
+            .Some(lower_xml.find_from(lower_key, pos)?)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            }
+        }
+        let .Some(idx) = found else { break }
+        let after = idx + klen
+        // Ensure preceded by ':' or '<' or whitespace
+        let valid_prev = idx == 0u64
+            || lower_xml.byte(idx - 1u64) == 58u8
+            || lower_xml.byte(idx - 1u64) == 60u8
+            || lower_xml.byte(idx - 1u64) == 32u8
+            || lower_xml.byte(idx - 1u64) == 10u8
+            || lower_xml.byte(idx - 1u64) == 9u8
+
+        if valid_prev && after < xml.len() {
+            // Skip spaces
+            let cur = after
+            while cur < xml.len() && (xml.byte(cur) == 32u8 || xml.byte(cur) == 9u8) {
+                cur = cur + 1u64
+            }
+            // Attribute form: key="value" or key='value'
+            if cur < xml.len() && xml.byte(cur) == 61u8 {
+                cur = cur + 1u64
+                while cur < xml.len() && (xml.byte(cur) == 32u8 || xml.byte(cur) == 9u8) {
+                    cur = cur + 1u64
+                }
+                if cur < xml.len() && (xml.byte(cur) == 34u8 || xml.byte(cur) == 39u8) {
+                    let quote = xml.byte(cur)
+                    let vstart = cur + 1u64
+                    let vend = vstart
+                    while vend < xml.len() && xml.byte(vend) != quote {
+                        vend = vend + 1u64
+                    }
+                    if vend > vstart && vend < xml.len() {
+                        let val = sanitize_multiline(xml[vstart..vend].clone())
+                        if !val.is_empty() { return .Some(move val) }
+                    }
+                }
+            }
+            // Element form: <ns:key ...>value</ns:key>
+            if cur < xml.len() && (xml.byte(cur) == 62u8 || xml.byte(cur) == 32u8) {
+                let gt = cur
+                while gt < xml.len() && xml.byte(gt) != 62u8 {
+                    gt = gt + 1u64
+                }
+                if gt < xml.len() && (gt == 0u64 || xml.byte(gt - 1u64) != 47u8) {
+                    let vstart = gt + 1u64
+                    let vend = vstart
+                    while vend < xml.len() && xml.byte(vend) != 60u8 {
+                        vend = vend + 1u64
+                    }
+                    if vend > vstart {
+                        let val = sanitize_multiline(xml[vstart..vend].clone())
+                        if !val.is_empty() { return .Some(move val) }
+                    }
+                }
+            }
+        }
+        pos = after
+    }
+    .None
+}
+
+priv fn decode_gps_from_xmp(packet: [u8]) -> Option<prov_types.GpsLocation> {
+    if packet.len() == 0u64 || packet.len() > MAX_SENSITIVE_CHUNK_BYTES { return .None }
+    let xml = bytes_to_lossy_str(packet)
+    let raw_lat = find_xmp_local_value(xml, "GPSLatitude")
+    let raw_lon = find_xmp_local_value(xml, "GPSLongitude")
+    if raw_lat is .None || raw_lon is .None {
+        if find_xmp_local_value(xml, "GPSPosition") is .Some(pos) {
+            let parts = pos.split(" ")
+            if parts.len() >= 2u64 {
+                raw_lat = .Some(parts[0u64].clone())
+                raw_lon = .Some(parts[1u64].clone())
+            }
+        }
+    }
+    let .Some(rlat) = raw_lat else { return .None }
+    let .Some(rlon) = raw_lon else { return .None }
+    let .Some(lat) = parse_xmp_coordinate(rlat) else { return .None }
+    let .Some(lon) = parse_xmp_coordinate(rlon) else { return .None }
+    if std.f64.abs(lat) > 90.0 || std.f64.abs(lon) > 180.0 { return .None }
+
+    let alt_opt: Option<f64> = match find_xmp_local_value(xml, "GPSAltitude") {
+        .Some(raw_alt) => {
+            let parsed: Option<f64> = if raw_alt.contains("/") {
+                let fp = raw_alt.split("/")
+                if fp.len() == 2u64 {
+                    match (parse_f64_opt(fp[0u64]), parse_f64_opt(fp[1u64])) {
+                        (.Some(num), .Some(den)) if den > 0.0 => .Some(num / den)
+                        _ => .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                parse_f64_opt(raw_alt)
+            }
+            match parsed {
+                .Some(av) => {
+                    let is_below = find_xmp_local_value(xml, "GPSAltitudeRef") == .Some("1")
+                    .Some(round_metric(if is_below { -std.f64.abs(av) } else { av }, 1u32))
+                }
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+
+    .Some(prov_types.GpsLocation {
+        latitude: lat
+        longitude: lon
+        altitude_m: alt_opt
+        source: "xmp"
+    })
+}
+
+// =========================================================================
+// 4. Prompt / Workflow / UserComment & Personal PII Extraction
+// =========================================================================
+
+priv fn is_prompt_keyword(kw: str) -> bool {
+    let k = std.text.ascii_lower_str(kw.trim())
+    k == "parameters"
+        || k == "prompt"
+        || k == "workflow"
+        || k == "comment"
+        || k == "description"
+        || k == "invokeai_metadata"
+        || k == "invokeai_graph"
+        || k == "sd-metadata"
+        || k == "dream"
+        || k == "sui_image_params"
+        || k == "generation_data"
+        || k == "novelai_metadata"
+        || k == "comfyui"
+        || k == "generation"
+}
+
+priv struct PromptDraft {
+    source: str
+    key: str
+    label: str
+    raw_text: str
+}
+
+priv fn push_prompt(
+    mut out: Vec<prov_types.SensitivePromptItem>,
+    draft: PromptDraft,
+) {
+    if out.len() >= MAX_PROMPT_ITEMS { return }
+    let cleaned = sanitize_multiline(draft.raw_text)
+    if cleaned.is_empty() { return }
+    let text = if cleaned.len() > MAX_DISPLAY_CHARS {
+        let cut = cleaned.floor_char_boundary(MAX_DISPLAY_CHARS)
+        let prefix = cleaned[0u64..cut].clone()
+        "${prefix}\n… [truncated]"
+    } else {
+        move cleaned
+    }
+    let idx = out.len()
+    out.push(prov_types.SensitivePromptItem {
+        id: "${draft.source}:${draft.key}:${idx}"
+        source: draft.source.clone()
+        label: draft.label.clone()
+        text
+    })
+}
+
+priv fn decode_utf16_bytes(body: [u8], big_endian: bool) -> str {
+    let unit_count = body.len() / 2u64
+    let units: Vec<u16> = Vec.with_capacity(unit_count)
+    for i in 0u64..unit_count {
+        let b0 = body[i * 2u64].to_u16()
+        let b1 = body[i * 2u64 + 1u64].to_u16()
+        let u = if big_endian { (b0 << 8u16) | b1 } else { b0 | (b1 << 8u16) }
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+priv fn decode_user_comment(raw: [u8]) -> str {
+    if raw.len() == 0u64 { return "" }
+    if raw.len() >= 8u64 {
+        let ascii_pfx: [u8; 8] = [0x41u8, 0x53u8, 0x43u8, 0x49u8, 0x49u8, 0x00u8, 0x00u8, 0x00u8]
+        let uni_pfx: [u8; 8] = [0x55u8, 0x4Eu8, 0x49u8, 0x43u8, 0x4Fu8, 0x44u8, 0x45u8, 0x00u8]
+        let body = raw[8u64..raw.len()]
+        if matches_bytes(raw, 0u64, ascii_pfx) {
+            return sanitize_multiline(bytes_to_lossy_str(body))
+        }
+        if matches_bytes(raw, 0u64, uni_pfx) {
+            // Heuristic UTF-16BE vs UTF-16LE from null-byte cadence
+            let even_nulls = 0u64
+            let odd_nulls = 0u64
+            let sample = std.num.min<u64>(body.len(), 64u64)
+            for i in 0u64..sample {
+                if body[i] == 0u8 {
+                    if (i & 1u64) == 0u64 { even_nulls = even_nulls + 1u64 } else { odd_nulls = odd_nulls + 1u64 }
+                }
+            }
+            let is_be = even_nulls > odd_nulls
+            return sanitize_multiline(decode_utf16_bytes(body, is_be))
+        }
+    }
+    sanitize_multiline(bytes_to_lossy_str(raw))
+}
+
+priv fn source_to_metadata_source(src: str) -> prov_types.MetadataSource {
+    if src == "jpeg-exif" { return .JpegExif }
+    if src == "jpeg-xmp" { return .JpegXmp }
+    if src == "jpeg-iptc" { return .JpegIptc }
+    if src == "png-exif" { return .PngExif }
+    if src == "png-xmp" { return .PngXmp }
+    if src == "webp-exif" { return .WebpExif }
+    if src == "webp-xmp" { return .WebpXmp }
+    if src == "avif-exif" { return .AvifExif }
+    if src == "avif-xmp" { return .AvifXmp }
+    .JpegExif
+}
+
+priv fn source_display_name(src: str) -> str {
+    if src == "jpeg-exif" { return "JPEG EXIF" }
+    if src == "png-exif" { return "PNG EXIF" }
+    if src == "webp-exif" { return "WebP EXIF" }
+    if src == "avif-exif" { return "AVIF EXIF" }
+    src.clone()
+}
+
+priv fn push_personal_field(
+    mut out: Vec<prov_types.MetadataEntry>,
+    meta_src: prov_types.MetadataSource,
+    src_prefix: str,
+    key: str,
+    val: str,
+) {
+    if out.len() >= 64u64 { return }
+    let cleaned = sanitize_multiline(val)
+    if cleaned.is_empty() { return }
+    out.push(prov_types.MetadataEntry {
+        source: meta_src
+        key: key.clone()
+        value: move cleaned
+        field_path: "${src_prefix}:${key}"
+        redacted: false
+    })
+}
+
+priv fn extract_tiff_prompts_and_pii(
+    tiff: [u8],
+    src_tag: str,
+    mut prompts: Vec<prov_types.SensitivePromptItem>,
+    mut personal: Vec<prov_types.MetadataEntry>,
+) {
+    if tiff.len() < 8u64 { return }
+    let le = tiff[0u64] == 0x49u8 && tiff[1u64] == 0x49u8
+    let be = tiff[0u64] == 0x4Du8 && tiff[1u64] == 0x4Du8
+    if !le && !be { return }
+    if read_u16_endian(tiff, 2u64, le) != .Some(42u32) { return }
+    let .Some(ifd0) = read_u32_endian(tiff, 4u64, le) else { return }
+    if !can_read(tiff, ifd0, 2u64) { return }
+
+    let meta_src = source_to_metadata_source(src_tag)
+    let disp_src = source_display_name(src_tag)
+
+    let count0 = (read_u16_endian(tiff, ifd0, le) ?? 0u32).to_u64()
+    let start0 = ifd0 + 2u64
+    let max0 = std.num.min<u64>(std.num.min<u64>(count0, (tiff.len() - start0) / 12u64), 256u64)
+
+    let exif_ptr: Option<u64> = .None
+    for i in 0u64..max0 {
+        let entry = start0 + i * 12u64
+        let tag = read_u16_endian(tiff, entry, le) ?? 0u32
+        let typ = read_u16_endian(tiff, entry + 2u64, le) ?? 0u32
+        let cnt = read_u32_endian(tiff, entry + 4u64, le) ?? 0u64
+
+        if tag == 0x8769u32 && typ == 4u32 && cnt == 1u64 {
+            if read_u32_endian(tiff, entry + 8u64, le) is .Some(ptr) {
+                if ptr != ifd0 && can_read(tiff, ptr, 2u64) { exif_ptr = .Some(ptr) }
+            }
+        } else if tag == 0x010Eu32 && typ == 2u32 && cnt > 1u64 {
+            if read_tiff_tag_bytes(tiff, entry, le, std.num.min<u64>(cnt, MAX_SENSITIVE_CHUNK_BYTES)) is .Some((s, e)) {
+                push_prompt(mut prompts, PromptDraft {
+                    source: disp_src.clone()
+                    key: "EXIF:ImageDescription"
+                    label: "Image description"
+                    raw_text: bytes_to_lossy_str(tiff[s..e])
+                })
+            }
+        } else if typ == 2u32 && cnt > 1u64 {
+            let pii_key: Option<str> = match tag {
+                0x010Fu32 => .Some("Make")
+                0x0110u32 => .Some("Model")
+                0x0131u32 => .Some("Software")
+                0x0132u32 => .Some("DateTime")
+                0x013Bu32 => .Some("Artist")
+                0x013Cu32 => .Some("HostComputer")
+                0x8298u32 => .Some("Copyright")
+                _ => .None
+            }
+            if move pii_key is .Some(k) {
+                if read_tiff_tag_bytes(tiff, entry, le, std.num.min<u64>(cnt, 4096u64)) is .Some((s, e)) {
+                    push_personal_field(mut personal, meta_src, src_tag, k, bytes_to_lossy_str(tiff[s..e]))
+                }
+            }
+        }
+    }
+
+    if exif_ptr is .Some(eptr) {
+        let ecount = (read_u16_endian(tiff, eptr, le) ?? 0u32).to_u64()
+        let estart = eptr + 2u64
+        let max_e = std.num.min<u64>(std.num.min<u64>(ecount, (tiff.len() - estart) / 12u64), 256u64)
+        for i in 0u64..max_e {
+            let entry = estart + i * 12u64
+            let tag = read_u16_endian(tiff, entry, le) ?? 0u32
+            let typ = read_u16_endian(tiff, entry + 2u64, le) ?? 0u32
+            let cnt = read_u32_endian(tiff, entry + 4u64, le) ?? 0u64
+
+            if tag == 0x9286u32 && cnt > 0u64 {
+                if read_tiff_tag_bytes(tiff, entry, le, std.num.min<u64>(cnt, MAX_SENSITIVE_CHUNK_BYTES)) is .Some((s, e)) {
+                    let text = decode_user_comment(tiff[s..e])
+                    if !text.is_empty() {
+                        push_prompt(mut prompts, PromptDraft {
+                            source: disp_src.clone()
+                            key: "EXIF:UserComment"
+                            label: "User comment / AI parameters"
+                            raw_text: move text
+                        })
+                    }
+                }
+            } else if typ == 2u32 && cnt > 1u64 {
+                let sub_key: Option<str> = match tag {
+                    0x9003u32 => .Some("DateTimeOriginal")
+                    0x9004u32 => .Some("DateTimeDigitized")
+                    0xA430u32 => .Some("CameraOwnerName")
+                    0xA431u32 => .Some("BodySerialNumber")
+                    0xA434u32 => .Some("LensModel")
+                    0xA435u32 => .Some("LensSerialNumber")
+                    _ => .None
+                }
+                if move sub_key is .Some(k) {
+                    if read_tiff_tag_bytes(tiff, entry, le, std.num.min<u64>(cnt, 4096u64)) is .Some((s, e)) {
+                        push_personal_field(mut personal, meta_src, src_tag, k, bytes_to_lossy_str(tiff[s..e]))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn extract_iptc_pii(
+    data: [u8],
+    mut personal: Vec<prov_types.MetadataEntry>,
+) {
+    // Parse Photoshop 8BIM resource blocks looking for 0x0404 (IPTC-NAA)
+    let pos = 0u64
+    while pos + 12u64 <= data.len() {
+        if !starts_with_ascii(data, pos, "8BIM") { break }
+        let .Some(res_id) = read_u16_be(data, pos + 4u64) else { break }
+        let name_len = data[pos + 6u64].to_u64()
+        let padded_name = 1u64 + name_len + (if ((1u64 + name_len) & 1u64) == 1u64 { 1u64 } else { 0u64 })
+        let size_off = pos + 6u64 + padded_name
+        let .Some(res_size) = read_u32_be(data, size_off) else { break }
+        let rstart = size_off + 4u64
+        if !can_read(data, rstart, res_size) { break }
+        if res_id == 0x0404u32 {
+            let ip = rstart
+            let iend = rstart + res_size
+            while ip + 5u64 <= iend {
+                if data[ip] != 0x1Cu8 { break }
+                let rec = data[ip + 1u64]
+                let ds = data[ip + 2u64]
+                let .Some(dlen_u32) = read_u16_be(data, ip + 3u64) else { break }
+                let dlen = dlen_u32.to_u64()
+                if ip + 5u64 + dlen > iend { break }
+                if rec == 2u8 && dlen > 0u64 {
+                    let key_opt: Option<str> = match ds {
+                        80u8 => .Some("By-line")
+                        110u8 => .Some("Credit")
+                        115u8 => .Some("Source")
+                        116u8 => .Some("CopyrightNotice")
+                        _ => .None
+                    }
+                    if move key_opt is .Some(k) {
+                        push_personal_field(
+                            mut personal,
+                            .JpegIptc,
+                            "jpeg-iptc",
+                            k,
+                            bytes_to_lossy_str(data[ip + 5u64..ip + 5u64 + dlen]),
+                        )
+                    }
+                }
+                ip = ip + 5u64 + dlen
+            }
+        }
+        let pad = res_size & 1u64
+        pos = rstart + res_size + pad
+    }
+}
+
+priv fn extract_xmp_pii_and_prompts(
+    packet: [u8],
+    src_tag: str,
+    mut prompts: Vec<prov_types.SensitivePromptItem>,
+    mut personal: Vec<prov_types.MetadataEntry>,
+) {
+    if packet.len() == 0u64 || packet.len() > MAX_SENSITIVE_CHUNK_BYTES { return }
+    let xml = bytes_to_lossy_str(packet)
+    let meta_src = source_to_metadata_source(src_tag)
+
+    // XMP PII / author / device fields
+    let pii_tags: [str; 5] = ["CreatorTool", "creator", "rights", "Credit", "AuthorsPosition"]
+    for t in pii_tags {
+        if find_xmp_local_value(xml, t) is .Some(val) {
+            push_personal_field(mut personal, meta_src, src_tag, t, val)
+        }
+    }
+
+    // XMP prompt fields (e.g. exif:UserComment or dc:description containing generation prompt)
+    if find_xmp_local_value(xml, "UserComment") is .Some(uc) {
+        push_prompt(mut prompts, PromptDraft {
+            source: "XMP"
+            key: "XMP:UserComment"
+            label: "XMP UserComment"
+            raw_text: move uc
+        })
+    }
+}
+
+priv fn inflate_png_text_bounded(compressed: [u8]) -> Option<Vec<u8>> {
+    let opts = std.compress.deflate.Options { max_out: MAX_SENSITIVE_CHUNK_BYTES }
+    try {
+        let out = std.compress.deflate.inflate_zlib(compressed, opts)?
+        .Some(move out)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+}
+
+/// Opt-in local-only inspector revealing unredacted GPS coordinates, full AI
+/// generation prompts/workflows/parameters, and author/device/serial PII fields.
+/// NEVER call this during default scan or report export!
+pub fn inspect_sensitive_local(bytes: [u8]) -> prov_types.SensitiveLocalDetails {
+    let blocks = collect_container_blocks(bytes)
+    let gps: Option<prov_types.GpsLocation> = .None
+    let prompts: Vec<prov_types.SensitivePromptItem> = []
+    let personal: Vec<prov_types.MetadataEntry> = []
+
+    // 1. GPS (EXIF first, then XMP)
+    for tiff_span in blocks.tiffs {
+        if gps is .Some(_) { break }
+        gps = decode_gps_from_tiff(bytes[tiff_span.start..tiff_span.end])
+    }
+    if gps is .None {
+        for xmp_span in blocks.xmps {
+            if gps is .Some(_) { break }
+            gps = decode_gps_from_xmp(bytes[xmp_span.start..xmp_span.end])
+        }
+    }
+
+    // 2. PNG text prompts (tEXt, zTXt, iTXt with bounded zlib inflate)
+    for pt in blocks.png_texts {
+        if prompts.len() >= MAX_PROMPT_ITEMS { break }
+        if !is_prompt_keyword(pt.keyword) { continue }
+        let raw_slice = bytes[pt.start..pt.end]
+        if pt.compressed {
+            if inflate_png_text_bounded(raw_slice) is .Some(inflated) {
+                if inflated.len() > 0u64 && inflated.len() <= MAX_SENSITIVE_CHUNK_BYTES {
+                    push_prompt(mut prompts, PromptDraft {
+                        source: "PNG text"
+                        key: "PNG:${pt.keyword}"
+                        label: pt.keyword.clone()
+                        raw_text: bytes_to_lossy_str(inflated.view_of())
+                    })
+                }
+            }
+        } else if raw_slice.len() > 0u64 && raw_slice.len() <= MAX_SENSITIVE_CHUNK_BYTES {
+            push_prompt(mut prompts, PromptDraft {
+                source: "PNG text"
+                key: "PNG:${pt.keyword}"
+                label: pt.keyword.clone()
+                raw_text: bytes_to_lossy_str(raw_slice)
+            })
+        }
+    }
+
+    // 3. EXIF TIFF prompts (UserComment, ImageDescription) & PII (Artist/Device/Serial)
+    for tiff_span in blocks.tiffs {
+        extract_tiff_prompts_and_pii(
+            bytes[tiff_span.start..tiff_span.end],
+            tiff_span.source,
+            mut prompts,
+            mut personal,
+        )
+    }
+
+    // 4. JPEG COM comments
+    for com_span in blocks.jpeg_comments {
+        if prompts.len() >= MAX_PROMPT_ITEMS { break }
+        let com_slice = bytes[com_span.start..com_span.end]
+        if com_slice.len() > 0u64 && com_slice.len() <= MAX_SENSITIVE_CHUNK_BYTES {
+            push_prompt(mut prompts, PromptDraft {
+                source: "JPEG comment"
+                key: "JPEG:COM"
+                label: "JPEG comment"
+                raw_text: bytes_to_lossy_str(com_slice)
+            })
+        }
+    }
+
+    // 5. XMP & IPTC PII / prompts
+    for xmp_span in blocks.xmps {
+        extract_xmp_pii_and_prompts(
+            bytes[xmp_span.start..xmp_span.end],
+            xmp_span.source,
+            mut prompts,
+            mut personal,
+        )
+    }
+    for iptc_span in blocks.iptcs {
+        extract_iptc_pii(bytes[iptc_span.start..iptc_span.end], mut personal)
+    }
+
+    prov_types.SensitiveLocalDetails {
+        gps
+        prompts
+        personal_fields: move personal
+    }
+}

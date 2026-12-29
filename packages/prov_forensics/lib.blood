@@ -1,7 +1,17 @@
 namespace prov_forensics
 
-/// Placeholder entry point for perceptual hashing, EXIF thumbnail comparison,
-/// local watermarks (stealth PNG + SD DWT-DCT), pixel forensics, and lossless scrubbing.
+/// Pure local forensic analyzers, invisible watermark detectors, perceptual hashing,
+/// EXIF thumbnail tamper checking, lossless & re-encode metadata scrubbers, and
+/// opt-in local-only sensitive metadata inspection (`caps: []`, zero I/O, zero network).
+///
+/// Modules in `prov_forensics`:
+/// - `phash.blood`: 64-bit DCT pHash, 64-bit gradient dHash, Hamming distance & similarity.
+/// - `exif_thumb.blood`: IFD1 JPEG thumbnail extraction & dHash/luma-MAD tamper check.
+/// - `watermarks.blood`: Stealth PNG/RGB LSB + Stable Diffusion Haar DWT + 4x4 DCT detectors.
+/// - `pixel_forensics.blood`: ELA, 3x3 SRM noise, 2D Radix-2 FFT, Bayer CFA, channel/Sobel/LSB,
+///   copy-move clone detection, recapture periodicity, and aligned pixel diff.
+/// - `scrubber.blood`: Lossless JPEG/PNG/WebP stripper (honest AVIF rejection) & re-encode scrubber.
+/// - `sensitive.blood`: Opt-in local-only GPS, AI prompt/workflow, and author/device PII inspector.
 pub fn probe_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
     let caps = image.Caps { max_pixels: prov_types.MAX_PIXELS }
     match image.probe(bytes, caps) {

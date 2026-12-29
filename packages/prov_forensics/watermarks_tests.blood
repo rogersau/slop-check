@@ -1,0 +1,191 @@
+namespace prov_forensics
+
+priv fn make_wm_base_image(w: u32, h: u32) -> image.Image {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(wu * hu * 4u64)
+    for y in 0u64..hu {
+        for x in 0u64..wu {
+            let r = clamp_byte_f64(110.0 + 40.0 * std.f64.sin(x.to_f64() * 0.08 + y.to_f64() * 0.05))
+            let g = clamp_byte_f64(125.0 + 35.0 * std.f64.cos(y.to_f64() * 0.09 - x.to_f64() * 0.04))
+            let b = clamp_byte_f64(130.0 + 30.0 * std.f64.sin((x + y).to_f64() * 0.06))
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(254u8)
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+test "watermarks: stealth_pnginfo uncompressed JSON + redaction invariant" {
+    let base = make_wm_base_image(96u32, 96u32)
+    let secret_payload = "{\"prompt\":\"TOP_SECRET_STEALTH_PROMPT_XYZ\",\"steps\":28,\"sampler\":\"Euler a\"}"
+    let .Some(wm_img) = embed_stealth_pnginfo(
+        base,
+        secret_payload,
+        StealthEmbedOptions { rgb_mode: false, compressed: false, use_zlib: false },
+    ) else {
+        assert false
+        return
+    }
+
+    let png = image.png_encode(wm_img)?
+    let report = detect_watermarks(png.view_of())
+    assert report.hits.len() == 1u64
+    assert report.findings.len() == 1u64
+    let hit = report.hits[0u64]
+    assert hit.technique == .StealthPngInfo
+    assert hit.variant == "stealth_pnginfo"
+    assert hit.ai_related
+    assert !hit.summary.contains("TOP_SECRET_STEALTH_PROMPT_XYZ")
+    if hit.payload_preview is .Some(prev) {
+        assert prev.contains("stealth_pnginfo")
+        assert prev.contains("redacted")
+        assert !prev.contains("TOP_SECRET_STEALTH_PROMPT_XYZ")
+    } else {
+        assert false
+    }
+    assert report.findings[0u64].kind == .Watermark
+    assert report.findings[0u64].ai_related
+}
+
+test "watermarks: stealth_pngcomp gzip and zlib + stealth_rgbinfo + stealth_rgbcomp" {
+    let base = make_wm_base_image(96u32, 96u32)
+    let a1111 = "a portrait of a cat, SECRET_A1111_TOKEN\nSteps: 30, Sampler: DPM++ 2M, CFG scale: 7.5, Seed: 12345"
+
+    // 1. Alpha gzip compressed (stealth_pngcomp)
+    let .Some(img_gzip) = embed_stealth_pnginfo(
+        base,
+        a1111,
+        StealthEmbedOptions { rgb_mode: false, compressed: true, use_zlib: false },
+    ) else {
+        assert false
+        return
+    }
+    let rep_gzip = detect_watermarks_from_image(img_gzip)
+    assert rep_gzip.hits.len() == 1u64
+    assert rep_gzip.hits[0u64].variant == "stealth_pngcomp"
+    assert !rep_gzip.hits[0u64].summary.contains("SECRET_A1111_TOKEN")
+
+    // 2. Alpha zlib compressed (stealth_pngcomp via std.compress.deflate.inflate_zlib)
+    let json_payload = "{\"workflow\":\"SECRET_ZLIB_COMFY\",\"cfg\":7}"
+    let .Some(img_zlib) = embed_stealth_pnginfo(
+        base,
+        json_payload,
+        StealthEmbedOptions { rgb_mode: false, compressed: true, use_zlib: true },
+    ) else {
+        assert false
+        return
+    }
+    let rep_zlib = detect_watermarks_from_image(img_zlib)
+    assert rep_zlib.hits.len() == 1u64
+    assert rep_zlib.hits[0u64].variant == "stealth_pngcomp"
+    assert !rep_zlib.hits[0u64].summary.contains("SECRET_ZLIB_COMFY")
+
+    // 3. RGB uncompressed (stealth_rgbinfo)
+    let .Some(img_rgb) = embed_stealth_pnginfo(
+        base,
+        json_payload,
+        StealthEmbedOptions { rgb_mode: true, compressed: false, use_zlib: false },
+    ) else {
+        assert false
+        return
+    }
+    let rep_rgb = detect_watermarks_from_image(img_rgb)
+    assert rep_rgb.hits.len() == 1u64
+    assert rep_rgb.hits[0u64].variant == "stealth_rgbinfo"
+
+    // 4. RGB compressed (stealth_rgbcomp)
+    let .Some(img_rgbc) = embed_stealth_pnginfo(
+        base,
+        a1111,
+        StealthEmbedOptions { rgb_mode: true, compressed: true, use_zlib: false },
+    ) else {
+        assert false
+        return
+    }
+    let rep_rgbc = detect_watermarks_from_image(img_rgbc)
+    assert rep_rgbc.hits.len() == 1u64
+    assert rep_rgbc.hits[0u64].variant == "stealth_rgbcomp"
+}
+
+test "watermarks: sd-dwtdct SDV2 (48-bit) and StableDiffusionV1 (136-bit)" {
+    let base = make_wm_base_image(128u32, 128u32)
+
+    // Clean image has zero watermark hits
+    let clean_rep = detect_watermarks_from_image(base)
+    assert clean_rep.hits.is_empty()
+    assert clean_rep.findings.is_empty()
+
+    // Embed Diffusers 48-bit SDV2 watermark & round-trip through PNG
+    let .Some(sdv2_img) = embed_sd_dwtdct(base, "SDV2", 36.0) else {
+        assert false
+        return
+    }
+    let sdv2_png = image.png_encode(sdv2_img)?
+    let rep_sdv2 = detect_watermarks(sdv2_png.view_of())
+    assert rep_sdv2.hits.len() == 1u64
+    assert rep_sdv2.hits[0u64].technique == .SdDwtDct
+    assert rep_sdv2.hits[0u64].variant == "SDV2"
+    assert rep_sdv2.hits[0u64].ai_related
+    if rep_sdv2.hits[0u64].bit_accuracy is .Some(acc) {
+        assert acc >= 0.95
+    } else {
+        assert false
+    }
+    assert rep_sdv2.findings.len() == 1u64
+    assert rep_sdv2.findings[0u64].technique == "sd-dwtdct"
+
+    // Embed StableDiffusionV1 136-bit watermark
+    let .Some(sdv1_img) = embed_sd_dwtdct(base, "StableDiffusionV1", 36.0) else {
+        assert false
+        return
+    }
+    let rep_sdv1 = detect_watermarks_from_image(sdv1_img)
+    assert rep_sdv1.hits.len() == 1u64
+    assert rep_sdv1.hits[0u64].technique == .SdDwtDct
+    assert rep_sdv1.hits[0u64].variant == "StableDiffusionV1"
+}
+
+test "watermarks: 16 MP decode cap skipped cleanly on large-dimensions.png" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("tests/fixtures/images/large-dimensions.png")?
+        let rep = detect_watermarks(bytes.view_of())
+        assert rep.hits.is_empty()
+        assert rep.checked.is_empty()
+        assert !rep.limitations.is_empty()
+    }
+}
+
+test "watermarks: zero false positives on checked-in examples and safe handling of corrupt stealth payload" {
+    // 1. Corrupt compressed payload under stealth_pngcomp header produces honest limitation, no crash
+    let base = make_wm_base_image(64u32, 64u32)
+    let .Some(corrupt) = embed_stealth_pnginfo(
+        base,
+        "not valid json or a1111 text at all",
+        StealthEmbedOptions { rgb_mode: false, compressed: false, use_zlib: false },
+    ) else {
+        assert false
+        return
+    }
+    let rep_corrupt = detect_watermarks_from_image(corrupt)
+    assert rep_corrupt.hits.is_empty()
+    assert rep_corrupt.limitations.len() >= 2u64
+
+    // 2. Checked-in real examples have zero false watermark detections
+    provide { std.sys.SystemFs } {
+        let examples: Vec<str> = [
+            "tests/fixtures/images/no-manifest.png"
+            "public/examples/signed-photo.jpg"
+            "public/examples/unmarked-photo.png"
+            "public/examples/ai-metadata.webp"
+        ]
+        for path in examples {
+            let bs = std.sys.Fs.read(path)?
+            let rep = detect_watermarks(bs.view_of())
+            assert rep.hits.is_empty()
+            assert rep.findings.is_empty()
+        }
+    }
+}

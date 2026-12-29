@@ -1,0 +1,278 @@
+namespace prov_forensics
+
+priv fn make_natural_scene(w: u32, h: u32) -> image.Image {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let pix: Vec<u8> = Vec.with_capacity(wu * hu * 4u64)
+    let rng = 0x1234_5678u64
+    for y in 0u64..hu {
+        for x in 0u64..wu {
+            // Deterministic LCG mild sensor grain
+            rng = (rng * 1_664_525u64 + 1_013_904_223u64) & 0xFFFF_FFFFu64
+            let noise = (((rng >> 16u64) & 7u64).to_f64() - 3.5) * 1.4
+            let xf = x.to_f64() / wu.to_f64()
+            let yf = y.to_f64() / hu.to_f64()
+            let r = clamp_byte_f64(70.0 + 110.0 * xf + 25.0 * std.f64.sin(yf * 5.0) + noise)
+            let g = clamp_byte_f64(85.0 + 95.0 * yf + 25.0 * std.f64.cos(xf * 4.0) + noise)
+            let b = clamp_byte_f64(90.0 + 80.0 * (1.0 - xf * 0.5) + noise)
+            pix.push(r)
+            pix.push(g)
+            pix.push(b)
+            pix.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels: move pix }
+}
+
+test "pixel forensics: ELA, SRM noise, 2D FFT, and Bayer CFA on synthetic & real fixtures" {
+    let img = make_natural_scene(128u32, 128u32)
+    let jpg = image.jpeg_encode_420(img, 90u32)?
+    let rep = analyze_pixel_forensics(jpg.view_of())
+
+    assert rep.analyzed
+    assert rep.width == 128u32
+    assert rep.height == 128u32
+    assert rep.indicators.len() == 5u64
+    assert rep.ela is .Some(_)
+    assert rep.noise is .Some(_)
+    assert rep.fft is .Some(_)
+    assert rep.cfa is .Some(_)
+
+    if rep.ela is .Some(e) {
+        assert e.quality_used == 90u32
+        assert e.mean_error >= 0.0
+        assert e.max_error >= e.mean_error
+    }
+    if rep.noise is .Some(n) {
+        assert n.global_std > 0.0
+        assert n.max_block_std >= n.min_block_std
+    }
+    if rep.fft is .Some(f) {
+        assert f.peak_ratio >= 1.0
+        assert std.f64.is_finite(f.rolloff_slope)
+    }
+
+    // Real checked-in fixtures
+    provide { std.sys.SystemFs } {
+        let photo = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+        let rep_photo = analyze_pixel_forensics(photo.view_of())
+        assert rep_photo.analyzed
+        assert rep_photo.indicators.len() == 5u64
+
+        // 18 MP large-dimensions.png cleanly skipped by 16 MP cap
+        let huge = std.sys.Fs.read("tests/fixtures/images/large-dimensions.png")?
+        let rep_huge = analyze_pixel_forensics(huge.view_of())
+        assert !rep_huge.analyzed
+        assert !rep_huge.limitations.is_empty()
+    }
+}
+
+test "pixel forensics: 2D FFT detects periodic grid spike and Bayer CFA detects 2x2 demosaic pattern" {
+    // 1. Periodic 2D sinusoidal grid superimposed on smooth background -> elevated FFT peak
+    let w = 256u32
+    let h = 256u32
+    let grid_pix: Vec<u8> = Vec.with_capacity(256u64 * 256u64 * 4u64)
+    for y in 0u64..256u64 {
+        for x in 0u64..256u64 {
+            let base = 128.0 + 18.0 * std.f64.sin(x.to_f64() * 0.04)
+            let periodic = 24.0 * std.f64.cos(2.0 * std.f64.PI * (x.to_f64() * 32.0 + y.to_f64() * 24.0) / 256.0)
+            let v = clamp_byte_f64(base + periodic)
+            grid_pix.push(v)
+            grid_pix.push(v)
+            grid_pix.push(v)
+            grid_pix.push(255u8)
+        }
+    }
+    let grid_img = image.Image { w, h, pixels: move grid_pix }
+    let rep_grid = analyze_pixel_forensics_from_image(grid_img, PixelForensicsSourceInfo { format: .Some(.Png) })
+    if rep_grid.fft is .Some(f) {
+        assert f.peak_ratio >= 9.0
+    } else {
+        assert false
+    }
+
+    // 2. Synthetic 2x2 Bayer green-channel demosaicing (odd parity interpolated from 4 axial neighbors)
+    let raw_g: Vec<f64> = Vec.with_capacity(128u64 * 128u64)
+    let rng = 987654321u64
+    for _ in 0u64..(128u64 * 128u64) {
+        rng = (rng * 1_664_525u64 + 1_013_904_223u64) & 0xFFFF_FFFFu64
+        let v = 90.0 + ((rng >> 16u64) & 63u64).to_f64()
+        raw_g.push(v)
+    }
+    let cfa_pix: Vec<u8> = Vec.with_capacity(128u64 * 128u64 * 4u64)
+    for y in 0u64..128u64 {
+        for x in 0u64..128u64 {
+            let g_val = if ((x + y) & 1u64) == 1u64 && x > 0u64 && x < 127u64 && y > 0u64 && y < 127u64 {
+                0.25 * (raw_g[(y - 1u64) * 128u64 + x] + raw_g[(y + 1u64) * 128u64 + x] + raw_g[y * 128u64 + x - 1u64] + raw_g[y * 128u64 + x + 1u64])
+            } else {
+                raw_g[y * 128u64 + x]
+            }
+            let gb = clamp_byte_f64(g_val)
+            cfa_pix.push(gb)
+            cfa_pix.push(gb)
+            cfa_pix.push(gb)
+            cfa_pix.push(255u8)
+        }
+    }
+    let cfa_img = image.Image { w: 128u32, h: 128u32, pixels: move cfa_pix }
+    let rep_cfa = analyze_pixel_forensics_from_image(cfa_img, PixelForensicsSourceInfo { format: .Some(.Png) })
+    if rep_cfa.cfa is .Some(c) {
+        assert c.demosaic_score >= 0.4
+    } else {
+        assert false
+    }
+}
+
+test "channel forensics, copy-move clone detector, recapture, and pixel diff" {
+    // 1. Channel histograms, Sobel edges, LSB entropy
+    let scene = make_natural_scene(128u32, 128u32)
+    let ch = analyze_channel_forensics(scene)
+    assert ch.hist16_r.len() == 16u64
+    let sum_r = 0u32
+    for b in ch.hist16_r { sum_r = sum_r + b }
+    assert sum_r == 128u32 * 128u32
+    assert ch.sobel_max_magnitude > 0.0
+    assert ch.lsb_entropy_luma >= 0.5
+
+    // 2. Copy-move clone detection: paste a textured 32x32 patch shifted by (+48, +24)
+    let cloned_pix: Vec<u8> = Vec.with_capacity(128u64 * 128u64 * 4u64)
+    let rng = 424242u64
+    for y in 0u64..128u64 {
+        for x in 0u64..128u64 {
+            rng = (rng * 1_664_525u64 + 1_013_904_223u64) & 0xFFFF_FFFFu64
+            let n = ((rng >> 18u64) & 63u64).to_f64()
+            let r = clamp_byte_f64(60.0 + x.to_f64() * 0.9 + n)
+            let g = clamp_byte_f64(50.0 + y.to_f64() * 0.9 + n * 0.8)
+            let b = clamp_byte_f64(180.0 - x.to_f64() * 0.6 + n * 0.7)
+            cloned_pix.push(r)
+            cloned_pix.push(g)
+            cloned_pix.push(b)
+            cloned_pix.push(255u8)
+        }
+    }
+    // Copy [16..48, 16..48] -> [64..96, 40..72]
+    for dy in 0u64..32u64 {
+        for dx in 0u64..32u64 {
+            let src_p = ((16u64 + dy) * 128u64 + (16u64 + dx)) * 4u64
+            let dst_p = ((40u64 + dy) * 128u64 + (64u64 + dx)) * 4u64
+            for k in 0u64..4u64 {
+                cloned_pix[dst_p + k] = cloned_pix[src_p + k]
+            }
+        }
+    }
+    let cloned_img = image.Image { w: 128u32, h: 128u32, pixels: move cloned_pix }
+    let cm = detect_copy_move(cloned_img)
+    assert cm.suspicious
+    assert cm.cluster_count >= 1u32
+    assert cm.matched_block_pairs >= 12u32
+
+    // 3. Recapture indicator: off-axis halftone screen pattern triggers recapture
+    let ht_pix: Vec<u8> = Vec.with_capacity(128u64 * 128u64 * 4u64)
+    for y in 0u64..128u64 {
+        for x in 0u64..128u64 {
+            let bg = 128.0 + 15.0 * std.f64.sin(x.to_f64() * 0.05)
+            let dot1 = 26.0 * std.f64.cos(2.0 * std.f64.PI * (x.to_f64() * 18.0 + y.to_f64() * 10.0) / 128.0)
+            let dot2 = 22.0 * std.f64.cos(2.0 * std.f64.PI * (-x.to_f64() * 10.0 + y.to_f64() * 18.0) / 128.0)
+            let v = clamp_byte_f64(bg + dot1 + dot2)
+            ht_pix.push(v)
+            ht_pix.push(v)
+            ht_pix.push(v)
+            ht_pix.push(255u8)
+        }
+    }
+    let ht_img = image.Image { w: 128u32, h: 128u32, pixels: move ht_pix }
+    let rec = analyze_recapture(ht_img)
+    assert rec.halftone_peak_ratio >= 8.5
+    assert rec.likelihood_tier == "likely-print-recapture"
+
+    // 4. Pixel diff: identical, modified, and mismatched-dimension images
+    let png_a = image.png_encode(scene)?
+    let .Some(diff_same) = diff_images(png_a.view_of(), png_a.view_of()) else {
+        assert false
+        return
+    }
+    assert diff_same.dimensions_match
+    assert diff_same.rmse == 0.0
+    assert diff_same.psnr_db == 99.99
+    assert diff_same.changed_pixels_pct == 0.0
+    assert diff_same.max_delta == 0u32
+
+    let mod_pix: Vec<u8> = Vec.with_capacity(scene.pixels.len())
+    for i in 0u64..scene.pixels.len() { mod_pix.push(scene.pixels[i]) }
+    // Flip a 16x16 square by +50 in red channel
+    for y in 10u64..26u64 {
+        for x in 10u64..26u64 {
+            let p = (y * 128u64 + x) * 4u64
+            mod_pix[p] = if mod_pix[p] <= 200u8 { mod_pix[p] + 50u8 } else { mod_pix[p] - 50u8 }
+        }
+    }
+    let mod_img = image.Image { w: 128u32, h: 128u32, pixels: move mod_pix }
+    let png_b = image.png_encode(mod_img)?
+    let .Some(diff_mod) = diff_images(png_a.view_of(), png_b.view_of()) else {
+        assert false
+        return
+    }
+    assert diff_mod.dimensions_match
+    assert diff_mod.max_delta == 50u32
+    assert diff_mod.rmse > 0.0
+    assert diff_mod.psnr_db < 99.0
+    assert diff_mod.changed_pixels_pct > 1.0 && diff_mod.changed_pixels_pct < 2.5
+
+    // Mismatched dimensions
+    let small = resample_rgba_bilinear(scene, 64u32, 64u32)
+    let diff_mis = diff_rasters(scene, small)
+    assert !diff_mis.dimensions_match
+    assert diff_mis.compared_width == 128u32
+    assert diff_mis.compared_height == 128u32
+}
+
+test "pixel forensics: flat uniform, tiny images, malformed bytes, and WebP/PNG examples never emit NaN" {
+    // Malformed & empty inputs handled gracefully
+    let bad = analyze_pixel_forensics([])
+    assert !bad.analyzed
+    assert diff_images([], [1u8, 2u8]) is .None
+
+    // Flat uniform image: zero NaN/Infinity across every metric
+    let flat_pix: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 128u8)
+    let flat = image.Image { w: 64u32, h: 64u32, pixels: move flat_pix }
+    let rep_flat = analyze_pixel_forensics_from_image(flat, PixelForensicsSourceInfo { format: .Some(.Png) })
+    assert rep_flat.analyzed
+    if rep_flat.ela is .Some(e) {
+        assert std.f64.is_finite(e.mean_error) && std.f64.is_finite(e.regional_ratio)
+    }
+    if rep_flat.noise is .Some(n) {
+        assert std.f64.is_finite(n.global_std) && std.f64.is_finite(n.block_cv)
+    }
+    if rep_flat.fft is .Some(f) {
+        assert std.f64.is_finite(f.peak_ratio) && std.f64.is_finite(f.rolloff_slope)
+    }
+    if rep_flat.cfa is .Some(c) {
+        assert std.f64.is_finite(c.demosaic_score) && std.f64.is_finite(c.green_channel_corr)
+    }
+    let ch_flat = analyze_channel_forensics(flat)
+    assert ch_flat.lsb_entropy_luma == 0.0
+    assert ch_flat.sobel_mean_magnitude == 0.0
+    let cm_flat = detect_copy_move(flat)
+    assert !cm_flat.suspicious
+    let rec_flat = analyze_recapture(flat)
+    assert rec_flat.likelihood_tier == "none"
+
+    // Tiny 8x8 image
+    let tiny_pix: Vec<u8> = Vec.filled(8u64 * 8u64 * 4u64, 90u8)
+    let tiny = image.Image { w: 8u32, h: 8u32, pixels: move tiny_pix }
+    let rep_tiny = analyze_pixel_forensics_from_image(tiny, PixelForensicsSourceInfo {})
+    assert rep_tiny.analyzed
+
+    // Checked-in PNG & WebP examples
+    provide { std.sys.SystemFs } {
+        let wp = std.sys.Fs.read("public/examples/ai-metadata.webp")?
+        let rep_wp = analyze_pixel_forensics(wp.view_of())
+        assert rep_wp.analyzed
+        assert rep_wp.indicators.len() == 5u64
+
+        let png = std.sys.Fs.read("public/examples/unmarked-photo.png")?
+        let rep_png = analyze_pixel_forensics(png.view_of())
+        assert rep_png.analyzed
+        assert rep_png.indicators.len() == 5u64
+    }
+}

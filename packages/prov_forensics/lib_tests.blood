@@ -1,5 +1,99 @@
 namespace prov_forensics
 
+priv fn make_textured_image(w: u32, h: u32) -> image.Image {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(wu * hu * 4u64)
+    for y in 0u64..hu {
+        for x in 0u64..wu {
+            let xf = x.to_f64() / wu.to_f64()
+            let yf = y.to_f64() / hu.to_f64()
+            let wave1 = std.f64.sin(xf * 6.28318 * 2.0 + yf * 3.14159)
+            let wave2 = std.f64.cos(yf * 6.28318 * 3.0 - xf * 2.5)
+            let r = clamp_byte_f64(120.0 + 70.0 * xf + 35.0 * wave1)
+            let g = clamp_byte_f64(110.0 + 60.0 * yf + 40.0 * wave2)
+            let b = clamp_byte_f64(100.0 + 50.0 * (1.0 - xf) + 30.0 * wave1 * wave2)
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+priv fn make_checker_image(w: u32, h: u32, cell: u64) -> image.Image {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(wu * hu * 4u64)
+    for y in 0u64..hu {
+        for x in 0u64..wu {
+            let on = (((x / cell) + (y / cell)) & 1u64) == 0u64
+            let v: u8 = if on { 230u8 } else { 25u8 }
+            pixels.push(v)
+            pixels.push(v)
+            pixels.push(v)
+            pixels.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+/// Injects a valid EXIF APP1 segment containing an IFD0 -> IFD1 embedded JPEG thumbnail
+/// immediately after the JPEG SOI marker (FF D8).
+priv fn inject_exif_ifd1_thumbnail(main_jpeg: [u8], thumb_jpeg: [u8]) -> Vec<u8> {
+    // Little-endian TIFF layout:
+    // 0..8:    "II" 42 ifd0_off=8
+    // 8..26:   IFD0: count=1 (2B), tag=0x0112 Orientation=1 (12B), next_ifd=26 (4B)
+    // 26..56:  IFD1: count=2 (2B), tag=0x0201 off=56 (12B), tag=0x0202 len (12B), next_ifd=0 (4B)
+    // 56..:    thumb_jpeg bytes
+    let tiff = std.bytes.Bytes.with_capacity(56u64 + thumb_jpeg.len())
+    // TIFF header
+    tiff.push_str("II")
+    tiff.push_u16_le(42u16)
+    tiff.push_u32_le(8u32)
+    // IFD0 at 8
+    tiff.push_u16_le(1u16)
+    tiff.push_u16_le(0x0112u16) // Orientation
+    tiff.push_u16_le(3u16)      // SHORT
+    tiff.push_u32_le(1u32)
+    tiff.push_u16_le(1u16)
+    tiff.push_u16_le(0u16)
+    tiff.push_u32_le(26u32)     // IFD1 offset
+    // IFD1 at 26
+    tiff.push_u16_le(2u16)
+    tiff.push_u16_le(0x0201u16) // JPEGInterchangeFormat
+    tiff.push_u16_le(4u16)      // LONG
+    tiff.push_u32_le(1u32)
+    tiff.push_u32_le(56u32)
+    tiff.push_u16_le(0x0202u16) // JPEGInterchangeFormatLength
+    tiff.push_u16_le(4u16)      // LONG
+    tiff.push_u32_le(1u32)
+    tiff.push_u32_le(thumb_jpeg.len().to_u32())
+    tiff.push_u32_le(0u32)      // next IFD = 0
+    tiff.push_bytes(thumb_jpeg)
+    let tiff_vec = std.bytes.Bytes.into_vec(move tiff)
+
+    let app1_payload_len = 6u64 + tiff_vec.len()
+    let seg_len = (2u64 + app1_payload_len).to_u16()
+
+    let out = std.bytes.Bytes.with_capacity(main_jpeg.len() + 2u64 + seg_len.to_u64())
+    // SOI
+    out.push_byte(0xFFu8)
+    out.push_byte(0xD8u8)
+    // APP1
+    out.push_byte(0xFFu8)
+    out.push_byte(0xE1u8)
+    out.push_u16_be(seg_len)
+    out.push_str("Exif")
+    out.push_byte(0x00u8)
+    out.push_byte(0x00u8)
+    out.push_bytes(tiff_vec.view_of())
+    // Remainder of main JPEG after SOI
+    out.push_bytes(main_jpeg[2u64..main_jpeg.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
 test "prov_forensics smoke: image encode + probe" {
     let img = image.Image {
         w: 1u32
@@ -8,4 +102,167 @@ test "prov_forensics smoke: image encode + probe" {
     }
     let png = image.png_encode(img)?
     assert probe_dimensions(png) == .Some((1u32, 1u32))
+}
+
+test "phash and dhash: identical, resized, JPEG recompressed, and different images" {
+    let base = make_textured_image(128u32, 96u32)
+    let png_base = image.png_encode(base)?
+    let sha_before = sha256_hex(png_base.view_of())
+
+    let .Some(h_base) = compute_perceptual_hashes(png_base.view_of()) else {
+        assert false
+        return
+    }
+    // Original bytes untouched
+    assert sha256_hex(png_base.view_of()) == sha_before
+    assert h_base.phash.len() == 16u64
+    assert h_base.dhash.len() == 16u64
+    assert h_base.width == 128u32
+    assert h_base.height == 96u32
+
+    // Identical hash distance == 0, similarity == 1.0
+    assert hamming_distance_hex(h_base.phash, h_base.phash) == .Some(0u32)
+    assert hamming_distance_hex(h_base.dhash, h_base.dhash) == .Some(0u32)
+    assert normalized_similarity(0u32) == 1.0
+    let sim_same = classify_perceptual_similarity(0u32, .Some(0u32))
+    assert sim_same.band == .NearIdentical
+
+    // Downscaled + JPEG-recompressed version stays visually near-identical / similar
+    let resized = resample_rgba_bilinear(base, 64u32, 48u32)
+    let jpg_resized = image.jpeg_encode_420(resized, 82u32)?
+    let .Some(h_jpg) = compute_perceptual_hashes(jpg_resized.view_of()) else {
+        assert false
+        return
+    }
+    let .Some(p_dist) = hamming_distance_hex(h_base.phash, h_jpg.phash) else {
+        assert false
+        return
+    }
+    let .Some(d_dist) = hamming_distance_hex(h_base.dhash, h_jpg.dhash) else {
+        assert false
+        return
+    }
+    assert p_dist <= 6u32
+    assert d_dist <= 8u32
+    assert normalized_similarity(p_dist) >= 0.9
+
+    // Brightness-shifted copy retains pHash stability (DC excluded)
+    let bright_pix: Vec<u8> = Vec.with_capacity(base.pixels.len())
+    for i in 0u64..(128u64 * 96u64) {
+        let p = i * 4u64
+        bright_pix.push(clamp_byte_f64(base.pixels[p].to_f64() + 25.0))
+        bright_pix.push(clamp_byte_f64(base.pixels[p + 1u64].to_f64() + 25.0))
+        bright_pix.push(clamp_byte_f64(base.pixels[p + 2u64].to_f64() + 25.0))
+        bright_pix.push(255u8)
+    }
+    let bright = image.Image { w: 128u32, h: 96u32, pixels: move bright_pix }
+    let .Some(h_bright) = compute_perceptual_hashes_from_image(bright) else {
+        assert false
+        return
+    }
+    let .Some(p_bright) = hamming_distance_hex(h_base.phash, h_bright.phash) else {
+        assert false
+        return
+    }
+    assert p_bright <= 4u32
+
+    // Different scene (high-contrast checkerboard) differs significantly
+    let other = make_checker_image(128u32, 96u32, 16u64)
+    let .Some(h_other) = compute_perceptual_hashes_from_image(other) else {
+        assert false
+        return
+    }
+    let .Some(p_diff) = hamming_distance_hex(h_base.phash, h_other.phash) else {
+        assert false
+        return
+    }
+    assert p_diff >= 16u32
+    let sim_diff = classify_perceptual_similarity(p_diff, .Some(32u32))
+    assert sim_diff.band == .Different || sim_diff.band == .Partial
+
+    // Invalid hex strings rejected cleanly
+    assert hamming_distance_hex("", "0000") == .None
+    assert hamming_distance_hex("0000", "000000") == .None
+    assert hamming_distance_hex("zzzz", "0000") == .None
+}
+
+test "exif thumbnail: matching embedded IFD1 thumbnail vs tampered mismatch" {
+    let scene_a = make_textured_image(128u32, 96u32)
+    let thumb_a = resample_rgba_bilinear(scene_a, 32u32, 24u32)
+    let main_jpg = image.jpeg_encode_420(scene_a, 90u32)?
+    let thumb_a_jpg = image.jpeg_encode_420(thumb_a, 85u32)?
+
+    // Case 1: Matching thumbnail
+    let matching_file = inject_exif_ifd1_thumbnail(main_jpg.view_of(), thumb_a_jpg.view_of())
+    let rep_match = analyze_exif_thumbnail(matching_file.view_of())
+    assert rep_match.present
+    assert rep_match.source == .Some("jpeg-exif")
+    assert rep_match.width == .Some(32u32)
+    assert rep_match.height == .Some(24u32)
+    assert rep_match.verdict == .Matches
+    if rep_match.dhash_distance is .Some(dd) {
+        assert dd <= 8u32
+    } else {
+        assert false
+    }
+    if rep_match.luma_mad is .Some(mad) {
+        assert mad < 0.10
+    } else {
+        assert false
+    }
+
+    // Case 2: Tampered main image (inverted / completely different scene vs old thumbnail)
+    let scene_b_pix: Vec<u8> = Vec.with_capacity(128u64 * 96u64 * 4u64)
+    for y in 0u64..96u64 {
+        for x in 0u64..128u64 {
+            let bright = if x < 64u64 { 245u8 } else { 15u8 }
+            let alt = if y < 48u64 { bright } else { 255u8 - bright }
+            scene_b_pix.push(alt)
+            scene_b_pix.push(255u8 - alt)
+            scene_b_pix.push(alt)
+            scene_b_pix.push(255u8)
+        }
+    }
+    let scene_b = image.Image { w: 128u32, h: 96u32, pixels: move scene_b_pix }
+    let main_b_jpg = image.jpeg_encode_420(scene_b, 90u32)?
+    let tampered_file = inject_exif_ifd1_thumbnail(main_b_jpg.view_of(), thumb_a_jpg.view_of())
+
+    let rep_mismatch = analyze_exif_thumbnail(tampered_file.view_of())
+    assert rep_mismatch.present
+    assert rep_mismatch.verdict == .Mismatch
+
+    // Case 3: Plain JPEG without EXIF returns NotPresent
+    let rep_none = analyze_exif_thumbnail(main_jpg.view_of())
+    assert !rep_none.present
+    assert rep_none.verdict == .NotPresent
+}
+
+test "phash and exif thumbnail: malformed, empty, solid-color, and rejected IFD1 bounds" {
+    // Empty & malformed inputs fail cleanly
+    assert compute_perceptual_hashes([]) is .None
+    assert compute_perceptual_hashes([1u8, 2u8, 3u8, 4u8]) is .None
+    let empty_thumb = analyze_exif_thumbnail([])
+    assert !empty_thumb.present
+    assert empty_thumb.verdict == .NotPresent
+
+    // Solid uniform image produces deterministic finite 64-bit hashes
+    let solid_pix: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 128u8)
+    let solid = image.Image { w: 64u32, h: 64u32, pixels: move solid_pix }
+    let .Some(sh) = compute_perceptual_hashes_from_image(solid) else {
+        assert false
+        return
+    }
+    assert sh.phash.len() == 16u64
+    assert sh.dhash.len() == 16u64
+    assert sh.phash == "0000000000000000"
+    assert sh.dhash == "0000000000000000"
+
+    // Corrupt IFD1 thumbnail (non-JPEG bytes inside IFD1) rejected honestly as Unavailable
+    let base = make_textured_image(64u32, 64u32)
+    let main_jpg = image.jpeg_encode_420(base, 85u32)?
+    let bad_thumb: [u8; 8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+    let bad_file = inject_exif_ifd1_thumbnail(main_jpg.view_of(), bad_thumb)
+    let rep_bad = analyze_exif_thumbnail(bad_file.view_of())
+    assert !rep_bad.present
+    assert rep_bad.verdict == .Unavailable
 }
