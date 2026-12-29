@@ -661,3 +661,168 @@ test "prov_wasm exports markdown/HTML, URL validation, batch CSV, quick inspect"
         }
     }
 }
+
+test "prov_wasm visual specs, plan, preprocess, and score exports" {
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let signed = read_fixture("public/examples/signed-photo.jpg")
+
+                let spec_len = 0u32
+                let spec_ptr = prov_wasm_visual_specs_json(mut spec_len)
+                let spec_json = read_exported_str(spec_ptr, spec_len)
+                assert spec_json.contains("slop-check-vit384-v10-fp16")
+                assert spec_json.contains("slop-check-siglip2-srm-v7-q4")
+                assert spec_json.contains("/models/slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part0")
+                assert spec_json.contains("/models/slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part1")
+                assert spec_json.contains("/models/slop-check-siglip2-srm-v7-q4/slop_check_siglip2_srm_v7_q4.onnx.part2")
+                assert spec_json.contains("43772290")
+                assert spec_json.contains("67328955")
+                assert spec_json.contains("6bb662ca1ff2c6c1675cb8d643af34ce214dc0c314ea4aede871578d88ead45a")
+                assert spec_json.contains("97ecaecc676c487d17eefd9b3489282b1751e000b8e093003769531014291624")
+                assert spec_json.contains("CC-BY-NC-4.0")
+                assert spec_json.contains("not calibrated probabilities")
+                assert spec_json.contains("never override cryptographic C2PA provenance")
+                assert spec_json.contains("\"calibrated_probability\":false")
+
+                let p0_len = 0u32
+                let p0_ptr = prov_wasm_visual_plan_json(signed.view_of(), 0u32, mut p0_len)
+                let p0_json = read_exported_str(p0_ptr, p0_len)
+                assert p0_json.contains("\"width\":1024")
+                assert p0_json.contains("\"height\":683")
+                assert p0_json.contains("\"kind\":\"whole\"")
+                assert p0_json.contains("\"kind\":\"patch\"")
+                let p0_plan = try {
+                    std.json.decode<VisualPlanJson>(p0_json)?
+                } catch {
+                    std.json.Bad { .. } => {
+                        assert false
+                        return
+                    }
+                }
+                assert p0_plan.views.len() >= 2u64
+
+                let p1_len = 0u32
+                let p1_ptr = prov_wasm_visual_plan_json(signed.view_of(), 1u32, mut p1_len)
+                let p1_json = read_exported_str(p1_ptr, p1_len)
+                assert p1_json.contains("siglip_global")
+
+                let p2_len = 0u32
+                let p2_ptr = prov_wasm_visual_plan_json(signed.view_of(), 2u32, mut p2_len)
+                let p2_json = read_exported_str(p2_ptr, p2_len)
+                assert p2_json.contains("poster_center")
+                assert p2_json.contains("poster_tile_0")
+                assert p2_json.contains("poster_tile_3")
+
+                let p3_len = 0u32
+                let p3_ptr = prov_wasm_visual_plan_json(signed.view_of(), 3u32, mut p3_len)
+                let p3_json = read_exported_str(p3_ptr, p3_len)
+                let p3_plan = try {
+                    std.json.decode<VisualPlanJson>(p3_json)?
+                } catch {
+                    std.json.Bad { .. } => {
+                        assert false
+                        return
+                    }
+                }
+                assert p3_plan.views.len() == 9u64
+                assert p3_plan.views[0u64].kind == "hotspot"
+                assert p3_plan.views[8u64].row == 2u32
+                assert p3_plan.views[8u64].col == 2u32
+
+                let bad_len = 99u32
+                let bad_ptr = prov_wasm_visual_plan_json(signed.view_of(), 7u32, mut bad_len)
+                assert bad_ptr.is_none()
+                assert bad_len == 0u32
+
+                let pre_len = 0u32
+                let pre_ptr = prov_wasm_visual_preprocess_f32(
+                    signed.view_of(),
+                    0u32,
+                    0u32,
+                    0u32,
+                    0u32,
+                    mut pre_len,
+                )
+                let pre = read_exported_bytes(pre_ptr, pre_len)
+                assert pre.len() == 1_769_472u64
+                let fi = 0u64
+                while fi < 442_368u64 {
+                    let o = fi * 4u64
+                    let bits = pre[o].to_u32()
+                        | (pre[o + 1u64].to_u32() << 8u8)
+                        | (pre[o + 2u64].to_u32() << 16u8)
+                        | (pre[o + 3u64].to_u32() << 24u8)
+                    let fv = std.f32.from_bits(bits)
+                    assert std.f32.is_finite(fv)
+                    fi = fi + 1u64
+                }
+
+                let crop_len = 0u32
+                let crop_ptr = prov_wasm_visual_preprocess_f32(
+                    signed.view_of(),
+                    100u32,
+                    50u32,
+                    400u32,
+                    300u32,
+                    mut crop_len,
+                )
+                let cropped = read_exported_bytes(crop_ptr, crop_len)
+                assert cropped.len() == 1_769_472u64
+
+                let oob_len = 99u32
+                let oob_ptr = prov_wasm_visual_preprocess_f32(
+                    signed.view_of(),
+                    1000u32,
+                    600u32,
+                    100u32,
+                    100u32,
+                    mut oob_len,
+                )
+                assert oob_ptr.is_none()
+                assert oob_len == 0u32
+                let oob_err_len = 0u32
+                let oob_err_ptr = prov_wasm_last_error(mut oob_err_len)
+                let oob_err = read_exported_str(oob_err_ptr, oob_err_len)
+                assert oob_err.contains("bounds")
+
+                let score0 = std.bytes.of_str("{\"mode\":0,\"width\":1024,\"height\":683,\"vit_global_logit\":0.2,\"vit_patch_logits\":[0.1,0.3,0.4]}")
+                let s0_len = 0u32
+                let s0_ptr = prov_wasm_visual_score_json(score0.view_of(), mut s0_len)
+                let s0_json = read_exported_str(s0_ptr, s0_len)
+                assert s0_json.contains("\"calibrated_probability\":false")
+                assert s0_json.contains("\"overrides_c2pa\":false")
+                assert s0_json.contains("\"proves_authorship\":false")
+                assert s0_json.contains("\"multi_crop\"")
+
+                let score1 = std.bytes.of_str("{\"mode\":1,\"width\":1024,\"height\":683,\"vit_global_logit\":0.2,\"vit_patch_logits\":[0.1,0.3],\"siglip_global_logit\":-0.4}")
+                let s1_len = 0u32
+                let s1_ptr = prov_wasm_visual_score_json(score1.view_of(), mut s1_len)
+                let s1_json = read_exported_str(s1_ptr, s1_len)
+                assert s1_json.contains("slop-check-siglip2-srm-v7-q4")
+                assert s1_json.contains("\"requested_tier\":\"deep\"")
+
+                let score2 = std.bytes.of_str("{\"mode\":2,\"width\":1024,\"height\":683,\"vit_global_logit\":0.1,\"poster_center_logit\":0.3,\"poster_tile_logits\":[0.2,0.4,0.5,0.3]}")
+                let s2_len = 0u32
+                let s2_ptr = prov_wasm_visual_score_json(score2.view_of(), mut s2_len)
+                let s2_json = read_exported_str(s2_ptr, s2_len)
+                assert s2_json.contains("\"printed-poster\"")
+                assert s2_json.contains("\"poster_multi_view\"")
+
+                let score3 = std.bytes.of_str("{\"mode\":3,\"width\":64,\"height\":64,\"vit_global_logit\":0.1,\"hotspot_logits\":[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9]}")
+                let s3_len = 0u32
+                let s3_ptr = prov_wasm_visual_score_json(score3.view_of(), mut s3_len)
+                let s3_json = read_exported_str(s3_ptr, s3_len)
+                assert s3_json.contains("\"hotspot_png_data_url\":\"data:image/png;base64,iVBORw0KGgo")
+                assert s3_json.contains("visual clue, not proof of tampering")
+                assert s3_json.contains("\"tiles\"")
+
+                let bad_score = std.bytes.of_str("{\"mode\":0,\"vit_global_logit\":1e999}")
+                let bs_len = 99u32
+                let bs_ptr = prov_wasm_visual_score_json(bad_score.view_of(), mut bs_len)
+                assert bs_ptr.is_none()
+                assert bs_len == 0u32
+            }
+        }
+    }
+}

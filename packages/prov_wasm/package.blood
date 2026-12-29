@@ -1,6 +1,7 @@
 /// Pure-Blood WebAssembly entrypoint (`wasm32-unknown-unknown --emit cdylib` with zero host
-/// imports AND `wasm32-wasip1` WASI binary) wrapping ONLY the 5 pure core packages
-/// (`prov_types`, `prov_formats`, `prov_c2pa`, `prov_forensics`, `prov_domain`).
+/// imports AND `wasm32-wasip1` WASI binary) wrapping ONLY the pure core packages
+/// (`prov_types`, `prov_formats`, `prov_c2pa`, `prov_forensics`, `prov_domain`,
+/// `prov_visual`, and the pure-Blood `image` decoder).
 Package {
     name: "prov_wasm"
     version: "0.1.0"
@@ -29,6 +30,10 @@ Package {
             "prov_wasm_quick_inspect_json",
             "prov_wasm_verdict_card_svg",
             "prov_wasm_scrub_lossless",
+            "prov_wasm_visual_specs_json",
+            "prov_wasm_visual_plan_json",
+            "prov_wasm_visual_preprocess_f32",
+            "prov_wasm_visual_score_json",
             "prov_wasm_last_error",
             "prov_wasm_free",
             "pw_buf_alloc",
@@ -52,5 +57,7 @@ Package {
         Dep { name: "prov_c2pa", caps: [.Fs] }
         Dep { name: "prov_forensics" }
         Dep { name: "prov_domain" }
+        Dep { name: "prov_visual" }
+        Dep { name: "image", source: .Blood }
     ]
 }

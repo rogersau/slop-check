@@ -43,6 +43,10 @@ namespace prov_wasm
 //   prov_wasm_quick_inspect_json(img_ptr, img_len, pem_ptr, pem_len, out_len_ptr) -> i32 ptr
 //   prov_wasm_verdict_card_svg(img_ptr, img_len, pem_ptr, pem_len, out_len_ptr) -> i32 ptr
 //   prov_wasm_scrub_lossless(img_ptr, img_len, keep_icc, out_len_ptr) -> i32 ptr
+//   prov_wasm_visual_specs_json(out_len_ptr) -> i32 ptr
+//   prov_wasm_visual_plan_json(img_ptr, img_len, mode, out_len_ptr) -> i32 ptr
+//   prov_wasm_visual_preprocess_f32(img_ptr, img_len, crop_x, crop_y, crop_w, crop_h, out_len_ptr) -> i32 ptr
+//   prov_wasm_visual_score_json(input_json_ptr, input_json_len, out_len_ptr) -> i32 ptr
 //   prov_wasm_last_error(out_len_ptr) -> i32 ptr
 //   prov_wasm_free(ptr: i32, len: i32) -> void
 // ============================================================================
@@ -1559,6 +1563,1070 @@ pub fn quick_inspect_to_json(img_bytes: [u8], trust_pem_bytes: [u8]) -> Result<s
 }
 
 // ============================================================================
+// Layer 4 Visual Model Planning, Preprocessing, Scoring, Hotspot Heatmap
+// ============================================================================
+
+@derive(std.Json, Copy)
+pub struct VisualThresholdsJson {
+    pub no_strong_max: f64
+    pub moderate_min: f64
+    pub strong_min: f64
+}
+
+@derive(std.Json, Copy)
+pub struct VisualThresholdsBundleJson {
+    pub standard: VisualThresholdsJson
+    pub poster: VisualThresholdsJson
+}
+
+@derive(std.Json)
+pub struct VisualBenchmarkJson {
+    pub corpus_size: u32
+    pub ai_recall: f64
+    pub non_ai_fpr: f64
+    pub evaluated_at: str
+    pub roc_auc: Option<f64>
+    pub tpr_at_5_fpr: Option<f64>
+}
+
+@derive(std.Json)
+pub struct VisualBenchmarkBundleJson {
+    pub standard: VisualBenchmarkJson
+    pub deep: VisualBenchmarkJson
+    pub poster: VisualBenchmarkJson
+}
+
+@derive(std.Json)
+pub struct VisualLimitationsJson {
+    pub standard: Vec<str>
+    pub deep: Vec<str>
+    pub poster: Vec<str>
+}
+
+@derive(std.Json)
+pub struct VisualModelSpecExportJson {
+    pub id: str
+    pub label: str
+    pub repo_id: str
+    pub revision: str
+    pub license: str
+    pub local_slug: str
+    pub model_file_name: str
+    pub onnx_path: str
+    pub shard_count: u32
+    pub shard_paths: Vec<str>
+    pub multi_crop_max_patches: u32
+    pub size_bytes: u64
+    pub sha256: str
+    pub weight: f64
+    pub poster_weight: f64
+    pub standard_weight: Option<f64>
+    pub slope: f64
+    pub intercept: f64
+}
+
+@derive(std.Json)
+pub struct VisualPreprocessExportJson {
+    pub shortest_edge: u32
+    pub crop_size: u32
+    pub resample: str
+    pub rescale_factor: f64
+    pub mean: Vec<f64>
+    pub std: Vec<f64>
+    pub tensor_elements: u64
+    pub tensor_bytes: u64
+}
+
+@derive(std.Json)
+pub struct VisualSpecsJson {
+    pub schema_version: u32
+    pub abi_version: u32
+    pub license: str
+    pub preprocess: VisualPreprocessExportJson
+    pub models: Vec<VisualModelSpecExportJson>
+    pub standard_thresholds: VisualThresholdsJson
+    pub poster_thresholds: VisualThresholdsJson
+    pub thresholds: VisualThresholdsBundleJson
+    pub standard_benchmark_summary: VisualBenchmarkJson
+    pub deep_benchmark_summary: VisualBenchmarkJson
+    pub poster_benchmark_summary: VisualBenchmarkJson
+    pub benchmark_summaries: VisualBenchmarkBundleJson
+    pub limitations: VisualLimitationsJson
+    pub caveats: Vec<str>
+    pub honesty_note: str
+    pub c2pa_primacy_note: str
+    pub no_strong_signal_caveat: str
+    pub print_poster_analog_hole_caveat: str
+    pub calibrated_probability: bool
+    pub overrides_c2pa: bool
+    pub proves_authorship: bool
+}
+
+priv fn visual_thresholds_json(t: prov_visual.VisualThresholds) -> VisualThresholdsJson {
+    VisualThresholdsJson {
+        no_strong_max: t.no_strong_max
+        moderate_min: t.moderate_min
+        strong_min: t.strong_min
+    }
+}
+
+priv fn visual_benchmark_json(b: prov_visual.VisualBenchmarkSummary) -> VisualBenchmarkJson {
+    VisualBenchmarkJson {
+        corpus_size: b.corpus_size
+        ai_recall: b.ai_recall
+        non_ai_fpr: b.non_ai_fpr
+        evaluated_at: b.evaluated_at.clone()
+        roc_auc: b.roc_auc
+        tpr_at_5_fpr: b.tpr_at_5_fpr
+    }
+}
+
+priv fn visual_model_spec_json(
+    spec: prov_visual.VisualModelSpec,
+    standard_weight: Option<f64>,
+) -> VisualModelSpecExportJson {
+    let shard_paths: Vec<str> = Vec.with_capacity(spec.shard_count.to_u64())
+    let i = 0u32
+    while i < spec.shard_count {
+        shard_paths.push("/models/${spec.local_slug}/${spec.onnx_path}.part${i}")
+        i = i + 1u32
+    }
+    VisualModelSpecExportJson {
+        id: spec.id.clone()
+        label: spec.label.clone()
+        repo_id: spec.repo_id.clone()
+        revision: spec.revision.clone()
+        license: spec.license.clone()
+        local_slug: spec.local_slug.clone()
+        model_file_name: spec.model_file_name.clone()
+        onnx_path: spec.onnx_path.clone()
+        shard_count: spec.shard_count
+        shard_paths: move shard_paths
+        multi_crop_max_patches: spec.multi_crop_max_patches
+        size_bytes: spec.size_bytes
+        sha256: spec.sha256.clone()
+        weight: spec.weight
+        poster_weight: spec.poster_weight
+        standard_weight
+        slope: spec.slope
+        intercept: spec.intercept
+    }
+}
+
+/// Returns pinned Layer 4 visual model specs, preprocessing constants, thresholds,
+/// benchmark summaries, limitations, and mandatory epistemic caveats as JSON.
+pub fn visual_specs_to_json() -> Result<str, str> {
+    let mean: Vec<f64> = Vec.with_capacity(3u64)
+    mean.push(prov_visual.IMAGENET_MEAN_R)
+    mean.push(prov_visual.IMAGENET_MEAN_G)
+    mean.push(prov_visual.IMAGENET_MEAN_B)
+    let std_dev: Vec<f64> = Vec.with_capacity(3u64)
+    std_dev.push(prov_visual.IMAGENET_STD_R)
+    std_dev.push(prov_visual.IMAGENET_STD_G)
+    std_dev.push(prov_visual.IMAGENET_STD_B)
+    let preprocess = VisualPreprocessExportJson {
+        shortest_edge: prov_visual.PREPROCESS_SHORTEST_EDGE
+        crop_size: prov_visual.PREPROCESS_CROP_SIZE
+        resample: "bicubic"
+        rescale_factor: 1.0 / 255.0
+        mean: move mean
+        std: move std_dev
+        tensor_elements: prov_visual.PREPROCESS_TENSOR_LEN
+        tensor_bytes: prov_visual.PREPROCESS_TENSOR_LEN * 4u64
+    }
+
+    let models: Vec<VisualModelSpecExportJson> = Vec.with_capacity(2u64)
+    let vit_spec = prov_visual.DEEP_VIT384_V10
+    let siglip_spec = prov_visual.DEEP_SIGLIP2_SRM_V7
+    models.push(visual_model_spec_json(vit_spec, .Some(1.0)))
+    models.push(visual_model_spec_json(siglip_spec, .None))
+
+    let std_thr = visual_thresholds_json(prov_visual.STANDARD_THRESHOLDS)
+    let poster_thr = visual_thresholds_json(prov_visual.PRINT_POSTER_THRESHOLDS)
+
+    let out = VisualSpecsJson {
+        schema_version: prov_types.SCHEMA_VERSION
+        abi_version: PROV_WASM_ABI_VERSION
+        license: "CC-BY-NC-4.0"
+        preprocess: move preprocess
+        models: move models
+        standard_thresholds: std_thr
+        poster_thresholds: poster_thr
+        thresholds: VisualThresholdsBundleJson {
+            standard: std_thr
+            poster: poster_thr
+        }
+        standard_benchmark_summary: visual_benchmark_json(
+            prov_visual.benchmark_for_mode(.Standard, .Standard),
+        )
+        deep_benchmark_summary: visual_benchmark_json(
+            prov_visual.benchmark_for_mode(.Standard, .Deep),
+        )
+        poster_benchmark_summary: visual_benchmark_json(
+            prov_visual.benchmark_for_mode(.PrintedPoster, .Standard),
+        )
+        benchmark_summaries: VisualBenchmarkBundleJson {
+            standard: visual_benchmark_json(
+                prov_visual.benchmark_for_mode(.Standard, .Standard),
+            )
+            deep: visual_benchmark_json(
+                prov_visual.benchmark_for_mode(.Standard, .Deep),
+            )
+            poster: visual_benchmark_json(
+                prov_visual.benchmark_for_mode(.PrintedPoster, .Standard),
+            )
+        }
+        limitations: VisualLimitationsJson {
+            standard: prov_visual.limitations_for_mode(.Standard, .Standard)
+            deep: prov_visual.limitations_for_mode(.Standard, .Deep)
+            poster: prov_visual.limitations_for_mode(.PrintedPoster, .Standard)
+        }
+        caveats: prov_visual.honesty_caveats(.Deep, .PrintedPoster)
+        honesty_note: prov_visual.VISUAL_HONESTY_NOTE.clone()
+        c2pa_primacy_note: prov_visual.NEVER_OVERRIDES_C2PA_CAVEAT.clone()
+        no_strong_signal_caveat: prov_visual.NO_STRONG_SIGNAL_CAVEAT.clone()
+        print_poster_analog_hole_caveat: prov_visual.PRINT_POSTER_ANALOG_HOLE_CAVEAT.clone()
+        calibrated_probability: false
+        overrides_c2pa: false
+        proves_authorship: false
+    }
+    .Ok(std.json.encode(out))
+}
+
+@derive(std.Json)
+pub struct VisualPlanViewJson {
+    pub id: str
+    pub kind: str
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+    pub row: u32
+    pub col: u32
+    pub detail_score: f64
+}
+
+@derive(std.Json)
+pub struct VisualPlanJson {
+    pub width: u32
+    pub height: u32
+    pub mode: u32
+    pub views: Vec<VisualPlanViewJson>
+}
+
+priv fn decode_visual_image(bytes: [u8]) -> Result<image.Image, str> {
+    if bytes.len() == 0u64 {
+        return .Err("input image is empty")
+    }
+    let caps = image.Caps {
+        max_pixels: prov_types.PREVIEW_PIXEL_LIMIT
+        max_chunks: 4096u64
+    }
+    let probed = image.probe(bytes, caps)
+    let .Some(hdr) = probed else {
+        return .Err("could not probe image dimensions within safety bounds for visual inference")
+    }
+    if hdr.w == 0u32 || hdr.h == 0u32 {
+        return .Err("image dimensions must be positive for visual inference")
+    }
+    if hdr.w > prov_types.MAX_SIDE || hdr.h > prov_types.MAX_SIDE {
+        return .Err("image dimensions exceed visual inference safety bounds")
+    }
+    let pixels = hdr.w.to_u64() * hdr.h.to_u64()
+    if pixels > prov_types.PREVIEW_PIXEL_LIMIT || pixels > prov_types.MAX_PIXELS {
+        return .Err("image exceeds visual inference pixel limits")
+    }
+    try {
+        let decoded = image.decode(bytes, caps)?
+        .Ok(move decoded)
+    } catch {
+        err => {
+            let _ = err
+            .Err("could not decode image pixels within visual inference safety bounds")
+        }
+    }
+}
+
+priv fn poster_center_rect(w: u32, h: u32) -> (u32, u32, u32, u32) {
+    let rw = std.f64.round(
+        w.to_f64() * prov_visual.POSTER_MULTIVIEW_CENTER_FRACTION,
+    ).to_i64()
+    let base_w = if rw < 32i64 { 32i64 } else { rw }
+    let capped_w = if base_w > w.to_i64() { w.to_i64() } else { base_w }
+    let cw_i = if capped_w < 1i64 { 1i64 } else { capped_w }
+    let rh = std.f64.round(
+        h.to_f64() * prov_visual.POSTER_MULTIVIEW_CENTER_FRACTION,
+    ).to_i64()
+    let base_h = if rh < 32i64 { 32i64 } else { rh }
+    let capped_h = if base_h > h.to_i64() { h.to_i64() } else { base_h }
+    let ch_i = if capped_h < 1i64 { 1i64 } else { capped_h }
+    let x0 = std.f64.round((w.to_i64() - cw_i).to_f64() / 2.0).to_i64()
+    let y0 = std.f64.round((h.to_i64() - ch_i).to_f64() / 2.0).to_i64()
+    (x0.to_u32(), y0.to_u32(), cw_i.to_u32(), ch_i.to_u32())
+}
+
+priv fn poster_tile_rects(w: u32, h: u32) -> Vec<(u32, u32, u32, u32)> {
+    let rects: Vec<(u32, u32, u32, u32)> = Vec.with_capacity(4u64)
+    let min_dim = if w < h { w } else { h }
+    if min_dim < prov_visual.POSTER_MULTIVIEW_MIN_TILE_EDGE {
+        return move rects
+    }
+    let raw_cw = std.f64.round(
+        w.to_f64() * prov_visual.POSTER_MULTIVIEW_TILE_FRACTION,
+    ).to_i64()
+    let base_cw = if raw_cw < 32i64 { 32i64 } else { raw_cw }
+    let cw_l = if base_cw > w.to_i64() { w.to_i64() } else { base_cw }
+    let raw_ch = std.f64.round(
+        h.to_f64() * prov_visual.POSTER_MULTIVIEW_TILE_FRACTION,
+    ).to_i64()
+    let base_ch = if raw_ch < 32i64 { 32i64 } else { raw_ch }
+    let ch_l = if base_ch > h.to_i64() { h.to_i64() } else { base_ch }
+    let mx = std.f64.round(w.to_f64() * prov_visual.POSTER_MULTIVIEW_TILE_MARGIN).to_i64()
+    let my = std.f64.round(h.to_f64() * prov_visual.POSTER_MULTIVIEW_TILE_MARGIN).to_i64()
+    let raw_rx = w.to_i64() - cw_l - mx
+    let raw_ry = h.to_i64() - ch_l - my
+    let rx = if raw_rx < 0i64 { 0i64 } else { raw_rx }
+    let ry = if raw_ry < 0i64 { 0i64 } else { raw_ry }
+    let cw = cw_l.to_u32()
+    let ch = ch_l.to_u32()
+    rects.push((mx.to_u32(), my.to_u32(), cw, ch))
+    rects.push((rx.to_u32(), my.to_u32(), cw, ch))
+    rects.push((mx.to_u32(), ry.to_u32(), cw, ch))
+    rects.push((rx.to_u32(), ry.to_u32(), cw, ch))
+    move rects
+}
+
+/// Computes the exact visual view plan for `mode` (0 standard, 1 deep, 2 poster,
+/// 3 hotspots) over decoded image dimensions.
+pub fn visual_plan_to_json(img_bytes: [u8], mode: u32) -> Result<str, str> {
+    if mode > 3u32 {
+        return .Err("visual mode must be 0 (standard), 1 (deep), 2 (poster), or 3 (hotspots)")
+    }
+    let img = decode_visual_image(img_bytes)?
+    let w = img.w
+    let h = img.h
+    let views: Vec<VisualPlanViewJson> = Vec.with_capacity(10u64)
+
+    if mode == 0u32 || mode == 1u32 {
+        views.push(VisualPlanViewJson {
+            id: "vit_global"
+            kind: "whole"
+            x: 0u32
+            y: 0u32
+            w
+            h
+            row: 0u32
+            col: 0u32
+            detail_score: 0.0
+        })
+        let patches = prov_visual.extract_native_detail_patches(
+            img,
+            prov_visual.DEFAULT_NATIVE_PATCH_SIZE,
+            prov_visual.DEFAULT_MAX_NATIVE_PATCHES,
+        )?
+        let idx = 0u32
+        for p in patches {
+            views.push(VisualPlanViewJson {
+                id: "vit_patch_${idx}"
+                kind: "patch"
+                x: p.x
+                y: p.y
+                w: p.width
+                h: p.height
+                row: 0u32
+                col: 0u32
+                detail_score: p.detail_score
+            })
+            idx = idx + 1u32
+        }
+        if mode == 1u32 {
+            views.push(VisualPlanViewJson {
+                id: "siglip_global"
+                kind: "whole"
+                x: 0u32
+                y: 0u32
+                w
+                h
+                row: 0u32
+                col: 0u32
+                detail_score: 0.0
+            })
+        }
+    } else if mode == 2u32 {
+        views.push(VisualPlanViewJson {
+            id: "poster_whole"
+            kind: "whole"
+            x: 0u32
+            y: 0u32
+            w
+            h
+            row: 0u32
+            col: 0u32
+            detail_score: 0.0
+        })
+        let (cx, cy, cw, ch) = poster_center_rect(w, h)
+        views.push(VisualPlanViewJson {
+            id: "poster_center"
+            kind: "poster_center"
+            x: cx
+            y: cy
+            w: cw
+            h: ch
+            row: 0u32
+            col: 0u32
+            detail_score: 0.0
+        })
+        let rects = poster_tile_rects(w, h)
+        let t_idx = 0u32
+        for rect in rects {
+            views.push(VisualPlanViewJson {
+                id: "poster_tile_${t_idx}"
+                kind: "poster_tile"
+                x: rect.0
+                y: rect.1
+                w: rect.2
+                h: rect.3
+                row: 0u32
+                col: 0u32
+                detail_score: 0.0
+            })
+            t_idx = t_idx + 1u32
+        }
+    } else {
+        let grid = prov_visual.build_hotspot_grid_3x3(w, h)?
+        for tile in grid {
+            views.push(VisualPlanViewJson {
+                id: "hotspot_${tile.index}"
+                kind: "hotspot"
+                x: tile.x
+                y: tile.y
+                w: tile.width
+                h: tile.height
+                row: tile.row
+                col: tile.col
+                detail_score: 0.0
+            })
+        }
+    }
+
+    let out = VisualPlanJson {
+        width: w
+        height: h
+        mode
+        views: move views
+    }
+    .Ok(std.json.encode(out))
+}
+
+/// Decodes `img`, optionally slices `(crop_x, crop_y, crop_w, crop_h)` with strict
+/// bounds checking, and returns Pillow-parity bicubic 440->384 ImageNet NCHW
+/// preprocessing as little-endian IEEE-754 `f32` bytes (1,769,472 bytes).
+pub fn visual_preprocess_f32_bytes(
+    img_bytes: [u8],
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> Result<Vec<u8>, str> {
+    let img = decode_visual_image(img_bytes)?
+    let work: image.Image = if crop_w > 0u32 && crop_h > 0u32 {
+        let w64 = img.w.to_u64()
+        let h64 = img.h.to_u64()
+        let x64 = crop_x.to_u64()
+        let y64 = crop_y.to_u64()
+        let cw64 = crop_w.to_u64()
+        let ch64 = crop_h.to_u64()
+        if cw64 > w64 || ch64 > h64 || x64 + cw64 > w64 || y64 + ch64 > h64 {
+            return .Err("visual preprocess crop rectangle is out of image bounds")
+        }
+        prov_visual.slice_rgba_exact(
+            img,
+            crop_x.to_i64(),
+            crop_y.to_i64(),
+            crop_w,
+            crop_h,
+        )?
+    } else {
+        img
+    }
+    let tensor = prov_visual.preprocess_image_to_nchw(work)?
+    let count = tensor.data.len()
+    if count != prov_visual.PREPROCESS_TENSOR_LEN {
+        return .Err("preprocessed tensor length does not match 3 * 384 * 384")
+    }
+    let out: Vec<u8> = Vec.with_capacity(count * 4u64)
+    for v in tensor.data {
+        if !std.f32.is_finite(v) {
+            return .Err("preprocessed tensor contains a non-finite value")
+        }
+        out.push_u32_le(std.f32.to_bits(v))
+    }
+    if out.len() != prov_visual.PREPROCESS_TENSOR_LEN * 4u64 {
+        return .Err("serialized f32 tensor length does not match 3 * 384 * 384 * 4")
+    }
+    .Ok(move out)
+}
+
+@derive(std.Json)
+pub struct VisualScoreInputJson {
+    pub mode: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub vit_global_logit: f64 = 0.0
+    pub vit_patch_logits: Vec<f64> = []
+    pub siglip_global_logit: Option<f64> = .None
+    pub poster_center_logit: Option<f64> = .None
+    pub poster_tile_logits: Vec<f64> = []
+    pub hotspot_logits: Vec<f64> = []
+}
+
+@derive(std.Json, Copy)
+pub struct VisualMultiCropJson {
+    pub view_count: u32
+    pub patch_count: u32
+    pub global_score: f64
+    pub native_median_score: f64
+    pub native_max_score: f64
+    pub localized_peak_score: Option<f64>
+}
+
+@derive(std.Json, Copy)
+pub struct VisualPosterMultiViewJson {
+    pub score: f64
+    pub c75_score: f64
+    pub top2_tile_score: Option<f64>
+    pub view_count: u32
+}
+
+@derive(std.Json)
+pub struct VisualModelScoreJson {
+    pub model_id: str
+    pub model_label: str
+    pub weight: f64
+    pub score: f64
+    pub raw_logit: Option<f64>
+    pub multi_crop: Option<VisualMultiCropJson>
+    pub poster_multi_view: Option<VisualPosterMultiViewJson>
+}
+
+@derive(std.Json, Copy)
+pub struct VisualRectJson {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+@derive(std.Json)
+pub struct VisualHotspotTileJson {
+    pub index: u32
+    pub row: u32
+    pub col: u32
+    pub region_label: str
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+    pub score: f64
+    pub raw_logit: Option<f64>
+    pub center_x: f64
+    pub center_y: f64
+    pub rect: VisualRectJson
+}
+
+@derive(std.Json)
+pub struct VisualHotspotPeakJson {
+    pub peak_regions: Vec<str>
+    pub description: str
+    pub max_score: f64
+    pub min_score: f64
+    pub mean_score: f64
+    pub spread: f64
+    pub uniform: bool
+}
+
+@derive(std.Json)
+pub struct VisualHotspotMapJson {
+    pub model_id: str
+    pub model_label: str
+    pub rows: u32
+    pub cols: u32
+    pub image_width: u32
+    pub image_height: u32
+    pub heatmap_width: u32
+    pub heatmap_height: u32
+    pub tiles: Vec<VisualHotspotTileJson>
+    pub peak: VisualHotspotPeakJson
+    pub heatmap_png_base64: str
+    pub hotspot_png_base64: str
+    pub hotspot_png_data_url: str
+    pub honesty_note: str
+}
+
+@derive(std.Json)
+pub struct VisualScoreResultJson {
+    pub mode: u32
+    pub mode_key: str
+    pub requested_tier: str
+    pub scan_mode: str
+    pub width: u32
+    pub height: u32
+    pub score: f64
+    pub visual_pattern_score: f64
+    pub band: str
+    pub band_key: str
+    pub verdict_label: str
+    pub summary: str
+    pub models: Vec<VisualModelScoreJson>
+    pub multi_crop: Option<VisualMultiCropJson>
+    pub poster_multi_view: Option<VisualPosterMultiViewJson>
+    pub hotspot: Option<VisualHotspotMapJson>
+    pub hotspot_png_data_url: Option<str>
+    pub hotspot_png_base64: Option<str>
+    pub hotspot_peak: Option<VisualHotspotPeakJson>
+    pub hotspot_honesty_note: Option<str>
+    pub benchmark_summary: VisualBenchmarkJson
+    pub limitations: Vec<str>
+    pub caveats: Vec<str>
+    pub honesty_note: str
+    pub c2pa_primacy_note: str
+    pub no_strong_signal_caveat: str
+    pub calibrated_probability: bool
+    pub overrides_c2pa: bool
+    pub proves_authorship: bool
+}
+
+priv struct MultiCropAggValues {
+    score: f64
+    raw_logit: Option<f64>
+    summary: Option<VisualMultiCropJson>
+}
+
+priv fn multi_crop_json_from_summary(
+    s: prov_visual.VisualMultiCropSummary,
+) -> VisualMultiCropJson {
+    let peak_score: Option<f64> = match s.localized_peak {
+        .Some(peak) => .Some(peak.score)
+        .None => .None
+    }
+    VisualMultiCropJson {
+        view_count: s.view_count
+        patch_count: s.patch_count
+        global_score: s.global_score
+        native_median_score: s.native_median_score
+        native_max_score: s.native_max_score
+        localized_peak_score: peak_score
+    }
+}
+
+priv fn poster_multi_view_json(
+    p: prov_visual.PosterMultiViewResult,
+) -> VisualPosterMultiViewJson {
+    VisualPosterMultiViewJson {
+        score: p.score
+        c75_score: p.c75_score
+        top2_tile_score: p.top2_tile_score
+        view_count: p.view_count
+    }
+}
+
+priv fn aggregate_logits_multi_crop(
+    global_logit: f64,
+    patch_logits: [f64],
+    spec: prov_visual.VisualModelSpec,
+    moderate_threshold: f64,
+) -> Result<MultiCropAggValues, str> {
+    let global_score = prov_visual.score_from_logit(global_logit, spec)?
+    if patch_logits.len() == 0u64 {
+        return .Ok(MultiCropAggValues {
+            score: global_score
+            raw_logit: .Some(global_logit)
+            summary: .None
+        })
+    }
+    let samples: Vec<prov_visual.MultiViewScoreSample> = Vec.with_capacity(patch_logits.len())
+    for logit in patch_logits {
+        let patch_score = prov_visual.score_from_logit(logit, spec)?
+        samples.push(prov_visual.MultiViewScoreSample {
+            score: patch_score
+            raw_logit: .Some(logit)
+            rect: .None
+        })
+    }
+    let global_sample = prov_visual.MultiViewScoreSample {
+        score: global_score
+        raw_logit: .Some(global_logit)
+        rect: .None
+    }
+    let agg = prov_visual.aggregate_multi_view_scores(
+        global_sample,
+        samples.view_of(),
+        spec,
+        moderate_threshold,
+    )?
+    let agg_score = agg.score
+    let agg_logit = agg.raw_logit
+    let summary_json: Option<VisualMultiCropJson> = match agg.summary {
+        .Some(s) => .Some(multi_crop_json_from_summary(s))
+        .None => .None
+    }
+    .Ok(MultiCropAggValues {
+        score: agg_score
+        raw_logit: agg_logit
+        summary: summary_json
+    })
+}
+
+priv fn hotspot_heatmap_dimensions(w: u32, h: u32, max_edge: u32) -> (u32, u32) {
+    let requested = if max_edge == 0u32 {
+        prov_visual.HOTSPOT_HEATMAP_MAX_EDGE
+    } else {
+        max_edge
+    }
+    let clamped = if requested < 16u32 {
+        16u32
+    } else if requested > 1024u32 {
+        1024u32
+    } else {
+        requested
+    }
+    let longest = std.f64.max(w.to_f64(), h.to_f64())
+    let scale = if longest > clamped.to_f64() {
+        clamped.to_f64() / longest
+    } else {
+        1.0
+    }
+    let ow_i = std.f64.round(w.to_f64() * scale).to_i64()
+    let oh_i = std.f64.round(h.to_f64() * scale).to_i64()
+    let ow = if ow_i < 1i64 { 1u32 } else { ow_i.to_u32() }
+    let oh = if oh_i < 1i64 { 1u32 } else { oh_i.to_u32() }
+    (ow, oh)
+}
+
+/// Scores caller-supplied model logits using `prov_visual` sigmoid/log-odds,
+/// multi-crop/poster aggregation, and optional 3x3 hotspot heatmap PNG rendering.
+/// Rejects any non-finite logit fail-closed and always emits honest caveat flags.
+pub fn visual_score_to_json(input_json: [u8]) -> Result<str, str> {
+    let text = try {
+        std.text.from_utf8_slice(input_json)?
+    } catch {
+        std.Malformed { .. } => return .Err("visual_score_json input is not valid UTF-8")
+    }
+    let parsed: VisualScoreInputJson = try {
+        std.json.decode<VisualScoreInputJson>(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("visual_score_json input must be a valid JSON score payload")
+    }
+
+    if parsed.mode > 3u32 {
+        return .Err("visual mode must be 0 (standard), 1 (deep), 2 (poster), or 3 (hotspots)")
+    }
+    if !std.f64.is_finite(parsed.vit_global_logit) {
+        return .Err("visual score input contains a non-finite logit")
+    }
+    for logit in parsed.vit_patch_logits.view_of() {
+        if !std.f64.is_finite(logit) {
+            return .Err("visual score input contains a non-finite logit")
+        }
+    }
+    match parsed.siglip_global_logit {
+        .Some(v) => if !std.f64.is_finite(v) {
+            return .Err("visual score input contains a non-finite logit")
+        }
+        .None => {}
+    }
+    match parsed.poster_center_logit {
+        .Some(v) => if !std.f64.is_finite(v) {
+            return .Err("visual score input contains a non-finite logit")
+        }
+        .None => {}
+    }
+    for logit in parsed.poster_tile_logits.view_of() {
+        if !std.f64.is_finite(logit) {
+            return .Err("visual score input contains a non-finite logit")
+        }
+    }
+    for logit in parsed.hotspot_logits.view_of() {
+        if !std.f64.is_finite(logit) {
+            return .Err("visual score input contains a non-finite logit")
+        }
+    }
+    if parsed.mode == 3u32 && parsed.hotspot_logits.len() != 9u64 {
+        return .Err("hotspot_logits must contain exactly 9 finite logits (3x3 row-major)")
+    }
+    if parsed.hotspot_logits.len() != 0u64 && parsed.hotspot_logits.len() != 9u64 {
+        return .Err("hotspot_logits must be empty or contain exactly 9 finite logits (3x3 row-major)")
+    }
+
+    let final_score = 0.0
+    let requested_tier = "standard"
+    let scan_mode: prov_visual.VisualScanMode = .Standard
+    let models: Vec<VisualModelScoreJson> = Vec.with_capacity(2u64)
+    let multi_crop_top: Option<VisualMultiCropJson> = .None
+    let poster_top: Option<VisualPosterMultiViewJson> = .None
+
+    if parsed.mode == 0u32 {
+        let spec = prov_visual.ACTIVE_VIT384_V10
+        let agg = aggregate_logits_multi_crop(
+            parsed.vit_global_logit,
+            parsed.vit_patch_logits.view_of(),
+            spec,
+            prov_visual.STANDARD_THRESHOLDS.moderate_min,
+        )?
+        final_score = agg.score
+        multi_crop_top = agg.summary
+        models.push(VisualModelScoreJson {
+            model_id: spec.id.clone()
+            model_label: spec.label.clone()
+            weight: spec.weight
+            score: agg.score
+            raw_logit: agg.raw_logit
+            multi_crop: agg.summary
+            poster_multi_view: .None
+        })
+    } else if parsed.mode == 1u32 {
+        requested_tier = "deep"
+        let vit_spec = prov_visual.DEEP_VIT384_V10
+        let vit_weight = vit_spec.weight
+        let agg = aggregate_logits_multi_crop(
+            parsed.vit_global_logit,
+            parsed.vit_patch_logits.view_of(),
+            vit_spec,
+            prov_visual.STANDARD_THRESHOLDS.moderate_min,
+        )?
+        final_score = agg.score
+        multi_crop_top = agg.summary
+        models.push(VisualModelScoreJson {
+            model_id: vit_spec.id.clone()
+            model_label: vit_spec.label.clone()
+            weight: vit_weight
+            score: agg.score
+            raw_logit: agg.raw_logit
+            multi_crop: agg.summary
+            poster_multi_view: .None
+        })
+        match parsed.siglip_global_logit {
+            .Some(sig_logit) => {
+                let sig_spec = prov_visual.DEEP_SIGLIP2_SRM_V7
+                let sig_weight = sig_spec.weight
+                let sig_score = prov_visual.score_from_logit(sig_logit, sig_spec)?
+                let ensemble: [prov_visual.WeightedScore; 2] = [
+                    prov_visual.WeightedScore { score: agg.score, weight: vit_weight }
+                    prov_visual.WeightedScore { score: sig_score, weight: sig_weight }
+                ]
+                final_score = prov_visual.combine_ensemble_log_odds(ensemble)?
+                models.push(VisualModelScoreJson {
+                    model_id: sig_spec.id.clone()
+                    model_label: sig_spec.label.clone()
+                    weight: sig_weight
+                    score: sig_score
+                    raw_logit: .Some(sig_logit)
+                    multi_crop: .None
+                    poster_multi_view: .None
+                })
+            }
+            .None => {}
+        }
+    } else if parsed.mode == 2u32 {
+        scan_mode = .PrintedPoster
+        let spec = prov_visual.ACTIVE_VIT384_V10
+        let whole_score = prov_visual.score_from_logit(parsed.vit_global_logit, spec)?
+        let center_logit = match parsed.poster_center_logit {
+            .Some(v) => v
+            .None => parsed.vit_global_logit
+        }
+        let center_score = prov_visual.score_from_logit(center_logit, spec)?
+        let tile_scores: Vec<f64> = Vec.with_capacity(parsed.poster_tile_logits.len())
+        for logit in parsed.poster_tile_logits.view_of() {
+            tile_scores.push(prov_visual.score_from_logit(logit, spec)?)
+        }
+        let poster = prov_visual.combine_poster_multi_view_scores(
+            whole_score,
+            center_score,
+            tile_scores.view_of(),
+        )?
+        let poster_json = poster_multi_view_json(poster)
+        final_score = poster_json.score
+        poster_top = .Some(poster_json)
+        models.push(VisualModelScoreJson {
+            model_id: spec.id.clone()
+            model_label: spec.label.clone()
+            weight: spec.poster_weight
+            score: poster_json.score
+            raw_logit: .None
+            multi_crop: .None
+            poster_multi_view: .Some(poster_json)
+        })
+    } else {
+        let spec = prov_visual.ACTIVE_VIT384_V10
+        let agg = aggregate_logits_multi_crop(
+            parsed.vit_global_logit,
+            parsed.vit_patch_logits.view_of(),
+            spec,
+            prov_visual.STANDARD_THRESHOLDS.moderate_min,
+        )?
+        final_score = agg.score
+        multi_crop_top = agg.summary
+        models.push(VisualModelScoreJson {
+            model_id: spec.id.clone()
+            model_label: spec.label.clone()
+            weight: spec.weight
+            score: agg.score
+            raw_logit: agg.raw_logit
+            multi_crop: agg.summary
+            poster_multi_view: .None
+        })
+    }
+
+    let hotspot: Option<VisualHotspotMapJson> = .None
+    let hotspot_png_data_url: Option<str> = .None
+    let hotspot_png_base64: Option<str> = .None
+    let hotspot_peak: Option<VisualHotspotPeakJson> = .None
+    let hotspot_honesty_note: Option<str> = .None
+    if parsed.mode == 3u32 || parsed.hotspot_logits.len() == 9u64 {
+        let grid = prov_visual.build_hotspot_grid_3x3(parsed.width, parsed.height)?
+        let spec = prov_visual.ACTIVE_VIT384_V10
+        let scored_tiles: Vec<prov_visual.HotspotTileScore> = Vec.with_capacity(9u64)
+        let task_tiles: Vec<VisualHotspotTileJson> = Vec.with_capacity(9u64)
+        for tile in grid {
+            let logit = parsed.hotspot_logits[tile.index.to_u64()]
+            let score = prov_visual.score_from_logit(logit, spec)?
+            task_tiles.push(VisualHotspotTileJson {
+                index: tile.index
+                row: tile.row
+                col: tile.col
+                region_label: tile.region_label.clone()
+                x: tile.x
+                y: tile.y
+                width: tile.width
+                height: tile.height
+                score
+                raw_logit: .Some(logit)
+                center_x: tile.center_x
+                center_y: tile.center_y
+                rect: VisualRectJson {
+                    x: tile.rect.x
+                    y: tile.rect.y
+                    width: tile.rect.width
+                    height: tile.rect.height
+                }
+            })
+            scored_tiles.push(prov_visual.HotspotTileScore {
+                tile: tile.clone()
+                score
+                raw_logit: .Some(logit)
+            })
+        }
+        let peak = prov_visual.summarize_hotspot_peak(scored_tiles.view_of())?
+        let png = prov_visual.render_hotspot_heatmap_png(
+            scored_tiles.view_of(),
+            prov_visual.HOTSPOT_GRID_ROWS,
+            prov_visual.HOTSPOT_GRID_COLS,
+            parsed.width,
+            parsed.height,
+            prov_visual.HOTSPOT_HEATMAP_MAX_EDGE,
+        )?
+        let (hm_w, hm_h) = hotspot_heatmap_dimensions(
+            parsed.width,
+            parsed.height,
+            prov_visual.HOTSPOT_HEATMAP_MAX_EDGE,
+        )
+        let png_b64 = b64(png.view_of())
+        let png_url = "data:image/png;base64,$png_b64"
+        let peak_json = VisualHotspotPeakJson {
+            peak_regions: peak.peak_regions
+            description: peak.description
+            max_score: peak.max_score
+            min_score: peak.min_score
+            mean_score: peak.mean_score
+            spread: peak.spread
+            uniform: peak.uniform
+        }
+        hotspot_peak = .Some(peak_json.clone())
+        hotspot_png_base64 = .Some(png_b64.clone())
+        hotspot_png_data_url = .Some(png_url.clone())
+        hotspot_honesty_note = .Some(prov_visual.HOTSPOT_HONESTY_NOTE.clone())
+        hotspot = .Some(VisualHotspotMapJson {
+            model_id: spec.id.clone()
+            model_label: spec.label.clone()
+            rows: prov_visual.HOTSPOT_GRID_ROWS
+            cols: prov_visual.HOTSPOT_GRID_COLS
+            image_width: parsed.width
+            image_height: parsed.height
+            heatmap_width: hm_w
+            heatmap_height: hm_h
+            tiles: move task_tiles
+            peak: peak_json
+            heatmap_png_base64: png_b64.clone()
+            hotspot_png_base64: png_b64
+            hotspot_png_data_url: png_url
+            honesty_note: prov_visual.HOTSPOT_HONESTY_NOTE.clone()
+        })
+    }
+
+    let thresholds = if scan_mode == .PrintedPoster {
+        prov_visual.PRINT_POSTER_THRESHOLDS
+    } else {
+        prov_visual.STANDARD_THRESHOLDS
+    }
+    let tier: prov_visual.VisualScanTier = if requested_tier == "deep" {
+        .Deep
+    } else {
+        .Standard
+    }
+    let interpreted = prov_visual.interpret_visual_score(final_score, thresholds, scan_mode)?
+    let mode_key = if parsed.mode == 0u32 {
+        "standard"
+    } else if parsed.mode == 1u32 {
+        "deep"
+    } else if parsed.mode == 2u32 {
+        "poster"
+    } else {
+        "hotspots"
+    }
+    let scan_mode_key = if scan_mode == .PrintedPoster {
+        "printed-poster"
+    } else {
+        "standard"
+    }
+
+    let out = VisualScoreResultJson {
+        mode: parsed.mode
+        mode_key
+        requested_tier: requested_tier.clone()
+        scan_mode: scan_mode_key
+        width: parsed.width
+        height: parsed.height
+        score: final_score
+        visual_pattern_score: final_score
+        band: interpreted.band_key.clone()
+        band_key: interpreted.band_key
+        verdict_label: interpreted.verdict_label
+        summary: interpreted.summary
+        models: move models
+        multi_crop: multi_crop_top
+        poster_multi_view: poster_top
+        hotspot: move hotspot
+        hotspot_png_data_url: move hotspot_png_data_url
+        hotspot_png_base64: move hotspot_png_base64
+        hotspot_peak: move hotspot_peak
+        hotspot_honesty_note: move hotspot_honesty_note
+        benchmark_summary: visual_benchmark_json(
+            prov_visual.benchmark_for_mode(scan_mode, tier),
+        )
+        limitations: prov_visual.limitations_for_mode(scan_mode, tier)
+        caveats: prov_visual.honesty_caveats(tier, scan_mode)
+        honesty_note: prov_visual.VISUAL_HONESTY_NOTE.clone()
+        c2pa_primacy_note: prov_visual.NEVER_OVERRIDES_C2PA_CAVEAT.clone()
+        no_strong_signal_caveat: prov_visual.NO_STRONG_SIGNAL_CAVEAT.clone()
+        calibrated_probability: false
+        overrides_c2pa: false
+        proves_authorship: false
+    }
+    .Ok(std.json.encode(out))
+}
+
+// ============================================================================
 // Exported Zero-Host-Import WebAssembly C-ABI (`wasm32-unknown-unknown --emit cdylib`)
 // ============================================================================
 
@@ -1789,6 +2857,51 @@ pub fn prov_wasm_scrub_lossless(
                 .None
             }
         }
+    }
+}
+
+@export("prov_wasm_visual_specs_json")
+pub fn prov_wasm_visual_specs_json(mut out_len: u32) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(visual_specs_to_json(), mut out_len)
+    }
+}
+
+@export("prov_wasm_visual_plan_json")
+pub fn prov_wasm_visual_plan_json(
+    img: [u8],
+    mode: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(visual_plan_to_json(img, mode), mut out_len)
+    }
+}
+
+@export("prov_wasm_visual_preprocess_f32")
+pub fn prov_wasm_visual_preprocess_f32(
+    img: [u8],
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_bytes(
+            visual_preprocess_f32_bytes(img, crop_x, crop_y, crop_w, crop_h),
+            mut out_len,
+        )
+    }
+}
+
+@export("prov_wasm_visual_score_json")
+pub fn prov_wasm_visual_score_json(
+    input_json: [u8],
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(visual_score_to_json(input_json), mut out_len)
     }
 }
 
