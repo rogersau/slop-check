@@ -1,0 +1,1442 @@
+namespace prov_c2pa
+
+// CBOR C2PA v1/v2 claim & assertion parsing, assertion hash verification,
+// hard-binding (`c2pa.hash.data` & `c2pa.hash.bmff.v2`) verification,
+// ingredient traversal, and contradictory-claim detection.
+
+const MAX_CBOR_DEPTH: u64 = 32
+const MAX_CBOR_ITEMS: u64 = 16_384
+const MAX_INGREDIENT_DEPTH: u64 = 8
+const MAX_EXCLUSIONS: u64 = 512
+
+const AI_GEN_URI: str = "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
+const AI_GEN_URI_HTTPS: str = "https://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
+const AI_EDIT_COMP_URI: str = "http://cv.iptc.org/newscodes/digitalsourcetype/compositeWithTrainedAlgorithmicMedia"
+const AI_EDIT_COMP_URI_HTTPS: str = "https://cv.iptc.org/newscodes/digitalsourcetype/compositeWithTrainedAlgorithmicMedia"
+const AI_EDIT_ENH_URI: str = "http://cv.iptc.org/newscodes/digitalsourcetype/algorithmicallyEnhanced"
+const AI_EDIT_ENH_URI_HTTPS: str = "https://cv.iptc.org/newscodes/digitalsourcetype/algorithmicallyEnhanced"
+const CAPTURE_DIG_URI: str = "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture"
+const CAPTURE_DIG_URI_HTTPS: str = "https://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture"
+const CAPTURE_COMP_URI: str = "http://cv.iptc.org/newscodes/digitalsourcetype/computationalCapture"
+const CAPTURE_COMP_URI_HTTPS: str = "https://cv.iptc.org/newscodes/digitalsourcetype/computationalCapture"
+
+priv struct ClaimAssertionRef {
+    url: str
+    hash: Vec<u8>
+    alg: str
+}
+
+priv struct ParsedClaim {
+    is_v2: bool = false
+    title: Option<str> = .None
+    claim_generators: Vec<str> = []
+    alg: str = "sha256"
+    signature_ref: Option<str> = .None
+    assertion_refs: Vec<ClaimAssertionRef> = []
+    redacted_assertions: Vec<str> = []
+}
+
+priv struct IngredientRef {
+    title: Option<str> = .None
+    relationship: Option<str> = .None
+    digital_source_type: Option<str> = .None
+    active_manifest_label: Option<str> = .None
+    has_opaque_ref: bool = false
+}
+
+priv struct ActionTemplateDefault {
+    action: str
+    digital_source_type: Option<str> = .None
+    field_path: str
+}
+
+priv struct ParsedAssertionBox {
+    label: str
+    superbox_body_start: u64
+    superbox_body_end: u64
+    content_type: [u8; 4]
+    content_start: u64
+    content_end: u64
+    has_content: bool = false
+    referenced: bool = false
+    hash_verified: bool = false
+}
+
+priv struct ParsedManifestData {
+    label: Option<str> = .None
+    has_claim: bool = false
+    claim_cbor_start: u64 = 0
+    claim_cbor_end: u64 = 0
+    has_sig: bool = false
+    sig_cbor_start: u64 = 0
+    sig_cbor_end: u64 = 0
+    claim: Option<ParsedClaim> = .None
+    assertions: Vec<prov_types.C2paAssertion> = []
+    actions: Vec<prov_types.C2paAction> = []
+    ingredient_refs: Vec<IngredientRef> = []
+    has_data_hash: bool = false
+    has_bmff_hash: bool = false
+    data_hash_ok: bool = false
+    data_hash_malformed: bool = false
+    bmff_hash_ok: bool = false
+    bmff_hash_malformed: bool = false
+    hard_binding_redacted: bool = false
+    multiple_hard_bindings: bool = false
+    unverified_assertion_present: bool = false
+    duplicate_assertion_label: bool = false
+    assertion_hashes_checked: u32 = 0u32
+    assertion_hash_mismatches: u32 = 0u32
+    assertion_hash_missing: u32 = 0u32
+    claim_malformed: bool = false
+    has_contradictory_actions: bool = false
+}
+
+priv struct BmffDataFilter {
+    offset: u64
+    value: Vec<u8>
+}
+
+priv struct BmffExclusionRule {
+    xpath: str
+    data_filters: Vec<BmffDataFilter> = []
+}
+
+priv struct IngredientFindingEntry {
+    field_path: str
+    summary: str
+}
+
+priv struct IngredientResolution {
+    ingredients: Vec<prov_types.C2paIngredient> = []
+    ingredient_findings: Vec<IngredientFindingEntry> = []
+    history_is_partial: bool = false
+}
+
+priv fn cbor_safe_opts() -> cbor.Options {
+    cbor.Options {
+        max_bytes: MAX_JUMBF_BYTES
+        max_depth: MAX_CBOR_DEPTH
+        max_items: MAX_CBOR_ITEMS
+        max_string_bytes: MAX_JUMBF_BYTES
+        allow_indefinite: true
+        allow_trailing: true
+    }
+}
+
+priv fn is_ai_gen_uri(uri: str) -> bool {
+    uri == AI_GEN_URI || uri == AI_GEN_URI_HTTPS
+}
+
+priv fn is_ai_edit_uri(uri: str) -> bool {
+    uri == AI_EDIT_COMP_URI
+        || uri == AI_EDIT_COMP_URI_HTTPS
+        || uri == AI_EDIT_ENH_URI
+        || uri == AI_EDIT_ENH_URI_HTTPS
+}
+
+priv fn is_ai_source_uri(uri: str) -> bool {
+    is_ai_gen_uri(uri) || is_ai_edit_uri(uri)
+}
+
+priv fn is_capture_uri(uri: str) -> bool {
+    uri == CAPTURE_DIG_URI
+        || uri == CAPTURE_DIG_URI_HTTPS
+        || uri == CAPTURE_COMP_URI
+        || uri == CAPTURE_COMP_URI_HTTPS
+}
+
+priv fn is_non_ai_edit_action(action: str) -> bool {
+    action == "c2pa.opened"
+        || action == "c2pa.edited"
+        || action == "c2pa.cropped"
+        || action == "c2pa.placed"
+        || action == "c2pa.removed"
+        || action == "c2pa.styled"
+        || action == "c2pa.watermarked"
+}
+
+priv fn classify_action_scope(action: str, source_type: Option<str>) -> (prov_types.FindingScope, bool) {
+    if source_type is .Some(st) {
+        if is_ai_gen_uri(st) {
+            return (.Generation, true)
+        }
+        if is_ai_edit_uri(st) {
+            return (.Edit, true)
+        }
+        if is_capture_uri(st) {
+            return (.Capture, false)
+        }
+    }
+    if is_non_ai_edit_action(action) {
+        return (.Edit, false)
+    }
+    (.Unknown, false)
+}
+
+priv fn hash_bytes_with_alg(alg: str, data: [u8]) -> Option<Vec<u8>> {
+    let lower = std.text.ascii_lower_str(alg)
+    if lower == "sha256" || lower == "sha-256" || lower == "" {
+        let d = std.crypto.sha256(data)
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_bytes(d)
+        return .Some(out.into_vec())
+    }
+    if lower == "sha384" || lower == "sha-384" {
+        let d = std.crypto.sha384(data)
+        let out = std.bytes.Bytes.with_capacity(48)
+        out.push_bytes(d)
+        return .Some(out.into_vec())
+    }
+    if lower == "sha512" || lower == "sha-512" {
+        let d = std.crypto.sha512(data)
+        let out = std.bytes.Bytes.with_capacity(64)
+        out.push_bytes(d)
+        return .Some(out.into_vec())
+    }
+    .None
+}
+
+priv fn extract_assertion_label_from_uri(url: str) -> Option<str> {
+    let marker = "c2pa.assertions/"
+    let idx_opt: Option<u64> = try { .Some(std.text.find(url, marker)?) } catch {
+        NotFound {} => .None
+    }
+    if idx_opt is .Some(idx) {
+        let start = idx + marker.len()
+        if start < url.len() {
+            return .Some(url[start..].clone())
+        }
+    }
+    .None
+}
+
+priv fn extract_manifest_label_from_uri(url: str) -> Option<str> {
+    // Handles `self#jumbf=/c2pa/<label>` or `self#jumbf=/c2pa/<label>/...`
+    let marker = "/c2pa/"
+    let idx_opt: Option<u64> = try { .Some(std.text.find(url, marker)?) } catch {
+        NotFound {} => .None
+    }
+    if idx_opt is .Some(idx) {
+        let start = idx + marker.len()
+        if start >= url.len() {
+            return .None
+        }
+        let rest: view str = url[start..]
+        let slash_opt: Option<u64> = try { .Some(std.text.find(rest, "/")?) } catch {
+            NotFound {} => .None
+        }
+        if slash_opt is .Some(s) {
+            if s > 0 {
+                return .Some(rest[0..s].clone())
+            }
+            return .None
+        }
+        return .Some(rest.to_owned())
+    }
+    .None
+}
+
+priv fn is_hard_binding_label(lbl: str) -> bool {
+    lbl == "c2pa.hash.data"
+        || lbl == "c2pa.hash.bmff"
+        || lbl == "c2pa.hash.bmff.v2"
+        || lbl == "c2pa.hash.bmff.v3"
+        || lbl == "c2pa.hash.boxes"
+        || lbl == "c2pa.hash.collection.data"
+}
+
+priv fn parse_manifest_data(
+    manifest_box: JumbfBox,
+    jumbf_bytes: [u8],
+    image_bytes: [u8],
+    container_exclusions: [ByteRange],
+    verify_hard_binding: bool
+) -> ParsedManifestData {
+    let out = ParsedManifestData {}
+    if manifest_box.jumd is .Some(jd) {
+        out.label = jd.label.clone()
+    }
+
+    let assertion_boxes: Vec<ParsedAssertionBox> = []
+    let claim_is_v2 = false
+    let assertion_store_count: u32 = 0u32
+    let claim_box_count: u32 = 0u32
+    let sig_box_count: u32 = 0u32
+
+    for i in 0..manifest_box.children.len() {
+        let child = manifest_box.children[i]
+        if !box_type_eq(child.box_type, b"jumb") {
+            continue
+        }
+        let .Some(cd) = child.jumd else { continue }
+        let clabel = cd.label.clone() ?? ""
+
+        if uuid_is_c2pa_assertions(cd.uuid) || clabel == "c2pa.assertions" {
+            assertion_store_count += 1u32
+            if assertion_store_count == 1u32 {
+                collect_assertion_boxes(child, mut assertion_boxes)
+            } else {
+                out.claim_malformed = true
+            }
+        } else if uuid_is_c2pa_claim_v1(cd.uuid) || clabel == "c2pa.claim" {
+            claim_box_count += 1u32
+            if claim_box_count == 1u32 {
+                if find_content_box(child, b"cbor") is .Some(cb_idx) {
+                    let cb = child.children[cb_idx]
+                    out.has_claim = true
+                    out.claim_cbor_start = cb.body_start
+                    out.claim_cbor_end = cb.body_end
+                    claim_is_v2 = false
+                }
+            } else {
+                out.claim_malformed = true
+            }
+        } else if uuid_is_c2pa_claim_v2(cd.uuid) || clabel == "c2pa.claim.v2" {
+            claim_box_count += 1u32
+            if claim_box_count == 1u32 {
+                if find_content_box(child, b"cbor") is .Some(cb_idx) {
+                    let cb = child.children[cb_idx]
+                    out.has_claim = true
+                    out.claim_cbor_start = cb.body_start
+                    out.claim_cbor_end = cb.body_end
+                    claim_is_v2 = true
+                }
+            } else {
+                out.claim_malformed = true
+            }
+        } else if uuid_is_c2pa_signature(cd.uuid) || clabel == "c2pa.signature" {
+            sig_box_count += 1u32
+            if sig_box_count == 1u32 {
+                if find_content_box(child, b"cbor") is .Some(sb_idx) {
+                    let sb = child.children[sb_idx]
+                    out.has_sig = true
+                    out.sig_cbor_start = sb.body_start
+                    out.sig_cbor_end = sb.body_end
+                }
+            } else {
+                out.claim_malformed = true
+            }
+        }
+    }
+
+    // Reject duplicate assertion labels inside `c2pa.assertions` (prevents assertion-shadowing attacks)
+    // and count total hard-binding assertions across the entire store.
+    let hard_binding_count: u32 = 0u32
+    for i in 0..assertion_boxes.len() {
+        if is_hard_binding_label(assertion_boxes[i].label) {
+            hard_binding_count += 1u32
+        }
+        for j in (i + 1)..assertion_boxes.len() {
+            if assertion_boxes[i].label == assertion_boxes[j].label {
+                out.duplicate_assertion_label = true
+            }
+        }
+    }
+    if hard_binding_count > 1u32 {
+        out.multiple_hard_bindings = true
+    }
+
+    if out.has_claim {
+        let claim_slice = jumbf_bytes[out.claim_cbor_start..out.claim_cbor_end]
+        let parsed_opt = parse_claim_cbor(claim_slice, claim_is_v2)
+        if parsed_opt is .Some(pc) {
+            for r in pc.redacted_assertions {
+                if extract_assertion_label_from_uri(r) is .Some(rlbl) {
+                    if is_hard_binding_label(rlbl) {
+                        out.hard_binding_redacted = true
+                    }
+                }
+            }
+            // Verify assertion hashes referenced by the signed claim and mark exact verified box indices
+            for aref in pc.assertion_refs {
+                let target_lbl_opt = extract_assertion_label_from_uri(aref.url)
+                let .Some(target_lbl) = target_lbl_opt else {
+                    out.assertion_hash_missing += 1u32
+                    continue
+                }
+                let matched_count: u32 = 0u32
+                let matched_idx: u64 = 0
+                for ai in 0..assertion_boxes.len() {
+                    if assertion_boxes[ai].label == target_lbl {
+                        matched_count += 1u32
+                        matched_idx = ai
+                    }
+                }
+                if matched_count == 0u32 {
+                    out.assertion_hash_missing += 1u32
+                    continue
+                }
+                if matched_count > 1u32 {
+                    out.duplicate_assertion_label = true
+                    out.assertion_hash_mismatches += 1u32
+                    continue
+                }
+                assertion_boxes[matched_idx].referenced = true
+                let superbox_body = jumbf_bytes[assertion_boxes[matched_idx].superbox_body_start..assertion_boxes[matched_idx].superbox_body_end]
+                if hash_bytes_with_alg(aref.alg, superbox_body) is .Some(computed) {
+                    out.assertion_hashes_checked += 1u32
+                    if std.crypto.ct_eq(computed, aref.hash) {
+                        assertion_boxes[matched_idx].hash_verified = true
+                    } else {
+                        out.assertion_hash_mismatches += 1u32
+                    }
+                } else {
+                    out.assertion_hash_mismatches += 1u32
+                }
+            }
+            out.claim = .Some(move pc)
+        } else {
+            out.claim_malformed = true
+        }
+    }
+
+    let default_alg: str = if out.claim is .Some(c) { c.alg.clone() } else { "sha256" }
+
+    // ONLY interpret assertion boxes that were referenced by the signed claim AND passed hash verification.
+    // Unhashed or injected assertion boxes are rejected and never allowed to contribute actions,
+    // ingredients, or hard-binding pass verdicts.
+    for ab in assertion_boxes {
+        if !ab.hash_verified {
+            if !ab.referenced {
+                out.unverified_assertion_present = true
+            }
+            continue
+        }
+        let lbl = ab.label.clone()
+        let content = if ab.has_content {
+            jumbf_bytes[ab.content_start..ab.content_end]
+        } else {
+            jumbf_bytes[0..0]
+        }
+
+        if lbl == "c2pa.actions" || lbl == "c2pa.actions.v2" {
+            let is_v2_actions = lbl == "c2pa.actions.v2"
+            let parsed_acts = parse_actions_cbor(content, lbl, is_v2_actions)
+            let count = parsed_acts.len()
+            for a in move parsed_acts {
+                out.actions.push(move a)
+            }
+            out.assertions.push(prov_types.C2paAssertion {
+                label: lbl
+                kind: "actions"
+                summary: "$count recorded action(s)"
+            })
+        } else if lbl == "c2pa.hash.data" {
+            if out.has_data_hash || out.has_bmff_hash || out.multiple_hard_bindings {
+                out.multiple_hard_bindings = true
+                out.data_hash_ok = false
+            } else {
+                out.has_data_hash = true
+                if verify_hard_binding {
+                    let (ok, malformed, summary) = verify_data_hash_cbor(content, default_alg, image_bytes, container_exclusions)
+                    out.data_hash_ok = ok
+                    out.data_hash_malformed = malformed
+                    out.assertions.push(prov_types.C2paAssertion {
+                        label: lbl
+                        kind: "hard-binding"
+                        summary
+                    })
+                } else {
+                    out.assertions.push(prov_types.C2paAssertion {
+                        label: lbl
+                        kind: "hard-binding"
+                        summary: "Ancestor asset data hash"
+                    })
+                }
+            }
+        } else if lbl == "c2pa.hash.bmff" || lbl == "c2pa.hash.bmff.v2" || lbl == "c2pa.hash.bmff.v3" {
+            if out.has_data_hash || out.has_bmff_hash || out.multiple_hard_bindings {
+                out.multiple_hard_bindings = true
+                out.bmff_hash_ok = false
+            } else {
+                out.has_bmff_hash = true
+                if verify_hard_binding {
+                    let (ok, malformed, summary) = verify_bmff_hash_cbor(content, default_alg, image_bytes, container_exclusions)
+                    out.bmff_hash_ok = ok
+                    out.bmff_hash_malformed = malformed
+                    out.assertions.push(prov_types.C2paAssertion {
+                        label: lbl
+                        kind: "hard-binding"
+                        summary
+                    })
+                } else {
+                    out.assertions.push(prov_types.C2paAssertion {
+                        label: lbl
+                        kind: "hard-binding"
+                        summary: "Ancestor BMFF box hash"
+                    })
+                }
+            }
+        } else if is_ingredient_label(lbl) {
+            if parse_ingredient_cbor(content) is .Some(ing) {
+                let desc = ing.title.clone() ?? "Unnamed ingredient"
+                let rel = ing.relationship.clone() ?? "component"
+                out.ingredient_refs.push(move ing)
+                out.assertions.push(prov_types.C2paAssertion {
+                    label: lbl
+                    kind: "ingredient"
+                    summary: "$desc ($rel)"
+                })
+            } else {
+                out.assertions.push(prov_types.C2paAssertion {
+                    label: lbl
+                    kind: "ingredient"
+                    summary: "Unparsed ingredient assertion"
+                })
+            }
+        } else if lbl == "stds.schema-org.CreativeWork" {
+            let summary = summarize_creative_work(content, ab.content_type)
+            out.assertions.push(prov_types.C2paAssertion {
+                label: lbl
+                kind: "metadata"
+                summary
+            })
+        } else if lbl == "stds.iptc.photo-metadata" {
+            let summary = summarize_iptc_metadata(content, ab.content_type)
+            out.assertions.push(prov_types.C2paAssertion {
+                label: lbl
+                kind: "metadata"
+                summary
+            })
+        } else if std.text.starts_with(lbl, "c2pa.thumbnail.") {
+            out.assertions.push(prov_types.C2paAssertion {
+                label: lbl
+                kind: "thumbnail"
+                summary: "Embedded thumbnail assertion"
+            })
+        } else {
+            out.assertions.push(prov_types.C2paAssertion {
+                label: lbl
+                kind: "assertion"
+                summary: "C2PA assertion"
+            })
+        }
+    }
+
+    // Check contradictory actions (both digitalCapture/computationalCapture AND AI trainedAlgorithmicMedia)
+    let has_capture = false
+    let has_ai_gen = false
+    for act in out.actions {
+        if act.scope == .Capture {
+            has_capture = true
+        }
+        if act.ai_related && act.scope == .Generation {
+            has_ai_gen = true
+        }
+    }
+    out.has_contradictory_actions = has_capture && has_ai_gen
+
+    out
+}
+
+priv fn is_ingredient_label(lbl: str) -> bool {
+    lbl == "c2pa.ingredient"
+        || lbl == "c2pa.ingredient.v2"
+        || lbl == "c2pa.ingredient.v3"
+        || std.text.starts_with(lbl, "c2pa.ingredient__")
+        || std.text.starts_with(lbl, "c2pa.ingredient.v2__")
+        || std.text.starts_with(lbl, "c2pa.ingredient.v3__")
+}
+
+priv fn collect_assertion_boxes(store_box: JumbfBox, mut out: Vec<ParsedAssertionBox>) {
+    for i in 0..store_box.children.len() {
+        let abox = store_box.children[i]
+        if !box_type_eq(abox.box_type, b"jumb") {
+            continue
+        }
+        let .Some(ad) = abox.jumd else { continue }
+        let .Some(lbl) = ad.label else { continue }
+        let item = ParsedAssertionBox {
+            label: lbl.clone()
+            superbox_body_start: abox.body_start
+            superbox_body_end: abox.body_end
+            content_type: [0u8, 0u8, 0u8, 0u8]
+            content_start: 0
+            content_end: 0
+            has_content: false
+        }
+        // Content box is the first non-`jumd` child (typically `cbor` or `json`)
+        for ci in 0..abox.children.len() {
+            let c = abox.children[ci]
+            if !box_type_eq(c.box_type, b"jumd") {
+                item.content_type = c.box_type
+                item.content_start = c.body_start
+                item.content_end = c.body_end
+                item.has_content = true
+                break
+            }
+        }
+        out.push(move item)
+    }
+}
+
+priv fn find_content_box(superbox: JumbfBox, want_type: [u8; 4]) -> Option<u64> {
+    for i in 0..superbox.children.len() {
+        if box_type_eq(superbox.children[i].box_type, want_type) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_claim_cbor(raw: [u8], is_v2: bool) -> Option<ParsedClaim> {
+    let doc_opt: Option<cbor.Doc> = try { .Some(cbor.Doc.parse_with(raw, cbor_safe_opts())?) } catch {
+        cbor.Error { at: _, fault: _ } => .None
+    }
+    let .Some(doc) = doc_opt else { return .None }
+    let root = doc.root()
+    if doc.kind(root) != .Map {
+        return .None
+    }
+    let claim = ParsedClaim { is_v2 }
+
+    if doc.get_text(root, raw, "dc:title") is .Some(tid) {
+        claim.title = doc.as_str(tid, raw)
+    }
+    if doc.get_text(root, raw, "alg") is .Some(aid) {
+        if doc.as_str(aid, raw) is .Some(a) && !a.is_empty() {
+            claim.alg = a
+        }
+    }
+    if doc.get_text(root, raw, "signature") is .Some(sid) {
+        claim.signature_ref = doc.as_str(sid, raw)
+    }
+    if doc.get_text(root, raw, "claim_generator") is .Some(gid) {
+        if doc.as_str(gid, raw) is .Some(g) && !g.is_empty() {
+            claim.claim_generators.push(g)
+        }
+    }
+    if doc.get_text(root, raw, "claim_generator_info") is .Some(cgi) {
+        collect_claim_generator_info(doc, cgi, raw, mut claim.claim_generators)
+    }
+
+    // v1 uses `assertions`; v2 uses `created_assertions` and `gathered_assertions`
+    if doc.get_text(root, raw, "assertions") is .Some(arr_id) {
+        collect_assertion_refs(doc, arr_id, raw, claim.alg, mut claim.assertion_refs)
+    }
+    if doc.get_text(root, raw, "created_assertions") is .Some(arr_id) {
+        collect_assertion_refs(doc, arr_id, raw, claim.alg, mut claim.assertion_refs)
+    }
+    if doc.get_text(root, raw, "gathered_assertions") is .Some(arr_id) {
+        collect_assertion_refs(doc, arr_id, raw, claim.alg, mut claim.assertion_refs)
+    }
+    if doc.get_text(root, raw, "redacted_assertions") is .Some(red_id) {
+        if doc.kind(red_id) == .Array {
+            let it = doc.array_iter(red_id)
+            while it.next(doc) is .Some(item_id) {
+                if doc.as_str(item_id, raw) is .Some(u) {
+                    claim.redacted_assertions.push(u)
+                }
+            }
+        }
+    }
+
+    .Some(move claim)
+}
+
+priv fn collect_claim_generator_info(
+    doc: cbor.Doc,
+    node: cbor.NodeId,
+    raw: [u8],
+    mut out: Vec<str>
+) {
+    let k = doc.kind(node)
+    if k == .Map {
+        if format_generator_info_entry(doc, node, raw) is .Some(s) {
+            out.push(s)
+        }
+    } else if k == .Array {
+        let it = doc.array_iter(node)
+        while it.next(doc) is .Some(elem) {
+            if doc.kind(elem) == .Map {
+                if format_generator_info_entry(doc, elem, raw) is .Some(s) {
+                    out.push(s)
+                }
+            }
+        }
+    }
+}
+
+priv fn format_generator_info_entry(doc: cbor.Doc, node: cbor.NodeId, raw: [u8]) -> Option<str> {
+    let .Some(nid) = doc.get_text(node, raw, "name") else { return .None }
+    let .Some(name) = doc.as_str(nid, raw) else { return .None }
+    if name.is_empty() {
+        return .None
+    }
+    if doc.get_text(node, raw, "version") is .Some(vid) {
+        if doc.as_str(vid, raw) is .Some(ver) && !ver.is_empty() {
+            return .Some("$name/$ver")
+        }
+    }
+    .Some(name)
+}
+
+priv fn collect_assertion_refs(
+    doc: cbor.Doc,
+    arr_id: cbor.NodeId,
+    raw: [u8],
+    default_alg: str,
+    mut out: Vec<ClaimAssertionRef>
+) {
+    if doc.kind(arr_id) != .Array {
+        return
+    }
+    let it = doc.array_iter(arr_id)
+    while it.next(doc) is .Some(item) {
+        if doc.kind(item) != .Map {
+            continue
+        }
+        let .Some(uid) = doc.get_text(item, raw, "url") else { continue }
+        let .Some(url) = doc.as_str(uid, raw) else { continue }
+        let .Some(hid) = doc.get_text(item, raw, "hash") else { continue }
+        let .Some(hslice) = doc.as_bytes(hid, raw) else { continue }
+        let hbuf = std.bytes.Bytes.with_capacity(hslice.len())
+        hbuf.push_bytes(hslice)
+        let alg = if doc.get_text(item, raw, "alg") is .Some(aid) {
+            doc.as_str(aid, raw) ?? default_alg.clone()
+        } else {
+            default_alg.clone()
+        }
+        out.push(ClaimAssertionRef {
+            url
+            hash: hbuf.into_vec()
+            alg
+        })
+    }
+}
+
+priv fn parse_actions_cbor(raw: [u8], label: str, is_v2: bool) -> Vec<prov_types.C2paAction> {
+    let out: Vec<prov_types.C2paAction> = []
+    let doc_opt: Option<cbor.Doc> = try { .Some(cbor.Doc.parse_with(raw, cbor_safe_opts())?) } catch {
+        cbor.Error { at: _, fault: _ } => .None
+    }
+    let .Some(doc) = doc_opt else { return out }
+    let root = doc.root()
+    if doc.kind(root) != .Map {
+        return out
+    }
+
+    // C2PA actions.v2 templates: wildcard "*" first, then matching templates in declaration order
+    let templates: Vec<ActionTemplateDefault> = []
+    if is_v2 {
+        if doc.get_text(root, raw, "templates") is .Some(tarr) && doc.kind(tarr) == .Array {
+            let tit = doc.array_iter(tarr)
+            let tidx: u64 = 0
+            while tit.next(doc) is .Some(titem) {
+                if doc.kind(titem) == .Map {
+                    if doc.get_text(titem, raw, "action") is .Some(taid) {
+                        if doc.as_str(taid, raw) is .Some(tact) {
+                            if doc.get_text(titem, raw, "digitalSourceType") is .Some(tdst) {
+                                let dst_val = doc.as_str(tdst, raw)
+                                templates.push(ActionTemplateDefault {
+                                    action: tact
+                                    digital_source_type: dst_val
+                                    field_path: "$label.templates[$tidx].digitalSourceType"
+                                })
+                            }
+                        }
+                    }
+                }
+                tidx += 1
+            }
+        }
+    }
+
+    let .Some(actions_arr) = doc.get_text(root, raw, "actions") else { return out }
+    if doc.kind(actions_arr) != .Array {
+        return out
+    }
+    let ait = doc.array_iter(actions_arr)
+    let aidx: u64 = 0
+    while ait.next(doc) is .Some(aitem) {
+        if doc.kind(aitem) == .Map {
+            if doc.get_text(aitem, raw, "action") is .Some(aid) {
+                if doc.as_str(aid, raw) is .Some(act_name) && !act_name.is_empty() {
+                    let source_type: Option<str> = .None
+                    let field_path: Option<str> = .None
+
+                    // Apply wildcard "*" template default first, then exact template matches in order
+                    for tmpl in templates {
+                        if tmpl.action == "*" {
+                            source_type = tmpl.digital_source_type.clone()
+                            field_path = .Some(tmpl.field_path.clone())
+                        }
+                    }
+                    for tmpl in templates {
+                        if tmpl.action == act_name {
+                            source_type = tmpl.digital_source_type.clone()
+                            field_path = .Some(tmpl.field_path.clone())
+                        }
+                    }
+
+                    // Explicit action field overrides template defaults
+                    if doc.get_text(aitem, raw, "digitalSourceType") is .Some(dst_id) {
+                        source_type = doc.as_str(dst_id, raw)
+                        field_path = .Some("$label.actions[$aidx].digitalSourceType")
+                    }
+                    if field_path is .None {
+                        field_path = .Some("$label.actions[$aidx].action")
+                    }
+
+                    let software_agent: Option<str> = if doc.get_text(aitem, raw, "softwareAgent") is .Some(sag_id) {
+                        if doc.kind(sag_id) == .Text {
+                            doc.as_str(sag_id, raw)
+                        } else if doc.kind(sag_id) == .Map {
+                            format_generator_info_entry(doc, sag_id, raw)
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+
+                    let (scope, ai_related) = classify_action_scope(act_name, source_type)
+                    out.push(prov_types.C2paAction {
+                        action: act_name
+                        digital_source_type: source_type
+                        ai_related
+                        scope
+                        software_agent
+                        field_path
+                    })
+                }
+            }
+        }
+        aidx += 1
+    }
+    out
+}
+
+priv fn verify_data_hash_cbor(
+    raw: [u8],
+    default_alg: str,
+    image_bytes: [u8],
+    container_exclusions: [ByteRange]
+) -> (bool, bool, str) {
+    let doc_opt: Option<cbor.Doc> = try { .Some(cbor.Doc.parse_with(raw, cbor_safe_opts())?) } catch {
+        cbor.Error { at: _, fault: _ } => .None
+    }
+    let .Some(doc) = doc_opt else {
+        return (false, true, "Malformed CBOR in c2pa.hash.data")
+    }
+    let root = doc.root()
+    if doc.kind(root) != .Map {
+        return (false, true, "c2pa.hash.data root is not a CBOR map")
+    }
+
+    let alg = if doc.get_text(root, raw, "alg") is .Some(aid) {
+        doc.as_str(aid, raw) ?? default_alg.clone()
+    } else {
+        default_alg.clone()
+    }
+    let .Some(hash_id) = doc.get_text(root, raw, "hash") else {
+        return (false, true, "c2pa.hash.data missing hash digest")
+    }
+    let .Some(expected_hash) = doc.as_bytes(hash_id, raw) else {
+        return (false, true, "c2pa.hash.data hash field is not bytes")
+    }
+    if expected_hash.is_empty() {
+        return (false, true, "c2pa.hash.data hash is empty")
+    }
+
+    let exclusions: Vec<ByteRange> = []
+    if doc.get_text(root, raw, "exclusions") is .Some(earr) {
+        if doc.kind(earr) != .Array {
+            return (false, true, "c2pa.hash.data exclusions is not an array")
+        }
+        let it = doc.array_iter(earr)
+        while it.next(doc) is .Some(eitem) {
+            if exclusions.len() >= MAX_EXCLUSIONS {
+                return (false, true, "c2pa.hash.data exceeded maximum exclusion count")
+            }
+            if doc.kind(eitem) != .Map {
+                return (false, true, "c2pa.hash.data exclusion entry is not a map")
+            }
+            let .Some(sid) = doc.get_text(eitem, raw, "start") else {
+                return (false, true, "c2pa.hash.data exclusion missing start")
+            }
+            let .Some(lid) = doc.get_text(eitem, raw, "length") else {
+                return (false, true, "c2pa.hash.data exclusion missing length")
+            }
+            let .Some(start) = doc.as_u64(sid) else {
+                return (false, true, "c2pa.hash.data exclusion start is not unsigned")
+            }
+            let .Some(length) = doc.as_u64(lid) else {
+                return (false, true, "c2pa.hash.data exclusion length is not unsigned")
+            }
+            if start > image_bytes.len() || length > image_bytes.len() - start {
+                return (false, true, "c2pa.hash.data exclusion range out of bounds")
+            }
+            exclusions.push(ByteRange { start, length })
+        }
+    }
+
+    // Sort and merge exclusions
+    exclusions.sort_by { a, b => a.start.cmp(b.start) }
+    let merged: Vec<ByteRange> = []
+    for ex in exclusions {
+        if ex.length == 0 {
+            continue
+        }
+        if !merged.is_empty() {
+            let last_idx = merged.len() - 1
+            let last = merged[last_idx]
+            let last_end = last.start + last.length
+            let ex_end = ex.start + ex.length
+            if ex.start <= last_end {
+                let new_end = if ex_end > last_end { ex_end } else { last_end }
+                merged[last_idx] = ByteRange { start: last.start, length: new_end - last.start }
+                continue
+            }
+        }
+        merged.push(ex)
+    }
+
+    // Verify all JUMBF container segments are covered by exclusions and non-excluded bytes exist
+    for ce in container_exclusions {
+        let ce_end = ce.start + ce.length
+        let covered = for me in merged {
+            if me.start <= ce.start && (me.start + me.length) >= ce_end {
+                break true
+            }
+        } else {
+            false
+        }
+        if !covered {
+            return (false, false, "c2pa.hash.data exclusions do not cover embedded JUMBF container segment")
+        }
+    }
+
+    let excluded_total: u64 = 0
+    for me in merged {
+        excluded_total += me.length
+    }
+    if excluded_total >= image_bytes.len() {
+        return (false, true, "c2pa.hash.data excludes entire asset")
+    }
+
+    let computed_opt = hash_excluded_image_bytes(alg, image_bytes, merged)
+    let .Some(computed) = computed_opt else {
+        return (false, true, "Unsupported digest algorithm in c2pa.hash.data")
+    }
+    if std.crypto.ct_eq(computed, expected_hash) {
+        (true, false, "Verified asset byte-range hash ($alg)")
+    } else {
+        (false, false, "Asset byte-range hash mismatch ($alg)")
+    }
+}
+
+priv fn hash_excluded_image_bytes(alg: str, image_bytes: [u8], merged_exclusions: [ByteRange]) -> Option<Vec<u8>> {
+    let lower = std.text.ascii_lower_str(alg)
+    if lower == "sha256" || lower == "sha-256" || lower == "" {
+        let h = std.crypto.Sha256.new()
+        let cur: u64 = 0
+        for ex in merged_exclusions {
+            if ex.start > cur {
+                h.update(image_bytes[cur..ex.start])
+            }
+            let ex_end = ex.start + ex.length
+            if ex_end > cur {
+                cur = ex_end
+            }
+        }
+        if cur < image_bytes.len() {
+            h.update(image_bytes[cur..])
+        }
+        let digest = h.finish()
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_bytes(digest)
+        return .Some(out.into_vec())
+    }
+    if lower == "sha384" || lower == "sha-384" {
+        let h = std.crypto.Sha384.new()
+        let cur: u64 = 0
+        for ex in merged_exclusions {
+            if ex.start > cur {
+                h.update(image_bytes[cur..ex.start])
+            }
+            let ex_end = ex.start + ex.length
+            if ex_end > cur {
+                cur = ex_end
+            }
+        }
+        if cur < image_bytes.len() {
+            h.update(image_bytes[cur..])
+        }
+        let digest = h.finish()
+        let out = std.bytes.Bytes.with_capacity(48)
+        out.push_bytes(digest)
+        return .Some(out.into_vec())
+    }
+    if lower == "sha512" || lower == "sha-512" {
+        let h = std.crypto.Sha512.new()
+        let cur: u64 = 0
+        for ex in merged_exclusions {
+            if ex.start > cur {
+                h.update(image_bytes[cur..ex.start])
+            }
+            let ex_end = ex.start + ex.length
+            if ex_end > cur {
+                cur = ex_end
+            }
+        }
+        if cur < image_bytes.len() {
+            h.update(image_bytes[cur..])
+        }
+        let digest = h.finish()
+        let out = std.bytes.Bytes.with_capacity(64)
+        out.push_bytes(digest)
+        return .Some(out.into_vec())
+    }
+    .None
+}
+
+priv fn verify_bmff_hash_cbor(
+    raw: [u8],
+    default_alg: str,
+    image_bytes: [u8],
+    container_exclusions: [ByteRange]
+) -> (bool, bool, str) {
+    let doc_opt: Option<cbor.Doc> = try { .Some(cbor.Doc.parse_with(raw, cbor_safe_opts())?) } catch {
+        cbor.Error { at: _, fault: _ } => .None
+    }
+    let .Some(doc) = doc_opt else {
+        return (false, true, "Malformed CBOR in c2pa.hash.bmff.v2")
+    }
+    let root = doc.root()
+    if doc.kind(root) != .Map {
+        return (false, true, "c2pa.hash.bmff.v2 root is not a CBOR map")
+    }
+    if doc.get_text(root, raw, "merkle") is .Some(mid) && doc.kind(mid) != .Null {
+        return (false, true, "Chunked merkle BMFF hashing is not supported by this local verifier")
+    }
+    let alg = if doc.get_text(root, raw, "alg") is .Some(aid) {
+        doc.as_str(aid, raw) ?? default_alg.clone()
+    } else {
+        default_alg.clone()
+    }
+    let .Some(hash_id) = doc.get_text(root, raw, "hash") else {
+        return (false, true, "c2pa.hash.bmff.v2 missing top-level hash digest")
+    }
+    let .Some(expected_hash) = doc.as_bytes(hash_id, raw) else {
+        return (false, true, "c2pa.hash.bmff.v2 hash is not bytes")
+    }
+    if expected_hash.is_empty() {
+        return (false, true, "c2pa.hash.bmff.v2 hash is empty")
+    }
+
+    // Collect excluded top-level xpaths with optional `data` byte-match filters;
+    // reject unsupported partial `subset` / `version` / `flags` filters instead of over-excluding.
+    let exclusion_rules: Vec<BmffExclusionRule> = []
+    if doc.get_text(root, raw, "exclusions") is .Some(earr) {
+        if doc.kind(earr) != .Array {
+            return (false, true, "c2pa.hash.bmff.v2 exclusions is not an array")
+        }
+        let it = doc.array_iter(earr)
+        while it.next(doc) is .Some(eitem) {
+            if exclusion_rules.len() >= MAX_EXCLUSIONS {
+                return (false, true, "c2pa.hash.bmff.v2 exceeded maximum exclusion count")
+            }
+            if doc.kind(eitem) != .Map {
+                return (false, true, "c2pa.hash.bmff.v2 exclusion entry is not a map")
+            }
+            if doc.get_text(eitem, raw, "subset") is .Some(sid) && doc.kind(sid) != .Null {
+                return (false, true, "Unsupported BMFF subset exclusion in c2pa.hash.bmff.v2")
+            }
+            if doc.get_text(eitem, raw, "version") is .Some(vid) && doc.kind(vid) != .Null {
+                return (false, true, "Unsupported BMFF version filter in c2pa.hash.bmff.v2")
+            }
+            if doc.get_text(eitem, raw, "flags") is .Some(fid) && doc.kind(fid) != .Null {
+                return (false, true, "Unsupported BMFF flags filter in c2pa.hash.bmff.v2")
+            }
+            let .Some(xid) = doc.get_text(eitem, raw, "xpath") else {
+                return (false, true, "c2pa.hash.bmff.v2 exclusion missing xpath")
+            }
+            let .Some(xp) = doc.as_str(xid, raw) else {
+                return (false, true, "c2pa.hash.bmff.v2 exclusion xpath is not text")
+            }
+            let filters: Vec<BmffDataFilter> = []
+            if doc.get_text(eitem, raw, "data") is .Some(darr) && doc.kind(darr) != .Null {
+                if doc.kind(darr) != .Array {
+                    return (false, true, "c2pa.hash.bmff.v2 exclusion data filter is not an array")
+                }
+                let dit = doc.array_iter(darr)
+                while dit.next(doc) is .Some(ditem) {
+                    if doc.kind(ditem) != .Map {
+                        return (false, true, "c2pa.hash.bmff.v2 data filter entry is not a map")
+                    }
+                    let .Some(oid) = doc.get_text(ditem, raw, "offset") else {
+                        return (false, true, "c2pa.hash.bmff.v2 data filter missing offset")
+                    }
+                    let .Some(vid) = doc.get_text(ditem, raw, "value") else {
+                        return (false, true, "c2pa.hash.bmff.v2 data filter missing value")
+                    }
+                    let .Some(off) = doc.as_u64(oid) else {
+                        return (false, true, "c2pa.hash.bmff.v2 data filter offset is not unsigned")
+                    }
+                    let .Some(val_slice) = doc.as_bytes(vid, raw) else {
+                        return (false, true, "c2pa.hash.bmff.v2 data filter value is not bytes")
+                    }
+                    let vb = std.bytes.Bytes.with_capacity(val_slice.len())
+                    vb.push_bytes(val_slice)
+                    filters.push(BmffDataFilter { offset: off, value: vb.into_vec() })
+                }
+            }
+            exclusion_rules.push(BmffExclusionRule { xpath: xp, data_filters: move filters })
+        }
+    }
+
+    // Walk top-level ISOBMFF boxes and hash included boxes with their 8-byte BE file offset prefix (C2PA BMFF v2)
+    let included = std.bytes.Bytes.new()
+    let excluded_boxes: Vec<ByteRange> = []
+    let included_box_bytes: u64 = 0
+    let pos: u64 = 0
+    let box_count: u64 = 0
+    while pos + 8 <= image_bytes.len() && box_count < MAX_CONTAINER_SEGMENTS {
+        box_count += 1
+        let size32 = std.bytes.load_u32_be(image_bytes, pos).to_u64()
+        let btype_slice = image_bytes[(pos + 4)..(pos + 8)]
+        let hdr_len: u64 = 8
+        let box_len: u64 = if size32 == 1 {
+            if pos + 16 > image_bytes.len() {
+                return (false, true, "Truncated ISOBMFF box during BMFF hash check")
+            }
+            hdr_len = 16
+            std.bytes.load_u64_be(image_bytes, pos + 8)
+        } else if size32 == 0 {
+            image_bytes.len() - pos
+        } else {
+            size32
+        }
+        if box_len < hdr_len || box_len > image_bytes.len() - pos {
+            return (false, true, "Invalid ISOBMFF box size during BMFF hash check")
+        }
+        let btype_str = std.text.from_utf8_lossy(btype_slice)
+        let xpath = "/$btype_str"
+        let box_bytes = image_bytes[pos..(pos + box_len)]
+        let is_excluded = for rule in exclusion_rules {
+            if rule.xpath == xpath && bmff_data_filters_match(box_bytes, rule.data_filters) {
+                break true
+            }
+        } else {
+            false
+        }
+        if is_excluded {
+            excluded_boxes.push(ByteRange { start: pos, length: box_len })
+        } else {
+            included.push_u64_be(pos)
+            included.push_bytes(box_bytes)
+            included_box_bytes += box_len
+        }
+        pos += box_len
+    }
+
+    if pos != image_bytes.len() {
+        return (false, true, "Trailing unparsed bytes outside ISOBMFF boxes during BMFF hash check")
+    }
+    if included_box_bytes == 0 {
+        return (false, true, "c2pa.hash.bmff.v2 excludes entire asset")
+    }
+    // Verify embedded C2PA container uuid box(es) are covered by BMFF exclusions
+    for ce in container_exclusions {
+        let ce_end = ce.start + ce.length
+        let covered = for eb in excluded_boxes {
+            if eb.start <= ce.start && (eb.start + eb.length) >= ce_end {
+                break true
+            }
+        } else {
+            false
+        }
+        if !covered {
+            return (false, false, "c2pa.hash.bmff.v2 exclusions do not cover embedded JUMBF uuid box")
+        }
+    }
+
+    let computed_opt = hash_bytes_with_alg(alg, included.view_of())
+    let .Some(computed) = computed_opt else {
+        return (false, true, "Unsupported digest algorithm in c2pa.hash.bmff.v2")
+    }
+    if std.crypto.ct_eq(computed, expected_hash) {
+        (true, false, "Verified BMFF box hash ($alg)")
+    } else {
+        (false, false, "BMFF box hash mismatch ($alg)")
+    }
+}
+
+priv fn bmff_data_filters_match(box_bytes: [u8], filters: [BmffDataFilter]) -> bool {
+    for f in filters {
+        if f.offset > box_bytes.len() || f.value.len() > box_bytes.len() - f.offset {
+            return false
+        }
+        if !std.bytes.eq(box_bytes[f.offset..(f.offset + f.value.len())], f.value) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_ingredient_cbor(raw: [u8]) -> Option<IngredientRef> {
+    let doc_opt: Option<cbor.Doc> = try { .Some(cbor.Doc.parse_with(raw, cbor_safe_opts())?) } catch {
+        cbor.Error { at: _, fault: _ } => .None
+    }
+    let .Some(doc) = doc_opt else { return .None }
+    let root = doc.root()
+    if doc.kind(root) != .Map {
+        return .None
+    }
+    let ing = IngredientRef {}
+    if doc.get_text(root, raw, "dc:title") is .Some(tid) {
+        ing.title = doc.as_str(tid, raw)
+    } else if doc.get_text(root, raw, "title") is .Some(tid2) {
+        ing.title = doc.as_str(tid2, raw)
+    }
+    if doc.get_text(root, raw, "relationship") is .Some(rid) {
+        ing.relationship = doc.as_str(rid, raw)
+    }
+    if doc.get_text(root, raw, "digitalSourceType") is .Some(dst) {
+        ing.digital_source_type = doc.as_str(dst, raw)
+    }
+    // Check c2pa_manifest / active_manifest references
+    if doc.get_text(root, raw, "active_manifest") is .Some(amid) {
+        if doc.as_str(amid, raw) is .Some(s) && !s.is_empty() {
+            ing.active_manifest_label = .Some(s)
+        }
+    } else if doc.get_text(root, raw, "c2pa_manifest") is .Some(cmid) {
+        if doc.kind(cmid) == .Map {
+            if doc.get_text(cmid, raw, "url") is .Some(uid) {
+                if doc.as_str(uid, raw) is .Some(u) {
+                    if extract_manifest_label_from_uri(u) is .Some(mlbl) {
+                        ing.active_manifest_label = .Some(mlbl)
+                    } else {
+                        ing.has_opaque_ref = true
+                    }
+                }
+            } else {
+                ing.has_opaque_ref = true
+            }
+        } else if doc.kind(cmid) != .Null {
+            ing.has_opaque_ref = true
+        }
+    }
+    if doc.get_text(root, raw, "manifest_data") is .Some(mdid) && doc.kind(mdid) != .Null {
+        ing.has_opaque_ref = true
+    }
+    if doc.get_text(root, raw, "validation_results") is .Some(vrid) && doc.kind(vrid) != .Null {
+        if ing.active_manifest_label is .None {
+            ing.has_opaque_ref = true
+        }
+    }
+    .Some(move ing)
+}
+
+priv fn summarize_creative_work(raw: [u8], content_type: [u8; 4]) -> str {
+    if box_type_eq(content_type, b"json") {
+        let cur = std.json.Cursor.new(raw)
+        let author_opt: Option<str> = try { extract_json_creative_work_author(cur)? } catch {
+            std.json.Bad { at: _, field: _, expected: _, found: _ } => .None
+        }
+        if author_opt is .Some(a) && !a.is_empty() {
+            return "Schema.org CreativeWork (author: $a)"
+        }
+        return "Schema.org CreativeWork (JSON)"
+    }
+    "Schema.org CreativeWork"
+}
+
+priv fn extract_json_creative_work_author(cur: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let auth_opt = cur.opt_field("author")?
+    let .Some(auth) = auth_opt else { return .None }
+    let k = auth.kind()?
+    if k == .Array {
+        let it = auth
+        if it.next_elem()? is .Some(first) {
+            return first.opt_str("name")?
+        }
+    } else if k == .Object {
+        return auth.opt_str("name")?
+    } else if k == .Str {
+        return .Some(auth.as_str()?)
+    }
+    .None
+}
+
+priv fn summarize_iptc_metadata(raw: [u8], content_type: [u8; 4]) -> str {
+    if box_type_eq(content_type, b"json") {
+        let cur = std.json.Cursor.new(raw)
+        let dst_opt: Option<str> = try { cur.opt_str("Iptc4xmpExt:DigitalSourceType")? } catch {
+            std.json.Bad { at: _, field: _, expected: _, found: _ } => .None
+        }
+        if dst_opt is .Some(d) && !d.is_empty() {
+            return "IPTC photo metadata (DigitalSourceType present)"
+        }
+        return "IPTC photo metadata (JSON)"
+    }
+    "IPTC photo metadata"
+}
+
+priv fn find_manifest_by_label(manifests: [ParsedManifestData], label: str) -> Option<u64> {
+    for i in 0..manifests.len() {
+        if manifests[i].label is .Some(ml) && ml == label {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn resolve_ingredients(
+    active_label: Option<str>,
+    active_refs: [IngredientRef],
+    all_manifests: [ParsedManifestData]
+) -> IngredientResolution {
+    let res = IngredientResolution {}
+
+    for ing_idx in 0..active_refs.len() {
+        let ing = active_refs[ing_idx]
+        if ing.active_manifest_label is .Some(ref_label) {
+            if find_manifest_by_label(all_manifests, ref_label) is .None {
+                res.history_is_partial = true
+                res.ingredients.push(prov_types.C2paIngredient {
+                    title: ing.title.clone()
+                    relationship: ing.relationship.clone()
+                    digital_source_type: .None
+                    ai_related: false
+                })
+                continue
+            }
+
+            let visited: Vec<str> = []
+            if active_label is .Some(al) {
+                visited.push(al.clone())
+            }
+            let first_ai_dst: Option<str> = .None
+            let seen_paths: Vec<str> = []
+            walk_ancestor_manifest(
+                ref_label,
+                1,
+                ing_idx,
+                all_manifests,
+                mut visited,
+                mut first_ai_dst,
+                mut seen_paths,
+                mut res.ingredient_findings,
+                mut res.history_is_partial
+            )
+            let is_ai = first_ai_dst is .Some(_)
+            res.ingredients.push(prov_types.C2paIngredient {
+                title: ing.title.clone()
+                relationship: ing.relationship.clone()
+                digital_source_type: first_ai_dst
+                ai_related: is_ai
+            })
+            continue
+        }
+
+        if ing.has_opaque_ref {
+            res.history_is_partial = true
+            res.ingredients.push(prov_types.C2paIngredient {
+                title: ing.title.clone()
+                relationship: ing.relationship.clone()
+                digital_source_type: .None
+                ai_related: false
+            })
+            continue
+        }
+
+        let is_ai = if ing.digital_source_type is .Some(dst) {
+            is_ai_source_uri(dst)
+        } else {
+            false
+        }
+        res.ingredients.push(prov_types.C2paIngredient {
+            title: ing.title.clone()
+            relationship: ing.relationship.clone()
+            digital_source_type: ing.digital_source_type.clone()
+            ai_related: is_ai
+        })
+        if is_ai {
+            res.ingredient_findings.push(IngredientFindingEntry {
+                field_path: "c2pa.ingredients[$ing_idx].digitalSourceType"
+                summary: "The signed record identifies an AI-related source ingredient; that does not establish the whole image was AI-generated."
+            })
+        }
+    }
+
+    res
+}
+
+priv fn vec_contains_str(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn walk_ancestor_manifest(
+    manifest_label: str,
+    depth: u64,
+    ing_idx: u64,
+    all_manifests: [ParsedManifestData],
+    mut visited: Vec<str>,
+    mut first_ai_dst: Option<str>,
+    mut seen_paths: Vec<str>,
+    mut findings: Vec<IngredientFindingEntry>,
+    mut history_is_partial: bool
+) {
+    if depth > MAX_INGREDIENT_DEPTH || vec_contains_str(visited, manifest_label) {
+        return
+    }
+    let .Some(midx) = find_manifest_by_label(all_manifests, manifest_label) else {
+        history_is_partial = true
+        return
+    }
+    visited.push(manifest_label.clone())
+    let ancestor = all_manifests[midx]
+
+    for aidx in 0..ancestor.actions.len() {
+        let act = ancestor.actions[aidx]
+        if !act.ai_related {
+            continue
+        }
+        let .Some(dst) = act.digital_source_type else { continue }
+        if first_ai_dst is .None {
+            first_ai_dst = .Some(dst.clone())
+        }
+        let fp = "c2pa.ingredients[$ing_idx]->manifest.actions[$aidx].digitalSourceType"
+        if !vec_contains_str(seen_paths, fp) {
+            seen_paths.push(fp.clone())
+            let summary = if act.scope == .Generation {
+                "An embedded source ingredient's signed record declares AI generation; that does not establish the whole image was AI-generated."
+            } else {
+                "An embedded source ingredient's signed record declares AI-assisted editing; that does not establish the whole image was AI-generated."
+            }
+            findings.push(IngredientFindingEntry { field_path: fp, summary })
+        }
+    }
+
+    if depth >= MAX_INGREDIENT_DEPTH {
+        return
+    }
+    for child_ing in ancestor.ingredient_refs {
+        if child_ing.active_manifest_label is .Some(child_lbl) {
+            if find_manifest_by_label(all_manifests, child_lbl) is .Some(_) {
+                walk_ancestor_manifest(
+                    child_lbl,
+                    depth + 1,
+                    ing_idx,
+                    all_manifests,
+                    mut visited,
+                    mut first_ai_dst,
+                    mut seen_paths,
+                    mut findings,
+                    mut history_is_partial
+                )
+            } else {
+                history_is_partial = true
+            }
+        } else if child_ing.has_opaque_ref {
+            history_is_partial = true
+        }
+    }
+}

@@ -1,0 +1,526 @@
+namespace prov_formats
+
+/// Standard ITU-T T.81 (ISO/IEC 10918-1) Annex K.1 luminance quantization table (natural 8x8 order).
+pub const ANNEX_K_LUMINANCE: [u16; 64] = [
+    16u16, 11u16, 10u16, 16u16, 24u16, 40u16, 51u16, 61u16,
+    12u16, 12u16, 14u16, 19u16, 26u16, 58u16, 60u16, 55u16,
+    14u16, 13u16, 16u16, 24u16, 40u16, 57u16, 69u16, 56u16,
+    14u16, 17u16, 22u16, 29u16, 51u16, 87u16, 80u16, 62u16,
+    18u16, 22u16, 37u16, 56u16, 68u16, 109u16, 103u16, 77u16,
+    24u16, 35u16, 55u16, 64u16, 81u16, 104u16, 113u16, 92u16,
+    49u16, 64u16, 78u16, 87u16, 103u16, 121u16, 120u16, 101u16,
+    72u16, 92u16, 95u16, 98u16, 112u16, 100u16, 103u16, 99u16,
+]
+
+/// Standard ITU-T T.81 (ISO/IEC 10918-1) Annex K.2 chrominance quantization table (natural 8x8 order).
+pub const ANNEX_K_CHROMINANCE: [u16; 64] = [
+    17u16, 18u16, 24u16, 47u16, 99u16, 99u16, 99u16, 99u16,
+    18u16, 21u16, 26u16, 66u16, 99u16, 99u16, 99u16, 99u16,
+    24u16, 26u16, 56u16, 99u16, 99u16, 99u16, 99u16, 99u16,
+    47u16, 66u16, 99u16, 99u16, 99u16, 99u16, 99u16, 99u16,
+    99u16, 99u16, 99u16, 99u16, 99u16, 99u16, 99u16, 99u16,
+    99u16, 99u16, 99u16, 99u16, 99u16, 99u16, 99u16, 99u16,
+    99u16, 99u16, 99u16, 99u16, 99u16, 99u16, 99u16, 99u16,
+    99u16, 99u16, 99u16, 99u16, 99u16, 99u16, 99u16, 99u16,
+]
+
+/// Maps JPEG zigzag scan index k (0..63) to natural row-major 8x8 index r*8 + c.
+pub const JPEG_ZIGZAG_TO_NATURAL: [u64; 64] = [
+    0u64, 1u64, 8u64, 16u64, 9u64, 2u64, 3u64, 10u64,
+    17u64, 24u64, 32u64, 25u64, 18u64, 11u64, 4u64, 5u64,
+    12u64, 19u64, 26u64, 33u64, 40u64, 48u64, 41u64, 34u64,
+    27u64, 20u64, 13u64, 6u64, 7u64, 14u64, 21u64, 28u64,
+    35u64, 42u64, 49u64, 56u64, 57u64, 50u64, 43u64, 36u64,
+    29u64, 22u64, 15u64, 23u64, 30u64, 37u64, 44u64, 51u64,
+    58u64, 59u64, 52u64, 45u64, 38u64, 31u64, 39u64, 46u64,
+    53u64, 60u64, 61u64, 54u64, 47u64, 55u64, 62u64, 63u64,
+]
+
+@derive(Copy, Eq, Show)
+pub enum DqtChannel {
+    Luminance
+    Chrominance
+}
+
+priv struct ParsedDqtTable {
+    present: bool
+    precision_16: bool
+    values: [u16; 64]
+}
+
+priv fn empty_dqt_table() -> ParsedDqtTable {
+    ParsedDqtTable {
+        present: false
+        precision_16: false
+        values: [0u16; 64]
+    }
+}
+
+@derive(Copy)
+priv struct SofInfo {
+    progressive: bool
+    subsampling: prov_types.JpegSubsampling
+    luma_table_id: Option<u64>
+    chroma_table_id: Option<u64>
+}
+
+@derive(Copy)
+priv struct TableDiff {
+    mean_abs_diff: f64
+    max_abs_diff: u32
+}
+
+@derive(Copy)
+priv struct AnnexKMatch {
+    quality: u32
+    mean_abs_diff: f64
+    max_abs_diff: u32
+}
+
+pub fn ijg_scale_factor(quality: u32) -> u32 {
+    let q = if quality < 1u32 { 1u32 } else if quality > 100u32 { 100u32 } else { quality }
+    if q < 50u32 {
+        5000u32 / q
+    } else {
+        200u32 - q * 2u32
+    }
+}
+
+pub fn build_standard_quant_table(channel: DqtChannel, quality: u32, force_baseline: bool) -> [u16; 64] {
+    let scale = ijg_scale_factor(quality)
+    let max_val: u32 = if force_baseline { 255u32 } else { 32767u32 }
+    let out: [u16; 64] = [0u16; 64]
+    for i in 0u64..64u64 {
+        let base = match channel {
+            .Luminance => ANNEX_K_LUMINANCE[i].to_u32()
+            .Chrominance => ANNEX_K_CHROMINANCE[i].to_u32()
+        }
+        let val = (base * scale + 50u32) / 100u32
+        let clamped = if val < 1u32 { 1u32 } else if val > max_val { max_val } else { val }
+        out[i] = clamped.to_u16()
+    }
+    out
+}
+
+priv fn compare_tables(actual: [u16; 64], reference: [u16; 64]) -> TableDiff {
+    let sum_diff: u32 = 0u32
+    let max_diff: u32 = 0u32
+    for i in 0u64..64u64 {
+        let a = actual[i].to_u32()
+        let r = reference[i].to_u32()
+        let diff = if a >= r { a - r } else { r - a }
+        sum_diff += diff
+        if diff > max_diff {
+            max_diff = diff
+        }
+    }
+    TableDiff {
+        mean_abs_diff: sum_diff.to_f64() / 64.0
+        max_abs_diff: max_diff
+    }
+}
+
+priv fn best_annex_k_match(table: ParsedDqtTable, channel: DqtChannel) -> AnnexKMatch {
+    let force_baseline = !table.precision_16
+    let best_q: u32 = 50u32
+    let best_mean: f64 = 1.0e18
+    let best_max: u32 = 1_000_000u32
+
+    for q in 1u32..=100u32 {
+        let ref_t = build_standard_quant_table(channel, q, force_baseline)
+        let d = compare_tables(table.values, ref_t)
+        if d.mean_abs_diff < best_mean || (d.mean_abs_diff == best_mean && d.max_abs_diff < best_max) {
+            best_q = q
+            best_mean = d.mean_abs_diff
+            best_max = d.max_abs_diff
+        }
+    }
+
+    AnnexKMatch {
+        quality: best_q
+        mean_abs_diff: best_mean
+        max_abs_diff: best_max
+    }
+}
+
+priv fn estimate_quality_from_ratio(values: [u16; 64]) -> u32 {
+    let all_ones = true
+    let ratios: [f64; 64] = [0.0; 64]
+    for i in 0u64..64u64 {
+        let v = values[i]
+        if v > 1u16 {
+            all_ones = false
+        }
+        ratios[i] = v.to_f64() / ANNEX_K_LUMINANCE[i].to_f64()
+    }
+    if all_ones {
+        return 100u32
+    }
+    // Insertion sort 64 ratios ascending
+    for i in 1u64..64u64 {
+        let key = ratios[i]
+        let j = i
+        while j > 0u64 && ratios[j - 1u64] > key {
+            ratios[j] = ratios[j - 1u64]
+            j -= 1u64
+        }
+        ratios[j] = key
+    }
+    let median_ratio = (ratios[31u64] + ratios[32u64]) / 2.0
+    let scale = median_ratio * 100.0
+    if scale <= 0.0 {
+        return 100u32
+    }
+    if scale <= 100.0 {
+        let q = std.f64.round(100.0 - scale / 2.0).to_i64()
+        if q < 50i64 { 50u32 } else if q > 100i64 { 100u32 } else { q.to_u32() }
+    } else {
+        let q = std.f64.round(5000.0 / scale).to_i64()
+        if q < 1i64 { 1u32 } else if q > 49i64 { 49u32 } else { q.to_u32() }
+    }
+}
+
+priv fn has_non_monotonic_quant_anomaly(values: [u16; 64]) -> bool {
+    let dc = values[0u64]
+    if dc <= 2u16 {
+        return false
+    }
+    let low_sum: u32 = 0u32
+    for k in 1u64..=6u64 {
+        low_sum += values[JPEG_ZIGZAG_TO_NATURAL[k]].to_u32()
+    }
+    let high_sum: u32 = 0u32
+    for k in 54u64..=63u64 {
+        high_sum += values[JPEG_ZIGZAG_TO_NATURAL[k]].to_u32()
+    }
+    let low_mean = low_sum.to_f64() / 6.0
+    let high_mean = high_sum.to_f64() / 10.0
+    high_mean < low_mean * 0.75 || dc.to_f64() > high_mean * 1.5
+}
+
+priv fn table_sum(values: [u16; 64]) -> u32 {
+    let total: u32 = 0u32
+    for i in 0u64..64u64 {
+        total += values[i].to_u32()
+    }
+    total
+}
+
+priv fn is_sof_marker(marker: u8) -> bool {
+    marker >= 0xc0u8 && marker <= 0xcfu8 && marker != 0xc4u8 && marker != 0xc8u8 && marker != 0xccu8
+}
+
+priv fn is_progressive_sof(marker: u8) -> bool {
+    marker == 0xc2u8 || marker == 0xc6u8 || marker == 0xcau8 || marker == 0xceu8
+}
+
+priv fn parse_dqt_segment(seg: [u8], mut tables: [ParsedDqtTable; 4]) -> bool {
+    let pos: u64 = 0u64
+    let redefined = false
+    while pos < seg.len {
+        let pq_tq = seg[pos]
+        pos += 1u64
+        let pq = (pq_tq >> 4u8) & 0x0fu8
+        let tq = (pq_tq & 0x0fu8).to_u64()
+        if (pq != 0u8 && pq != 1u8) || tq > 3u64 {
+            break
+        }
+        let entry_size: u64 = if pq == 0u8 { 1u64 } else { 2u64 }
+        let needed = 64u64 * entry_size
+        if !can_read(seg, pos, needed) {
+            break
+        }
+        let values: [u16; 64] = [0u16; 64]
+        if pq == 0u8 {
+            for k in 0u64..64u64 {
+                values[JPEG_ZIGZAG_TO_NATURAL[k]] = seg[pos + k].to_u16()
+            }
+        } else {
+            for k in 0u64..64u64 {
+                let hi = seg[pos + k * 2u64].to_u16()
+                let lo = seg[pos + k * 2u64 + 1u64].to_u16()
+                values[JPEG_ZIGZAG_TO_NATURAL[k]] = (hi << 8u16) | lo
+            }
+        }
+        pos += needed
+        if tables[tq].present {
+            redefined = true
+        }
+        tables[tq] = ParsedDqtTable {
+            present: true
+            precision_16: pq == 1u8
+            values: values
+        }
+    }
+    redefined
+}
+
+priv fn parse_sof_segment(marker: u8, seg: [u8]) -> Option<SofInfo> {
+    if seg.len < 6u64 {
+        return .None
+    }
+    let num_comp = seg[5u64].to_u64()
+    if num_comp == 0u64 || !can_read(seg, 6u64, num_comp * 3u64) {
+        return .None
+    }
+    let progressive = is_progressive_sof(marker)
+
+    let h0 = (seg[7u64] >> 4u8) & 0x0fu8
+    let v0 = seg[7u64] & 0x0fu8
+    let tq0 = seg[8u64].to_u64()
+    let chroma_tq: Option<u64> = if num_comp >= 2u64 {
+        .Some(seg[11u64].to_u64())
+    } else {
+        .None
+    }
+
+    let subsampling: prov_types.JpegSubsampling = .Unknown
+    if num_comp == 1u64 {
+        subsampling = .Grayscale
+    } else if num_comp >= 3u64 {
+        let h1 = (seg[10u64] >> 4u8) & 0x0fu8
+        let v1 = seg[10u64] & 0x0fu8
+        let h2 = (seg[13u64] >> 4u8) & 0x0fu8
+        let v2 = seg[13u64] & 0x0fu8
+        if h1 > 0u8 && v1 > 0u8 && h1 == h2 && v1 == v2 {
+            if h0 == h1 && v0 == v1 {
+                subsampling = .S444
+            } else if h0 == h1 * 2u8 && v0 == v1 {
+                subsampling = .S422
+            } else if h0 == h1 * 2u8 && v0 == v1 * 2u8 {
+                subsampling = .S420
+            }
+        }
+    }
+
+    .Some(SofInfo {
+        progressive: progressive
+        subsampling: subsampling
+        luma_table_id: .Some(tq0)
+        chroma_table_id: chroma_tq
+    })
+}
+
+pub fn jpeg_subsampling_str(s: prov_types.JpegSubsampling) -> str {
+    match s {
+        .S444 => "4:4:4"
+        .S422 => "4:2:2"
+        .S420 => "4:2:0"
+        .Grayscale => "grayscale"
+        .Unknown => "unknown"
+    }
+}
+
+pub fn jpeg_encoder_hint_str(h: prov_types.JpegEncoderHint) -> str {
+    match h {
+        .SoftwareLibjpegPillow => "software-libjpeg-pillow"
+        .HardwareCameraCustom => "hardware-camera-custom"
+        .RecompressedLowQuality => "recompressed-low-quality"
+        .Unknown => "unknown"
+    }
+}
+
+pub fn inspect_jpeg_fingerprint(bytes: [u8]) -> Option<prov_types.JpegFingerprint> {
+    if !is_jpeg_signature(bytes) {
+        return .None
+    }
+
+    let tables: [ParsedDqtTable; 4] = [
+        empty_dqt_table(),
+        empty_dqt_table(),
+        empty_dqt_table(),
+        empty_dqt_table(),
+    ]
+    let sof: Option<SofInfo> = .None
+    let has_exif_header = false
+    let redefined_dqt_id = false
+
+    let offset: u64 = 2u64
+    let segments: u64 = 0u64
+    while offset + 1u64 < bytes.len && segments < 4096u64 {
+        segments += 1u64
+        if bytes[offset] != 0xffu8 {
+            break
+        }
+        while offset < bytes.len && bytes[offset] == 0xffu8 {
+            offset += 1u64
+        }
+        if offset >= bytes.len {
+            break
+        }
+        let marker = bytes[offset]
+        offset += 1u64
+
+        if marker == 0x00u8 || marker == 0xd9u8 || marker == 0xdau8 {
+            break
+        }
+        if marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd7u8) {
+            continue
+        }
+
+        let .Some(seg_len_32) = read_u16_be(bytes, offset) else { break }
+        let seg_len = seg_len_32.to_u64()
+        if seg_len < 2u64 || !can_read(bytes, offset, seg_len) {
+            break
+        }
+        let seg = bytes[offset + 2u64..offset + seg_len]
+
+        if marker == 0xdbu8 {
+            if parse_dqt_segment(seg, mut tables) {
+                redefined_dqt_id = true
+            }
+        } else if is_sof_marker(marker) && sof.is_none() {
+            sof = parse_sof_segment(marker, seg)
+        } else if marker == 0xe1u8 && seg.len >= 14u64 && starts_with_bytes(seg, 0u64, b"Exif\x00\x00") {
+            has_exif_header = true
+        }
+
+        offset += seg_len
+    }
+
+    let dqt_count: u32 = 0u32
+    for i in 0u64..4u64 {
+        if tables[i].present {
+            dqt_count += 1u32
+        }
+    }
+
+    let subsampling: prov_types.JpegSubsampling = match sof {
+        .Some(s) => s.subsampling
+        .None => .Unknown
+    }
+    let progressive = match sof {
+        .Some(s) => s.progressive
+        .None => false
+    }
+
+    let luma_id: u64 = match sof {
+        .Some(s) => s.luma_table_id ?? 0u64
+        .None => 0u64
+    }
+    let chroma_id: u64 = match sof {
+        .Some(s) => s.chroma_table_id ?? 1u64
+        .None => 1u64
+    }
+
+    let luma_slot: Option<u64> = if luma_id < 4u64 && tables[luma_id].present {
+        .Some(luma_id)
+    } else if tables[0u64].present {
+        .Some(0u64)
+    } else {
+        .None
+    }
+
+    let .Some(l_idx) = luma_slot else {
+        return .Some(prov_types.JpegFingerprint {
+            estimated_quality: .None
+            subsampling: subsampling
+            encoder_hint: .Unknown
+            is_progressive: progressive
+            quant_table_count: dqt_count
+            luma_dqt_sum: .None
+            chroma_dqt_sum: .None
+            notes: []
+        })
+    }
+
+    let luma_sum = table_sum(tables[l_idx].values)
+
+    let chroma_slot: Option<u64> = if chroma_id != l_idx && chroma_id < 4u64 && tables[chroma_id].present {
+        .Some(chroma_id)
+    } else {
+        .None
+    }
+    let chroma_sum: Option<u32> = match chroma_slot {
+        .Some(ci) => .Some(table_sum(tables[ci].values))
+        .None => .None
+    }
+
+    let luma_match = best_annex_k_match(tables[l_idx], .Luminance)
+    let luma_matches_annex_k = luma_match.max_abs_diff <= 1u32 && luma_match.mean_abs_diff <= 0.25
+    let matches_standard_annex_k = luma_matches_annex_k
+    let quality_mismatch_between_channels = false
+    let chroma_match_opt: Option<AnnexKMatch> = .None
+
+    if chroma_slot is .Some(ci) {
+        let cm = best_annex_k_match(tables[ci], .Chrominance)
+        chroma_match_opt = .Some(cm)
+        let chroma_at_luma = compare_tables(
+            tables[ci].values,
+            build_standard_quant_table(.Chrominance, luma_match.quality, !tables[ci].precision_16),
+        )
+        let chroma_matches_same_q = chroma_at_luma.max_abs_diff <= 1u32 && chroma_at_luma.mean_abs_diff <= 0.25
+        let chroma_matches_own_q = cm.max_abs_diff <= 1u32 && cm.mean_abs_diff <= 0.25
+        matches_standard_annex_k = luma_matches_annex_k && chroma_matches_same_q
+        let q_diff = if luma_match.quality >= cm.quality {
+            luma_match.quality - cm.quality
+        } else {
+            cm.quality - luma_match.quality
+        }
+        if luma_matches_annex_k && chroma_matches_own_q && q_diff >= 10u32 {
+            quality_mismatch_between_channels = true
+        }
+    }
+
+    let estimated_quality = if matches_standard_annex_k {
+        luma_match.quality
+    } else {
+        estimate_quality_from_ratio(tables[l_idx].values)
+    }
+
+    let encoder_hint: prov_types.JpegEncoderHint = if estimated_quality <= 70u32 {
+        .RecompressedLowQuality
+    } else if matches_standard_annex_k {
+        .SoftwareLibjpegPillow
+    } else {
+        .HardwareCameraCustom
+    }
+
+    let non_monotonic_anomaly = has_non_monotonic_quant_anomaly(tables[l_idx].values) || match chroma_slot {
+        .Some(ci) => has_non_monotonic_quant_anomaly(tables[ci].values)
+        .None => false
+    }
+    let exif_with_low_quality_software = has_exif_header && matches_standard_annex_k && estimated_quality <= 75u32
+
+    let notes: Vec<str> = []
+    if matches_standard_annex_k {
+        notes.push("Quantization tables match standard IJG/Annex-K tables (estimated quality ~${estimated_quality}), typical of software encoders such as libjpeg, Pillow, Skia, or AI export pipelines.")
+    } else {
+        notes.push("Quantization tables differ from standard IJG/Annex-K tables (estimated quality ~${estimated_quality}), typical of camera hardware encoders or custom export presets.")
+    }
+
+    if (subsampling is .S444) && matches_standard_annex_k {
+        notes.push("Uses 4:4:4 chroma subsampling with standard software quantization tables, common in desktop exports and AI pipeline saves rather than typical 4:2:0 camera or social-media outputs.")
+    }
+
+    if estimated_quality <= 70u32 {
+        notes.push("Low estimated JPEG quality (~${estimated_quality}) suggests re-encoding or aggressive compression, which often strips metadata and weakens invisible watermarks.")
+    }
+
+    if progressive {
+        notes.push("Encoded as progressive JPEG (SOF2).")
+    }
+
+    if quality_mismatch_between_channels {
+        if chroma_match_opt is .Some(cm) {
+            notes.push("Luminance (~Q${luma_match.quality}) and chrominance (~Q${cm.quality}) tables match different Annex-K qualities, suggesting multi-stage re-encoding.")
+        }
+    } else if exif_with_low_quality_software {
+        notes.push("EXIF metadata is paired with low-quality standard software quantization tables, consistent with a re-encoded copy.")
+    } else if redefined_dqt_id {
+        notes.push("Multiple DQT segments redefined the same quantization table slot.")
+    } else if non_monotonic_anomaly {
+        notes.push("Quantization table entries show non-monotonic frequency inversions, suggesting custom or multi-pass re-encoding.")
+    }
+
+    .Some(prov_types.JpegFingerprint {
+        estimated_quality: .Some(estimated_quality)
+        subsampling: subsampling
+        encoder_hint: encoder_hint
+        is_progressive: progressive
+        quant_table_count: dqt_count
+        luma_dqt_sum: .Some(luma_sum)
+        chroma_dqt_sum: chroma_sum
+        notes: notes
+    })
+}

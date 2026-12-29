@@ -1,0 +1,529 @@
+namespace prov_formats
+
+pub const MAX_URL_LENGTH: u64 = 2048u64
+pub const URL_DOWNLOAD_FALLBACK_PHRASE: str = "Download it and drop the file here instead"
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum SocialPlatformId {
+    Instagram
+    X
+    Facebook
+    TikTok
+    Reddit
+    Threads
+    Pinterest
+    YouTube
+    LinkedIn
+    Bluesky
+    WhatsApp
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SocialUrlGuidance {
+    pub platform: SocialPlatformId
+    pub platform_name: str
+    pub tip: str
+    pub message: str
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum UrlValidationErrorCode {
+    Empty
+    TooLong
+    InvalidSyntax
+    InsecureScheme
+    CredentialsNotAllowed
+    NonStandardPort
+    IpLiteralNotAllowed
+    PrivateOrLocalHost
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UrlValidationError {
+    pub code: UrlValidationErrorCode
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ValidatedUrl {
+    pub normalized: str
+    pub host: str
+    pub path: str
+    pub guidance: Option<SocialUrlGuidance> = .None
+}
+
+priv struct ParsedUrlParts {
+    scheme: str
+    has_credentials: bool
+    host: str
+    port: str
+    path: str
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x61u8 && b <= 0x7au8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+priv fn is_valid_scheme(s: str) -> bool {
+    if s.is_empty() || !is_ascii_alpha(s.byte(0u64)) {
+        return false
+    }
+    for i in 1u64..s.len() {
+        let b = s.byte(i)
+        let ok = is_ascii_alpha(b) || is_ascii_digit(b) || b == 0x2bu8 || b == 0x2du8 || b == 0x2eu8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_url_parts(raw: str) -> Option<ParsedUrlParts> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    // Reject control chars and ASCII whitespace inside URL
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return .None
+        }
+    }
+
+    let scheme_sep = try { std.text.find(trimmed, "://")? } catch { std.NotFound => { return .None } }
+    if scheme_sep == 0u64 {
+        return .None
+    }
+    let scheme = ascii_lower(trimmed[0u64..scheme_sep].clone())
+    if !is_valid_scheme(scheme) {
+        return .None
+    }
+
+    let rest_start = scheme_sep + 3u64
+    let auth_end = trimmed.len()
+    for i in rest_start..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 0x2fu8 || b == 0x3fu8 || b == 0x23u8 {
+            auth_end = i
+            break
+        }
+    }
+
+    let authority = trimmed[rest_start..auth_end].clone()
+    if authority.is_empty() {
+        return .None
+    }
+
+    let path = if auth_end < trimmed.len() {
+        trimmed[auth_end..trimmed.len()].clone()
+    } else {
+        "/"
+    }
+
+    let has_credentials = false
+    let hostport = authority.clone()
+    if try { std.text.rfind(authority, "@")? } is .Ok(at_idx) {
+        has_credentials = true
+        hostport = authority[at_idx + 1u64..authority.len()].clone()
+    }
+    if hostport.is_empty() {
+        return .None
+    }
+
+    let host = ""
+    let port = ""
+    if hostport.starts_with("[") {
+        // IPv6 literal [::1] or [::1]:8080
+        let close_idx = try { std.text.find(hostport, "]")? } catch { std.NotFound => { return .None } }
+        host = hostport[0u64..close_idx + 1u64].clone()
+        if close_idx + 1u64 < hostport.len() {
+            if hostport.byte(close_idx + 1u64) != 0x3au8 {
+                return .None
+            }
+            port = hostport[close_idx + 2u64..hostport.len()].clone()
+        }
+    } else {
+        if try { std.text.find(hostport, ":")? } is .Ok(colon_idx) {
+            host = hostport[0u64..colon_idx].clone()
+            port = hostport[colon_idx + 1u64..hostport.len()].clone()
+        } else {
+            host = hostport.clone()
+        }
+    }
+
+    if host.is_empty() {
+        return .None
+    }
+
+    // Validate port digits if non-empty
+    if !port.is_empty() {
+        if port.len() > 5u64 {
+            return .None
+        }
+        let port_val: u64 = 0u64
+        for i in 0u64..port.len() {
+            let b = port.byte(i)
+            if !is_ascii_digit(b) {
+                return .None
+            }
+            port_val = port_val * 10u64 + (b - 0x30u8).to_u64()
+        }
+        if port_val > 65535u64 {
+            return .None
+        }
+    }
+
+    // Validate host characters (for non-IPv6 hosts)
+    if !host.starts_with("[") {
+        for i in 0u64..host.len() {
+            let b = host.byte(i)
+            let ok = is_ascii_alpha(b) || is_ascii_digit(b) || b == 0x2du8 || b == 0x2eu8 || b == 0x5fu8
+            if !ok {
+                return .None
+            }
+        }
+    }
+
+    .Some(ParsedUrlParts {
+        scheme: scheme
+        has_credentials: has_credentials
+        host: ascii_lower(host)
+        port: port
+        path: path
+    })
+}
+
+priv fn strip_trailing_dots(host: str) -> str {
+    let end = host.len()
+    while end > 0u64 && host.byte(end - 1u64) == 0x2eu8 {
+        end -= 1u64
+    }
+    host[0u64..end].clone()
+}
+
+priv fn is_hex_digit_byte(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8) || (b >= 0x41u8 && b <= 0x46u8) || (b >= 0x61u8 && b <= 0x66u8)
+}
+
+priv fn is_numeric_ip_label(label: str) -> bool {
+    if label.is_empty() {
+        return false
+    }
+    // Hex form: 0x... / 0X...
+    if label.len() >= 3u64 && label.byte(0u64) == 0x30u8 && (label.byte(1u64) == 0x78u8 || label.byte(1u64) == 0x58u8) {
+        return for i in 2u64..label.len() {
+            if !is_hex_digit_byte(label.byte(i)) {
+                break false
+            }
+        } else {
+            true
+        }
+    }
+    // Decimal or octal digits only
+    for i in 0u64..label.len() {
+        if !is_ascii_digit(label.byte(i)) {
+            return false
+        }
+    } else {
+        true
+    }
+}
+
+priv fn is_ipv4_or_numeric_host(host: str) -> bool {
+    if host.is_empty() {
+        return false
+    }
+    let parts = host.split(".")
+    if parts.is_empty() {
+        return false
+    }
+    // Reject if EVERY label is a decimal/octal/hex integer (catches 127.0.0.1, 127.1,
+    // 127.0.1, 0177.0.0.1, 0x7f.0.0.1, 2130706433, 0x7f000001).
+    let all_numeric = for part in parts {
+        if !is_numeric_ip_label(part) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_numeric {
+        return true
+    }
+    // Also reject any host whose final TLD label is purely numeric or 0x-hex
+    // (no valid public DNS TLD is numeric).
+    let last = parts[parts.len() - 1u64]
+    is_numeric_ip_label(last)
+}
+
+priv fn is_ip_literal(hostname: str) -> bool {
+    let host = strip_trailing_dots(ascii_lower(hostname))
+    if host.starts_with("[") || host.contains(":") {
+        return true
+    }
+    is_ipv4_or_numeric_host(host)
+}
+
+priv fn is_private_or_local_host(hostname: str) -> bool {
+    let host = strip_trailing_dots(ascii_lower(hostname))
+    if host.is_empty() || host == "localhost" || host == "0.0.0.0" || host == "::1" {
+        return true
+    }
+    if host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") ||
+       host.ends_with(".lan") || host.ends_with(".home.arpa") || host.ends_with(".test") ||
+       host.ends_with(".invalid") || host.ends_with(".example") {
+        return true
+    }
+    if !host.contains(".") {
+        return true
+    }
+    if host.starts_with(".") || host.contains("..") {
+        return true
+    }
+    false
+}
+
+priv fn is_two_lower_letters(s: str) -> bool {
+    if s.len() != 2u64 {
+        return false
+    }
+    let a = s.byte(0u64)
+    let b = s.byte(1u64)
+    a >= 0x61u8 && a <= 0x7au8 && b >= 0x61u8 && b <= 0x7au8
+}
+
+priv fn matches_pinterest_host(host: str) -> bool {
+    if host == "pin.it" || host == "www.pin.it" {
+        return true
+    }
+    let rest = host.clone()
+    if try { std.text.strip_prefix(host, "www.")? } is .Ok(stripped) {
+        rest = stripped
+    } else if try { std.text.strip_prefix(host, "m.")? } is .Ok(stripped) {
+        rest = stripped
+    } else if host.len() > 3u64 && host.byte(2u64) == 0x2eu8 && is_two_lower_letters(host[0u64..2u64].clone()) {
+        rest = host[3u64..host.len()].clone()
+    }
+    rest == "pinterest.com" || rest == "pinterest.co.uk" || rest == "pinterest.com.au" ||
+    rest == "pinterest.ca" || rest == "pinterest.de" || rest == "pinterest.fr" ||
+    rest == "pinterest.jp" || rest == "pinterest.es" || rest == "pinterest.it" ||
+    rest == "pinterest.nz" || rest == "pinterest.ie" || rest == "pinterest.pt" ||
+    rest == "pinterest.nl" || rest == "pinterest.se" || rest == "pinterest.ch" ||
+    rest == "pinterest.at" || rest == "pinterest.dk" || rest == "pinterest.mx" ||
+    rest == "pinterest.cl" || rest == "pinterest.ph" || rest == "pinterest.kr" ||
+    rest == "pinterest.info"
+}
+
+priv fn matches_linkedin_host(host: str) -> bool {
+    if host == "lnkd.in" || host == "www.lnkd.in" || host == "linkedin.com" ||
+       host == "www.linkedin.com" || host == "m.linkedin.com" {
+        return true
+    }
+    if host.len() == 15u64 && host.ends_with(".linkedin.com") {
+        return is_two_lower_letters(host[0u64..2u64].clone())
+    }
+    false
+}
+
+priv fn make_guidance(platform: SocialPlatformId, name: str, lead: str, tip: str) -> SocialUrlGuidance {
+    SocialUrlGuidance {
+        platform: platform
+        platform_name: name.clone()
+        tip: tip.clone()
+        message: "${lead} ${tip} ${URL_DOWNLOAD_FALLBACK_PHRASE}."
+    }
+}
+
+priv fn social_guidance_for_host(raw_host: str) -> Option<SocialUrlGuidance> {
+    let host = strip_trailing_dots(ascii_lower(raw_host))
+
+    if host == "instagram.com" || host == "www.instagram.com" || host == "m.instagram.com" ||
+       host == "l.instagram.com" || host == "instagr.am" || host == "www.instagr.am" {
+        return .Some(make_guidance(
+            .Instagram,
+            "Instagram",
+            "Instagram links point to a post page, not the image file itself.",
+            "Open the post in Instagram and save the photo (or take a screenshot if Instagram won't let you save it).",
+        ))
+    }
+
+    if host == "x.com" || host == "www.x.com" || host == "mobile.x.com" ||
+       host == "twitter.com" || host == "www.twitter.com" || host == "mobile.twitter.com" ||
+       host == "m.twitter.com" || host == "t.co" {
+        return .Some(make_guidance(
+            .X,
+            "X (Twitter)",
+            "X (Twitter) links point to a post page rather than the image file.",
+            "Open the post, tap or right-click the image, and choose Save image.",
+        ))
+    }
+
+    if host == "facebook.com" || host == "www.facebook.com" || host == "m.facebook.com" ||
+       host == "mbasic.facebook.com" || host == "web.facebook.com" || host == "l.facebook.com" ||
+       host == "lm.facebook.com" || host == "fb.com" || host == "www.fb.com" ||
+       host == "fb.watch" || host == "www.fb.watch" {
+        return .Some(make_guidance(
+            .Facebook,
+            "Facebook",
+            "Facebook links point to a post page rather than the image file.",
+            "Open the photo full size on Facebook, then choose Download or Save image.",
+        ))
+    }
+
+    if host == "tiktok.com" || host == "www.tiktok.com" || host == "m.tiktok.com" ||
+       host == "vm.tiktok.com" || host == "vt.tiktok.com" {
+        return .Some(make_guidance(
+            .TikTok,
+            "TikTok",
+            "TikTok links point to a post or video page rather than a still image file.",
+            "Save the photo from the post (or pause on a video frame and save a screenshot).",
+        ))
+    }
+
+    if host == "reddit.com" || host == "www.reddit.com" || host == "old.reddit.com" ||
+       host == "new.reddit.com" || host == "m.reddit.com" || host == "np.reddit.com" ||
+       host == "sh.reddit.com" || host == "redd.it" || host == "www.redd.it" ||
+       host == "v.redd.it" {
+        return .Some(make_guidance(
+            .Reddit,
+            "Reddit",
+            "Reddit links point to a post page rather than the image file itself.",
+            "Click or tap the image in the Reddit post to open it, then save it to your device.",
+        ))
+    }
+
+    if host == "threads.net" || host == "www.threads.net" || host == "threads.com" || host == "www.threads.com" {
+        return .Some(make_guidance(
+            .Threads,
+            "Threads",
+            "Threads links point to a post page rather than the image file.",
+            "Open the post in Threads, tap or right-click the photo, and save it to your device.",
+        ))
+    }
+
+    if matches_pinterest_host(host) {
+        return .Some(make_guidance(
+            .Pinterest,
+            "Pinterest",
+            "Pinterest links point to a pin page rather than the image file.",
+            "Open the pin on Pinterest, select the three dots (...) menu, and choose Download image.",
+        ))
+    }
+
+    if host == "youtube.com" || host == "www.youtube.com" || host == "m.youtube.com" ||
+       host == "music.youtube.com" || host == "youtu.be" || host == "www.youtu.be" {
+        return .Some(make_guidance(
+            .YouTube,
+            "YouTube",
+            "YouTube links point to a video or channel page rather than a still image file.",
+            "Pause on the frame you want and save a screenshot, or save the thumbnail image first.",
+        ))
+    }
+
+    if matches_linkedin_host(host) {
+        return .Some(make_guidance(
+            .LinkedIn,
+            "LinkedIn",
+            "LinkedIn links point to a post or profile page rather than the image file.",
+            "Open the post on LinkedIn, click or tap the image, and save it to your device.",
+        ))
+    }
+
+    if host == "bsky.app" || host == "www.bsky.app" || host == "staging.bsky.app" {
+        return .Some(make_guidance(
+            .Bluesky,
+            "Bluesky",
+            "Bluesky links point to a post page rather than the image file.",
+            "Open the post on Bluesky, click or tap the image to view it full size, and save it to your device.",
+        ))
+    }
+
+    if host == "whatsapp.com" || host == "www.whatsapp.com" || host == "web.whatsapp.com" ||
+       host == "chat.whatsapp.com" || host == "api.whatsapp.com" || host == "wa.me" ||
+       host == "www.wa.me" {
+        return .Some(make_guidance(
+            .WhatsApp,
+            "WhatsApp",
+            "WhatsApp links do not expose direct image files.",
+            "Open the chat in WhatsApp, save the photo (ask for it sent as a Document to preserve original metadata), and check that file.",
+        ))
+    }
+
+    .None
+}
+
+pub fn get_social_url_guidance(raw: str) -> Option<SocialUrlGuidance> {
+    let .Some(parts) = parse_url_parts(raw) else { return .None }
+    if parts.scheme != "https" && parts.scheme != "http" {
+        return .None
+    }
+    social_guidance_for_host(parts.host)
+}
+
+pub fn validate_image_url(raw: str) -> Result<ValidatedUrl, UrlValidationError> {
+    let value = raw.trim()
+    if value.is_empty() {
+        return .Err(UrlValidationError {
+            code: .Empty
+            message: "Paste a link to an image first."
+        })
+    }
+    if value.len() > MAX_URL_LENGTH {
+        return .Err(UrlValidationError {
+            code: .TooLong
+            message: "That link is too long."
+        })
+    }
+
+    let .Some(parts) = parse_url_parts(value) else {
+        return .Err(UrlValidationError {
+            code: .InvalidSyntax
+            message: "That doesn't look like a web link."
+        })
+    }
+
+    if parts.scheme != "https" {
+        return .Err(UrlValidationError {
+            code: .InsecureScheme
+            message: "Please use a secure HTTPS link (one that starts with https://)."
+        })
+    }
+    if parts.has_credentials {
+        return .Err(UrlValidationError {
+            code: .CredentialsNotAllowed
+            message: "That link contains a username or password, which isn't supported."
+        })
+    }
+    if !parts.port.is_empty() && parts.port != "443" {
+        return .Err(UrlValidationError {
+            code: .NonStandardPort
+            message: "That link uses a non-standard port, which isn't supported."
+        })
+    }
+    let clean_host = strip_trailing_dots(parts.host)
+    if is_ip_literal(clean_host) {
+        return .Err(UrlValidationError {
+            code: .IpLiteralNotAllowed
+            message: "That link points to a numeric address, which isn't supported."
+        })
+    }
+    if is_private_or_local_host(clean_host) {
+        return .Err(UrlValidationError {
+            code: .PrivateOrLocalHost
+            message: "That link points to a local or private address, which isn't supported."
+        })
+    }
+
+    let guidance = social_guidance_for_host(clean_host)
+    let normalized = "https://${clean_host}${parts.path}"
+    .Ok(ValidatedUrl {
+        normalized: normalized
+        host: clean_host
+        path: parts.path
+        guidance: guidance
+    })
+}

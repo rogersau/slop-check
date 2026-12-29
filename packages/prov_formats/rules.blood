@@ -1,0 +1,311 @@
+namespace prov_formats
+
+pub fn metadata_source_str(source: prov_types.MetadataSource) -> str {
+    match source {
+        .JpegExif => "jpeg-exif"
+        .JpegIptc => "jpeg-iptc"
+        .JpegXmp => "jpeg-xmp"
+        .PngText => "png-text"
+        .PngExif => "png-exif"
+        .PngXmp => "png-xmp"
+        .WebpExif => "webp-exif"
+        .WebpXmp => "webp-xmp"
+        .AvifExif => "avif-exif"
+        .AvifXmp => "avif-xmp"
+    }
+}
+
+pub fn metadata_technique(source: prov_types.MetadataSource) -> str {
+    match source {
+        .PngText => "png-text"
+        .JpegIptc => "iptc"
+        .JpegExif | .PngExif | .WebpExif | .AvifExif => "exif"
+        .JpegXmp | .PngXmp | .WebpXmp | .AvifXmp => "xmp"
+    }
+}
+
+pub fn is_prompt_field(field: str) -> bool {
+    let full = ascii_lower(field)
+    let local = local_field_name_lower(field)
+    full == "usercomment:ai-parameters" ||
+    full == "prompt:comfyui-graph" ||
+    full == "comment:novelai-params" ||
+    full == "description:midjourney-job" ||
+    local == "parameters" ||
+    local == "workflow" ||
+    local == "prompt" ||
+    local == "invokeai_metadata" ||
+    local == "invokeai_graph" ||
+    local == "sd-metadata" ||
+    local == "dream" ||
+    local == "sui_image_params" ||
+    local == "generation_data" ||
+    local == "novelai_metadata" ||
+    local == "comfyui"
+}
+
+priv struct CompiledRule {
+    id: str
+    title: str
+    category: str
+    field_matcher: regex.Matcher
+    value_matcher: Option<regex.Matcher>
+    ai_related: bool
+    scope: prov_types.FindingScope
+    capture_tool: bool
+    summary: str
+}
+
+priv fn compile_ci_pattern(pattern: str) -> Option<regex.Matcher> {
+    let opts = regex.CompileOptions {
+        unicode: true
+        budget: .Runtime
+    }
+    try {
+        .Some(regex.Matcher.compile("(?i)${pattern}", opts)?)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+}
+
+priv struct RuleSpec {
+    id: str
+    title: str
+    category: str
+    field_pat: str
+    value_pat: Option<str> = .None
+    ai_related: bool
+    scope: prov_types.FindingScope
+    capture_tool: bool
+    summary: str
+}
+
+priv fn push_rule(mut rules: Vec<CompiledRule>, spec: RuleSpec) {
+    let .Some(fm) = compile_ci_pattern(spec.field_pat) else { return }
+    let vm_opt: Option<regex.Matcher> = match spec.value_pat {
+        .None => .None
+        .Some(vp) => {
+            let .Some(vm) = compile_ci_pattern(vp) else { return }
+            .Some(vm)
+        }
+    }
+    rules.push(CompiledRule {
+        id: spec.id.clone()
+        title: spec.title.clone()
+        category: spec.category.clone()
+        field_matcher: fm
+        value_matcher: vm_opt
+        ai_related: spec.ai_related
+        scope: spec.scope
+        capture_tool: spec.capture_tool
+        summary: spec.summary.clone()
+    })
+}
+
+priv fn build_metadata_rules() -> Vec<CompiledRule> {
+    let rules: Vec<CompiledRule> = []
+
+    // 1. iptc-ai-generation
+    push_rule(mut rules, RuleSpec {
+        id: "iptc-ai-generation"
+        title: "IPTC AI generation tag"
+        category: "iptc"
+        field_pat: r#"^(?:iptcExt:)?DigitalSourceType$"#
+        value_pat: .Some(r#"\btrainedAlgorithmicMedia\b"#)
+        ai_related: true
+        scope: .Generation
+        capture_tool: false
+        summary: "Unsigned IPTC metadata declares this image as AI-generated (trainedAlgorithmicMedia). Metadata can be edited, so treat this as a clue, not proof."
+    })
+
+    // 2. iptc-ai-edit
+    push_rule(mut rules, RuleSpec {
+        id: "iptc-ai-edit"
+        title: "IPTC AI edit tag"
+        category: "iptc"
+        field_pat: r#"^(?:iptcExt:)?DigitalSourceType$"#
+        value_pat: .Some(r#"\b(?:compositeWithTrainedAlgorithmicMedia|algorithmicallyEnhanced)\b"#)
+        ai_related: true
+        scope: .Edit
+        capture_tool: false
+        summary: "Unsigned IPTC metadata declares AI-assisted editing. Metadata can be edited, so treat this as a clue, not proof."
+    })
+
+    // 3. iptc-capture
+    push_rule(mut rules, RuleSpec {
+        id: "iptc-capture"
+        title: "IPTC camera capture tag"
+        category: "iptc"
+        field_pat: r#"^(?:iptcExt:)?DigitalSourceType$"#
+        value_pat: .Some(r#"\b(?:digitalCapture|computationalCapture|compositeCapture)\b"#)
+        ai_related: false
+        scope: .Capture
+        capture_tool: false
+        summary: "Unsigned IPTC metadata declares camera or device capture. This is editable metadata, not cryptographic proof."
+    })
+
+    // 4. iptc-ai-credit-edit
+    push_rule(mut rules, RuleSpec {
+        id: "iptc-ai-credit-edit"
+        title: "IPTC AI-assisted edit credit"
+        category: "iptc"
+        field_pat: r#"^iptc:(?:Credit|Source)$"#
+        value_pat: .Some(r#"\b(?:(?:edited|modified|enhanced|retouched)\s+(?:with|by|using)\s+(?:[\w-]+\s+){0,2}(?:generative\s+)?ai|ai[-\s]+(?:edited|modified|enhanced)|compositeWithTrainedAlgorithmicMedia|algorithmicallyEnhanced)\b"#)
+        ai_related: true
+        scope: .Edit
+        capture_tool: true
+        summary: "Unsigned IPTC credit/source metadata declares AI-assisted editing. Metadata can be edited, so treat this as a clue, not proof."
+    })
+
+    // 5. iptc-ai-credit
+    push_rule(mut rules, RuleSpec {
+        id: "iptc-ai-credit"
+        title: "IPTC AI generation credit"
+        category: "iptc"
+        field_pat: r#"^iptc:(?:Credit|Source)$"#
+        value_pat: .Some(r#"\b(?:(?:made|generated|created|produced|synthesi[sz]ed|imagined)\s+(?:with|by|using)\s+(?:[\w-]+\s+){0,2}(?:generative\s+)?ai|ai[-\s]+generated|generative\s+ai|trainedAlgorithmicMedia|(?:made|generated|created)\s+(?:with|by|using)\s+(?:adobe\s+firefly|midjourney|dall[-·\s]?e|stable[-_\s]+diffusion|google\s+(?:imagen|gemini)|bing\s+image\s+creator|meta\s+ai)|adobe[\s_-]+firefly|firefly[\s._-]+(?:ai|image|gen(?:erative)?|v?[1-9]\d?(?:\.\d+)?)|google[\s_-]+(?:ai|imagen|gemini)|meta[\s_-]+ai|dall[-·\s]?e|midjourney|stable[-_\s]+diffusion|comfyui|invokeai|automatic1111|novelai|ideogram|gpt[-_\s]*image|bing[\s_-]+image[\s_-]+creator|grok[\s._-]+imagine|black[\s_-]+forest[\s_-]+labs)\b"#)
+        ai_related: true
+        scope: .Generation
+        capture_tool: true
+        summary: "Unsigned IPTC credit/source metadata declares AI generation. Metadata can be edited, so treat this as a clue, not proof."
+    })
+
+    // 6. generator-tool (MUST run before #10 edit-tool so Adobe Firefly matches #6, not #10)
+    push_rule(mut rules, RuleSpec {
+        id: "generator-tool"
+        title: "AI generator software tag"
+        category: "software"
+        field_pat: r#"^(?:Software|xmp:CreatorTool|Generator)$"#
+        value_pat: .Some(r#"\b(?:dall[-·\s]?e|midjourney|stable[-_\s]+diffusion|sdxl|comfyui|invokeai|automatic1111|novelai|adobe[\s_-]+firefly|firefly[\s._-]+(?:image|ai|gen(?:erative)?|model|v?[1-9]\d?(?:\.\d+)?)|google[\s_-]+imagen|imagen[\s._-]*(?:[1-9]\d?(?:\.\d+)?|fast|ultra)|google[\s_-]+gemini|gemini[\s._-]+(?:ai|pro|flash|ultra|nano|image|imagen|exp|live|advanced|[1-9]\d?\.\d+|[1-9]\d?[\s._-]+(?:pro|flash|ultra|nano|image|exp|live|thinking))|xai[\s_-]+grok|grok[\s._-]+(?:ai|imagine|image|aurora|[1-9]\d?(?:\.\d+)?)|leonardo[\s._-]+(?:ai|phoenix|diffusion|kino|vision)|ideogram|flux(?:[._-][1-9]\d?(?:\.\d+)*|[\s_-]+(?:[1-9]\d?(?:\.\d+)*|dev|schnell|pro|kontext|ultra|fill|canny|depth|redux|ai))|black[\s_-]+forest[\s_-]+labs|gpt[-_\s]*image|openai|recraft|playground[\s_-]*ai|krea[\s._-]+(?:ai|realtime|image|video|flux)|bria[\s._-]+(?:ai|fibo|image|diffusion)|luma[\s._-]+(?:ai|labs|dream[\s_-]+machine|photon|ray)|runway[\s._-]*(?:ml|ai|gen[-_\s]*\d+)|sora[\s._-]+(?:ai|video|image|[1-9]\d?(?:\.\d+)?)|dreamstudio|fooocus|swarmui|draw[\s_-]+things|civitai|seedream|qwen[-_\s]*image|nano[-_\s]+banana|bing[\s_-]+image[\s_-]+creator)\b"#)
+        ai_related: true
+        scope: .Generation
+        capture_tool: true
+        summary: "Hidden details in the file mention an AI image tool. These details are easy to edit, so this is only a hint."
+    })
+
+    // 7. png-parameters (redacted field presence match)
+    push_rule(mut rules, RuleSpec {
+        id: "png-parameters"
+        title: "PNG AI generation parameters"
+        category: "prompt"
+        field_pat: r#"^parameters$"#
+        ai_related: true
+        scope: .Generation
+        capture_tool: false
+        summary: "The file contains settings that AI image tools usually save. We don't show the contents."
+    })
+
+    // 8. png-workflow (redacted field presence match)
+    push_rule(mut rules, RuleSpec {
+        id: "png-workflow"
+        title: "PNG AI workflow graph"
+        category: "prompt"
+        field_pat: r#"^workflow$"#
+        ai_related: true
+        scope: .Generation
+        capture_tool: false
+        summary: "The file contains data from an AI image workflow. We don't show the contents."
+    })
+
+    // 9. ai-generator-chunk (redacted field presence match)
+    push_rule(mut rules, RuleSpec {
+        id: "ai-generator-chunk"
+        title: "AI generator metadata field"
+        category: "prompt"
+        field_pat: r#"^(?:invokeai_metadata|invokeai_graph|sd-metadata|dream|sui_image_params|generation_data|novelai_metadata|comfyui|UserComment:ai-parameters|prompt:comfyui-graph|Comment:novelai-params|Description:midjourney-job)$"#
+        ai_related: true
+        scope: .Generation
+        capture_tool: false
+        summary: "The file contains metadata fields commonly written by AI image generators. We don't show the contents."
+    })
+
+    // 10. edit-tool (non-AI edit control)
+    push_rule(mut rules, RuleSpec {
+        id: "edit-tool"
+        title: "Image editing software tag"
+        category: "software"
+        field_pat: r#"^(?:Software|xmp:CreatorTool|Generator)$"#
+        value_pat: .Some(r#"\b(?:adobe|photoshop|lightroom|capture[\s_-]+one|gimp|affinity|pixelmator|photomator|darktable|rawtherapee|canva|figma|snapseed|vsco|procreate)\b"#)
+        ai_related: false
+        scope: .Edit
+        capture_tool: true
+        summary: "Hidden details in the file mention an editing app. Editing alone doesn't mean AI was used."
+    })
+
+    // 11. unsigned-software (catch-all)
+    push_rule(mut rules, RuleSpec {
+        id: "unsigned-software"
+        title: "Unsigned software tag"
+        category: "software"
+        field_pat: r#"^(?:Software|xmp:CreatorTool|Generator)$"#
+        ai_related: false
+        scope: .Unknown
+        capture_tool: true
+        summary: "Hidden details in the file mention a software name. These details are easy to edit, so this is only a hint."
+    })
+
+    rules
+}
+
+priv fn rule_matches(rule: CompiledRule, entry: prov_types.MetadataEntry) -> bool {
+    if !regex.is_match(rule.field_matcher, entry.key) {
+        return false
+    }
+    match rule.value_matcher {
+        .None => true
+        .Some(vm) => !entry.redacted && regex.is_match(vm, entry.value)
+    }
+}
+
+pub fn evaluate_metadata_rules(entries: [prov_types.MetadataEntry]) -> (Vec<prov_types.MetadataRuleMatch>, Vec<prov_types.Finding>) {
+    let rules = build_metadata_rules()
+    let matches: Vec<prov_types.MetadataRuleMatch> = []
+    let findings: Vec<prov_types.Finding> = []
+
+    for entry in entries {
+        for rule in rules {
+            if rule_matches(rule, entry) {
+                let tool_name: Option<str> = if rule.capture_tool && !entry.redacted && !entry.value.is_empty() {
+                    .Some(entry.value.clone())
+                } else {
+                    .None
+                }
+                matches.push(prov_types.MetadataRuleMatch {
+                    rule_id: rule.id.clone()
+                    title: rule.title.clone()
+                    category: rule.category.clone()
+                    ai_signal: rule.ai_related
+                    scope: rule.scope
+                    field_path: entry.field_path.clone()
+                    tool_name: tool_name
+                    summary: rule.summary.clone()
+                })
+                findings.push(prov_types.Finding {
+                    kind: .Metadata
+                    technique: metadata_technique(entry.source)
+                    detection: .Detected
+                    validation: .NotApplicable
+                    scope: rule.scope
+                    ai_related: rule.ai_related
+                    issuer: .None
+                    model: .None
+                    generated_at: .None
+                    field_path: .Some(entry.field_path.clone())
+                    summary: rule.summary.clone()
+                })
+                break
+            }
+        }
+    }
+
+    (matches, findings)
+}
+
+pub fn metadata_findings(entries: [prov_types.MetadataEntry]) -> Vec<prov_types.Finding> {
+    let (_, findings) = evaluate_metadata_rules(entries)
+    findings
+}
+
+pub fn compiled_rule_count() -> u64 {
+    build_metadata_rules().len()
+}

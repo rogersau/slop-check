@@ -1,0 +1,378 @@
+namespace prov_forensics
+
+priv struct ScrubGoldenCase {
+    path: str
+    expected_orig: u64
+    expected_clean: u64
+    expected_removed_count: u64
+}
+
+test "scrubber: lossless scrub parity across all 30 JPEG/PNG/WebP fixtures + honest AVIF rejection" {
+    let cases: Vec<ScrubGoldenCase> = [
+        ScrubGoldenCase { path: "tests/fixtures/images/no-manifest.png", expected_orig: 12420u64, expected_clean: 12420u64, expected_removed_count: 0u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/ai-claim-test-root.png", expected_orig: 29851u64, expected_clean: 12420u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/capture-claim-test-root.png", expected_orig: 29848u64, expected_clean: 12420u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/corrupted-asset.png", expected_orig: 29851u64, expected_clean: 12420u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/contradictory-claim-test-root.png", expected_orig: 29965u64, expected_clean: 12420u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/remote-manifest.png", expected_orig: 12846u64, expected_clean: 12420u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/metadata-ai-tool.png", expected_orig: 12470u64, expected_clean: 12420u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/metadata-edit-tool.png", expected_orig: 12481u64, expected_clean: 12420u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/metadata-params.png", expected_orig: 12503u64, expected_clean: 12420u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/metadata-workflow.png", expected_orig: 12472u64, expected_clean: 12420u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/metadata-unsigned-software.png", expected_orig: 12498u64, expected_clean: 12420u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/large-dimensions.png", expected_orig: 65u64, expected_clean: 65u64, expected_removed_count: 0u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/jpeg-exif-a1111.jpg", expected_orig: 556u64, expected_clean: 314u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/jpeg-exif-comfyui-unicode.jpg", expected_orig: 757u64, expected_clean: 313u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/jpeg-iptc-ai.jpg", expected_orig: 703u64, expected_clean: 314u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/jpeg-iptc-capture.jpg", expected_orig: 694u64, expected_clean: 314u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/webp-exif-flux.webp", expected_orig: 98u64, expected_clean: 52u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/webp-xmp-iptc-ai-edit.webp", expected_orig: 430u64, expected_clean: 52u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/png-invokeai-metadata.png", expected_orig: 12554u64, expected_clean: 12420u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/png-sui-params.png", expected_orig: 12553u64, expected_clean: 12420u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/jpeg-camera-leica-gps.jpg", expected_orig: 660u64, expected_clean: 314u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/jpeg-edit-photoshop-lightroom.jpg", expected_orig: 689u64, expected_clean: 313u64, expected_removed_count: 2u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/png-retina-screenshot.png", expected_orig: 37104u64, expected_clean: 37059u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/jpeg-stripped-1080.jpg", expected_orig: 28575u64, expected_clean: 28575u64, expected_removed_count: 0u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/jpeg-iptc-ai-credit.jpg", expected_orig: 368u64, expected_clean: 314u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "tests/fixtures/images/jpeg-iptc-ai-credit-edit.jpg", expected_orig: 373u64, expected_clean: 313u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "public/examples/signed-photo.jpg", expected_orig: 178709u64, expected_clean: 49621u64, expected_removed_count: 3u64 }
+        ScrubGoldenCase { path: "public/examples/ai-metadata.webp", expected_orig: 44344u64, expected_clean: 43888u64, expected_removed_count: 1u64 }
+        ScrubGoldenCase { path: "public/examples/unmarked-ai.webp", expected_orig: 136076u64, expected_clean: 136076u64, expected_removed_count: 0u64 }
+        ScrubGoldenCase { path: "public/examples/unmarked-photo.png", expected_orig: 240512u64, expected_clean: 234741u64, expected_removed_count: 2u64 }
+    ]
+
+    provide { std.sys.SystemFs } {
+        for c in cases {
+            let bytes = std.sys.Fs.read(c.path)?
+            let out = scrub_lossless(bytes.view_of())
+            assert out.result.ok
+            assert out.result.verified_clean
+            assert out.result.original_bytes == c.expected_orig
+            assert out.result.scrubbed_bytes == c.expected_clean
+            assert out.bytes.len() == c.expected_clean
+            assert out.result.removed_blocks.len() == c.expected_removed_count
+
+            // Scrubbed output has zero GPS and zero sensitive prompts
+            let sens_after = inspect_sensitive_local(out.bytes.view_of())
+            assert sens_after.gps is .None
+            assert sens_after.prompts.is_empty()
+        }
+
+        // Verify keep_color_profile = true retains ICC on PNG with iCCP
+        let retina = std.sys.Fs.read("tests/fixtures/images/png-retina-screenshot.png")?
+        let kept = scrub_lossless_with(retina.view_of(), true)
+        assert kept.result.ok
+        assert kept.result.retained_icc
+        assert kept.result.verified_clean
+        assert kept.result.scrubbed_bytes == 37104u64
+
+        // Verify honest unsupported rejection on BOTH AVIF fixtures
+        let avif1 = std.sys.Fs.read("tests/fixtures/images/avif-exif-midjourney.avif")?
+        let res_avif1 = scrub_lossless(avif1.view_of())
+        assert !res_avif1.result.ok
+        assert res_avif1.result.format == .Some(.Avif)
+        if res_avif1.result.error is .Some(err_msg) {
+            assert err_msg.contains("AVIF")
+            assert err_msg.contains("Re-encode")
+        } else {
+            assert false
+        }
+
+        let avif2 = std.sys.Fs.read("tests/fixtures/images/avif-xmp-iptc-ai.avif")?
+        let res_avif2 = scrub_lossless(avif2.view_of())
+        assert !res_avif2.result.ok
+        assert res_avif2.result.format == .Some(.Avif)
+    }
+}
+
+test "scrubber: re-encode scrubber emits clean verified PNG and JPEG copies" {
+    provide { std.sys.SystemFs } {
+        let photo = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+        let clean_png = scrub_reencode(photo.view_of(), .Png, 92u32)
+        assert clean_png.result.ok
+        assert clean_png.result.format == .Some(.Png)
+        assert clean_png.result.verified_clean
+        assert probe_dimensions(clean_png.bytes.view_of()) == .Some((1024u32, 683u32))
+
+        let gps_jpg = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+        let clean_jpg = scrub_reencode(gps_jpg.view_of(), .Jpeg, 92u32)
+        assert clean_jpg.result.ok
+        assert clean_jpg.result.format == .Some(.Jpeg)
+        assert clean_jpg.result.verified_clean
+        let sens = inspect_sensitive_local(clean_jpg.bytes.view_of())
+        assert sens.gps is .None
+        assert sens.personal_fields.is_empty()
+    }
+}
+
+test "sensitive inspector: GPS on jpeg-camera-leica-gps.jpg and all 6 prompt fixtures match golden oracle" {
+    provide { std.sys.SystemFs } {
+        // 1. GPS fixture: Sydney (-33.868611, 151.209167)
+        let leica = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+        let leica_sens = inspect_sensitive_local(leica.view_of())
+        assert leica_sens.prompts.is_empty()
+        if leica_sens.gps is .Some(g) {
+            assert g.source == "exif"
+            assert std.f64.abs(g.latitude - (-33.868611111111115)) < 0.0001
+            assert std.f64.abs(g.longitude - 151.20916666666665) < 0.0001
+            assert format_gps_decimal(g) == "-33.868611, 151.209167"
+            assert format_gps_dms(g) == "33°52'07.0\"S, 151°12'33.0\"E"
+        } else {
+            assert false
+        }
+        // Camera / device PII also surfaced on opt-in reveal
+        assert !leica_sens.personal_fields.is_empty()
+
+        // 2. All 6 prompt fixtures
+        let f1 = std.sys.Fs.read("tests/fixtures/images/metadata-params.png")?
+        let s1 = inspect_sensitive_local(f1.view_of())
+        assert s1.gps is .None
+        assert s1.prompts.len() == 1u64
+        assert s1.prompts[0u64].label == "parameters"
+        assert s1.prompts[0u64].text.contains("steps")
+
+        let f2 = std.sys.Fs.read("tests/fixtures/images/metadata-workflow.png")?
+        let s2 = inspect_sensitive_local(f2.view_of())
+        assert s2.gps is .None
+        assert s2.prompts.len() == 1u64
+        assert s2.prompts[0u64].label == "workflow"
+        assert s2.prompts[0u64].text.contains("KSampler")
+
+        let f3 = std.sys.Fs.read("tests/fixtures/images/png-invokeai-metadata.png")?
+        let s3 = inspect_sensitive_local(f3.view_of())
+        assert s3.gps is .None
+        assert s3.prompts.len() == 1u64
+        assert s3.prompts[0u64].label == "invokeai_metadata"
+        assert s3.prompts[0u64].text.contains("SECRET_INVOKEAI_PROMPT_TOKEN")
+
+        let f4 = std.sys.Fs.read("tests/fixtures/images/png-sui-params.png")?
+        let s4 = inspect_sensitive_local(f4.view_of())
+        assert s4.gps is .None
+        assert s4.prompts.len() == 1u64
+        assert s4.prompts[0u64].label == "sui_image_params"
+        assert s4.prompts[0u64].text.contains("SECRET_SWARMUI_PROMPT_TOKEN")
+
+        let f5 = std.sys.Fs.read("tests/fixtures/images/jpeg-exif-a1111.jpg")?
+        let s5 = inspect_sensitive_local(f5.view_of())
+        assert s5.gps is .None
+        assert s5.prompts.len() == 1u64
+        assert s5.prompts[0u64].text.contains("Seed: 424242")
+
+        let f6 = std.sys.Fs.read("tests/fixtures/images/jpeg-exif-comfyui-unicode.jpg")?
+        let s6 = inspect_sensitive_local(f6.view_of())
+        assert s6.gps is .None
+        assert s6.prompts.len() == 1u64
+        assert s6.prompts[0u64].text.contains("comfy_xss")
+
+        // 3. Negative fixtures have no GPS and no prompts
+        let neg_paths: Vec<str> = [
+            "tests/fixtures/images/no-manifest.png"
+            "tests/fixtures/images/metadata-ai-tool.png"
+            "tests/fixtures/images/jpeg-stripped-1080.jpg"
+            "tests/fixtures/images/webp-exif-flux.webp"
+            "tests/fixtures/images/avif-exif-midjourney.avif"
+            "public/examples/signed-photo.jpg"
+            "public/examples/unmarked-photo.png"
+        ]
+        for p in neg_paths {
+            let bs = std.sys.Fs.read(p)?
+            let sd = inspect_sensitive_local(bs.view_of())
+            assert sd.gps is .None
+            assert sd.prompts.is_empty()
+        }
+    }
+}
+
+test "sensitive inspector: XMP GPS with altitude" {
+    // Minimal synthetic JPEG containing an APP1 XMP packet with DMS GPS + altitude
+    let xmp = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" exif:GPSLatitude=\"37,46.494N\" exif:GPSLongitude=\"122,25.164W\" exif:GPSAltitude=\"42/1\" exif:GPSAltitudeRef=\"0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" dc:creator=\"Jane Doe\"/></rdf:RDF></x:xmpmeta>"
+    let xmp_hdr = "http://ns.adobe.com/xap/1.0/"
+    let payload_len = xmp_hdr.len() + 1u64 + xmp.len()
+    let seg_len = (2u64 + payload_len).to_u16()
+    let jpg = std.bytes.Bytes.with_capacity(6u64 + seg_len.to_u64())
+    jpg.push_byte(0xFFu8)
+    jpg.push_byte(0xD8u8)
+    jpg.push_byte(0xFFu8)
+    jpg.push_byte(0xE1u8)
+    jpg.push_u16_be(seg_len)
+    jpg.push_str(xmp_hdr)
+    jpg.push_byte(0x00u8)
+    jpg.push_str(xmp)
+    jpg.push_byte(0xFFu8)
+    jpg.push_byte(0xD9u8)
+    let jpg_vec = std.bytes.Bytes.into_vec(move jpg)
+
+    let sens = inspect_sensitive_local(jpg_vec.view_of())
+    if sens.gps is .Some(g) {
+        assert g.source == "xmp"
+        assert std.f64.abs(g.latitude - 37.7749) < 0.001
+        assert std.f64.abs(g.longitude - (-122.4194)) < 0.001
+        assert g.altitude_m == .Some(42.0)
+    } else {
+        assert false
+    }
+    assert !sens.personal_fields.is_empty()
+}
+
+test "scrubber: trailing bytes, JPEG COM, and WebP VP8X flag clearing" {
+    provide { std.sys.SystemFs } {
+        // 1. WebP with XMP clears VP8X EXIF (0x08) and XMP (0x04) bits cleanly
+        let wp = std.sys.Fs.read("public/examples/ai-metadata.webp")?
+        let scrubbed_wp = scrub_lossless(wp.view_of())
+        assert scrubbed_wp.result.ok
+        assert scrubbed_wp.result.verified_clean
+        // Verify VP8X chunk (if present at offset 12) has bits 0x04 & 0x08 cleared
+        if scrubbed_wp.bytes.len() >= 21u64 && starts_with_ascii(scrubbed_wp.bytes.view_of(), 12u64, "VP8X") {
+            let flags = scrubbed_wp.bytes[20u64]
+            assert (flags & 0x0Cu8) == 0u8
+        }
+
+        // 2. JPEG with appended trailing bytes after EOI + COM comment stripped cleanly
+        let jpg_base = std.sys.Fs.read("tests/fixtures/images/jpeg-stripped-1080.jpg")?
+        let with_extra = std.bytes.Bytes.with_capacity(jpg_base.len() + 32u64)
+        // SOI
+        with_extra.push_byte(0xFFu8)
+        with_extra.push_byte(0xD8u8)
+        // COM segment: "secret comment" (14 bytes -> seg_len = 16)
+        with_extra.push_byte(0xFFu8)
+        with_extra.push_byte(0xFEu8)
+        with_extra.push_u16_be(16u16)
+        with_extra.push_str("secret comment")
+        // Remainder of JPEG
+        with_extra.push_bytes(jpg_base[2u64..jpg_base.len()])
+        // Trailing bytes after EOI
+        with_extra.push_str("TRAILING_DATA")
+        let dirty_jpg = std.bytes.Bytes.into_vec(move with_extra)
+
+        // Sensitive inspector sees the JPEG COM comment
+        let sens_dirty = inspect_sensitive_local(dirty_jpg.view_of())
+        assert sens_dirty.prompts.len() == 1u64
+        assert sens_dirty.prompts[0u64].text == "secret comment"
+
+        // Lossless scrubber strips BOTH COM and trailing bytes, matching exact original size
+        let clean_jpg = scrub_lossless(dirty_jpg.view_of())
+        assert clean_jpg.result.ok
+        assert clean_jpg.result.verified_clean
+        assert clean_jpg.result.scrubbed_bytes == jpg_base.len()
+        assert clean_jpg.result.removed_blocks.len() == 2u64
+        assert clean_jpg.result.sha256_after == sha256_hex(jpg_base.view_of())
+    }
+}
+
+test "sensitive inspector: compressed PNG zTXt prompt and EXIF serial/artist PII" {
+    // Build a minimal PNG with a zlib-compressed zTXt "parameters" chunk
+    let img = image.Image { w: 2u32, h: 2u32, pixels: [10u8, 20u8, 30u8, 255u8, 40u8, 50u8, 60u8, 255u8, 70u8, 80u8, 90u8, 255u8, 100u8, 110u8, 120u8, 255u8] }
+    let base_png = image.png_encode(img)?
+    let prompt_text = "cyberpunk skyline\nSteps: 20, Sampler: Euler, Seed: 777"
+    let prompt_raw = std.bytes.of_str(prompt_text)
+    let zdata = std.compress.deflate.deflate_zlib(prompt_raw.view_of())
+
+    // Inject zTXt chunk right before the 12-byte IEND chunk
+    let chunk_data = std.bytes.Bytes.with_capacity(12u64 + zdata.len())
+    chunk_data.push_str("parameters")
+    chunk_data.push_byte(0u8) // NUL separator
+    chunk_data.push_byte(0u8) // compression method 0 (zlib)
+    chunk_data.push_bytes(zdata.view_of())
+    let cdata_vec = std.bytes.Bytes.into_vec(move chunk_data)
+
+    let png_out = std.bytes.Bytes.with_capacity(base_png.len() + 12u64 + cdata_vec.len())
+    let iend_pos = base_png.len() - 12u64
+    png_out.push_bytes(base_png[0u64..iend_pos])
+    png_out.push_u32_be(cdata_vec.len().to_u32())
+    png_out.push_str("zTXt")
+    png_out.push_bytes(cdata_vec.view_of())
+    png_out.push_u32_be(0u32) // CRC unused by container metadata reader
+    png_out.push_bytes(base_png[iend_pos..base_png.len()])
+    let png_with_ztxt = std.bytes.Bytes.into_vec(move png_out)
+
+    let sens = inspect_sensitive_local(png_with_ztxt.view_of())
+    assert sens.prompts.len() == 1u64
+    assert sens.prompts[0u64].label == "parameters"
+    assert sens.prompts[0u64].text.contains("cyberpunk skyline")
+    assert sens.prompts[0u64].text.contains("Seed: 777")
+}
+
+test "sensitive inspector: XMP ignores comments/closing-tags/plain-text, unwraps rdf:Seq/Alt, and enforces 4 MiB inflate cap" {
+    // 1. XMP with commented-out GPS, plain text mentioning "creator", and real rdf:Seq/rdf:Alt containers
+    let xmp = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><!-- exif:GPSLatitude=\"37,46.494N\" exif:GPSLongitude=\"122,25.164W\" --><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:exif=\"http://ns.adobe.com/exif/1.0/\"><dc:title>photo by creator fake</dc:title><dc:creator><rdf:Seq><rdf:li>Alice Photographer</rdf:li></rdf:Seq></dc:creator><exif:UserComment><rdf:Alt><rdf:li xml:lang=\"x-default\">mountain sunrise prompt</rdf:li></rdf:Alt></exif:UserComment></rdf:Description></rdf:RDF></x:xmpmeta>"
+    let xmp_hdr = "http://ns.adobe.com/xap/1.0/"
+    let payload_len = xmp_hdr.len() + 1u64 + xmp.len()
+    let seg_len = (2u64 + payload_len).to_u16()
+    let jpg = std.bytes.Bytes.with_capacity(6u64 + seg_len.to_u64())
+    jpg.push_byte(0xFFu8)
+    jpg.push_byte(0xD8u8)
+    jpg.push_byte(0xFFu8)
+    jpg.push_byte(0xE1u8)
+    jpg.push_u16_be(seg_len)
+    jpg.push_str(xmp_hdr)
+    jpg.push_byte(0x00u8)
+    jpg.push_str(xmp)
+    jpg.push_byte(0xFFu8)
+    jpg.push_byte(0xD9u8)
+    let jpg_vec = std.bytes.Bytes.into_vec(move jpg)
+
+    let sens = inspect_sensitive_local(jpg_vec.view_of())
+    // Commented-out GPS MUST NOT be extracted
+    assert sens.gps is .None
+    // rdf:Alt UserComment extracted
+    assert sens.prompts.len() == 1u64
+    assert sens.prompts[0u64].text == "mountain sunrise prompt"
+    // rdf:Seq dc:creator extracted accurately (not "photo by creator fake")
+    let found_alice = for pf in sens.personal_fields {
+        if pf.key == "creator" && pf.value == "Alice Photographer" { break true }
+    } else {
+        false
+    }
+    assert found_alice
+
+    // 2. Cumulative 4 MiB inflate cap across 6 compressed zTXt chunks of 900 KiB each
+    let img = image.Image { w: 1u32, h: 1u32, pixels: [10u8, 20u8, 30u8, 255u8] }
+    let base_png = image.png_encode(img)?
+    let big_chunk_raw: Vec<u8> = Vec.filled(900_000u64, 65u8)
+    let zdata = std.compress.deflate.deflate_zlib(big_chunk_raw.view_of())
+
+    let cdata = std.bytes.Bytes.with_capacity(12u64 + zdata.len())
+    cdata.push_str("parameters")
+    cdata.push_byte(0u8)
+    cdata.push_byte(0u8)
+    cdata.push_bytes(zdata.view_of())
+    let cdata_vec = std.bytes.Bytes.into_vec(move cdata)
+
+    let png_out = std.bytes.Bytes.with_capacity(base_png.len() + 6u64 * (12u64 + cdata_vec.len()))
+    let iend_pos = base_png.len() - 12u64
+    png_out.push_bytes(base_png[0u64..iend_pos])
+    for _ in 0u64..6u64 {
+        png_out.push_u32_be(cdata_vec.len().to_u32())
+        png_out.push_str("zTXt")
+        png_out.push_bytes(cdata_vec.view_of())
+        png_out.push_u32_be(0u32)
+    }
+    png_out.push_bytes(base_png[iend_pos..base_png.len()])
+    let png_multi = std.bytes.Bytes.into_vec(move png_out)
+
+    let sens_multi = inspect_sensitive_local(png_multi.view_of())
+    // 4 * 900_000 = 3.6 MiB <= 4 MiB, 5th chunk would exceed 4_194_304 so only 4 succeed
+    assert sens_multi.prompts.len() == 4u64
+}
+
+test "scrubber: verify_scrubbed_bytes rejects stale WebP VP8X EXIF/XMP flags" {
+    provide { std.sys.SystemFs } {
+        let wp = std.sys.Fs.read("public/examples/ai-metadata.webp")?
+        let clean = scrub_lossless(wp.view_of())
+        assert clean.result.ok
+        assert verify_scrubbed_bytes(clean.bytes.view_of(), false)
+
+        // Mutate a copy of clean WebP to set stale EXIF bit (0x08) in VP8X flags
+        let stale: Vec<u8> = Vec.with_capacity(clean.bytes.len())
+        for b in clean.bytes { stale.push(b) }
+        assert stale.len() >= 21u64 && starts_with_ascii(stale.view_of(), 12u64, "VP8X")
+        stale[20u64] = stale[20u64] | 0x08u8
+        assert !verify_scrubbed_bytes(stale.view_of(), false)
+
+        // Running scrub_lossless on the stale WebP clears the flag and passes verification
+        let fixed = scrub_lossless(stale.view_of())
+        assert fixed.result.ok
+        assert fixed.result.verified_clean
+        assert verify_scrubbed_bytes(fixed.bytes.view_of(), false)
+    }
+}

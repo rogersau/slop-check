@@ -1,0 +1,759 @@
+namespace prov_formats
+
+priv struct FindingExpect {
+    rule_id: str
+    technique: str
+    scope: prov_types.FindingScope
+    ai_related: bool
+    field_path: str
+}
+
+@derive(Copy)
+priv struct JpegFpExpect {
+    quality: u32
+    subsampling: prov_types.JpegSubsampling
+    encoder_hint: prov_types.JpegEncoderHint
+    progressive: bool
+    dqt_count: u32
+    note_count: u64
+}
+
+priv struct FixtureExpect {
+    path: str
+    bytes: u64
+    sha256: str
+    format: prov_types.ImageFormat
+    width: u32
+    height: u32
+    preview_ok: bool = true
+    entry_count: u64 = 0u64
+    redacted_prompt_count: u32 = 0u32
+    has_gps: bool = false
+    expected_skip: Option<str> = .None
+    findings: Vec<FindingExpect> = []
+    software: Vec<str> = []
+    digital_source_code: Option<str> = .None
+    color_space: Option<str> = .None
+    dpi: Option<str> = .None
+    delivery_clues: Vec<str> = []
+    has_exif: bool = false
+    has_xmp: bool = false
+    has_iptc: bool = false
+    has_icc: bool = false
+    has_png_text: bool = false
+    safe_inventory_count: u64 = 4u64
+    segment_count: u64 = 4u64
+    has_c2pa_marker: bool = false
+    jpeg_fp: Option<JpegFpExpect> = .None
+    redaction_secrets: Vec<str> = []
+}
+
+priv fn verify_fixture(exp: FixtureExpect) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(exp.path)?
+    assert raw.len() == exp.bytes
+
+    let digest_before = sha256_hex(raw)
+    assert digest_before == exp.sha256
+
+    let analysis = match analyze_formats(raw, .None) {
+        .Ok(a) => a
+        .Err(err) => {
+            std.r#test.fail_msg("validate failed on ${exp.path}: ${err.message}")
+            return
+        }
+    }
+
+    // Exact byte immutability check
+    assert sha256_hex(raw) == digest_before
+    assert analysis.sha256 == exp.sha256
+
+    // Validation & dimensions
+    assert analysis.image_info.format == exp.format
+    assert analysis.image_info.mime == exp.format.mime()
+    assert analysis.image_info.width == exp.width
+    assert analysis.image_info.height == exp.height
+    assert !analysis.image_info.animated
+    assert analysis.image_info.bytes == exp.bytes
+    assert analysis.can_preview == exp.preview_ok
+
+    // Metadata summary
+    assert analysis.metadata.entries.len() == exp.entry_count
+    assert analysis.metadata.redacted_prompt_count == exp.redacted_prompt_count
+    assert analysis.metadata.has_gps == exp.has_gps
+    assert !analysis.metadata.truncated
+
+    if exp.expected_skip is .Some(sk) {
+        let found_skip = for lim in analysis.metadata.limitations {
+            if lim == sk { break true }
+        } else {
+            false
+        }
+        assert found_skip
+    }
+
+    assert analysis.metadata.findings.len() == exp.findings.len()
+    assert analysis.metadata.rule_matches.len() == exp.findings.len()
+    for i in 0u64..exp.findings.len() {
+        let ef = exp.findings[i]
+        let gf = analysis.metadata.findings[i]
+        let gm = analysis.metadata.rule_matches[i]
+        assert gm.rule_id == ef.rule_id
+        assert gm.ai_signal == ef.ai_related
+        assert gm.scope == ef.scope
+        assert gf.kind is .Metadata
+        assert gf.technique == ef.technique
+        assert gf.detection is .Detected
+        assert gf.validation is .NotApplicable
+        assert gf.scope == ef.scope
+        assert gf.ai_related == ef.ai_related
+        assert gf.field_path == .Some(ef.field_path.clone())
+    }
+
+    // Forensic context
+    assert analysis.forensic_context.software_tools == exp.software
+    assert analysis.forensic_context.color_space == exp.color_space
+    assert analysis.forensic_context.dpi == exp.dpi
+    assert analysis.forensic_context.has_gps == exp.has_gps
+    assert analysis.forensic_context.redacted_prompt_count == exp.redacted_prompt_count
+    assert analysis.forensic_context.blocks.has_exif == exp.has_exif
+    assert analysis.forensic_context.blocks.has_xmp == exp.has_xmp
+    assert analysis.forensic_context.blocks.has_iptc == exp.has_iptc
+    assert analysis.forensic_context.blocks.has_icc == exp.has_icc
+    assert analysis.forensic_context.blocks.has_png_text == exp.has_png_text
+    assert analysis.forensic_context.safe_inventory.len() == exp.safe_inventory_count
+
+    match exp.digital_source_code {
+        .None => assert analysis.forensic_context.digital_source.is_none()
+        .Some(code) => {
+            assert analysis.forensic_context.digital_source is .Some(ds) && ds.code == code
+        }
+    }
+
+    assert analysis.forensic_context.delivery_clues.len() == exp.delivery_clues.len()
+    for i in 0u64..exp.delivery_clues.len() {
+        assert analysis.forensic_context.delivery_clues[i].id == exp.delivery_clues[i]
+    }
+
+    // Container structure
+    assert analysis.container_structure.total_bytes == exp.bytes
+    assert analysis.container_structure.total_segment_count == exp.segment_count
+    assert analysis.container_structure.segments.len() == exp.segment_count
+    assert analysis.container_structure.trailing_bytes == 0u64
+    assert analysis.container_structure.trailing_offset.is_none()
+    assert analysis.container_structure.has_c2pa_marker == exp.has_c2pa_marker
+    assert !analysis.container_structure.truncated
+    assert analysis.container_structure.printable_strings.is_empty()
+
+    // JPEG fingerprint
+    match exp.jpeg_fp {
+        .None => assert analysis.jpeg_fingerprint.is_none()
+        .Some(jexp) => {
+            assert analysis.jpeg_fingerprint is .Some(jf) &&
+                jf.estimated_quality == .Some(jexp.quality) &&
+                jf.subsampling == jexp.subsampling &&
+                jf.encoder_hint == jexp.encoder_hint &&
+                jf.is_progressive == jexp.progressive &&
+                jf.quant_table_count == jexp.dqt_count &&
+                jf.luma_dqt_sum.is_some() &&
+                jf.notes.len() == jexp.note_count
+        }
+    }
+
+    // Redaction safety: no secret may appear in default JSON outputs
+    if !exp.redaction_secrets.is_empty() {
+        let meta_json = std.json.encode(analysis.metadata)
+        let fc_json = std.json.encode(analysis.forensic_context)
+        let cs_json = std.json.encode(analysis.container_structure)
+        for secret in exp.redaction_secrets {
+            assert !meta_json.contains(secret)
+            assert !fc_json.contains(secret)
+            assert !cs_json.contains(secret)
+        }
+    }
+}
+
+priv fn synth_jpeg_fp() -> Option<JpegFpExpect> {
+    .Some(JpegFpExpect {
+        quality: 86u32
+        subsampling: .S444
+        encoder_hint: .HardwareCameraCustom
+        progressive: false
+        dqt_count: 1u32
+        note_count: 1u64
+    })
+}
+
+test "golden oracle parity: c2pa and baseline png fixtures (1-6)" {
+    provide { std.sys.Host } {
+        // 1. no-manifest.png
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/no-manifest.png"
+            bytes: 12420u64
+            sha256: "3883ded45e3230e120d4b0c1f94fc724271ca876b841ed03344f9feed819ed52"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            safe_inventory_count: 4u64
+            segment_count: 4u64
+        })?
+
+        // 2. ai-claim-test-root.png
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/ai-claim-test-root.png"
+            bytes: 29851u64
+            sha256: "112981a2caf6af99094f3965b0dcf5e5f5d03620af072e965768f5bd1acc94e9"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            safe_inventory_count: 4u64
+            segment_count: 5u64
+            has_c2pa_marker: true
+        })?
+
+        // 3. capture-claim-test-root.png
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/capture-claim-test-root.png"
+            bytes: 29848u64
+            sha256: "e1679f044ebe38dc16c8f38d385cd26257d2ff5812174eed7bf40de90ce4f87c"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            safe_inventory_count: 4u64
+            segment_count: 5u64
+            has_c2pa_marker: true
+        })?
+
+        // 4. corrupted-asset.png
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/corrupted-asset.png"
+            bytes: 29851u64
+            sha256: "285caccf08b6555797ff1ea4629d2d29dd9294be0fea30807ec9877eef12919e"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            safe_inventory_count: 4u64
+            segment_count: 5u64
+            has_c2pa_marker: true
+        })?
+
+        // 5. contradictory-claim-test-root.png
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/contradictory-claim-test-root.png"
+            bytes: 29965u64
+            sha256: "c366494a9e4736c6fba3ca21d46971b116b5cb9378a085b25393fd71ed7add4f"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            safe_inventory_count: 4u64
+            segment_count: 5u64
+            has_c2pa_marker: true
+        })?
+
+        // 6. remote-manifest.png
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/remote-manifest.png"
+            bytes: 12846u64
+            sha256: "2354ade0f36bde50b29bdcf6ea74e44321e137d8728c0ad0ccdb3b07ea2ad6ac"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            expected_skip: .Some("malformed XMP text outside root")
+            has_xmp: true
+            safe_inventory_count: 5u64
+            segment_count: 5u64
+            has_c2pa_marker: false
+        })?
+
+        // Verify exact C2PA segment offset & size on ai-claim-test-root.png and remote URI detection on remote-manifest.png
+        let ai_bytes = std.sys.Fs.read("tests/fixtures/images/ai-claim-test-root.png")?
+        let ai_cs = inspect_container_structure(ai_bytes)
+        let saw_cabx = for seg in ai_cs.segments {
+            if seg.tag == "caBX" && format_offset_hex(seg.offset) == "0x000021" && seg.length == 17431u64 && (seg.kind is .Credentials) {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_cabx
+
+        let rem_bytes = std.sys.Fs.read("tests/fixtures/images/remote-manifest.png")?
+        assert detect_remote_c2pa_manifest_uri(rem_bytes) == .Some("https://example.invalid/remote.c2pa")
+    }
+}
+
+test "golden oracle parity: png metadata and large-dimensions fixtures (7-12, 21-22, 25)" {
+    provide { std.sys.Host } {
+        // 7. metadata-ai-tool.png
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/metadata-ai-tool.png"
+            bytes: 12470u64
+            sha256: "33d8df1de8ae8f69638c5a080e79734c72354f248a3035f79c18e1a4d2ecaf58"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            findings: [FindingExpect { rule_id: "generator-tool", technique: "png-text", scope: .Generation, ai_related: true, field_path: "png-text:Software" }]
+            software: ["DALL·E 3 (synthetic fixture)"]
+            has_png_text: true
+            safe_inventory_count: 5u64
+            segment_count: 5u64
+        })?
+
+        // 8. metadata-edit-tool.png
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/metadata-edit-tool.png"
+            bytes: 12481u64
+            sha256: "16a1433afe43055333cc3dd84141d2a69a25865d655595ca8ea00d7255e13f58"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            findings: [FindingExpect { rule_id: "edit-tool", technique: "png-text", scope: .Edit, ai_related: false, field_path: "png-text:Software" }]
+            software: ["Adobe Photoshop 25.0 (synthetic fixture)"]
+            has_png_text: true
+            safe_inventory_count: 5u64
+            segment_count: 5u64
+        })?
+
+        // 9. metadata-params.png
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/metadata-params.png"
+            bytes: 12503u64
+            sha256: "8a8da33385de2236e8348b9985de4b92feb4fec3285e5d3bc6a16f39e3f22586"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            redacted_prompt_count: 1u32
+            findings: [FindingExpect { rule_id: "png-parameters", technique: "png-text", scope: .Generation, ai_related: true, field_path: "png-text:parameters" }]
+            has_png_text: true
+            safe_inventory_count: 5u64
+            segment_count: 5u64
+            redaction_secrets: ["<script>window.__pwned=1</script>", "__pwned"]
+        })?
+
+        // 10. metadata-workflow.png
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/metadata-workflow.png"
+            bytes: 12472u64
+            sha256: "3ebc6d94b7530729b790f82f5063b7400d06c615c19ac98c256b367299cbbf85"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            redacted_prompt_count: 1u32
+            findings: [FindingExpect { rule_id: "png-workflow", technique: "png-text", scope: .Generation, ai_related: true, field_path: "png-text:workflow" }]
+            has_png_text: true
+            safe_inventory_count: 5u64
+            segment_count: 5u64
+            redaction_secrets: ["KSampler"]
+        })?
+
+        // 11. metadata-unsigned-software.png (XSS payload kept as inert text, non-AI)
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/metadata-unsigned-software.png"
+            bytes: 12498u64
+            sha256: "224b27fa8593c1f14fce3156e8e3c471ba39a981d29a5b94e657d41f4a1a4896"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            findings: [FindingExpect { rule_id: "unsigned-software", technique: "png-text", scope: .Unknown, ai_related: false, field_path: "png-text:Software" }]
+            software: ["Synthetic Camera App <img src=x onerror=window.__pwned=1>"]
+            has_png_text: true
+            safe_inventory_count: 5u64
+            segment_count: 5u64
+        })?
+
+        // 12. large-dimensions.png (6000x3000 = 18 MP > 16 MP preview cap, <= 40 MP max)
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/large-dimensions.png"
+            bytes: 65u64
+            sha256: "78fdcc93a21e95dc9140ced627930729dd0d74c2e026de900ac6e12bd409b8db"
+            format: .Png
+            width: 6000u32
+            height: 3000u32
+            preview_ok: false
+            safe_inventory_count: 4u64
+            segment_count: 4u64
+        })?
+
+        // 21. png-invokeai-metadata.png
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/png-invokeai-metadata.png"
+            bytes: 12554u64
+            sha256: "606493ab97a591929a69207680c72ae63f89f9cff0ef265f54805703c5d891b4"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            redacted_prompt_count: 1u32
+            findings: [FindingExpect { rule_id: "ai-generator-chunk", technique: "png-text", scope: .Generation, ai_related: true, field_path: "png-text:invokeai_metadata" }]
+            has_png_text: true
+            safe_inventory_count: 5u64
+            segment_count: 5u64
+            redaction_secrets: ["SECRET_INVOKEAI_PROMPT_TOKEN", "__invoke_xss"]
+        })?
+
+        // 22. png-sui-params.png
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/png-sui-params.png"
+            bytes: 12553u64
+            sha256: "0fbfb8ac8da3e67aa66b9960a3d407f8ebfa9a21f72401b69a066b7db89a8167"
+            format: .Png
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            redacted_prompt_count: 1u32
+            findings: [FindingExpect { rule_id: "ai-generator-chunk", technique: "png-text", scope: .Generation, ai_related: true, field_path: "png-text:sui_image_params" }]
+            has_png_text: true
+            safe_inventory_count: 5u64
+            segment_count: 5u64
+            redaction_secrets: ["SECRET_SWARMUI_PROMPT_TOKEN", "__sui_xss"]
+        })?
+
+        // 25. png-retina-screenshot.png
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/png-retina-screenshot.png"
+            bytes: 37104u64
+            sha256: "398214cbd6c4c326e3e823a8579e2d544a8f9a91897467db011afb1d65f32ba7"
+            format: .Png
+            width: 128u32
+            height: 96u32
+            color_space: .Some("Display P3")
+            dpi: .Some("144 DPI")
+            delivery_clues: ["retina-screenshot"]
+            has_icc: true
+            safe_inventory_count: 6u64
+            segment_count: 6u64
+        })?
+    }
+}
+
+test "golden oracle parity: jpeg fixtures (13-16, 23-24, 26-28)" {
+    provide { std.sys.Host } {
+        // 13. jpeg-exif-a1111.jpg
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/jpeg-exif-a1111.jpg"
+            bytes: 556u64
+            sha256: "e1a8b250ef4faf3b6dd8f5f56be08304fe6b1b2683e33052e135705ada1f3bc7"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            redacted_prompt_count: 1u32
+            findings: [FindingExpect { rule_id: "ai-generator-chunk", technique: "exif", scope: .Generation, ai_related: true, field_path: "jpeg-exif:UserComment:ai-parameters" }]
+            has_exif: true
+            safe_inventory_count: 6u64
+            segment_count: 8u64
+            jpeg_fp: synth_jpeg_fp()
+            redaction_secrets: ["SECRET_A1111_PROMPT_TOKEN", "__a1111_xss"]
+        })?
+
+        // 14. jpeg-exif-comfyui-unicode.jpg
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/jpeg-exif-comfyui-unicode.jpg"
+            bytes: 757u64
+            sha256: "5c578fee73b9bfaace095bf532d1728a41c7a1b0d5d8b72a246c1db9540f6101"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            redacted_prompt_count: 1u32
+            findings: [FindingExpect { rule_id: "ai-generator-chunk", technique: "exif", scope: .Generation, ai_related: true, field_path: "jpeg-exif:UserComment:ai-parameters" }]
+            has_exif: true
+            safe_inventory_count: 6u64
+            segment_count: 8u64
+            jpeg_fp: synth_jpeg_fp()
+            redaction_secrets: ["SECRET_COMFY_UNICODE_PROMPT", "__comfy_xss"]
+        })?
+
+        // 15. jpeg-iptc-ai.jpg
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/jpeg-iptc-ai.jpg"
+            bytes: 703u64
+            sha256: "942dd700bed3449107bf864c719aa2dcc927e0db86d2856df967747b23b01409"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            findings: [FindingExpect { rule_id: "iptc-ai-generation", technique: "xmp", scope: .Generation, ai_related: true, field_path: "jpeg-xmp:iptcExt:DigitalSourceType" }]
+            digital_source_code: .Some("trainedAlgorithmicMedia")
+            has_xmp: true
+            safe_inventory_count: 7u64
+            segment_count: 8u64
+            jpeg_fp: synth_jpeg_fp()
+        })?
+
+        // 16. jpeg-iptc-capture.jpg
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/jpeg-iptc-capture.jpg"
+            bytes: 694u64
+            sha256: "29b4c9885c40da1e13af0691e5a8732d34306be7143091a2569a4c3742b8e7b9"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            findings: [FindingExpect { rule_id: "iptc-capture", technique: "xmp", scope: .Capture, ai_related: false, field_path: "jpeg-xmp:iptcExt:DigitalSourceType" }]
+            digital_source_code: .Some("digitalCapture")
+            has_xmp: true
+            safe_inventory_count: 7u64
+            segment_count: 8u64
+            jpeg_fp: synth_jpeg_fp()
+        })?
+
+        // 23. jpeg-camera-leica-gps.jpg (camera EXIF + GPS flag + zero GPS coordinate leakage!)
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/jpeg-camera-leica-gps.jpg"
+            bytes: 660u64
+            sha256: "4c8b82070169f035f93dfeaa1ffc9a8a311e9cea20b6ede8b63bc6afd24e712d"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            has_gps: true
+            has_exif: true
+            safe_inventory_count: 11u64
+            segment_count: 8u64
+            jpeg_fp: synth_jpeg_fp()
+            redaction_secrets: ["GPSLatitude", "151"]
+        })?
+
+        // Verify detailed Leica camera EXIF values
+        let leica_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+        let leica = analyze_formats(leica_bytes, .None)?
+        assert leica.forensic_context.camera is .Some(cam) &&
+            cam.make == .Some("Leica Camera AG") &&
+            cam.model == .Some("LEICA M11-P") &&
+            cam.lens == .Some("Summilux-M 35mm f/1.4") &&
+            cam.captured_at == .Some("2026-12-20 14:22") &&
+            cam.shutter_speed == .Some("1/250 s") &&
+            cam.aperture == .Some("f/2") &&
+            cam.iso == .Some("ISO 200") &&
+            cam.focal_length == .Some("35 mm")
+
+        // 24. jpeg-edit-photoshop-lightroom.jpg
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/jpeg-edit-photoshop-lightroom.jpg"
+            bytes: 689u64
+            sha256: "ac9c465f0bc0d4b2feaa6a355d7592416622d5ed97d415c911691e8995c8a4ab"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            entry_count: 2u64
+            findings: [
+                FindingExpect { rule_id: "edit-tool", technique: "exif", scope: .Edit, ai_related: false, field_path: "jpeg-exif:Software" },
+                FindingExpect { rule_id: "edit-tool", technique: "xmp", scope: .Edit, ai_related: false, field_path: "jpeg-xmp:xmp:CreatorTool" },
+            ]
+            software: ["Adobe Photoshop Lightroom Classic 14.0", "Adobe Photoshop 26.0"]
+            has_exif: true
+            has_xmp: true
+            safe_inventory_count: 7u64
+            segment_count: 9u64
+            jpeg_fp: synth_jpeg_fp()
+        })?
+
+        // 26. jpeg-stripped-1080.jpg
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/jpeg-stripped-1080.jpg"
+            bytes: 28575u64
+            sha256: "ecc870bc0c60158e2e4216013a43dadf1583697ea4923b4858bbe24b0f2c1e84"
+            format: .Jpeg
+            width: 1080u32
+            height: 720u32
+            delivery_clues: ["stripped-reencode"]
+            safe_inventory_count: 5u64
+            segment_count: 7u64
+            jpeg_fp: synth_jpeg_fp()
+        })?
+
+        // 27. jpeg-iptc-ai-credit.jpg
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/jpeg-iptc-ai-credit.jpg"
+            bytes: 368u64
+            sha256: "f75fab030fe204bfa1a3f524c159a32c0fd4d19aca09f94ea9e65c5877670572"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            findings: [FindingExpect { rule_id: "iptc-ai-credit", technique: "iptc", scope: .Generation, ai_related: true, field_path: "jpeg-iptc:iptc:Credit" }]
+            has_iptc: true
+            safe_inventory_count: 6u64
+            segment_count: 8u64
+            jpeg_fp: synth_jpeg_fp()
+        })?
+
+        // 28. jpeg-iptc-ai-credit-edit.jpg
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/jpeg-iptc-ai-credit-edit.jpg"
+            bytes: 373u64
+            sha256: "512208da76423bab42f9457a498b746c0e0a3f105ef22bfdbf3fbe1a810beb2d"
+            format: .Jpeg
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            findings: [FindingExpect { rule_id: "iptc-ai-credit-edit", technique: "iptc", scope: .Edit, ai_related: true, field_path: "jpeg-iptc:iptc:Credit" }]
+            has_iptc: true
+            safe_inventory_count: 6u64
+            segment_count: 8u64
+            jpeg_fp: synth_jpeg_fp()
+        })?
+    }
+}
+
+test "golden oracle parity: webp and avif fixtures (17-20)" {
+    provide { std.sys.Host } {
+        // 17. webp-exif-flux.webp
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/webp-exif-flux.webp"
+            bytes: 98u64
+            sha256: "503eba9f2bab716d0599f0a5e1f3e20ede94e0298a2afa1e1a60013d7266b924"
+            format: .Webp
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            findings: [FindingExpect { rule_id: "generator-tool", technique: "exif", scope: .Generation, ai_related: true, field_path: "webp-exif:Software" }]
+            software: ["FLUX.1 Dev"]
+            has_exif: true
+            safe_inventory_count: 5u64
+            segment_count: 4u64
+        })?
+
+        // 18. webp-xmp-iptc-ai-edit.webp
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/webp-xmp-iptc-ai-edit.webp"
+            bytes: 430u64
+            sha256: "eee84fb07f3a7c7709e383002ad768a66bc2ca3b0fdf1545d2d930d056cf803a"
+            format: .Webp
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            findings: [FindingExpect { rule_id: "iptc-ai-edit", technique: "xmp", scope: .Edit, ai_related: true, field_path: "webp-xmp:iptcExt:DigitalSourceType" }]
+            digital_source_code: .Some("compositeWithTrainedAlgorithmicMedia")
+            has_xmp: true
+            safe_inventory_count: 6u64
+            segment_count: 4u64
+        })?
+
+        // 19. avif-exif-midjourney.avif
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/avif-exif-midjourney.avif"
+            bytes: 335u64
+            sha256: "771d6a85c9935a17f1720ec0c9cf299692d239d4afd082befe801ed06215e262"
+            format: .Avif
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            findings: [FindingExpect { rule_id: "generator-tool", technique: "exif", scope: .Generation, ai_related: true, field_path: "avif-exif:Software" }]
+            software: ["Midjourney"]
+            has_exif: true
+            safe_inventory_count: 5u64
+            segment_count: 12u64
+        })?
+
+        // 20. avif-xmp-iptc-ai.avif
+        verify_fixture(FixtureExpect {
+            path: "tests/fixtures/images/avif-xmp-iptc-ai.avif"
+            bytes: 663u64
+            sha256: "7368a39e54f0773b44194cd9bcda12ffe9eb603288953b2783cc1f9aa54e47c7"
+            format: .Avif
+            width: 64u32
+            height: 64u32
+            entry_count: 1u64
+            findings: [FindingExpect { rule_id: "iptc-ai-generation", technique: "xmp", scope: .Generation, ai_related: true, field_path: "avif-xmp:iptcExt:DigitalSourceType" }]
+            digital_source_code: .Some("trainedAlgorithmicMedia")
+            has_xmp: true
+            safe_inventory_count: 6u64
+            segment_count: 12u64
+        })?
+    }
+}
+
+test "golden oracle parity: public examples (29-32)" {
+    provide { std.sys.Host } {
+        // 29. public/examples/signed-photo.jpg
+        verify_fixture(FixtureExpect {
+            path: "public/examples/signed-photo.jpg"
+            bytes: 178709u64
+            sha256: "cafc48c53e651f7ba4622d1f72783827074211e42b9634cc863ec3be3c7651b3"
+            format: .Jpeg
+            width: 1024u32
+            height: 683u32
+            has_xmp: true
+            has_iptc: true
+            safe_inventory_count: 6u64
+            segment_count: 15u64
+            has_c2pa_marker: true
+            jpeg_fp: .Some(JpegFpExpect {
+                quality: 75u32
+                subsampling: .S444
+                encoder_hint: .SoftwareLibjpegPillow
+                progressive: false
+                dqt_count: 2u32
+                note_count: 2u64
+            })
+        })?
+
+        // Verify both APP11 JUMBF/C2PA segments in signed-photo.jpg
+        let sp_bytes = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+        let sp_cs = inspect_container_structure(sp_bytes)
+        let app11_c2pa_count: u64 = 0u64
+        for seg in sp_cs.segments {
+            if seg.tag == "APP11" && (seg.kind is .Credentials) && seg.detail == .Some("JUMBF/C2PA") {
+                app11_c2pa_count += 1u64
+            }
+        }
+        assert app11_c2pa_count == 2u64
+
+        // 30. public/examples/ai-metadata.webp
+        verify_fixture(FixtureExpect {
+            path: "public/examples/ai-metadata.webp"
+            bytes: 44344u64
+            sha256: "8e0f978bedcb0d3658f3d18060bf72c1f8bba638ab4fb412676552bfa3240d5f"
+            format: .Webp
+            width: 512u32
+            height: 512u32
+            entry_count: 2u64
+            findings: [
+                FindingExpect { rule_id: "generator-tool", technique: "xmp", scope: .Generation, ai_related: true, field_path: "webp-xmp:xmp:CreatorTool" },
+                FindingExpect { rule_id: "iptc-ai-generation", technique: "xmp", scope: .Generation, ai_related: true, field_path: "webp-xmp:iptcExt:DigitalSourceType" },
+            ]
+            software: ["Stable Diffusion"]
+            digital_source_code: .Some("trainedAlgorithmicMedia")
+            has_xmp: true
+            safe_inventory_count: 6u64
+            segment_count: 4u64
+        })?
+
+        // 31. public/examples/unmarked-ai.webp
+        verify_fixture(FixtureExpect {
+            path: "public/examples/unmarked-ai.webp"
+            bytes: 136076u64
+            sha256: "5cedd932471ae12a16be2d9f93ec245026df76742a5509dc7dc6e95d82e49177"
+            format: .Webp
+            width: 1024u32
+            height: 1024u32
+            delivery_clues: ["stripped-reencode"]
+            safe_inventory_count: 4u64
+            segment_count: 2u64
+        })?
+
+        // 32. public/examples/unmarked-photo.png
+        verify_fixture(FixtureExpect {
+            path: "public/examples/unmarked-photo.png"
+            bytes: 240512u64
+            sha256: "596aa1e7cb875eb79f437e310381d26b338a81c2da23439704a73c4651e8c4bb"
+            format: .Png
+            width: 451u32
+            height: 300u32
+            entry_count: 1u64
+            findings: [FindingExpect { rule_id: "unsigned-software", technique: "xmp", scope: .Unknown, ai_related: false, field_path: "png-xmp:xmp:CreatorTool" }]
+            software: ["f-spot version 0.5.0.3"]
+            color_space: .Some("ICC Profile")
+            dpi: .Some("72 DPI")
+            has_xmp: true
+            has_icc: true
+            safe_inventory_count: 7u64
+            segment_count: 7u64
+        })?
+    }
+}

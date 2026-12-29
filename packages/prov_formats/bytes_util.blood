@@ -1,0 +1,449 @@
+namespace prov_formats
+
+priv fn can_read(data: [u8], offset: u64, size: u64) -> bool {
+    if size > data.len {
+        return false
+    }
+    offset <= data.len - size
+}
+
+priv fn read_u16_be(data: [u8], offset: u64) -> Option<u32> {
+    if !can_read(data, offset, 2u64) {
+        return .None
+    }
+    let hi = data[offset].to_u32()
+    let lo = data[offset + 1u64].to_u32()
+    .Some((hi << 8u32) | lo)
+}
+
+priv fn read_u16_le(data: [u8], offset: u64) -> Option<u32> {
+    if !can_read(data, offset, 2u64) {
+        return .None
+    }
+    let lo = data[offset].to_u32()
+    let hi = data[offset + 1u64].to_u32()
+    .Some((hi << 8u32) | lo)
+}
+
+priv fn read_u16(data: [u8], offset: u64, little_endian: bool) -> Option<u32> {
+    if little_endian {
+        read_u16_le(data, offset)
+    } else {
+        read_u16_be(data, offset)
+    }
+}
+
+priv fn read_u32_be(data: [u8], offset: u64) -> Option<u64> {
+    if !can_read(data, offset, 4u64) {
+        return .None
+    }
+    let b0 = data[offset].to_u64()
+    let b1 = data[offset + 1u64].to_u64()
+    let b2 = data[offset + 2u64].to_u64()
+    let b3 = data[offset + 3u64].to_u64()
+    .Some((b0 << 24u64) | (b1 << 16u64) | (b2 << 8u64) | b3)
+}
+
+priv fn read_u32_le(data: [u8], offset: u64) -> Option<u64> {
+    if !can_read(data, offset, 4u64) {
+        return .None
+    }
+    let b0 = data[offset].to_u64()
+    let b1 = data[offset + 1u64].to_u64()
+    let b2 = data[offset + 2u64].to_u64()
+    let b3 = data[offset + 3u64].to_u64()
+    .Some(b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64))
+}
+
+priv fn read_u32(data: [u8], offset: u64, little_endian: bool) -> Option<u64> {
+    if little_endian {
+        read_u32_le(data, offset)
+    } else {
+        read_u32_be(data, offset)
+    }
+}
+
+priv fn read_i32(data: [u8], offset: u64, little_endian: bool) -> Option<i64> {
+    let .Some(u) = read_u32(data, offset, little_endian) else { return .None }
+    if u > 0x7fff_ffffu64 {
+        .Some(u.to_i64() - 0x1_0000_0000i64)
+    } else {
+        .Some(u.to_i64())
+    }
+}
+
+priv fn read_u64_be(data: [u8], offset: u64) -> Option<u64> {
+    if !can_read(data, offset, 8u64) {
+        return .None
+    }
+    let .Some(hi) = read_u32_be(data, offset) else { return .None }
+    let .Some(lo) = read_u32_be(data, offset + 4u64) else { return .None }
+    .Some((hi << 32u64) | lo)
+}
+
+priv fn read_uint_be(data: [u8], offset: u64, size: u64) -> Option<u64> {
+    if size == 0u64 {
+        return .Some(0u64)
+    }
+    if size > 8u64 || !can_read(data, offset, size) {
+        return .None
+    }
+    let val: u64 = 0u64
+    for i in 0u64..size {
+        val = (val << 8u64) | data[offset + i].to_u64()
+    }
+    .Some(val)
+}
+
+priv fn starts_with_bytes(data: [u8], offset: u64, prefix: [u8]) -> bool {
+    if !can_read(data, offset, prefix.len) {
+        return false
+    }
+    for i in 0u64..prefix.len {
+        if data[offset + i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_byte_in(data: [u8], target: u8, start: u64, limit: u64) -> Option<u64> {
+    let end = if limit < data.len { limit } else { data.len }
+    if start >= end {
+        return .None
+    }
+    for i in start..end {
+        if data[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ascii_slice(data: [u8], offset: u64, len: u64) -> str {
+    if !can_read(data, offset, len) {
+        return ""
+    }
+    let out = std.text.with_capacity(len)
+    for i in 0u64..len {
+        let b = data[offset + i]
+        std.text.push_scalar(mut out, b.to_u32())
+    }
+    out
+}
+
+priv fn is_printable_fourcc(data: [u8], offset: u64) -> bool {
+    if !can_read(data, offset, 4u64) {
+        return false
+    }
+    for i in 0u64..4u64 {
+        let b = data[offset + i]
+        if b < 0x20u8 || b > 0x7eu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() {
+        if c >= 0x41u32 && c <= 0x5au32 {
+            std.text.push_scalar(mut out, c + 32u32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn str_contains_ascii_ci(hay: str, needle_lower: str) -> bool {
+    ascii_lower(hay).contains(needle_lower)
+}
+
+priv fn clean_string(value: str, max_chars: u64) -> Option<str> {
+    let out = std.text.with_capacity(if value.len() < max_chars { value.len() } else { max_chars })
+    let count: u64 = 0u64
+    for ch in value.chars() {
+        if ch < 0x20u32 || ch == 0x7fu32 {
+            continue
+        }
+        std.text.push_scalar(mut out, ch)
+        count += 1u64
+        if count >= max_chars {
+            break
+        }
+    }
+    let trimmed = out.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+priv fn truncate_chars(value: str, max_chars: u64) -> str {
+    let out = std.text.with_capacity(if value.len() < max_chars { value.len() } else { max_chars })
+    let count: u64 = 0u64
+    for ch in value.chars() {
+        if count >= max_chars {
+            break
+        }
+        std.text.push_scalar(mut out, ch)
+        count += 1u64
+    }
+    out
+}
+
+priv fn decode_utf8_lossy(data: [u8]) -> str {
+    std.text.from_utf8_lossy(data)
+}
+
+priv fn decode_utf16(data: [u8], big_endian: bool) -> str {
+    let out = std.text.with_capacity(data.len / 2u64)
+    let pos: u64 = 0u64
+    // Skip optional BOM
+    if data.len >= 2u64 {
+        let b0 = data[0u64]
+        let b1 = data[1u64]
+        if (big_endian && b0 == 0xfeu8 && b1 == 0xffu8) || (!big_endian && b0 == 0xffu8 && b1 == 0xfeu8) {
+            pos = 2u64
+        }
+    }
+    while pos + 1u64 < data.len {
+        let u1 = if big_endian {
+            (data[pos].to_u32() << 8u32) | data[pos + 1u64].to_u32()
+        } else {
+            data[pos].to_u32() | (data[pos + 1u64].to_u32() << 8u32)
+        }
+        pos += 2u64
+        if u1 >= 0xd800u32 && u1 <= 0xdbffu32 && pos + 1u64 < data.len {
+            let u2 = if big_endian {
+                (data[pos].to_u32() << 8u32) | data[pos + 1u64].to_u32()
+            } else {
+                data[pos].to_u32() | (data[pos + 1u64].to_u32() << 8u32)
+            }
+            if u2 >= 0xdc00u32 && u2 <= 0xdfffu32 {
+                pos += 2u64
+                let cp = 0x10000u32 + ((u1 - 0xd800u32) << 10u32) + (u2 - 0xdc00u32)
+                std.text.push_scalar(mut out, cp)
+                continue
+            }
+            std.text.push_scalar(mut out, 0xfffdu32)
+        } else if u1 >= 0xdc00u32 && u1 <= 0xdfffu32 {
+            std.text.push_scalar(mut out, 0xfffdu32)
+        } else {
+            std.text.push_scalar(mut out, u1)
+        }
+    }
+    out
+}
+
+priv fn contains_ascii_token(data: [u8], token: [u8], max_inspect: u64) -> bool {
+    let limit = if data.len < max_inspect { data.len } else { max_inspect }
+    if token.len == 0u64 || limit < token.len {
+        return false
+    }
+    let last = limit - token.len
+    for i in 0u64..=last {
+        let matched = for j in 0u64..token.len {
+            if data[i + j] != token[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sanitize_ascii_label(data: [u8], offset: u64, max_len: u64) -> str {
+    let end = if offset + max_len < data.len { offset + max_len } else { data.len }
+    if offset >= end {
+        return ""
+    }
+    let out = std.text.with_capacity(end - offset)
+    for i in offset..end {
+        let b = data[i]
+        if b == 0x00u8 {
+            break
+        }
+        if b >= 0x20u8 && b <= 0x7eu8 {
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+    }
+    out.trim()
+}
+
+pub fn format_offset_hex(offset: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("0x")
+    b.push_hex(offset, 6u64, .Upper)
+    b.into_str_lossy()
+}
+
+priv fn format_u64_commas(n: u64) -> str {
+    let raw = ""
+    std.text.push_u64(mut raw, n)
+    let len = raw.len()
+    if len <= 3u64 {
+        return raw
+    }
+    let out = std.text.with_capacity(len + len / 3u64)
+    for i in 0u64..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            out.push(",")
+        }
+        std.text.push_scalar(mut out, raw.byte(i).to_u32())
+    }
+    out
+}
+
+priv fn format_fixed_1(val: f64) -> str {
+    let scaled = std.f64.round(val * 10.0).to_i64()
+    let neg = scaled < 0i64
+    let abs_s = if neg { -scaled } else { scaled }
+    let whole = abs_s / 10i64
+    let frac = abs_s % 10i64
+    let out = ""
+    if neg {
+        out.push("-")
+    }
+    std.text.push_i64(mut out, whole)
+    out.push(".")
+    std.text.push_i64(mut out, frac)
+    out
+}
+
+priv fn format_fixed_1_trim(val: f64) -> str {
+    let scaled = std.f64.round(val * 10.0).to_i64()
+    let neg = scaled < 0i64
+    let abs_s = if neg { -scaled } else { scaled }
+    let whole = abs_s / 10i64
+    let frac = abs_s % 10i64
+    let out = ""
+    if neg {
+        out.push("-")
+    }
+    std.text.push_i64(mut out, whole)
+    if frac != 0i64 {
+        out.push(".")
+        std.text.push_i64(mut out, frac)
+    }
+    out
+}
+
+priv fn format_fixed_2(val: f64) -> str {
+    let scaled = std.f64.round(val * 100.0).to_i64()
+    let neg = scaled < 0i64
+    let abs_s = if neg { -scaled } else { scaled }
+    let whole = abs_s / 100i64
+    let frac = abs_s % 100i64
+    let out = ""
+    if neg {
+        out.push("-")
+    }
+    std.text.push_i64(mut out, whole)
+    out.push(".")
+    if frac < 10i64 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, frac)
+    out
+}
+
+priv fn format_fixed_2_trim(val: f64) -> str {
+    let scaled = std.f64.round(val * 100.0).to_i64()
+    let neg = scaled < 0i64
+    let abs_s = if neg { -scaled } else { scaled }
+    let whole = abs_s / 100i64
+    let frac = abs_s % 100i64
+    let out = ""
+    if neg {
+        out.push("-")
+    }
+    std.text.push_i64(mut out, whole)
+    if frac != 0i64 {
+        out.push(".")
+        if frac % 10i64 == 0i64 {
+            std.text.push_i64(mut out, frac / 10i64)
+        } else {
+            if frac < 10i64 {
+                out.push("0")
+            }
+            std.text.push_i64(mut out, frac)
+        }
+    }
+    out
+}
+
+priv fn format_byte_size(bytes: u64) -> str {
+    if bytes < 1024u64 {
+        let out = ""
+        std.text.push_u64(mut out, bytes)
+        out.push(" B")
+        return out
+    }
+    if bytes < 1_048_576u64 {
+        let kb = bytes.to_f64() / 1024.0
+        let out = format_fixed_1(kb)
+        out.push(" KB")
+        return out
+    }
+    let mb = bytes.to_f64() / 1_048_576.0
+    let out = format_fixed_2(mb)
+    out.push(" MB")
+    out
+}
+
+priv fn push_unique_str(mut list: Vec<str>, item: str) {
+    for existing in list {
+        if existing == item {
+            return
+        }
+    }
+    list.push(item.clone())
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn strip_xml_comments(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let pos: u64 = 0u64
+    while pos < text.len() {
+        let start = try { std.text.find_from(text, "<!--", pos)? } catch {
+            std.NotFound => {
+                out.push(text[pos..text.len()].clone())
+                break
+            }
+        }
+        if start > pos {
+            out.push(text[pos..start].clone())
+        }
+        let end_idx = try { std.text.find_from(text, "-->", start + 4u64)? } catch {
+            std.NotFound => {
+                break
+            }
+        }
+        pos = end_idx + 3u64
+    }
+    out
+}
+
+priv fn local_field_name_lower(field: str) -> str {
+    let lower = ascii_lower(field)
+    let last_colon = try { std.text.rfind(lower, ":")? } catch { std.NotFound => { return lower } }
+    let start = last_colon + 1u64
+    if start >= lower.len() {
+        return ""
+    }
+    lower[start..lower.len()].clone()
+}
