@@ -1,0 +1,489 @@
+namespace prov_web
+
+// Inline pure-SVG icons, pure-SVG RGB + Luma HistogramChart (zero JS),
+// and visual ContainerExplorer proportional byte-segment bar + offset table.
+
+// =========================================================================
+// Trusted Static Vector Icons (Zero JS, aria-hidden)
+// =========================================================================
+
+priv fn icon_shield() -> html.Html {
+    html.Html.raw_trusted("<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 3 5 6v6c0 4.6 3 7.8 7 9 4-1.2 7-4.4 7-9V6l-7-3Z\"/><path d=\"m9.2 12.2 1.9 1.9 3.8-4\"/></svg>")
+}
+
+priv fn icon_lock() -> html.Html {
+    html.Html.raw_trusted("<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"5\" y=\"11\" width=\"14\" height=\"10\" rx=\"2\"/><path d=\"M8 11V7a4 4 0 0 1 8 0v4\"/></svg>")
+}
+
+priv fn icon_eye() -> html.Html {
+    html.Html.raw_trusted("<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z\"/><circle cx=\"12\" cy=\"12\" r=\"2.8\"/></svg>")
+}
+
+priv fn icon_sliders() -> html.Html {
+    html.Html.raw_trusted("<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6\"/></svg>")
+}
+
+priv fn icon_microscope() -> html.Html {
+    html.Html.raw_trusted("<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3.5\" y=\"4\" width=\"17\" height=\"16\" rx=\"2\"/><path d=\"M3.5 12h17M12 4v16\"/><circle cx=\"8\" cy=\"8\" r=\"1.2\" fill=\"currentColor\" stroke=\"none\"/><circle cx=\"16\" cy=\"16\" r=\"1.2\" fill=\"currentColor\" stroke=\"none\"/></svg>")
+}
+
+priv fn icon_check() -> html.Html {
+    html.Html.raw_trusted("<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"m8.5 12.2 2.3 2.3 4.7-4.8\"/></svg>")
+}
+
+priv fn icon_alert() -> html.Html {
+    html.Html.raw_trusted("<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 3.5 21 19a1.4 1.4 0 0 1-1.2 2.1H4.2A1.4 1.4 0 0 1 3 19L12 3.5Z\"/><path d=\"M12 9.5v4.5\"/><circle cx=\"12\" cy=\"17\" r=\"0.8\" fill=\"currentColor\" stroke=\"none\"/></svg>")
+}
+
+priv fn icon_info() -> html.Html {
+    html.Html.raw_trusted("<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 10.5v5.5\"/><circle cx=\"12\" cy=\"7.5\" r=\"0.8\" fill=\"currentColor\" stroke=\"none\"/></svg>")
+}
+
+priv fn icon_sun() -> html.Html {
+    html.Html.raw_trusted("<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41\"/></svg>")
+}
+
+priv fn icon_moon() -> html.Html {
+    html.Html.raw_trusted("<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z\"/></svg>")
+}
+
+priv fn icon_refresh() -> html.Html {
+    html.Html.raw_trusted("<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M21 12a9 9 0 1 1-2.64-6.36\"/><path d=\"M21 3v6h-6\"/></svg>")
+}
+
+// =========================================================================
+// Pure-SVG RGB + Luminance HistogramChart (Zero JS, Pure-CSS Channel Toggles)
+// =========================================================================
+
+priv fn compute_histogram_scale_max(ch: prov_forensics.ChannelForensicsReport) -> f64 {
+    let abs_max = 0u32
+    let interior_max = 0u32
+    let lists: [Vec<u32>; 4] = [
+        ch.hist16_luma.clone()
+        ch.hist16_r.clone()
+        ch.hist16_g.clone()
+        ch.hist16_b.clone()
+    ]
+    for bins in lists {
+        let n = bins.len()
+        for i in 0u64..n {
+            let v = bins[i]
+            if v > abs_max { abs_max = v }
+            if i > 0u64 && i + 1u64 < n && v > interior_max {
+                interior_max = v
+            }
+        }
+    }
+    if interior_max > 0u32 && abs_max > interior_max * 3u32 {
+        return interior_max.to_f64() * 1.15
+    }
+    if abs_max == 0u32 { 1.0 } else { abs_max.to_f64() }
+}
+
+/// Builds crisp stepped SVG area and top-stroke path strings over `viewBox="0 0 256 100"`
+/// for a 16-bin channel distribution (each bin spans 16 x-units across 0..256).
+priv fn build_hist16_svg_paths(bins: [u32], scale_max: f64) -> (str, str) {
+    if bins.is_empty() {
+        return ("M 0 100 L 256 100 Z", "M 0 100 L 256 100")
+    }
+    let denom = if scale_max <= 0.0 { 1.0 } else { scale_max }
+    let n = bins.len()
+    let step_w = 256.0 / n.to_f64()
+    let area = std.bytes.Bytes.with_capacity(512u64)
+    let stroke = std.bytes.Bytes.with_capacity(512u64)
+    area.push_str("M 0 100")
+
+    for i in 0u64..n {
+        let frac = bins[i].to_f64() / denom
+        let clamped = if frac > 1.0 { 1.0 } else if frac < 0.0 { 0.0 } else { frac }
+        let y = 100.0 - clamped * 96.0
+        let x0 = i.to_f64() * step_w
+        let x1 = (i + 1u64).to_f64() * step_w
+        let x0_s = std.text.fmt_f64_fixed(x0, 1u64)
+        let x1_s = std.text.fmt_f64_fixed(x1, 1u64)
+        let y_s = std.text.fmt_f64_fixed(y, 1u64)
+
+        area.push_str(" L ")
+        area.push_str(x0_s)
+        area.push_str(" ")
+        area.push_str(y_s)
+        area.push_str(" L ")
+        area.push_str(x1_s)
+        area.push_str(" ")
+        area.push_str(y_s)
+
+        if i == 0u64 {
+            stroke.push_str("M ")
+        } else {
+            stroke.push_str(" L ")
+        }
+        stroke.push_str(x0_s)
+        stroke.push_str(" ")
+        stroke.push_str(y_s)
+        stroke.push_str(" L ")
+        stroke.push_str(x1_s)
+        stroke.push_str(" ")
+        stroke.push_str(y_s)
+    }
+
+    area.push_str(" L 256 100 Z")
+    let area_str = try {
+        area.to_str()?
+    } catch {
+        std.Malformed { .. } => "M 0 100 L 256 100 Z"
+    }
+    let stroke_str = try {
+        stroke.to_str()?
+    } catch {
+        std.Malformed { .. } => "M 0 100 L 256 100"
+    }
+    (move area_str, move stroke_str)
+}
+
+priv fn build_histogram_caption(ch: prov_forensics.ChannelForensicsReport) -> str {
+    let shadow_hi = ch.shadow_clip_fraction >= 0.05
+    let high_hi = ch.highlight_clip_fraction >= 0.05
+    let comb_hi = ch.interior_comb_gaps >= 12u32
+    if shadow_hi && high_hi {
+        return "Both deep shadows and peak highlights are clipped — common after strong contrast grading, HDR tone-mapping, or harsh exposure."
+    }
+    if shadow_hi {
+        return "Noticeable shadow clipping at level 0 — dark areas were crushed to pure black during capture, editing, or re-encoding."
+    }
+    if high_hi {
+        return "Noticeable highlight clipping at level 255 — bright areas reached pure white, common in bright scenes, screenshots, or heavy exposure lifts."
+    }
+    if comb_hi {
+        return "Empty interior tone levels (combing) appear across the luminance range — often seen after curves, levels stretching, or 8-bit contrast edits."
+    }
+    "Tonal distribution spans smoothly without extreme clipping spikes or heavy combing gaps. Histogram shape alone never proves AI or camera origin."
+}
+
+/// Renders an interactive zero-JS pure-SVG RGB + Luminance HistogramChart with
+/// pure-CSS channel filter checkboxes, clipping/mean/comb-gap readouts, and Sobel/LSB metrics.
+pub fn render_histogram_chart(ch: prov_forensics.ChannelForensicsReport) -> html.Html {
+    let scale_max = compute_histogram_scale_max(ch)
+    let (luma_area, luma_stroke) = build_hist16_svg_paths(ch.hist16_luma.view_of(), scale_max)
+    let (r_area, r_stroke) = build_hist16_svg_paths(ch.hist16_r.view_of(), scale_max)
+    let (g_area, g_stroke) = build_hist16_svg_paths(ch.hist16_g.view_of(), scale_max)
+    let (b_area, b_stroke) = build_hist16_svg_paths(ch.hist16_b.view_of(), scale_max)
+
+    let shadow_pct = std.text.fmt_f64_fixed(ch.shadow_clip_fraction * 100.0, 1u64)
+    let high_pct = std.text.fmt_f64_fixed(ch.highlight_clip_fraction * 100.0, 1u64)
+    let mean_luma = std.text.fmt_f64_fixed(ch.mean_luma, 0u64)
+    let shadow_alert = if ch.shadow_clip_fraction >= 0.05 { "true" } else { "false" }
+    let high_alert = if ch.highlight_clip_fraction >= 0.05 { "true" } else { "false" }
+    let comb_alert = if ch.interior_comb_gaps >= 12u32 { "true" } else { "false" }
+    let gaps_label = if ch.interior_comb_gaps == 0u32 { "None" } else { "${ch.interior_comb_gaps} bins" }
+    let caption = build_histogram_caption(ch)
+
+    let sobel_mean = std.text.fmt_f64_fixed(ch.sobel_mean_magnitude, 2u64)
+    let sobel_edges = std.text.fmt_f64_fixed(ch.sobel_strong_edge_fraction * 100.0, 1u64)
+    let lsb_luma = std.text.fmt_f64_fixed(ch.lsb_entropy_luma, 3u64)
+    let lsb_r = std.text.fmt_f64_fixed(ch.lsb_entropy_r, 3u64)
+    let lsb_g = std.text.fmt_f64_fixed(ch.lsb_entropy_g, 3u64)
+    let lsb_b = std.text.fmt_f64_fixed(ch.lsb_entropy_b, 3u64)
+    let lsb_trans = std.text.fmt_f64_fixed(ch.lsb_transition_rate * 100.0, 1u64)
+
+    let svg_desc = "RGB and Luminance histogram across ${ch.width} by ${ch.height} pixels. Mean brightness $mean_luma out of 255. Shadow clipping $shadow_pct percent, highlight clipping $high_pct percent."
+
+    // Build trusted SVG chart from strictly numeric coordinate paths & escaped description.
+    let desc_esc = html.escape_text(svg_desc)
+    let svg_raw = """
+        <svg class="histogram-svg" viewBox="0 0 256 100" preserveAspectRatio="none" role="img" aria-label="RGB and Luminance Histogram"><title>Tone and Colour Histogram</title><desc>$desc_esc</desc><line x1="64" y1="0" x2="64" y2="100" class="histogram-grid-line"/><line x1="128" y1="0" x2="128" y2="100" class="histogram-grid-line"/><line x1="192" y1="0" x2="192" y2="100" class="histogram-grid-line"/><g class="histogram-series histogram-series-luma"><path d="$luma_area" class="histogram-area histogram-area-luma"/><path d="$luma_stroke" class="histogram-line histogram-line-luma" vector-effect="non-scaling-stroke"/></g><g class="histogram-series histogram-series-r"><path d="$r_area" class="histogram-area histogram-area-r"/><path d="$r_stroke" class="histogram-line histogram-line-r" vector-effect="non-scaling-stroke"/></g><g class="histogram-series histogram-series-g"><path d="$g_area" class="histogram-area histogram-area-g"/><path d="$g_stroke" class="histogram-line histogram-line-g" vector-effect="non-scaling-stroke"/></g><g class="histogram-series histogram-series-b"><path d="$b_area" class="histogram-area histogram-area-b"/><path d="$b_stroke" class="histogram-line histogram-line-b" vector-effect="non-scaling-stroke"/></g></svg>
+        """
+    let svg_markup = html.Html.raw_trusted(move svg_raw)
+
+    try {
+        html.strict"""
+            <section class="histogram-card" aria-labelledby="histogram-title">
+              <input type="checkbox" id="hist-ch-luma" class="sr-only" checked>
+              <input type="checkbox" id="hist-ch-r" class="sr-only" checked>
+              <input type="checkbox" id="hist-ch-g" class="sr-only" checked>
+              <input type="checkbox" id="hist-ch-b" class="sr-only" checked>
+              <div class="histogram-head">
+                <div>
+                  <h4 id="histogram-title" class="histogram-title">Tone &amp; Colour Histogram</h4>
+                  <span class="histogram-meta">16 tonal bands · RGB &amp; Luminance · ${ch.width} × ${ch.height} px · Pure SVG</span>
+                </div>
+                <div class="histogram-pills" role="group" aria-label="Toggle histogram channels">
+                  <label for="hist-ch-luma" class="histogram-pill"><span class="histogram-pill-dot" data-channel="luma" aria-hidden="true"></span><span>Luma</span></label>
+                  <label for="hist-ch-r" class="histogram-pill"><span class="histogram-pill-dot" data-channel="r" aria-hidden="true"></span><span>R</span></label>
+                  <label for="hist-ch-g" class="histogram-pill"><span class="histogram-pill-dot" data-channel="g" aria-hidden="true"></span><span>G</span></label>
+                  <label for="hist-ch-b" class="histogram-pill"><span class="histogram-pill-dot" data-channel="b" aria-hidden="true"></span><span>B</span></label>
+                </div>
+              </div>
+              <div class="histogram-plot-wrap">
+                $svg_markup
+                <div class="histogram-axis" aria-hidden="true">
+                  <span>0 · Shadows</span>
+                  <span>128 · Midtones</span>
+                  <span>255 · Highlights</span>
+                </div>
+              </div>
+              <dl class="histogram-stats">
+                <div class="histogram-stat" data-alert="$shadow_alert">
+                  <dt>Shadow clip (0)</dt>
+                  <dd>$shadow_pct%</dd>
+                </div>
+                <div class="histogram-stat" data-alert="$high_alert">
+                  <dt>Highlight clip (255)</dt>
+                  <dd>$high_pct%</dd>
+                </div>
+                <div class="histogram-stat">
+                  <dt>Mean brightness</dt>
+                  <dd>$mean_luma / 255</dd>
+                </div>
+                <div class="histogram-stat" data-alert="$comb_alert">
+                  <dt>Tone gaps</dt>
+                  <dd>$gaps_label</dd>
+                </div>
+              </dl>
+              <dl class="forensic-metrics-dl">
+                <div><dt>Sobel mean edge</dt><dd>$sobel_mean ($sobel_edges% strong)</dd></div>
+                <div><dt>LSB entropy (Luma)</dt><dd>$lsb_luma bits (trans $lsb_trans%)</dd></div>
+                <div><dt>LSB entropy (R/G/B)</dt><dd>$lsb_r / $lsb_g / $lsb_b</dd></div>
+              </dl>
+              <p class="histogram-caption">$caption</p>
+            </section>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+}
+
+// =========================================================================
+// Visual ContainerExplorer (Proportional Byte-Segment SVG Bar + Offset Table)
+// =========================================================================
+
+priv fn segment_svg_class(k: prov_types.ContainerSegmentKind) -> str {
+    match k {
+        .Header => "cseg-header"
+        .Marker => "cseg-marker"
+        .Metadata => "cseg-metadata"
+        .Credentials => "cseg-credentials"
+        .Image => "cseg-image"
+        .Trailer => "cseg-trailer"
+        .Unknown => "cseg-unknown"
+    }
+}
+
+priv fn container_format_label(f: prov_types.ContainerFormat) -> str {
+    match f {
+        .Jpeg => "JPEG"
+        .Png => "PNG"
+        .Webp => "WebP"
+        .Avif => "AVIF"
+        .Unknown => "Unknown"
+    }
+}
+
+priv fn fmt_byte_pct(n: u64, total: u64) -> str {
+    let denom = if total == 0u64 { 1.0 } else { total.to_f64() }
+    std.text.fmt_f64_fixed((n.to_f64() / denom) * 100.0, 1u64)
+}
+
+/// Renders the visual Swiss `ContainerExplorer` with a proportional color-coded
+/// `<svg>` byte-segment bar, category legend, trailing-bytes callout, offset table,
+/// and collapsible printable strings viewer.
+pub fn render_container_explorer(cs: prov_types.ContainerStructure) -> html.Html {
+    let total = if cs.total_bytes == 0u64 { 1u64 } else { cs.total_bytes }
+    let rects = std.bytes.Bytes.with_capacity(2048u64)
+    let hdr_bytes = 0u64
+    let meta_bytes = 0u64
+    let cred_bytes = 0u64
+    let img_bytes = 0u64
+    let trail_bytes = 0u64
+
+    let cursor_x: f64 = 0.0
+    for seg in cs.segments {
+        match seg.kind {
+            .Header | .Marker => hdr_bytes = hdr_bytes + seg.length
+            .Metadata => meta_bytes = meta_bytes + seg.length
+            .Credentials => cred_bytes = cred_bytes + seg.length
+            .Image => img_bytes = img_bytes + seg.length
+            .Trailer => trail_bytes = trail_bytes + seg.length
+            .Unknown => ()
+        }
+        if seg.length > 0u64 && cursor_x < 1000.0 {
+            let raw_w = (seg.length.to_f64() / total.to_f64()) * 1000.0
+            let w = if raw_w < 3.0 { 3.0 } else { raw_w }
+            let rem = 1000.0 - cursor_x
+            let draw_w = if w > rem { rem } else { w }
+            let x_s = std.text.fmt_f64_fixed(cursor_x, 1u64)
+            let w_s = std.text.fmt_f64_fixed(draw_w, 1u64)
+            let cls = segment_svg_class(seg.kind)
+            let title_esc = html.escape_text("${seg.tag} · ${seg.label} (${seg.length} bytes)")
+            rects.push_str("<rect x=\"")
+            rects.push_str(x_s)
+            rects.push_str("\" y=\"0\" width=\"")
+            rects.push_str(w_s)
+            rects.push_str("\" height=\"28\" class=\"")
+            rects.push_str(cls)
+            rects.push_str("\"><title>")
+            rects.push_str(title_esc)
+            rects.push_str("</title></rect>")
+            cursor_x = cursor_x + draw_w
+        }
+    }
+    let rects_str = try {
+        rects.to_str()?
+    } catch {
+        std.Malformed { .. } => "<rect x=\"0\" y=\"0\" width=\"1000\" height=\"28\" class=\"cseg-unknown\"/>"
+    }
+    let bar_raw = """
+        <svg class="container-bar-svg" viewBox="0 0 1000 28" preserveAspectRatio="none" role="img" aria-label="Proportional container byte layout"><title>Container Byte Segment Layout</title>$rects_str</svg>
+        """
+    let bar_svg = html.Html.raw_trusted(move bar_raw)
+
+    let legend_items: Vec<html.Html> = []
+    if cred_bytes > 0u64 {
+        let p = fmt_byte_pct(cred_bytes, total)
+        let el = try { html.strict"<li class=\"container-legend-item\"><span class=\"container-swatch container-swatch-credentials\" aria-hidden=\"true\"></span><span>C2PA Credentials · $p%</span></li>"? } catch { err => fallback_template_error(err) }
+        legend_items.push(move el)
+    }
+    if meta_bytes > 0u64 {
+        let p = fmt_byte_pct(meta_bytes, total)
+        let el = try { html.strict"<li class=\"container-legend-item\"><span class=\"container-swatch container-swatch-metadata\" aria-hidden=\"true\"></span><span>Metadata · $p%</span></li>"? } catch { err => fallback_template_error(err) }
+        legend_items.push(move el)
+    }
+    if img_bytes > 0u64 {
+        let p = fmt_byte_pct(img_bytes, total)
+        let el = try { html.strict"<li class=\"container-legend-item\"><span class=\"container-swatch container-swatch-image\" aria-hidden=\"true\"></span><span>Image Payload · $p%</span></li>"? } catch { err => fallback_template_error(err) }
+        legend_items.push(move el)
+    }
+    if hdr_bytes > 0u64 {
+        let p = fmt_byte_pct(hdr_bytes, total)
+        let el = try { html.strict"<li class=\"container-legend-item\"><span class=\"container-swatch container-swatch-header\" aria-hidden=\"true\"></span><span>Headers &amp; Markers · $p%</span></li>"? } catch { err => fallback_template_error(err) }
+        legend_items.push(move el)
+    }
+    if trail_bytes > 0u64 || cs.trailing_bytes > 0u64 {
+        let tb = if cs.trailing_bytes > 0u64 { cs.trailing_bytes } else { trail_bytes }
+        let p = fmt_byte_pct(tb, total)
+        let el = try { html.strict"<li class=\"container-legend-item\"><span class=\"container-swatch container-swatch-trailer\" aria-hidden=\"true\"></span><span>Trailing Bytes · $p%</span></li>"? } catch { err => fallback_template_error(err) }
+        legend_items.push(move el)
+    }
+    let legend_html = html.Html.concat(legend_items.view_of())
+
+    let trailer_callout = if cs.trailing_bytes > 0u64 {
+        let off_hex = match cs.trailing_offset {
+            .Some(o) => prov_formats.format_offset_hex(o)
+            .None => "end of image"
+        }
+        try {
+            html.strict"""
+                <div class="container-trailing-callout" role="note">
+                  <strong>Trailing data detected after end-of-image:</strong> ${fmt_bytes(cs.trailing_bytes)} starting at <code class="mono">$off_hex</code>. Extra bytes after the image stream can be benign camera/motion-photo data, appended metadata, or hidden payloads.
+                </div>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    } else {
+        html.Html.empty()
+    }
+
+    let rows: Vec<html.Html> = []
+    for seg in cs.segments {
+        let kind_s = segment_kind_label(seg.kind)
+        let hex_off = prov_formats.format_offset_hex(seg.offset)
+        let det = seg.detail ?? "—"
+        let share = std.text.fmt_f64_fixed((seg.length.to_f64() / total.to_f64()) * 100.0, 1u64)
+        let r = try {
+            html.strict"""
+                <tr>
+                  <td class="mono">$hex_off</td>
+                  <td class="mono">${seg.length} B ($share%)</td>
+                  <td class="mono"><strong>${seg.tag}</strong></td>
+                  <td>${seg.label}</td>
+                  <td><span class="pf-badge pf-badge-neutral">$kind_s</span></td>
+                  <td class="small">$det</td>
+                </tr>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        rows.push(move r)
+    }
+    let rows_html = html.Html.concat(rows.view_of())
+
+    let strings_block = if cs.printable_strings.is_empty() {
+        html.Html.empty()
+    } else {
+        let srows: Vec<html.Html> = []
+        let shown = 0u64
+        for item in cs.printable_strings {
+            if shown >= 40u64 { break }
+            shown = shown + 1u64
+            let hx = prov_formats.format_offset_hex(item.offset)
+            let row = try {
+                html.strict"""
+                    <tr>
+                      <td class="mono">$hx</td>
+                      <td class="mono">${item.encoding}</td>
+                      <td class="mono">${item.text}</td>
+                    </tr>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+            srows.push(move row)
+        }
+        let srows_html = html.Html.concat(srows.view_of())
+        let total_str_cnt = cs.printable_strings.len()
+        try {
+            html.strict"""
+                <details class="pf-details">
+                  <summary><span class="pf-sum-left">Container Printable Strings (bounded local preview)</span><span class="pf-badge pf-badge-neutral">$total_str_cnt strings</span></summary>
+                  <div class="pf-details-body">
+                    <p class="small muted">Extracted locally from non-pixel segments (escaped plain text, never executed).</p>
+                    <div class="table-wrap">
+                      <table>
+                        <thead><tr><th>Offset</th><th>Encoding</th><th>Text</th></tr></thead>
+                        <tbody>$srows_html</tbody>
+                      </table>
+                    </div>
+                  </div>
+                </details>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+
+    let fmt_lbl = container_format_label(cs.format)
+    let c2pa_badge = if cs.has_c2pa_marker {
+        try { html.strict"<span class=\"pf-badge pf-badge-proof\">C2PA Marker</span>"? } catch { err => fallback_template_error(err) }
+    } else {
+        html.Html.empty()
+    }
+
+    try {
+        html.strict"""
+            <section class="pf-card container-explorer" aria-labelledby="container-explorer-heading">
+              <div class="pf-card-head">
+                <div class="pf-card-title-group">
+                  <span class="pf-card-eyebrow">Binary Structure · $fmt_lbl Container</span>
+                  <h4 id="container-explorer-heading" class="pf-card-title">Container Explorer</h4>
+                </div>
+                <div>
+                  <span class="pf-badge pf-badge-neutral">${cs.total_segment_count} segments · ${fmt_bytes(cs.total_bytes)}</span>
+                  $c2pa_badge
+                </div>
+              </div>
+              $bar_svg
+              <ul class="container-legend">$legend_html</ul>
+              $trailer_callout
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Offset</th><th>Size</th><th>Tag</th><th>Label</th><th>Kind</th><th>Detail</th></tr></thead>
+                  <tbody>$rows_html</tbody>
+                </table>
+              </div>
+              $strings_block
+            </section>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+}

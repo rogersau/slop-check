@@ -41,6 +41,7 @@ priv const ROUTE_SAMPLE: u32 = 7u32
 priv const ROUTE_COMPARE: u32 = 8u32
 priv const ROUTE_SCRUB: u32 = 9u32
 priv const ROUTE_URL_CHECK: u32 = 10u32
+priv const ROUTE_SAMPLE_ASSET: u32 = 11u32
 
 /// Registers all `prov_web` routes into `b`.
 pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -51,6 +52,7 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(http.Method.Post, "/api/check", ROUTE_API_CHECK)?
     b.add(http.Method.Post, "/inspect", ROUTE_INSPECT)?
     b.add(http.Method.Get, "/sample", ROUTE_SAMPLE)?
+    b.add(http.Method.Get, "/sample-asset", ROUTE_SAMPLE_ASSET)?
     b.add(http.Method.Post, "/compare", ROUTE_COMPARE)?
     b.add(http.Method.Post, "/scrub", ROUTE_SCRUB)?
     b.add(http.Method.Post, "/url-check", ROUTE_URL_CHECK)?
@@ -76,7 +78,7 @@ priv fn handle_inspect(
     state: WebState,
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
-) -> http.Response {
+) -> http.Response needs { std.sys.Clock } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
         .Ok(f) => move f
@@ -94,6 +96,7 @@ priv fn handle_inspect(
         input_method: "file"
     }
     let scan_id = next_scan_id(store)
+    let t0 = std.sys.Clock.now()
     match run_local_inspection(
         img_part.data.view_of(),
         opts,
@@ -102,7 +105,12 @@ priv fn handle_inspect(
         scan_id,
         now_utc,
     ) {
-        .Ok(bundle) => html_response(200u16, render_inspection_page(bundle))
+        .Ok(bundle) => {
+            let t1 = std.sys.Clock.now()
+            let elapsed_ms = if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+            bundle.scan_duration_ms = elapsed_ms
+            html_response(200u16, render_inspection_page(bundle))
+        }
         .Err(ve) => {
             let st = match ve.code {
                 .TooLarge => 413u16
@@ -120,7 +128,7 @@ priv fn handle_sample(
     state: WebState,
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let params = parse_query_params(req.query())
     let raw_name = form_field(params.view_of(), "name") ?? ""
     let .Some(safe_name) = resolve_sample_filename(raw_name) else {
@@ -154,6 +162,7 @@ priv fn handle_sample(
         input_method: "sample"
     }
     let scan_id = next_scan_id(store)
+    let t0 = std.sys.Clock.now()
     match run_local_inspection(
         file_bytes.view_of(),
         opts,
@@ -162,9 +171,39 @@ priv fn handle_sample(
         scan_id,
         now_utc,
     ) {
-        .Ok(bundle) => html_response(200u16, render_inspection_page(bundle))
+        .Ok(bundle) => {
+            let t1 = std.sys.Clock.now()
+            let elapsed_ms = if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+            bundle.scan_duration_ms = elapsed_ms
+            bundle.sample_name = .Some(safe_name)
+            html_response(200u16, render_inspection_page(bundle))
+        }
         .Err(ve) => html_error(422u16, "Sample inspection failed", "Error", ve.message, ve.tip)
     }
+}
+
+priv fn handle_sample_asset(req: http.Request, state: WebState) -> http.Response needs { std.sys.Fs } {
+    let params = parse_query_params(req.query())
+    let raw_name = form_field(params.view_of(), "name") ?? ""
+    let .Some(safe_name) = resolve_sample_filename(raw_name) else {
+        let res = http.Response.text(400u16, "Invalid sample asset name.")
+            .with_content_type("text/plain; charset=utf-8")
+        return apply_security_headers(move res, API_CSP)
+    }
+    let full_path = std.path.join(state.examples_dir, safe_name)
+    let file_bytes: Vec<u8> = try {
+        std.sys.Fs.read(full_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let res = http.Response.text(404u16, "Sample asset unavailable.")
+                .with_content_type("text/plain; charset=utf-8")
+            return apply_security_headers(move res, API_CSP)
+        }
+    }
+    let mime = sample_asset_mime(safe_name)
+    let res = http.Response.bytes(200u16, move file_bytes)
+        .with_content_type(mime)
+    apply_security_headers_with_cache(move res, API_CSP, "private, max-age=300")
 }
 
 priv fn handle_compare(
@@ -324,6 +363,7 @@ pub layer ProvWebApp(move state: WebState): http.App needs { std.sys.Fs, std.sys
                 handle_inspect(req, state, store, current_utc_iso())
             }
             ROUTE_SAMPLE => handle_sample(req, state, store, current_utc_iso())
+            ROUTE_SAMPLE_ASSET => handle_sample_asset(req, state)
             ROUTE_COMPARE => {
                 if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
                     return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)

@@ -9,17 +9,22 @@ pub const CONSENT_POLICY_VERSION: str = "2026-12-26-v2"
 pub const MAX_NDJSON_LINE_BYTES: u64 = 262_144u64
 pub const MAX_NDJSON_TOTAL_BYTES: u64 = 1_048_576u64
 
-/// Applies the full zero-JS security header suite to EVERY HTTP response.
-pub fn apply_security_headers(move res: http.Response, csp: str) -> http.Response {
+/// Applies the full zero-JS security header suite with an explicit `Cache-Control` directive.
+pub fn apply_security_headers_with_cache(move res: http.Response, csp: str, cache_control: str) -> http.Response {
     res
         .with_header("Content-Security-Policy", csp)
-        .with_header("Cache-Control", "no-store")
+        .with_header("Cache-Control", cache_control)
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("X-Frame-Options", "DENY")
         .with_header("Referrer-Policy", "no-referrer")
         .with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), usb=()")
         .with_header("Cross-Origin-Resource-Policy", "same-origin")
         .with_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+}
+
+/// Applies the full zero-JS security header suite (`Cache-Control: no-store`) to EVERY HTTP response.
+pub fn apply_security_headers(move res: http.Response, csp: str) -> http.Response {
+    apply_security_headers_with_cache(move res, csp, "no-store")
 }
 
 /// Public capabilities contract preserved for `prov_cli` and `/api/capabilities`.

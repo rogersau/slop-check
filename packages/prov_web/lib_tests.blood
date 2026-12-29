@@ -839,3 +839,150 @@ test "prov_web security: fail-closed trust store loading and HTML POST cross-sit
         }
     }
 }
+
+test "prov_web Swiss Provenance Facts UI: tokens, pure-CSS theme toggle, sample thumbnails, 5-tab workbench, checklist, SVG histogram & container bar" {
+    provide { std.sys.SystemFs, FixedTestClock(30_000_000_000u64) } {
+        let state = make_test_state()
+        provide { ProvWebApp(move state) } {
+            // 1. Stylesheet carries exact Provenance Facts light + dark tokens and pure-CSS :has() theme toggle
+            let css_res = http.call(http.Method.Get, "/styles.css")
+            assert css_res.status == 200u16
+            assert_resp_security_headers(css_res, API_CSP)
+            let css = std.bytes.to_str(css_res.body.as_bytes())?
+            assert css.contains("--board: #d6dad2;")
+            assert css.contains("--paper: #f2f3ee;")
+            assert css.contains("--surface: #eceee8;")
+            assert css.contains("--bubble: #ffffff;")
+            assert css.contains("--ink: #0e0e0c;")
+            assert css.contains("--pf-ai: #ff4d00;")
+            assert css.contains("--pf-proof: #1d44ff;")
+            assert css.contains("--pf-ok: #137a45;")
+            assert css.contains("--pf-caution: #c27c00;")
+            assert css.contains("--board: #121311;")
+            assert css.contains("--paper: #171916;")
+            assert css.contains("--bubble: #191b18;")
+            assert css.contains("--ink: #f4f5f0;")
+            assert css.contains("radial-gradient(")
+            assert css.contains("@media (prefers-color-scheme: dark)")
+            assert css.contains(":root:has(#pf-theme-toggle:checked)")
+            assert css.contains("#rv-tab-overview:checked ~ .rv-panel-overview")
+            assert css.contains("#rv-tab-forensics:checked ~ .rv-panel-forensics")
+            assert css.contains("#rv-tab-privacy:checked ~ .rv-panel-privacy")
+            assert css.contains("#rv-tab-guide:checked ~ .rv-panel-guide")
+            assert css.contains("#rv-tab-technical:checked ~ .rv-panel-technical")
+
+            // 2. Landing view renders stark black Swiss header, pure-CSS theme toggle, and 4 real sample thumbnails
+            let home_res = http.call(http.Method.Get, "/")
+            assert home_res.status == 200u16
+            assert_resp_security_headers(home_res, HTML_CSP)
+            let home = std.bytes.to_str(home_res.body.as_bytes())?
+            assert_zero_js_html(home)
+            assert home.contains("site-header-bar")
+            assert home.contains("SLOP CHECK")
+            assert home.contains("PROVENANCE FACTS")
+            assert home.contains("LOCAL · BLOOD · ZERO JS")
+            assert home.contains("id=\"pf-theme-toggle\"")
+            assert home.contains("src=\"/sample-asset?name=signed-photo.jpg\"")
+            assert home.contains("src=\"/sample-asset?name=ai-metadata.webp\"")
+            assert home.contains("src=\"/sample-asset?name=unmarked-ai.webp\"")
+            assert home.contains("src=\"/sample-asset?name=unmarked-photo.png\"")
+            assert home.contains("pf-promises")
+
+            // 3. ResultView renders pure-CSS 5-tab workbench, Nutrition-Facts verdict label, CredentialChecks,
+            //    AiSpotterChecklist (6 clues), and visual ContainerExplorer proportional SVG bar
+            let signed_res = http.call(http.Method.Get, "/sample?name=signed-photo.jpg")
+            assert signed_res.status == 200u16
+            let signed_html = std.bytes.to_str(signed_res.body.as_bytes())?
+            assert_zero_js_html(signed_html)
+            assert signed_html.contains("pf-label-sheet")
+            assert signed_html.contains("pf-specimen")
+            assert signed_html.contains("pf-tape")
+            assert signed_html.contains("id=\"rv-tab-overview\"")
+            assert signed_html.contains("id=\"rv-tab-forensics\"")
+            assert signed_html.contains("id=\"rv-tab-privacy\"")
+            assert signed_html.contains("id=\"rv-tab-guide\"")
+            assert signed_html.contains("id=\"rv-tab-technical\"")
+            assert signed_html.contains("Manifest Parsing")
+            assert signed_html.contains("Image binding")
+            assert signed_html.contains("Signature")
+            assert signed_html.contains("Trusted signer")
+            assert signed_html.contains("Timestamp")
+            assert signed_html.contains("container-bar-svg")
+            assert signed_html.contains("spotter-checklist")
+            assert signed_html.contains("spotter_hands")
+            assert signed_html.contains("spotter_text")
+            assert signed_html.contains("spotter_lighting")
+            assert signed_html.contains("spotter_bg")
+            assert signed_html.contains("spotter_textures")
+            assert signed_html.contains("spotter_context")
+            assert signed_html.contains("spotter-count-pill")
+            assert signed_html.contains("JPEG DQT Fingerprint")
+            assert signed_html.contains("Embedded EXIF Thumbnail")
+
+            // 4. Deep forensics on bundled sample renders pure-SVG HistogramChart (RGB + Luma),
+            //    pure-CSS channel toggles, Copy-Move, and Recapture cards with zero JS
+            let deep_res = http.call(http.Method.Get, "/sample?name=unmarked-photo.png&deep_forensics=1")
+            assert deep_res.status == 200u16
+            assert_resp_security_headers(deep_res, HTML_CSP)
+            let deep_html = std.bytes.to_str(deep_res.body.as_bytes())?
+            assert_zero_js_html(deep_html)
+            assert deep_html.contains("Deep forensics included")
+            assert deep_html.contains("Tone &amp; Colour Histogram")
+            assert deep_html.contains("<svg class=\"histogram-svg\"")
+            assert deep_html.contains("histogram-series-luma")
+            assert deep_html.contains("histogram-series-r")
+            assert deep_html.contains("histogram-series-g")
+            assert deep_html.contains("histogram-series-b")
+            assert deep_html.contains("id=\"hist-ch-luma\"")
+            assert deep_html.contains("id=\"hist-ch-r\"")
+            assert deep_html.contains("id=\"hist-ch-g\"")
+            assert deep_html.contains("id=\"hist-ch-b\"")
+            assert deep_html.contains("Copy-Move Clone Detection")
+            assert deep_html.contains("Recapture &amp; Halftone Check")
+            assert deep_html.contains("forensic-bar-svg")
+        }
+    }
+}
+
+test "prov_web GET /sample-asset: allowlisted thumbnails served with nosniff + private cache, path traversal blocked" {
+    provide { std.sys.SystemFs, FixedTestClock(31_000_000_000u64) } {
+        let state = make_test_state()
+        provide { ProvWebApp(move state) } {
+            let expected: [(str, str); 4] = [
+                ("signed-photo.jpg", "image/jpeg")
+                ("ai-metadata.webp", "image/webp")
+                ("unmarked-ai.webp", "image/webp")
+                ("unmarked-photo.png", "image/png")
+            ]
+            for (fname, mime) in expected {
+                let res = http.call(http.Method.Get, "/sample-asset?name=$fname")
+                assert res.status == 200u16
+                assert res.header("Content-Security-Policy") == .Some(API_CSP)
+                assert res.header("X-Content-Type-Options") == .Some("nosniff")
+                assert res.header("Cache-Control") == .Some("private, max-age=300")
+                assert res.header("Referrer-Policy") == .Some("no-referrer")
+                assert res.header("Cross-Origin-Resource-Policy") == .Some("same-origin")
+                assert res.header("X-Frame-Options") == .Some("DENY")
+                assert res.header("Content-Type") == .Some(mime.clone())
+                let disk_bytes = std.sys.Fs.read("public/examples/$fname")?
+                assert std.bytes.eq(res.body.as_bytes(), disk_bytes.view_of())
+            }
+
+            let bad_names: [str; 5] = [
+                "../AGENTS.md"
+                "%2e%2e%2fAGENTS.md"
+                "../../etc/passwd"
+                "README.md"
+                ""
+            ]
+            for bad in bad_names {
+                let res = http.call(http.Method.Get, "/sample-asset?name=$bad")
+                assert res.status == 400u16
+                assert_resp_security_headers(res, API_CSP)
+                let body = std.bytes.to_str(res.body.as_bytes())?
+                assert !body.contains("AGENTS.md")
+                assert !body.contains("root:")
+            }
+        }
+    }
+}

@@ -13,12 +13,18 @@ pub struct InspectOptions {
 pub struct InspectionBundle {
     pub report: prov_types.FullAnalysisReport
     pub plain: prov_domain.PlainExplanation
+    pub evidence_guide: prov_domain.EvidenceGuide
     pub chat_summary: str
     pub recorded_history: Option<prov_domain.RecordedHistory> = .None
     pub preview_url: Option<html.Url> = .None
     pub can_preview: bool = false
     pub deep_forensics_ran: bool = false
+    pub channel_forensics: Option<prov_forensics.ChannelForensicsReport> = .None
+    pub copy_move: Option<prov_forensics.CopyMoveReport> = .None
+    pub recapture: Option<prov_forensics.RecaptureReport> = .None
     pub sensitive_details: Option<prov_types.SensitiveLocalDetails> = .None
+    pub scan_duration_ms: u64 = 0u64
+    pub sample_name: Option<str> = .None
 }
 
 pub struct CompareBundle {
@@ -26,6 +32,8 @@ pub struct CompareBundle {
     pub right: prov_types.FullAnalysisReport
     pub compare: prov_types.CompareReport
     pub pixel_diff: Option<prov_forensics.PixelDiffReport> = .None
+    pub left_preview_url: Option<html.Url> = .None
+    pub right_preview_url: Option<html.Url> = .None
 }
 
 /// Immutable server configuration & preloaded trust store shared by `ProvWebApp`.
@@ -95,7 +103,7 @@ pub fn load_web_state(config: WebConfig) -> Result<WebState, str> needs { std.sy
     })
 }
 
-/// Strict 4-file allowlist for `GET /sample?name=...`.
+/// Strict 4-file allowlist for `GET /sample?name=...` and `GET /sample-asset?name=...`.
 /// Rejects path traversal (`../`), slashes, URL tricks, and unknown filenames.
 pub fn resolve_sample_filename(raw_name: str) -> Option<str> {
     let name = raw_name.trim()
@@ -114,6 +122,20 @@ pub fn resolve_sample_filename(raw_name: str) -> Option<str> {
     .None
 }
 
+/// Returns the authoritative MIME type for an allowlisted bundled sample filename.
+pub fn sample_asset_mime(safe_name: str) -> str {
+    if safe_name == "signed-photo.jpg" {
+        return "image/jpeg"
+    }
+    if safe_name == "ai-metadata.webp" || safe_name == "unmarked-ai.webp" {
+        return "image/webp"
+    }
+    if safe_name == "unmarked-photo.png" {
+        return "image/png"
+    }
+    "application/octet-stream"
+}
+
 /// Formats the current wall clock instant as RFC 3339 / ISO 8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn current_utc_iso() -> str needs { std.sys.Clock } {
     let ts = std.sys.Clock.wall()
@@ -128,6 +150,52 @@ pub fn next_scan_id(store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>) -> 
         st.scan_counter
     })
     "scan-$seq"
+}
+
+priv fn decode_bounded_for_deep_forensics(bytes: [u8]) -> Option<image.Image> {
+    let caps = image.Caps { max_pixels: prov_types.PREVIEW_PIXEL_LIMIT, max_chunks: 4096u64 }
+    let .Some(hdr) = image.probe(bytes, caps) else { return .None }
+    if hdr.w == 0u32 || hdr.h == 0u32 { return .None }
+    if hdr.w > prov_types.MAX_SIDE || hdr.h > prov_types.MAX_SIDE { return .None }
+    let pixels = hdr.w.to_u64() * hdr.h.to_u64()
+    if pixels > prov_types.PREVIEW_PIXEL_LIMIT || pixels > prov_types.MAX_PIXELS { return .None }
+    try {
+        let decoded = image.decode(bytes, caps)?
+        .Some(move decoded)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+}
+
+priv fn map_recapture_context(rc: prov_forensics.RecaptureReport) -> Option<prov_domain.RecaptureContext> {
+    let likelihood = if rc.likelihood_tier == "likely-print-recapture" {
+        prov_domain.RecaptureLikelihood.LikelyPrintRecapture
+    } else if rc.likelihood_tier == "possible-print-or-screen" {
+        prov_domain.RecaptureLikelihood.PossiblePrintOrScreen
+    } else {
+        prov_domain.RecaptureLikelihood.None
+    }
+    if likelihood == .None {
+        return .None
+    }
+    let surface = if rc.surface_classification == "likely-print" {
+        prov_domain.RecaptureSurface.LikelyPrint
+    } else if rc.surface_classification == "likely-screen" {
+        prov_domain.RecaptureSurface.LikelyScreen
+    } else if rc.surface_classification == "ambiguous-print-or-screen" {
+        prov_domain.RecaptureSurface.AmbiguousPrintOrScreen
+    } else {
+        prov_domain.RecaptureSurface.None
+    }
+    .Some(prov_domain.RecaptureContext {
+        likelihood
+        surface
+        summary: rc.summary.clone()
+        screen_vs_print_note: ""
+    })
 }
 
 /// Runs the complete local zero-egress inspection pipeline over exact immutable received bytes.
@@ -159,10 +227,33 @@ pub fn run_local_inspection(
     let phashes = prov_forensics.compute_perceptual_hashes(bytes)
     let watermarks = prov_forensics.detect_watermarks(bytes)
 
-    let pixel_opt: Option<prov_types.PixelForensicsReport> = if opts.deep_forensics {
-        .Some(prov_forensics.analyze_pixel_forensics(bytes))
-    } else {
-        .None
+    let pixel_opt: Option<prov_types.PixelForensicsReport> = .None
+    let channel_opt: Option<prov_forensics.ChannelForensicsReport> = .None
+    let copy_move_opt: Option<prov_forensics.CopyMoveReport> = .None
+    let recapture_opt: Option<prov_forensics.RecaptureReport> = .None
+
+    if opts.deep_forensics {
+        match decode_bounded_for_deep_forensics(bytes) {
+            .Some(decoded) => {
+                let pf = prov_forensics.analyze_pixel_forensics_from_image(
+                    decoded,
+                    prov_forensics.PixelForensicsSourceInfo {
+                        orig_bytes: bytes.len()
+                        format: .Some(info.format)
+                    },
+                )
+                let ch = prov_forensics.analyze_channel_forensics(decoded)
+                let cm = prov_forensics.detect_copy_move(decoded)
+                let rc = prov_forensics.analyze_recapture(decoded)
+                pixel_opt = .Some(move pf)
+                channel_opt = .Some(move ch)
+                copy_move_opt = .Some(move cm)
+                recapture_opt = .Some(move rc)
+            }
+            .None => {
+                pixel_opt = .Some(prov_forensics.analyze_pixel_forensics(bytes))
+            }
+        }
     }
 
     let checks: Vec<prov_types.CheckResult> = [
@@ -190,23 +281,31 @@ pub fn run_local_inspection(
         pixel_forensics: move pixel_opt
     })
 
-    // 6. Plain-language explanation, chat summary, and recorded C2PA history.
+    // 6. Evidence guide, plain-language explanation, chat summary, and recorded C2PA history.
+    let evidence_guide = prov_domain.derive_evidence_guide(report.checks)
+    let recapture_ctx: Option<prov_domain.RecaptureContext> = match recapture_opt {
+        .Some(rc) => map_recapture_context(rc)
+        .None => .None
+    }
     let can_scrub = info.format != .Avif
-    let plain_in = prov_domain.PlainExplanationInput {
+    let plain = prov_domain.build_plain_explanation(prov_domain.PlainExplanationInput {
         headline: report.headline.clone()
+        evidence: .Some(evidence_guide.clone())
         fusion: .Some(report.signal_fusion.clone())
         forensics: report.forensic_context.clone()
         privacy: .Some(report.privacy_summary.clone())
+        recapture: recapture_ctx.clone()
         can_scrub_metadata: can_scrub
         input_method: opts.input_method.clone()
         scanned_at_utc: .Some(scanned_at_utc.clone())
-    }
-    let plain = prov_domain.build_plain_explanation(plain_in)
+    })
     let chat_summary = prov_domain.build_chat_summary(prov_domain.PlainExplanationInput {
         headline: report.headline.clone()
+        evidence: .Some(evidence_guide.clone())
         fusion: .Some(report.signal_fusion.clone())
         forensics: report.forensic_context.clone()
         privacy: .Some(report.privacy_summary.clone())
+        recapture: move recapture_ctx
         can_scrub_metadata: can_scrub
         input_method: opts.input_method.clone()
         scanned_at_utc: .Some(scanned_at_utc.clone())
@@ -242,12 +341,18 @@ pub fn run_local_inspection(
     .Ok(InspectionBundle {
         report: move report
         plain: move plain
+        evidence_guide: move evidence_guide
         chat_summary: move chat_summary
         recorded_history: move recorded_history
         preview_url: move preview_url
         can_preview: preview_ok
         deep_forensics_ran: opts.deep_forensics
+        channel_forensics: move channel_opt
+        copy_move: move copy_move_opt
+        recapture: move recapture_opt
         sensitive_details: move sensitive_details
+        scan_duration_ms: 0u64
+        sample_name: .None
     })
 }
 
@@ -283,5 +388,7 @@ pub fn run_local_compare(
         right: move b.report
         compare: move cmp
         pixel_diff: move pd_opt
+        left_preview_url: move a.preview_url
+        right_preview_url: move b.preview_url
     })
 }
