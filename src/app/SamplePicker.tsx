@@ -11,8 +11,8 @@ const EXAMPLE_IMAGES: ExampleImage[] = [
   {
     id: "signed-photo",
     label: "Signed photo example",
-    shortLabel: "Real photo with camera stamp",
-    hint: "Has signed camera info",
+    shortLabel: "Signed photo",
+    hint: "Has a digital record",
     path: "/examples/signed-photo.jpg",
     description:
       "Real photograph with signed Content Credentials and edit history (C2PA test file).",
@@ -20,8 +20,8 @@ const EXAMPLE_IMAGES: ExampleImage[] = [
   {
     id: "ai-metadata",
     label: "AI art with metadata example",
-    shortLabel: "AI picture with tool tag",
-    hint: "Says made with AI inside",
+    shortLabel: "AI tags in file",
+    hint: "Stable Diffusion art",
     path: "/examples/ai-metadata.webp",
     description:
       "Stable Diffusion artwork with unsigned AI tool and IPTC metadata (editable clue, not proof).",
@@ -29,8 +29,8 @@ const EXAMPLE_IMAGES: ExampleImage[] = [
   {
     id: "unmarked-ai",
     label: "Unmarked AI image example",
-    shortLabel: "AI picture (no tags)",
-    hint: "No tags · try visual AI scan",
+    shortLabel: "Unmarked AI",
+    hint: "No labels at all",
     path: "/examples/unmarked-ai.webp",
     description:
       "Photorealistic Stable Diffusion 3.5 image with no embedded credentials or AI metadata.",
@@ -38,8 +38,8 @@ const EXAMPLE_IMAGES: ExampleImage[] = [
   {
     id: "unmarked-photo",
     label: "Unmarked photo example",
-    shortLabel: "Everyday photo (no tags)",
-    hint: "Ordinary photo · no tags",
+    shortLabel: "Unmarked photo",
+    hint: "A real cat, no record",
     path: "/examples/unmarked-photo.png",
     description: "Real photograph with no Content Credentials or AI metadata.",
   },
@@ -54,7 +54,7 @@ export function SamplePicker({ onSelect }: SamplePickerProps) {
     <section className="sample-picker" aria-labelledby="sample-picker-heading">
       <div className="sample-header">
         <h2 id="sample-picker-heading" className="sample-strip-label">
-          Try a sample photo
+          No image handy? Try a real one
         </h2>
         <p className="sample-picker-disclosure">Bundled samples checked locally.</p>
       </div>

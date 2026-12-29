@@ -14,6 +14,10 @@ export type SignalBreakdownProps = {
   mode?: "simple" | "technical";
   hideBanner?: boolean;
   showTrustLadder?: boolean;
+  variant?: "nutrition" | "default";
+  hasPrimaryVisualCta?: boolean;
+  extraRows?: ReactNode;
+  fullBlock?: ReactNode;
   afterList?: ReactNode;
   onRunPixelForensics?: () => void;
   onRunVisualModel?: () => void;
@@ -322,7 +326,49 @@ function simpleLayerSummary(layer: FusionLayerSummary): string {
   return SIMPLE_SUMMARY_OVERRIDES[layer.summary] ?? layer.summary;
 }
 
-function TrustLadder() {
+type NutritionStrengthKind = "proof" | "record" | "clue" | "none" | "notrun";
+
+function deriveNutritionStrength(layer: FusionLayerSummary): {
+  kind: NutritionStrengthKind;
+  label: string;
+} {
+  if (layer.status === "not-run" || layer.status === "error") {
+    return { kind: "notrun", label: "Not run" };
+  }
+  if (layer.id === "provenance-watermarks") {
+    if (layer.status === "ai-verified" || layer.status === "authentic-signal") {
+      return { kind: "proof", label: "Proof" };
+    }
+    if (layer.status === "inconclusive" || layer.status === "anomaly") {
+      return { kind: "record", label: "Record" };
+    }
+    if (layer.status === "ai-clue") {
+      return { kind: "clue", label: "Clue" };
+    }
+    return { kind: "none", label: "None" };
+  }
+  if (layer.status === "ai-clue" || layer.status === "anomaly") {
+    return { kind: "clue", label: "Clue" };
+  }
+  if (layer.status === "inconclusive") {
+    return { kind: "clue", label: "Clue" };
+  }
+  return { kind: "none", label: "None" };
+}
+
+function TrustLadder({ nutrition = false }: { nutrition?: boolean }) {
+  if (nutrition) {
+    return (
+      <aside className="signal-trust-ladder pf-foot" aria-label="How much to trust each check">
+        <p className="pf-foot-lead">
+          * <b>Strength is a kind of evidence, not a probability.</b> Proof = a signed record we
+          could verify. Record = signed, but the signer isn&apos;t trusted. Clue = easy to fake, or
+          a model&apos;s guess.
+        </p>
+        <p className="caveat">{NEGATIVE_CAVEAT}</p>
+      </aside>
+    );
+  }
   return (
     <aside className="signal-trust-ladder" aria-label="How much to trust each check">
       <div className="trust-ladder-grid">
@@ -349,12 +395,16 @@ export function SignalBreakdown(props: SignalBreakdownProps) {
     mode = "technical",
     hideBanner = false,
     showTrustLadder = false,
+    variant = "default",
+    extraRows,
+    fullBlock,
     afterList,
   } = props;
+  const isNutrition = mode === "simple" && variant === "nutrition";
 
   return (
     <section
-      className="signal-breakdown"
+      className={`signal-breakdown${isNutrition ? " signal-breakdown-nutrition" : ""}`}
       aria-labelledby={hideBanner ? undefined : "signal-breakdown-heading"}
       aria-label={hideBanner ? "4-layer check overview" : undefined}
       data-tier={summary.tier}
@@ -388,7 +438,69 @@ export function SignalBreakdown(props: SignalBreakdownProps) {
         </div>
       ) : null}
 
-      {mode === "simple" ? (
+      {isNutrition ? (
+        <>
+          <div className="pf-tbl-head">
+            <span>Checked on this device</span>
+            <span>Strength*</span>
+          </div>
+          <ul className="signal-simple-list pf-facts-list" role="list">
+            {summary.layers.map((layer) => {
+              const meta = SIMPLE_LAYER_META[layer.id];
+              const strength = deriveNutritionStrength(layer);
+              const showInlineRun =
+                layer.id === "visual-model" &&
+                layer.status === "not-run" &&
+                !props.visualRunning &&
+                Boolean(props.onRunVisualModel || props.onInspectLayer);
+              return (
+                <li
+                  key={layer.id}
+                  className="signal-simple-row pf-fact-row"
+                  data-layer={layer.id}
+                  data-status={layer.status}
+                >
+                  <div className="pf-fact-main">
+                    <span className="signal-simple-title pf-row-name">{meta.title}</span>
+                    <div className="pf-fact-sub">
+                      <p className="signal-layer-summary pf-row-note">
+                        {simpleLayerSummary(layer)}
+                      </p>
+                      {!showInlineRun ? renderLayerAction(layer, props, true) : null}
+                    </div>
+                  </div>
+                  <div className="pf-fact-val">
+                    {showInlineRun ? (
+                      <button
+                        type="button"
+                        className={
+                          props.hasPrimaryVisualCta ? "pf-run-btn" : "pf-run-btn sunny-ai-cta-btn"
+                        }
+                        onClick={
+                          props.onRunVisualModel ?? (() => props.onInspectLayer?.("visual-model"))
+                        }
+                      >
+                        Run Visual AI Scan
+                      </button>
+                    ) : (
+                      <span
+                        className="pf-str signal-status-badge"
+                        data-k={strength.kind}
+                        data-status={layer.status}
+                        title={layer.badge}
+                      >
+                        {strength.label}
+                      </span>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+          {extraRows ? <div className="pf-extra-rows">{extraRows}</div> : null}
+          {fullBlock}
+        </>
+      ) : mode === "simple" ? (
         <ul className="signal-simple-list" role="list">
           {summary.layers.map((layer) => {
             const meta = SIMPLE_LAYER_META[layer.id];
@@ -476,7 +588,11 @@ export function SignalBreakdown(props: SignalBreakdownProps) {
 
       {afterList}
 
-      {showTrustLadder ? <TrustLadder /> : <p className="signal-fusion-caveat">{summary.caveat}</p>}
+      {showTrustLadder ? (
+        <TrustLadder nutrition={isNutrition} />
+      ) : (
+        <p className="signal-fusion-caveat">{summary.caveat}</p>
+      )}
     </section>
   );
 }

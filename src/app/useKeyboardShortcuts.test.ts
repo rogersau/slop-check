@@ -140,15 +140,17 @@ describe("KeyboardShortcutsDialog SSR markup", () => {
 });
 
 describe("Wave 2B-1 landing, URL, sample & dialog SSR contracts", () => {
-  it("renders DropZone with beginner subtitle, framing class, and E2E selectors", () => {
+  it("renders DropZone with Provenance Facts blank label and E2E selectors", () => {
     const html = renderToStaticMarkup(
       createElement(DropZone, { onFiles: vi.fn(), onNotice: vi.fn() }),
     );
     expect(html).toContain('data-testid="drop-zone"');
     expect(html).toContain('id="image-input"');
     expect(html).toContain("Choose image");
+    expect(html).toContain("Provenance Facts");
+    expect(html).toContain("Was AI involved?");
     expect(html).toContain(
-      "Drop any photo, screenshot, or poster to see if AI made or edited it — free and 100% private on your device.",
+      "Drop a photo, screenshot or poster on this label and we&#x27;ll fill it in — in plain words.",
     );
     expect(html).not.toContain("style=");
   });
@@ -187,10 +189,10 @@ describe("Wave 2B-1 landing, URL, sample & dialog SSR contracts", () => {
     expect(html).toContain('aria-label="AI art with metadata example"');
     expect(html).toContain('aria-label="Unmarked AI image example"');
     expect(html).toContain('aria-label="Unmarked photo example"');
-    expect(html).toContain("Real photo with camera stamp");
-    expect(html).toContain("AI picture with tool tag");
-    expect(html).toContain("AI picture (no tags)");
-    expect(html).toContain("Everyday photo (no tags)");
+    expect(html).toContain("Signed photo");
+    expect(html).toContain("AI tags in file");
+    expect(html).toContain("Unmarked AI");
+    expect(html).toContain("Unmarked photo");
     expect(html).not.toContain("sample-arrow");
   });
 

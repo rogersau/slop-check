@@ -60,7 +60,6 @@ import { VerdictCardButton } from "./VerdictCardButton";
 import { VisualModelPanel } from "./VisualModelPanel";
 import {
   AlertIcon,
-  BrandMark,
   CheckIcon,
   CopyIcon,
   DownloadIcon,
@@ -232,6 +231,8 @@ export function ResultView({
     [setDetailMode, state.scanId],
   );
 
+  const [labelDensity, setLabelDensity] = useState<"plain" | "full">("plain");
+  const [activeLabSection, setActiveLabSection] = useState<string>("pixels");
   const [copyState, setCopyState] = useState<
     "idle" | "copied" | "copied-chat" | "copied-md" | "card-saved" | "manual"
   >("idle");
@@ -249,7 +250,9 @@ export function ResultView({
     open: boolean;
   }>({ scanId: state.scanId, open: false });
 
+  const signalMatrixRef = useRef<HTMLDivElement>(null);
   const evidenceHeading = useRef<HTMLHeadingElement>(null);
+  const fileFactsRef = useRef<HTMLElement>(null);
   const forensicLabRef = useRef<HTMLDivElement>(null);
   const visualPanelRef = useRef<HTMLDivElement>(null);
   const metadataAnchorRef = useRef<HTMLDivElement>(null);
@@ -1122,6 +1125,124 @@ export function ResultView({
       </section>
     ) : null;
 
+  const primaryGenerator = generatorAttribution.entries[0] ?? null;
+  const aiToolRowNote =
+    generatorAttribution.status === "attributed-verified" && primaryGenerator
+      ? `${primaryGenerator.toolName} · verified in signed record`
+      : generatorAttribution.status === "attributed-clue" && primaryGenerator
+        ? `${primaryGenerator.toolName} · stated in an unsigned tag`
+        : generatorAttribution.status === "unknown-unmarked"
+          ? "Unknown — pixels can't tell us which tool"
+          : "None stated in the file";
+  const aiToolRowKind: "proof" | "clue" | "none" =
+    generatorAttribution.status === "attributed-verified"
+      ? "proof"
+      : generatorAttribution.status === "attributed-clue"
+        ? "clue"
+        : "none";
+  const aiToolRowLabel =
+    aiToolRowKind === "proof" ? "Proof" : aiToolRowKind === "clue" ? "Clue" : "None";
+
+  const fullLabelRows: Array<{ label: string; value: string; mono?: boolean }> = [];
+  if (state.hashSha256) {
+    fullLabelRows.push({ label: "SHA-256", value: state.hashSha256, mono: true });
+  }
+  if (info) {
+    const cb = local?.forensics?.containerBlocks;
+    const blockNames = cb
+      ? [
+          cb.hasExif ? "EXIF" : null,
+          cb.hasXmp ? "XMP" : null,
+          cb.hasIptc ? "IPTC" : null,
+          cb.hasIcc ? "ICC" : null,
+          cb.hasPngText ? "PNG text" : null,
+          local?.c2pa?.manifestPresent ? "C2PA" : null,
+        ].filter((name): name is string => name !== null)
+      : [];
+    const blocks = blockNames.length > 0 ? ` · ${blockNames.join(", ")}` : "";
+    fullLabelRows.push({
+      label: "Container",
+      value: `${fileTypeLabel(info.mime)} · ${formatDimensions(info.width, info.height)} · ${formatBytes(info.bytes)}${blocks}`,
+    });
+  }
+  if (local?.forensics?.camera) {
+    const camParts = [local.forensics.camera.make, local.forensics.camera.model]
+      .filter(Boolean)
+      .join(" ");
+    if (camParts) {
+      fullLabelRows.push({ label: "Camera (editable)", value: camParts });
+    }
+  }
+  if (local?.c2pa?.manifestPresent) {
+    const signerLabel =
+      local.c2pa.signature?.issuer ?? local.c2pa.signature?.commonName ?? "Signed record";
+    const signerText =
+      local.c2pa.validationState === "Trusted"
+        ? `${signerLabel} — verified on trust list`
+        : local.c2pa.validationState === "Valid"
+          ? `${signerLabel} — outside the trust list`
+          : "Signature validation failed";
+    fullLabelRows.push({ label: "Signer", value: signerText });
+  } else {
+    fullLabelRows.push({ label: "Signer", value: "None attached" });
+  }
+
+  const extraNutritionRows = (
+    <>
+      <div className="pf-fact-row pf-extra-row">
+        <div className="pf-fact-main">
+          <span className="pf-row-name">AI tool named</span>
+          <p className="pf-row-note">{aiToolRowNote}</p>
+        </div>
+        <div className="pf-fact-val">
+          <span className="pf-str" data-k={aiToolRowKind}>
+            {aiToolRowLabel}
+          </span>
+        </div>
+      </div>
+      <div className="pf-fact-row pf-extra-row">
+        <div className="pf-fact-main">
+          <span className="pf-row-name">Location tag</span>
+          <div className="pf-fact-sub">
+            <p className="pf-row-note">
+              {hasGpsTag
+                ? "GPS coordinates stored inside this file (kept hidden until revealed)."
+                : "None in this file"}
+            </p>
+            {hasGpsTag ? (
+              <button
+                type="button"
+                className="signal-action-link"
+                onClick={() => selectTab("privacy")}
+              >
+                Reveal or strip
+              </button>
+            ) : null}
+          </div>
+        </div>
+        <div className="pf-fact-val">
+          <span className="pf-str" data-k={hasGpsTag ? "record" : "none"}>
+            {hasGpsTag ? "Found" : "None"}
+          </span>
+        </div>
+      </div>
+    </>
+  );
+
+  const inlineFullBlock =
+    labelDensity === "full" && fullLabelRows.length > 0 ? (
+      <div className="pf-full-block" aria-label="Full provenance label details">
+        {fullLabelRows.map((row) => (
+          <div key={row.label} className="pf-fact-row pf-full-row">
+            <div className="pf-fact-main">
+              <span className="pf-row-name">{row.label}</span>
+              <p className={`pf-row-note${row.mono ? " pf-mono" : ""}`}>{row.value}</p>
+            </div>
+          </div>
+        ))}
+      </div>
+    ) : null;
+
   return (
     <article
       className="result"
@@ -1129,30 +1250,67 @@ export function ResultView({
       data-outcome={state.status}
       data-detail-mode={detailMode}
     >
-      {/* 3-Second Traffic-Light Verdict Hero */}
-      <div className="sunny-reply">
-        <div className="sunny-friend">
-          <div className="result-photo-card">
+      {/* Provenance Facts: Taped Specimen (left) + Filled Nutrition Label (right) */}
+      <div className="sunny-reply pf-res-grid">
+        <div className="sunny-friend pf-res-left">
+          <figure className="result-photo-card pf-specimen">
+            <span className="pf-tape" aria-hidden="true" />
             {state.previewUrl && info ? (
               <ImagePreview src={state.previewUrl} width={info.width} height={info.height} />
             ) : (
               <p className="preview-skipped">Preview skipped (large image) — checks still ran.</p>
             )}
-          </div>
-          {info ? (
-            <p className="result-photo-meta">
-              <span>{info.format.toUpperCase()}</span>
-              <span aria-hidden="true">·</span>
-              <span>{formatDimensions(info.width, info.height)}</span>
-              <span aria-hidden="true">·</span>
-              <span>{formatBytes(info.bytes)}</span>
-            </p>
+            {info ? (
+              <figcaption className="result-photo-meta">
+                <span>{info.format.toUpperCase()}</span>
+                <span aria-hidden="true">·</span>
+                <span>{formatDimensions(info.width, info.height)}</span>
+                <span aria-hidden="true">·</span>
+                <span>{formatBytes(info.bytes)}</span>
+              </figcaption>
+            ) : null}
+          </figure>
+          <p className="pf-orig-note">
+            <b>Original bytes, untouched.</b> Every check reads the exact file you gave us. The
+            picture above is only a preview.
+          </p>
+          {!checking &&
+          Boolean(state.bytes && state.scanId) &&
+          (!showRecaptureBanner || !showScreenshotBanner) ? (
+            <div className="sunny-helper-chips pf-specimen-helpers">
+              {!showScreenshotBanner ? (
+                <button
+                  type="button"
+                  className="sunny-poster-link"
+                  aria-expanded={screenshotDrawerOpen}
+                  onClick={handleToggleScreenshotDrawer}
+                >
+                  {visualController.result?.croppedRegion
+                    ? "Adjust screenshot crop"
+                    : "Crop screenshot?"}
+                </button>
+              ) : null}
+              {!showRecaptureBanner ? (
+                <button
+                  type="button"
+                  className="sunny-poster-link"
+                  aria-expanded={posterDrawerOpen}
+                  onClick={handleTogglePosterDrawer}
+                >
+                  {posterQuad?.detected
+                    ? "Printed poster? (corners found)"
+                    : visualController.result?.scanMode === "printed-poster"
+                      ? "Adjust poster corners"
+                      : "Photo of a printed poster?"}
+                </button>
+              ) : null}
+            </div>
           ) : null}
         </div>
 
         {unifiedVerdict ? (
           <div
-            className={`sunny-speech headline headline-${unifiedVerdict.kind}`}
+            className={`sunny-speech pf-label-sheet headline headline-${unifiedVerdict.kind}`}
             data-tone={unifiedVerdict.tone}
           >
             {!checking ? (
@@ -1160,50 +1318,91 @@ export function ResultView({
                 {unifiedVerdict.title}. {unifiedVerdict.detail}
               </span>
             ) : null}
-            <div className="speech-meta">
-              {unifiedVerdict.pillLabel ? (
-                <span
-                  className="verdict-pill"
-                  data-kind={unifiedVerdict.kind}
-                  data-tone={unifiedVerdict.tone}
+            <div className="pf-lbl-head">
+              <h2 className="pf-lbl-h">Provenance Facts</h2>
+              <div className="pf-density" role="group" aria-label="Label detail">
+                <button
+                  type="button"
+                  aria-pressed={labelDensity === "plain"}
+                  onClick={() => setLabelDensity("plain")}
                 >
-                  {unifiedVerdict.tone === "verified" ? (
-                    <CheckIcon className="verdict-pill-icon" />
-                  ) : unifiedVerdict.tone === "ai" ||
-                    unifiedVerdict.tone === "conflict" ||
-                    unifiedVerdict.tone === "caution" ? (
-                    <AlertIcon className="verdict-pill-icon" />
-                  ) : (
-                    <InfoIcon className="verdict-pill-icon" />
-                  )}
-                  <span>{unifiedVerdict.pillLabel}</span>
-                </span>
-              ) : null}
-              <span className="source-label">{sourceKindLabel(state.source?.kind)}</span>
-              <BrandMark className="verdict-brand-mark" />
+                  Plain
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={labelDensity === "full"}
+                  onClick={() => setLabelDensity("full")}
+                >
+                  Full label
+                </button>
+              </div>
             </div>
-            <h3>{unifiedVerdict.title}</h3>
-            <p className="speech-answer">{unifiedVerdict.detail}</p>
+            <div className="pf-lbl-serving">
+              <b>Serving</b>{" "}
+              <span className="source-label">{sourceKindLabel(state.source?.kind)}</span>
+              {info ? (
+                <>
+                  {" "}
+                  · {info.format.toUpperCase()} · {formatDimensions(info.width, info.height)} ·{" "}
+                  {formatBytes(info.bytes)}
+                </>
+              ) : null}
+            </div>
+            <div className="pf-rule-xl" aria-hidden="true" />
+
+            <div className="pf-answer">
+              <div className="speech-meta pf-answer-k">
+                <i className="pf-tone-sq" aria-hidden="true" />
+                <span className="pf-answer-kicker">The answer</span>
+                {unifiedVerdict.pillLabel ? (
+                  <span
+                    className="verdict-pill"
+                    data-kind={unifiedVerdict.kind}
+                    data-tone={unifiedVerdict.tone}
+                  >
+                    {unifiedVerdict.tone === "verified" ? (
+                      <CheckIcon className="verdict-pill-icon" />
+                    ) : unifiedVerdict.tone === "ai" ||
+                      unifiedVerdict.tone === "conflict" ||
+                      unifiedVerdict.tone === "caution" ? (
+                      <AlertIcon className="verdict-pill-icon" />
+                    ) : (
+                      <InfoIcon className="verdict-pill-icon" />
+                    )}
+                    <span>{unifiedVerdict.pillLabel}</span>
+                  </span>
+                ) : null}
+              </div>
+              <h3>
+                <mark>{unifiedVerdict.title}</mark>
+              </h3>
+              <p className="speech-answer">{unifiedVerdict.detail}</p>
+            </div>
 
             {unifiedVerdict.pillLabel && unifiedVerdict.nextStep ? (
-              <div
-                className="evidence-guide evidence-guide-inline"
-                aria-label="Understanding this result"
-                data-strength={unifiedVerdict.strength}
-              >
-                <span className="evidence-strength visually-hidden">
-                  {unifiedVerdict.pillLabel}
-                </span>
-                <p className="evidence-next">
-                  <strong>Next step:</strong> {unifiedVerdict.nextStep}
-                </p>
-              </div>
+              <>
+                <div className="pf-rule-m" aria-hidden="true" />
+                <div
+                  className="evidence-guide evidence-guide-inline pf-todo"
+                  aria-label="Understanding this result"
+                  data-strength={unifiedVerdict.strength}
+                >
+                  <span className="evidence-strength visually-hidden">
+                    {unifiedVerdict.pillLabel}
+                  </span>
+                  <b>Do this</b>
+                  <p className="evidence-next">{unifiedVerdict.nextStep}</p>
+                </div>
+              </>
             ) : null}
 
             {forensicView ? <ForensicLedger summary={forensicView} /> : null}
 
-            {showTopVisualPrompt ? (
-              <div className="sunny-ai-cta">
+            {showTopVisualPrompt &&
+            (visualController.status === "running" ||
+              canAutoStraightenPoster ||
+              showScreenshotBanner) ? (
+              <div className="sunny-ai-cta pf-inline-cta">
                 {visualController.status === "running" && visualController.progress ? (
                   <div className="sunny-ai-progress" role="status" aria-live="polite">
                     <div className="sunny-ai-progress-top">
@@ -1234,87 +1433,66 @@ export function ResultView({
                     </button>
                   </div>
                 ) : (
-                  <>
-                    <div className="sunny-ai-cta-main">
-                      <p className="sunny-ai-cta-copy">
-                        {canAutoStraightenPoster
-                          ? posterTrimmedPct > 0
-                            ? `Printed poster found — straightens artwork (${posterTrimmedPct}% border trimmed) before scanning on your device.`
-                            : "Printed poster found — straightens and de-screens before scanning on your device."
-                          : showScreenshotBanner
-                            ? "Phone screenshot found — crops out app bars before scanning on your device."
-                            : deliveryClues.length > 0
-                              ? "Social apps & screenshots usually strip hidden tags. Scan the picture itself privately on your device."
-                              : unifiedVerdict.kind === "no-signals"
-                                ? "No hidden tags were found — scan the picture itself privately on your device."
-                                : "Want a second check? Scan the picture itself privately on your device."}
-                      </p>
-                      <button
-                        type="button"
-                        className="button-primary sunny-ai-cta-btn"
-                        onClick={defaultVisualRun}
-                      >
-                        {canAutoStraightenPoster
-                          ? "Auto-straighten & scan poster"
-                          : showScreenshotBanner
-                            ? "Auto-crop & scan with AI"
-                            : "Scan pixels with AI"}
-                      </button>
-                    </div>
-                    {!showRecaptureBanner || !showScreenshotBanner ? (
-                      <div className="sunny-helper-chips">
-                        {!showScreenshotBanner ? (
-                          <button
-                            type="button"
-                            className="sunny-poster-link"
-                            aria-expanded={screenshotDrawerOpen}
-                            onClick={handleToggleScreenshotDrawer}
-                          >
-                            Crop screenshot?
-                          </button>
-                        ) : null}
-                        {!showRecaptureBanner ? (
-                          <button
-                            type="button"
-                            className="sunny-poster-link"
-                            aria-expanded={posterDrawerOpen}
-                            onClick={handleTogglePosterDrawer}
-                          >
-                            {posterQuad?.detected
-                              ? "Photo of a printed poster? (corners found)"
-                              : "Photo of a printed poster?"}
-                          </button>
-                        ) : null}
-                      </div>
-                    ) : null}
-                  </>
+                  <div className="sunny-ai-cta-main">
+                    <p className="sunny-ai-cta-copy">
+                      {canAutoStraightenPoster
+                        ? posterTrimmedPct > 0
+                          ? `Printed poster found — straightens artwork (${posterTrimmedPct}% border trimmed) before scanning on your device.`
+                          : "Printed poster found — straightens and de-screens before scanning on your device."
+                        : "Phone screenshot found — crops out app bars before scanning on your device."}
+                    </p>
+                    <button
+                      type="button"
+                      className="button-primary sunny-ai-cta-btn"
+                      onClick={defaultVisualRun}
+                    >
+                      {canAutoStraightenPoster
+                        ? "Auto-straighten & scan poster"
+                        : "Auto-crop & scan with AI"}
+                    </button>
+                  </div>
                 )}
               </div>
-            ) : !checking && Boolean(state.bytes && state.scanId) && !showRecaptureBanner ? (
-              <div className="sunny-helper-chips sunny-poster-entry">
-                {!showScreenshotBanner ? (
-                  <button
-                    type="button"
-                    className="sunny-poster-link"
-                    aria-expanded={screenshotDrawerOpen}
-                    onClick={handleToggleScreenshotDrawer}
-                  >
-                    {visualController.result?.croppedRegion
-                      ? "Adjust screenshot crop & re-scan"
-                      : "Crop screenshot?"}
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  className="sunny-poster-link"
-                  aria-expanded={posterDrawerOpen}
-                  onClick={handleTogglePosterDrawer}
-                >
-                  {visualController.result?.scanMode === "printed-poster"
-                    ? "Photo of a printed poster? Adjust corners & re-scan"
-                    : "Photo of a printed poster?"}
-                </button>
-              </div>
+            ) : null}
+
+            {fusion && activeTab === "overview" ? (
+              <>
+                <div className="pf-rule-xl" aria-hidden="true" />
+                <SignalBreakdown
+                  summary={fusion}
+                  mode="simple"
+                  variant="nutrition"
+                  hasPrimaryVisualCta={Boolean(
+                    showTopVisualPrompt && (canAutoStraightenPoster || showScreenshotBanner),
+                  )}
+                  hideBanner
+                  showTrustLadder
+                  extraRows={extraNutritionRows}
+                  fullBlock={inlineFullBlock}
+                  afterList={
+                    showCompactVisualCard && state.bytes && state.scanId ? (
+                      <VisualModelPanel
+                        blob={state.bytes}
+                        scanId={state.scanId}
+                        compact
+                        controller={visualController}
+                        onRun={defaultVisualRun}
+                        onRunDeep={deepVisualRun}
+                      />
+                    ) : null
+                  }
+                  pixelRunning={pixelController.phase === "running"}
+                  visualRunning={visualController.status === "running"}
+                  onRunPixelForensics={pixelController.trigger}
+                  onRunVisualModel={defaultVisualRun}
+                  onInspectLayer={handleInspectLayer}
+                />
+              </>
+            ) : inlineFullBlock ? (
+              <>
+                <div className="pf-rule-m" aria-hidden="true" />
+                {inlineFullBlock}
+              </>
             ) : null}
           </div>
         ) : null}
@@ -1545,32 +1723,6 @@ export function ResultView({
 
         {activeTab === "overview" ? (
           <div className="workbench-panel">
-            {fusion ? (
-              <SignalBreakdown
-                summary={fusion}
-                mode="simple"
-                hideBanner
-                showTrustLadder
-                afterList={
-                  showCompactVisualCard && state.bytes && state.scanId ? (
-                    <VisualModelPanel
-                      blob={state.bytes}
-                      scanId={state.scanId}
-                      compact
-                      controller={visualController}
-                      onRun={defaultVisualRun}
-                      onRunDeep={deepVisualRun}
-                    />
-                  ) : null
-                }
-                pixelRunning={pixelController.phase === "running"}
-                visualRunning={visualController.status === "running"}
-                onRunPixelForensics={pixelController.trigger}
-                onRunVisualModel={defaultVisualRun}
-                onInspectLayer={handleInspectLayer}
-              />
-            ) : null}
-
             <GeneratorAttributionCard attribution={generatorAttribution} compact />
 
             {!checking && local?.forensics?.camera ? (
@@ -1685,343 +1837,411 @@ export function ResultView({
             <AiSpotterChecklist defaultOpen scanId={state.scanId} />
           </div>
         ) : (
-          <div className="workbench-panel workbench-panel-technical">
-            <nav className="tech-jump-nav" aria-label="Jump to technical section">
-              <button
-                type="button"
-                className="tech-jump-pill"
-                onClick={() => scrollToElement(forensicLabRef.current)}
-              >
-                Forensic Lab
-              </button>
-              <button
-                type="button"
-                className="tech-jump-pill"
-                onClick={() => scrollToElement(visualPanelRef.current)}
-              >
-                Visual AI
-              </button>
-              <button
-                type="button"
-                className="tech-jump-pill"
-                onClick={() => scrollToElement(evidenceHeading.current)}
-              >
-                Evidence
-              </button>
-              <button
-                type="button"
-                className="tech-jump-pill"
-                onClick={() => scrollToElement(metadataAnchorRef.current)}
-              >
-                Journey &amp; Metadata
-              </button>
-              <button
-                type="button"
-                className="tech-jump-pill"
-                onClick={() => scrollToElement(reportsAnchorRef.current)}
-              >
-                Structure &amp; Raw
-              </button>
+          <div className="workbench-panel workbench-panel-technical pf-lab-layout">
+            <nav className="pf-lab-index" aria-label="Lab sheet sections">
+              <div className="pf-lab-group">
+                <p className="pf-lab-group-title">Look at the pixels</p>
+                <button
+                  type="button"
+                  aria-pressed={activeLabSection === "pixels"}
+                  onClick={() => {
+                    setActiveLabSection("pixels");
+                    scrollToElement(forensicLabRef.current);
+                  }}
+                >
+                  <span>01</span>
+                  <span>Pixel Forensics</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={activeLabSection === "visual"}
+                  onClick={() => {
+                    setActiveLabSection("visual");
+                    scrollToElement(visualPanelRef.current);
+                  }}
+                >
+                  <span>02</span>
+                  <span>Visual AI &amp; Hotspots</span>
+                </button>
+              </div>
+              <div className="pf-lab-group">
+                <p className="pf-lab-group-title">Read the file</p>
+                <button
+                  type="button"
+                  aria-pressed={activeLabSection === "signals"}
+                  onClick={() => {
+                    setActiveLabSection("signals");
+                    scrollToElement(signalMatrixRef.current);
+                  }}
+                >
+                  <span>03</span>
+                  <span>4-Layer Matrix</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={activeLabSection === "evidence"}
+                  onClick={() => {
+                    setActiveLabSection("evidence");
+                    scrollToElement(evidenceHeading.current);
+                  }}
+                >
+                  <span>04</span>
+                  <span>Evidence &amp; Coverage</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={activeLabSection === "fingerprint"}
+                  onClick={() => {
+                    setActiveLabSection("fingerprint");
+                    scrollToElement(fileFactsRef.current);
+                  }}
+                >
+                  <span>05</span>
+                  <span>Fingerprint &amp; pHash</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={activeLabSection === "metadata"}
+                  onClick={() => {
+                    setActiveLabSection("metadata");
+                    scrollToElement(metadataAnchorRef.current);
+                  }}
+                >
+                  <span>06</span>
+                  <span>Camera &amp; Metadata</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={activeLabSection === "raw"}
+                  onClick={() => {
+                    setActiveLabSection("raw");
+                    scrollToElement(reportsAnchorRef.current);
+                  }}
+                >
+                  <span>07</span>
+                  <span>Structure &amp; Raw</span>
+                </button>
+              </div>
+              <div className="pf-lab-group">
+                <p className="pf-lab-group-title">Protect &amp; check</p>
+                {!checking && state.bytes ? (
+                  <button type="button" onClick={() => selectTab("privacy")}>
+                    <span>08</span>
+                    <span>Privacy &amp; Clean Copy</span>
+                  </button>
+                ) : null}
+                <button type="button" onClick={() => selectTab("guide")}>
+                  <span>09</span>
+                  <span>Spot-AI Checklist</span>
+                </button>
+              </div>
             </nav>
 
-            {fusion ? (
-              <SignalBreakdown
-                summary={fusion}
-                mode="technical"
-                hideBanner
-                showTrustLadder
-                pixelRunning={pixelController.phase === "running"}
-                visualRunning={visualController.status === "running"}
-                onRunPixelForensics={pixelController.trigger}
-                onRunVisualModel={defaultVisualRun}
-                onInspectLayer={handleInspectLayer}
-              />
-            ) : null}
-
-            {state.bytes && info && state.scanId ? (
-              <div
-                ref={forensicLabRef}
-                id="forensic-lab-section"
-                className="detection-layer-anchor"
-              >
-                <ForensicLab
-                  originalUrl={state.previewUrl}
-                  blob={state.bytes}
-                  info={info}
-                  scanId={state.scanId}
-                  controller={pixelController}
-                  hideCaveat
-                />
-              </div>
-            ) : null}
-
-            {state.bytes && state.scanId ? (
-              <div ref={visualPanelRef} className="detection-layer-anchor">
-                <VisualModelPanel
-                  blob={state.bytes}
-                  scanId={state.scanId}
-                  controller={visualController}
-                  onRun={defaultVisualRun}
-                  onRunDeep={deepVisualRun}
-                />
-              </div>
-            ) : null}
-
-            <GeneratorAttributionCard attribution={generatorAttribution} />
-
-            {evidence ? (
-              <section className="evidence-section" aria-labelledby="evidence-heading">
-                <h4
-                  id="evidence-heading"
-                  ref={evidenceHeading}
-                  tabIndex={-1}
-                  aria-describedby={pageCount > 1 ? "evidence-page-status" : undefined}
-                >
-                  The evidence behind this result
-                </h4>
-                <div className="findings">
-                  {evidence.findings
-                    .slice(currentPage * 20, (currentPage + 1) * 20)
-                    .map((finding, index) => (
-                      <div className="finding-card" key={currentPage * 20 + index}>
-                        <div className="finding-top">
-                          <h5>
-                            {checkerLabel(finding)}
-                            <span className="finding-location">
-                              {state.remote.findings.includes(finding)
-                                ? `${remoteResultProvider?.label ?? remoteProvider?.label ?? "Provider"} · External`
-                                : "On your device"}
-                            </span>
-                          </h5>
-                          <span className={`badge badge-${finding.detection}`}>
-                            {DETECTION_LABELS[finding.detection]}
-                          </span>
-                        </div>
-                        <p>{finding.summary}</p>
-                        <details>
-                          <summary>How this was checked</summary>
-                          <dl className="finding-details">
-                            <dt>Method</dt>
-                            <dd>{techniqueLabel(finding.technique)}</dd>
-                            <dt>Verification</dt>
-                            <dd>{VALIDATION_LABELS[finding.validation]}</dd>
-                            <dt>Applies to</dt>
-                            <dd>{SCOPE_LABELS[finding.scope]}</dd>
-                            {finding.issuer ? (
-                              <>
-                                <dt>Named issuer</dt>
-                                <dd>{finding.issuer}</dd>
-                              </>
-                            ) : null}
-                            {finding.fieldPath ? (
-                              <>
-                                <dt>Evidence field</dt>
-                                <dd>
-                                  <code>{finding.fieldPath}</code>
-                                </dd>
-                              </>
-                            ) : null}
-                          </dl>
-                        </details>
-                      </div>
-                    ))}
-                  {evidence.findings.length === 0 ? (
-                    <p className="empty-findings">No findings.</p>
-                  ) : null}
+            <div className="pf-lab-main">
+              {fusion ? (
+                <div ref={signalMatrixRef} className="detection-layer-anchor">
+                  <SignalBreakdown
+                    summary={fusion}
+                    mode="technical"
+                    hideBanner
+                    showTrustLadder
+                    pixelRunning={pixelController.phase === "running"}
+                    visualRunning={visualController.status === "running"}
+                    onRunPixelForensics={pixelController.trigger}
+                    onRunVisualModel={defaultVisualRun}
+                    onInspectLayer={handleInspectLayer}
+                  />
                 </div>
-                {pageCount > 1 ? (
-                  <nav className="evidence-pagination" aria-label="Evidence pages">
-                    <button
-                      type="button"
-                      className="button"
-                      disabled={currentPage === 0}
-                      onClick={() => changeFindingPage(currentPage - 1)}
-                    >
-                      Previous findings
-                    </button>
-                    <span id="evidence-page-status" role="status">
-                      Showing {currentPage * 20 + 1}–
-                      {Math.min((currentPage + 1) * 20, findingCount)} of {findingCount} findings
-                    </span>
-                    <button
-                      type="button"
-                      className="button"
-                      disabled={currentPage + 1 === pageCount}
-                      onClick={() => changeFindingPage(currentPage + 1)}
-                    >
-                      Next findings
-                    </button>
-                  </nav>
-                ) : null}
-              </section>
-            ) : null}
-
-            {coverage ? (
-              <section className="coverage" aria-labelledby="coverage-heading">
-                <h4 id="coverage-heading">Check coverage</h4>
-                <ul>
-                  {coverage.running?.map((label) => (
-                    <li key={`running-${label}`} className="coverage-running">
-                      <span className="spinner" aria-hidden="true" />
-                      <span>{label}: checking…</span>
-                    </li>
-                  ))}
-                  {coverage.completed.map((label) => (
-                    <li key={`done-${label}`} className="coverage-completed">
-                      <span className="coverage-dot" aria-hidden="true" />
-                      <span>{label}: checked</span>
-                    </li>
-                  ))}
-                  {coverage.failed.map((item) => (
-                    <li key={`fail-${item.label}`} className="coverage-failed">
-                      <span className="coverage-dot" aria-hidden="true" />
-                      <span>
-                        {item.label}: failed ({item.reason})
-                      </span>
-                    </li>
-                  ))}
-                  {coverage.unavailable.map((item) => (
-                    <li key={`unavailable-${item.label}`} className="coverage-unavailable">
-                      <span className="coverage-dot" aria-hidden="true" />
-                      <span>
-                        {item.label}:{" "}
-                        {item.label === "Extra services" && capabilitiesLoading
-                          ? "Checking availability…"
-                          : item.reason}
-                      </span>
-                    </li>
-                  ))}
-                  {coverage.notRun.map((label) => (
-                    <li key={`notrun-${label}`} className="coverage-notRun">
-                      <span className="coverage-dot" aria-hidden="true" />
-                      <span>{label}: not run</span>
-                    </li>
-                  ))}
-                </ul>
-                {capabilities === null ? (
-                  <div className="availability-recovery">
-                    <button
-                      type="button"
-                      className="button-quiet"
-                      disabled={capabilitiesLoading || offline}
-                      onClick={onRefreshCapabilities}
-                    >
-                      {capabilitiesLoading
-                        ? "Checking service availability…"
-                        : offline
-                          ? "Unavailable offline"
-                          : "Refresh service availability"}
-                    </button>
-                    <p>Checks availability only — never sends your image.</p>
-                  </div>
-                ) : null}
-              </section>
-            ) : null}
-
-            {info ? (
-              <section className="file-card" aria-label="About this file">
-                <dl className="image-facts">
-                  <div>
-                    <dt>File type</dt>
-                    <dd>{fileTypeLabel(info.mime)}</dd>
-                  </div>
-                  <div>
-                    <dt>Size in pixels</dt>
-                    <dd>{formatDimensions(info.width, info.height)}</dd>
-                  </div>
-                  <div>
-                    <dt>File size</dt>
-                    <dd>{formatBytes(info.bytes)}</dd>
-                  </div>
-                  <div className="fingerprint">
-                    <dt>Digital fingerprint</dt>
-                    <dd>
-                      <ImageFingerprint
-                        hash={state.hashSha256}
-                        unavailable={state.hashError !== null}
-                        blob={state.bytes}
-                      />
-                    </dd>
-                  </div>
-                </dl>
-              </section>
-            ) : null}
-
-            <div ref={metadataAnchorRef} className="detection-layer-anchor workbench-section-stack">
-              {!checking && local?.forensics?.camera ? (
-                <CameraStoryCard
-                  forensics={local.forensics}
-                  metadata={local?.metadata}
-                  c2pa={local?.c2pa}
-                  onOpenPrivacy={() => selectTab("privacy")}
-                />
               ) : null}
-              {!checking && (local?.c2pa || local?.forensics || local?.metadata) ? (
-                <ImageJourney
-                  c2pa={local?.c2pa}
-                  forensics={local?.forensics}
-                  metadata={local?.metadata}
-                  collapsible
-                />
+
+              {state.bytes && info && state.scanId ? (
+                <div
+                  ref={forensicLabRef}
+                  id="forensic-lab-section"
+                  className="detection-layer-anchor"
+                >
+                  <ForensicLab
+                    originalUrl={state.previewUrl}
+                    blob={state.bytes}
+                    info={info}
+                    scanId={state.scanId}
+                    controller={pixelController}
+                    hideCaveat
+                  />
+                </div>
               ) : null}
-            </div>
 
-            {!checking && (local?.forensics?.metadataInventory?.length ?? 0) > 0 ? (
-              <MetadataTable
-                entries={local?.forensics?.metadataInventory ?? []}
-                blob={state.bytes}
-              />
-            ) : null}
+              {state.bytes && state.scanId ? (
+                <div ref={visualPanelRef} className="detection-layer-anchor">
+                  <VisualModelPanel
+                    blob={state.bytes}
+                    scanId={state.scanId}
+                    controller={visualController}
+                    onRun={defaultVisualRun}
+                    onRunDeep={deepVisualRun}
+                  />
+                </div>
+              ) : null}
 
-            {!checking && state.bytes && local?.forensics?.hasEmbeddedThumbnail ? (
-              <EmbeddedThumbnailCard
-                blob={state.bytes}
-                hasEmbeddedThumbnail={local.forensics.hasEmbeddedThumbnail}
-              />
-            ) : null}
+              <GeneratorAttributionCard attribution={generatorAttribution} />
 
-            {remoteCheckSection}
-
-            <div ref={reportsAnchorRef} className="sunny-accordions detection-layer-anchor">
-              {local?.c2pa?.manifestPresent ? <CredentialChecks report={local.c2pa} /> : null}
-              {history ? <RecordedHistory history={history} /> : null}
-              {!checking && state.bytes ? <ContainerExplorer blob={state.bytes} /> : null}
-              {local || localCheck?.status !== "completed" ? (
-                <details className="technical-details">
-                  <summary>Technical details</summary>
-                  {technical.truncated ? (
-                    <p className="technical-truncated">
-                      Truncated for display. Evidence results are unchanged.
-                    </p>
+              {evidence ? (
+                <section className="evidence-section" aria-labelledby="evidence-heading">
+                  <h4
+                    id="evidence-heading"
+                    ref={evidenceHeading}
+                    tabIndex={-1}
+                    aria-describedby={pageCount > 1 ? "evidence-page-status" : undefined}
+                  >
+                    The evidence behind this result
+                  </h4>
+                  <div className="findings">
+                    {evidence.findings
+                      .slice(currentPage * 20, (currentPage + 1) * 20)
+                      .map((finding, index) => (
+                        <div className="finding-card" key={currentPage * 20 + index}>
+                          <div className="finding-top">
+                            <h5>
+                              {checkerLabel(finding)}
+                              <span className="finding-location">
+                                {state.remote.findings.includes(finding)
+                                  ? `${remoteResultProvider?.label ?? remoteProvider?.label ?? "Provider"} · External`
+                                  : "On your device"}
+                              </span>
+                            </h5>
+                            <span className={`badge badge-${finding.detection}`}>
+                              {DETECTION_LABELS[finding.detection]}
+                            </span>
+                          </div>
+                          <p>{finding.summary}</p>
+                          <details>
+                            <summary>How this was checked</summary>
+                            <dl className="finding-details">
+                              <dt>Method</dt>
+                              <dd>{techniqueLabel(finding.technique)}</dd>
+                              <dt>Verification</dt>
+                              <dd>{VALIDATION_LABELS[finding.validation]}</dd>
+                              <dt>Applies to</dt>
+                              <dd>{SCOPE_LABELS[finding.scope]}</dd>
+                              {finding.issuer ? (
+                                <>
+                                  <dt>Named issuer</dt>
+                                  <dd>{finding.issuer}</dd>
+                                </>
+                              ) : null}
+                              {finding.fieldPath ? (
+                                <>
+                                  <dt>Evidence field</dt>
+                                  <dd>
+                                    <code>{finding.fieldPath}</code>
+                                  </dd>
+                                </>
+                              ) : null}
+                            </dl>
+                          </details>
+                        </div>
+                      ))}
+                    {evidence.findings.length === 0 ? (
+                      <p className="empty-findings">No findings.</p>
+                    ) : null}
+                  </div>
+                  {pageCount > 1 ? (
+                    <nav className="evidence-pagination" aria-label="Evidence pages">
+                      <button
+                        type="button"
+                        className="button"
+                        disabled={currentPage === 0}
+                        onClick={() => changeFindingPage(currentPage - 1)}
+                      >
+                        Previous findings
+                      </button>
+                      <span id="evidence-page-status" role="status">
+                        Showing {currentPage * 20 + 1}–
+                        {Math.min((currentPage + 1) * 20, findingCount)} of {findingCount} findings
+                      </span>
+                      <button
+                        type="button"
+                        className="button"
+                        disabled={currentPage + 1 === pageCount}
+                        onClick={() => changeFindingPage(currentPage + 1)}
+                      >
+                        Next findings
+                      </button>
+                    </nav>
                   ) : null}
-                  <pre>{technical.text}</pre>
-                </details>
+                </section>
               ) : null}
-              {limitations.length > 0 ? (
-                <details className="technical-details">
-                  <summary>Limits of these checks ({limitations.length})</summary>
-                  <ul className="limitations">
-                    {limitations.map((limitation, index) => (
-                      <li key={index}>{limitation}</li>
+
+              {coverage ? (
+                <section className="coverage" aria-labelledby="coverage-heading">
+                  <h4 id="coverage-heading">Check coverage</h4>
+                  <ul>
+                    {coverage.running?.map((label) => (
+                      <li key={`running-${label}`} className="coverage-running">
+                        <span className="spinner" aria-hidden="true" />
+                        <span>{label}: checking…</span>
+                      </li>
+                    ))}
+                    {coverage.completed.map((label) => (
+                      <li key={`done-${label}`} className="coverage-completed">
+                        <span className="coverage-dot" aria-hidden="true" />
+                        <span>{label}: checked</span>
+                      </li>
+                    ))}
+                    {coverage.failed.map((item) => (
+                      <li key={`fail-${item.label}`} className="coverage-failed">
+                        <span className="coverage-dot" aria-hidden="true" />
+                        <span>
+                          {item.label}: failed ({item.reason})
+                        </span>
+                      </li>
+                    ))}
+                    {coverage.unavailable.map((item) => (
+                      <li key={`unavailable-${item.label}`} className="coverage-unavailable">
+                        <span className="coverage-dot" aria-hidden="true" />
+                        <span>
+                          {item.label}:{" "}
+                          {item.label === "Extra services" && capabilitiesLoading
+                            ? "Checking availability…"
+                            : item.reason}
+                        </span>
+                      </li>
+                    ))}
+                    {coverage.notRun.map((label) => (
+                      <li key={`notrun-${label}`} className="coverage-notRun">
+                        <span className="coverage-dot" aria-hidden="true" />
+                        <span>{label}: not run</span>
+                      </li>
                     ))}
                   </ul>
-                </details>
+                  {capabilities === null ? (
+                    <div className="availability-recovery">
+                      <button
+                        type="button"
+                        className="button-quiet"
+                        disabled={capabilitiesLoading || offline}
+                        onClick={onRefreshCapabilities}
+                      >
+                        {capabilitiesLoading
+                          ? "Checking service availability…"
+                          : offline
+                            ? "Unavailable offline"
+                            : "Refresh service availability"}
+                      </button>
+                      <p>Checks availability only — never sends your image.</p>
+                    </div>
+                  ) : null}
+                </section>
               ) : null}
-              {!checking && evidence && headline && coverage ? (
-                <details className="export-details">
-                  <summary>Report options</summary>
-                  <p>Exports exclude the image, filename, GPS, and prompts.</p>
-                  <div className="export-actions">
-                    <button type="button" className="button" onClick={onDownloadReport}>
-                      <DownloadIcon />
-                      Download report
-                    </button>
-                    <button type="button" className="button" onClick={onCopyMarkdown}>
-                      Copy Markdown card
-                    </button>
-                  </div>
-                </details>
+
+              {info ? (
+                <section ref={fileFactsRef} className="file-card" aria-label="About this file">
+                  <dl className="image-facts">
+                    <div>
+                      <dt>File type</dt>
+                      <dd>{fileTypeLabel(info.mime)}</dd>
+                    </div>
+                    <div>
+                      <dt>Size in pixels</dt>
+                      <dd>{formatDimensions(info.width, info.height)}</dd>
+                    </div>
+                    <div>
+                      <dt>File size</dt>
+                      <dd>{formatBytes(info.bytes)}</dd>
+                    </div>
+                    <div className="fingerprint">
+                      <dt>Digital fingerprint</dt>
+                      <dd>
+                        <ImageFingerprint
+                          hash={state.hashSha256}
+                          unavailable={state.hashError !== null}
+                          blob={state.bytes}
+                        />
+                      </dd>
+                    </div>
+                  </dl>
+                </section>
               ) : null}
+
+              <div
+                ref={metadataAnchorRef}
+                className="detection-layer-anchor workbench-section-stack"
+              >
+                {!checking && local?.forensics?.camera ? (
+                  <CameraStoryCard
+                    forensics={local.forensics}
+                    metadata={local?.metadata}
+                    c2pa={local?.c2pa}
+                    onOpenPrivacy={() => selectTab("privacy")}
+                  />
+                ) : null}
+                {!checking && (local?.c2pa || local?.forensics || local?.metadata) ? (
+                  <ImageJourney
+                    c2pa={local?.c2pa}
+                    forensics={local?.forensics}
+                    metadata={local?.metadata}
+                    collapsible
+                  />
+                ) : null}
+              </div>
+
+              {!checking && (local?.forensics?.metadataInventory?.length ?? 0) > 0 ? (
+                <MetadataTable
+                  entries={local?.forensics?.metadataInventory ?? []}
+                  blob={state.bytes}
+                />
+              ) : null}
+
+              {!checking && state.bytes && local?.forensics?.hasEmbeddedThumbnail ? (
+                <EmbeddedThumbnailCard
+                  blob={state.bytes}
+                  hasEmbeddedThumbnail={local.forensics.hasEmbeddedThumbnail}
+                />
+              ) : null}
+
+              {remoteCheckSection}
+
+              <div ref={reportsAnchorRef} className="sunny-accordions detection-layer-anchor">
+                {local?.c2pa?.manifestPresent ? <CredentialChecks report={local.c2pa} /> : null}
+                {history ? <RecordedHistory history={history} /> : null}
+                {!checking && state.bytes ? <ContainerExplorer blob={state.bytes} /> : null}
+                {local || localCheck?.status !== "completed" ? (
+                  <details className="technical-details">
+                    <summary>Technical details</summary>
+                    {technical.truncated ? (
+                      <p className="technical-truncated">
+                        Truncated for display. Evidence results are unchanged.
+                      </p>
+                    ) : null}
+                    <pre>{technical.text}</pre>
+                  </details>
+                ) : null}
+                {limitations.length > 0 ? (
+                  <details className="technical-details">
+                    <summary>Limits of these checks ({limitations.length})</summary>
+                    <ul className="limitations">
+                      {limitations.map((limitation, index) => (
+                        <li key={index}>{limitation}</li>
+                      ))}
+                    </ul>
+                  </details>
+                ) : null}
+                {!checking && evidence && headline && coverage ? (
+                  <details className="export-details">
+                    <summary>Report options</summary>
+                    <p>Exports exclude the image, filename, GPS, and prompts.</p>
+                    <div className="export-actions">
+                      <button type="button" className="button" onClick={onDownloadReport}>
+                        <DownloadIcon />
+                        Download report
+                      </button>
+                      <button type="button" className="button" onClick={onCopyMarkdown}>
+                        Copy Markdown card
+                      </button>
+                    </div>
+                  </details>
+                ) : null}
+              </div>
             </div>
           </div>
         )}

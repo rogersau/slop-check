@@ -29,7 +29,9 @@ export function UrlField({
 
   return (
     <form className="url-field" onSubmit={handleSubmit}>
-      <label htmlFor="url-input">Or paste a direct image link</label>
+      <label htmlFor="url-input" className="visually-hidden">
+        Or paste a direct image link
+      </label>
       <div className="url-row">
         <div className="url-input-wrap">
           <LinkIcon />
@@ -40,7 +42,7 @@ export function UrlField({
             inputMode="url"
             autoComplete="off"
             spellCheck={false}
-            placeholder="https://example.com/photo.jpg"
+            placeholder="…or paste an image link"
             aria-describedby={showSocialGuidance ? "url-help url-social-guidance" : "url-help"}
             value={value}
             onChange={(event) => onChange(event.target.value)}
@@ -51,8 +53,8 @@ export function UrlField({
         </button>
       </div>
       <p id="url-help" className="field-help">
-        Works on direct image links — for Instagram, Facebook, or X posts, save the photo and drop
-        it above.
+        Links are only fetched when you press Check. We check exact file bytes — never a resized
+        preview.
       </p>
       {showSocialGuidance && socialGuidance ? (
         <p

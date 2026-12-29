@@ -186,7 +186,8 @@
   padding: 15px 16px;
   border-radius: var(--radius-md);
   background: var(--bubble);
-  border: 1.5px solid var(--line);
+  border: 2px solid var(--line-strong);
+  box-shadow: var(--shadow-soft);
   transition: border-color 0.15s ease;
 }
 
@@ -744,6 +745,200 @@
   margin: 0 auto;
 }
 
+/* ---------- Nutrition-Facts Provenance Label Mode ---------- */
+.signal-breakdown-nutrition {
+  gap: 0;
+}
+
+.pf-tbl-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 0.68rem;
+  font-weight: 900;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--ink);
+  padding: 7px 0 5px;
+  border-bottom: 1.5px solid var(--hair);
+}
+
+.pf-facts-list {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent;
+  overflow: visible;
+}
+
+.pf-fact-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 14px;
+  align-items: center;
+  padding: 8px 0;
+  background: transparent;
+  border-bottom: 1px solid var(--hair);
+  box-shadow: none !important;
+}
+
+.pf-facts-list .pf-fact-row + .pf-fact-row {
+  border-top: 0;
+}
+
+.pf-fact-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pf-row-name {
+  font-weight: 800;
+  font-size: 0.9rem;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+.pf-fact-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.pf-row-note {
+  font-size: 0.78rem;
+  line-height: 1.38;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.pf-mono {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--ink);
+}
+
+.pf-fact-val {
+  justify-self: end;
+  align-self: center;
+}
+
+.pf-str {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.68rem;
+  font-weight: 900;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  padding: 3px 8px;
+  border: 2px solid currentColor;
+  border-radius: 3px;
+  background: transparent !important;
+  white-space: nowrap;
+}
+
+.pf-str[data-k="proof"] {
+  color: var(--pf-proof);
+}
+
+.pf-str[data-k="record"] {
+  color: var(--pf-caution);
+}
+
+.pf-str[data-k="clue"] {
+  color: var(--pf-ai);
+}
+
+.pf-str[data-k="none"] {
+  color: var(--pf-none);
+  border-style: dotted;
+}
+
+.pf-str[data-k="notrun"] {
+  color: var(--muted);
+  border-style: dashed;
+}
+
+.pf-run-btn {
+  appearance: none;
+  border: 2px solid var(--ink);
+  background: var(--ink);
+  color: var(--on);
+  font-size: 0.69rem;
+  font-weight: 900;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  padding: 6px 10px;
+  min-height: 32px;
+  border-radius: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 0.14s ease,
+    transform 0.12s ease;
+}
+
+.pf-run-btn:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  transform: translate(-1px, -1px);
+  box-shadow: 2px 2px 0 var(--pf-ai);
+}
+
+.pf-extra-rows {
+  display: grid;
+}
+
+.pf-extra-rows .pf-fact-row:last-child {
+  border-bottom: 0;
+}
+
+.pf-full-block {
+  border-top: 4px solid var(--ink);
+  margin: 0 -2px;
+  padding: 2px 2px 0;
+}
+
+.pf-full-row {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.pf-full-block .pf-fact-row:last-child {
+  border-bottom: 0;
+}
+
+.signal-breakdown-nutrition .visual-model-panel {
+  margin-top: 10px;
+  margin-bottom: 6px;
+}
+
+.signal-trust-ladder.pf-foot {
+  margin: 6px -2px 0;
+  padding: 9px 2px 0;
+  background: transparent;
+  border: 0;
+  border-top: 4px solid var(--ink);
+  border-radius: 0;
+  display: grid;
+  gap: 5px;
+}
+
+.pf-foot-lead,
+.signal-trust-ladder.pf-foot .caveat {
+  margin: 0;
+  font-size: 0.74rem;
+  line-height: 1.42;
+  color: var(--muted);
+  text-align: left;
+  max-width: none;
+}
+
+.pf-foot-lead b {
+  color: var(--ink);
+}
+
 /* ---------- Responsive (mobile -> desktop) ---------- */
 @media (max-width: 44rem) {
   .signal-layer-grid,
@@ -761,6 +956,20 @@
   .signal-simple-bottom .signal-layer-action,
   .signal-simple-bottom .signal-action-btn {
     width: 100%;
+  }
+  .pf-run-btn {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+}
+
+@media (max-width: 26rem) {
+  .pf-fact-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .pf-fact-val {
+    justify-self: start;
   }
 }
 

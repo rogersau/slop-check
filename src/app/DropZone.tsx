@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
-import { CoralUnderline, PictureIcon, SunnyMascot } from "./icons";
+import { PictureIcon } from "./icons";
 
 type DropZoneProps = {
   onFiles: (files: File[]) => void;
@@ -151,7 +151,7 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
     <div
       ref={zoneRef}
       className={`drop-zone${dragging ? " drop-zone-active" : ""}${
-        compact ? " drop-zone-compact" : " sunny-hero sunny-drop-framed"
+        compact ? " drop-zone-compact" : " pf-blank-drop"
       }`}
       onDragOver={onDragOver}
       onDragEnter={onDragEnter}
@@ -174,70 +174,66 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
           </p>
         </>
       ) : (
-        <>
-          <div className="sunny-copy">
-            <h1 id="hero-title">
-              Was AI{" "}
-              <span className="sunny-underline">
-                involved?
-                <CoralUnderline className="sunny-swoosh" />
-              </span>
-            </h1>
-            <p className="sunny-subtitle">
-              Drop any photo, screenshot, or poster to see if AI made or edited it — free and 100%
-              private on your device.
-            </p>
-            <div className="sunny-cta-row">
-              <button
-                type="button"
-                className="button-primary sunny-pick-btn"
-                onClick={() => inputRef.current?.click()}
-              >
-                <PictureIcon />
-                Choose image
-              </button>
-              <span className="sunny-paste-hint">
-                or paste with <kbd>⌘V</kbd> / <kbd>Ctrl+V</kbd>
-              </span>
-            </div>
-            <p className="sunny-drop-hint">
-              {dragging ? (
-                "Drop to check"
-              ) : isTouch ? (
-                <span className="sunny-hint-touch">
-                  Pick a photo from your library — or choose two to compare.
-                </span>
-              ) : (
-                <span className="sunny-hint-desktop">
-                  Drop a file anywhere — drop two to compare.
-                </span>
-              )}
-            </p>
+        <div className="pf-blank-body">
+          <h1 id="hero-title" className="pf-lbl-h">
+            Provenance Facts
+          </h1>
+          <div className="pf-lbl-serving">
+            <b>Serving size</b> 1 image (yours) · stays on this device
           </div>
-          <div className="sunny-hero-side">
-            <SunnyMascot className="sunny-mascot" />
-            <ol className="hero-steps" aria-label="How checking works">
-              <li>
-                <span className="hero-step-num" aria-hidden="true">
-                  1
-                </span>
-                <span>Pick or drop a picture</span>
-              </li>
-              <li>
-                <span className="hero-step-num" aria-hidden="true">
-                  2
-                </span>
-                <span>Instant tag &amp; privacy check</span>
-              </li>
-              <li>
-                <span className="hero-step-num" aria-hidden="true">
-                  3
-                </span>
-                <span>Optional on-device AI scan</span>
-              </li>
-            </ol>
+          <div className="pf-rule-xl" aria-hidden="true" />
+          <div className="pf-blank-q">
+            <strong>Was AI involved?</strong>
+            <span>
+              {dragging
+                ? "Drop your image on this label to fill it in."
+                : "Drop a photo, screenshot or poster on this label and we'll fill it in — in plain words."}
+            </span>
           </div>
-        </>
+          <div className="pf-rule-m" aria-hidden="true" />
+          <ul className="pf-blank-rows" aria-hidden="true">
+            <li className="pf-row">
+              <span className="pf-row-name">Digital signature</span>
+              <span className="pf-blank-line" />
+            </li>
+            <li className="pf-row">
+              <span className="pf-row-name">File tags</span>
+              <span className="pf-blank-line" />
+            </li>
+            <li className="pf-row">
+              <span className="pf-row-name">Pixel check</span>
+              <span className="pf-blank-line" />
+            </li>
+            <li className="pf-row">
+              <span className="pf-row-name">Visual AI scan</span>
+              <span className="pf-blank-line" />
+            </li>
+            <li className="pf-row">
+              <span className="pf-row-name">Location tag</span>
+              <span className="pf-blank-line" />
+            </li>
+          </ul>
+          <div className="pf-rule-xl" aria-hidden="true" />
+          <div className="pf-cta-row">
+            <button
+              type="button"
+              className="button-primary pf-pick-btn"
+              onClick={() => inputRef.current?.click()}
+            >
+              <PictureIcon />
+              Choose image
+            </button>
+            {isTouch ? (
+              <span className="pf-paste-hint sunny-hint-touch">
+                pick from library · choose two to compare
+              </span>
+            ) : (
+              <span className="pf-paste-hint sunny-hint-desktop">
+                or drop · or paste <kbd>Ctrl V</kbd>
+              </span>
+            )}
+          </div>
+        </div>
       )}
       <input
         id="image-input"

@@ -1,112 +1,138 @@
 /* ==========================================================================
-   Image Provenance — "Sunny" Design Tokens (GPT-6.3 Astra Concept #2)
-   Warm cream + espresso ink (Light) / Cozy cocoa + sunshine yellow (Dark)
+   Slop Check — "Provenance Facts" Design Tokens (Opus Concept #1)
+   Stark black & white Swiss specimen label on a dot-grid board, one safety-
+   orange highlight, crisp rules & tabular mono readouts (Light & Dark).
    ========================================================================== */
 
 :root {
   color-scheme: light;
 
-  --font-serif: "Iowan Old Style", "Palatino Linotype", Georgia, Cambria, "Times New Roman", serif;
+  --font-serif:
+    "Helvetica Neue", Helvetica, "Arial Nova", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    Roboto, Arial, sans-serif;
   --font-sans:
-    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    "Helvetica Neue", Helvetica, "Arial Nova", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    Roboto, Arial, sans-serif;
   --font-mono:
     ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
-  --paper: #fdfaf3;
-  --surface: #f5ecdc;
+  /* Core Provenance Facts surfaces & ink */
+  --board: #d6dad2;
+  --board-dot: rgb(14 14 12 / 10%);
+  --paper: #f2f3ee;
+  --surface: #eceee8;
   --bubble: #ffffff;
-  --ink: #241a12;
-  --muted: #655547;
-  --line: #e9decb;
-  --line-strong: #d3c2a6;
-  --accent: #241a12;
-  --accent-hover: #3d2d20;
-  --on: #fffcf7;
-  --coral: #e8623c;
-  --sun: #ffcf3e;
-  --focus: #d95229;
+  --ink: #0e0e0c;
+  --muted: #565a52;
+  --line: #c2c6bc;
+  --line-strong: #0e0e0c;
+  --hair: #0e0e0c;
+  --accent: #0e0e0c;
+  --accent-hover: #2b2b27;
+  --on: #ffffff;
 
-  /* Verdict tones (accessible traffic-light semantics) */
-  --v-ai-bg: #fff0e6;
-  --v-ai-fg: #9a3412;
-  --v-ai-bd: #f5b994;
-  --v-ai-bar: #ea580c;
+  /* Provenance Facts semantic stamps */
+  --pf-ai: #ff4d00;
+  --pf-proof: #1d44ff;
+  --pf-caution: #c27c00;
+  --pf-ok: #137a45;
+  --pf-none: #6c7067;
+  --pf-live: #39e07a;
+  --coral: #ff4d00;
+  --sun: #ff4d00;
+  --focus: #1d44ff;
 
-  --v-ok-bg: #e7f9f0;
-  --v-ok-fg: #0b5d3b;
-  --v-ok-bd: #8bd7b3;
-  --v-ok-bar: #15805d;
+  /* Verdict tones (accessible Swiss label semantics) */
+  --v-ai-bg: #fff1eb;
+  --v-ai-fg: #b83600;
+  --v-ai-bd: #ff4d00;
+  --v-ai-bar: #ff4d00;
 
-  --v-unk-bg: #eef1fb;
-  --v-unk-fg: #343c73;
-  --v-unk-bd: #c5cde9;
-  --v-unk-bar: #4f5d95;
+  --v-ok-bg: #ebf9f1;
+  --v-ok-fg: #0e6336;
+  --v-ok-bd: #137a45;
+  --v-ok-bar: #137a45;
 
-  --v-warn-bg: #feeceb;
-  --v-warn-fg: #991b1b;
-  --v-warn-bd: #f2aba6;
-  --v-warn-bar: #dc2626;
+  --v-unk-bg: #eef1ff;
+  --v-unk-fg: #1d44ff;
+  --v-unk-bd: #1d44ff;
+  --v-unk-bar: #6c7067;
 
-  --v-caution-bg: #fef6d8;
-  --v-caution-fg: #784405;
-  --v-caution-bd: #e8c768;
-  --v-caution-bar: #d97706;
+  --v-warn-bg: #fef0ee;
+  --v-warn-fg: #b42318;
+  --v-warn-bd: #d92d20;
+  --v-warn-bar: #d92d20;
 
-  --radius-sm: 10px;
-  --radius-md: 16px;
-  --radius-lg: 22px;
-  --radius-pill: 999px;
+  --v-caution-bg: #fef7e6;
+  --v-caution-fg: #8c5900;
+  --v-caution-bd: #c27c00;
+  --v-caution-bar: #c27c00;
 
-  --shadow-soft: 0 2px 10px -2px rgb(36 26 18 / 7%), 0 1px 2px rgb(36 26 18 / 4%);
-  --shadow-card: 0 10px 30px -12px rgb(36 26 18 / 12%), 0 2px 6px -1px rgb(36 26 18 / 5%);
-  --shadow-bubble: 0 10px 28px -12px rgb(36 26 18 / 14%), 0 1px 3px rgb(36 26 18 / 6%);
+  --radius-sm: 3px;
+  --radius-md: 4px;
+  --radius-lg: 4px;
+  --radius-pill: 3px;
+
+  --shadow-soft: 3px 3px 0 rgb(14 14 12 / 14%);
+  --shadow-card: 6px 6px 0 rgb(14 14 12 / 18%);
+  --shadow-bubble: 6px 6px 0 rgb(14 14 12 / 18%);
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --paper: #1c1612;
-  --surface: #29211b;
-  --bubble: #231c17;
-  --ink: #faf2e3;
-  --muted: #c8b8a2;
-  --line: #3e3228;
-  --line-strong: #5c4b3c;
-  --accent: #ffda59;
-  --accent-hover: #ffe585;
-  --on: #241911;
-  --coral: #ff9576;
-  --sun: #ffda59;
-  --focus: #ffda59;
+  --board: #121311;
+  --board-dot: rgb(255 255 255 / 9%);
+  --paper: #171916;
+  --surface: #21241f;
+  --bubble: #191b18;
+  --ink: #f4f5f0;
+  --muted: #a6aba0;
+  --line: #3a3e36;
+  --line-strong: #d8dcd2;
+  --hair: #d8dcd2;
+  --accent: #f4f5f0;
+  --accent-hover: #ffffff;
+  --on: #0e0e0c;
 
-  --v-ai-bg: #3f2414;
-  --v-ai-fg: #ffd6a5;
-  --v-ai-bd: #7c4623;
-  --v-ai-bar: #f97316;
+  --pf-ai: #ff6a2b;
+  --pf-proof: #7090ff;
+  --pf-caution: #f0b13b;
+  --pf-ok: #3de085;
+  --pf-none: #9ca197;
+  --pf-live: #39e07a;
+  --coral: #ff6a2b;
+  --sun: #ff6a2b;
+  --focus: #7090ff;
 
-  --v-ok-bg: #143426;
-  --v-ok-fg: #9ef0c6;
-  --v-ok-bd: #28644a;
-  --v-ok-bar: #22c55e;
+  --v-ai-bg: #33190f;
+  --v-ai-fg: #ff9c70;
+  --v-ai-bd: #ff6a2b;
+  --v-ai-bar: #ff6a2b;
 
-  --v-unk-bg: #24273e;
-  --v-unk-fg: #cfd6ff;
-  --v-unk-bd: #454b75;
-  --v-unk-bar: #818cf8;
+  --v-ok-bg: #102a1d;
+  --v-ok-fg: #7bf0af;
+  --v-ok-bd: #3de085;
+  --v-ok-bar: #3de085;
 
-  --v-warn-bg: #401c1a;
-  --v-warn-fg: #ffc0b8;
-  --v-warn-bd: #7a332e;
-  --v-warn-bar: #f87171;
+  --v-unk-bg: #172038;
+  --v-unk-fg: #a9bfff;
+  --v-unk-bd: #7090ff;
+  --v-unk-bar: #9ca197;
 
-  --v-caution-bg: #3c2e12;
-  --v-caution-fg: #ffe199;
-  --v-caution-bd: #745821;
-  --v-caution-bar: #f59e0b;
+  --v-warn-bg: #361715;
+  --v-warn-fg: #ffaca3;
+  --v-warn-bd: #f05d4e;
+  --v-warn-bar: #f05d4e;
 
-  --shadow-soft: 0 4px 14px -4px rgb(0 0 0 / 35%);
-  --shadow-card: 0 14px 36px -14px rgb(0 0 0 / 55%);
-  --shadow-bubble: 0 12px 32px -12px rgb(0 0 0 / 52%);
+  --v-caution-bg: #30240d;
+  --v-caution-fg: #ffd278;
+  --v-caution-bd: #f0b13b;
+  --v-caution-bar: #f0b13b;
+
+  --shadow-soft: 3px 3px 0 rgb(0 0 0 / 48%);
+  --shadow-card: 6px 6px 0 rgb(0 0 0 / 60%);
+  --shadow-bubble: 6px 6px 0 rgb(0 0 0 / 60%);
 }
 
 *,
@@ -117,17 +143,19 @@
 
 html {
   -webkit-text-size-adjust: 100%;
-  background: var(--paper);
+  background: var(--board);
 }
 
 body {
   margin: 0;
   min-height: 100dvh;
-  background: var(--paper);
+  background:
+    radial-gradient(circle at 1px 1px, var(--board-dot) 1px, transparent 1.2px) 0 0 / 14px 14px,
+    var(--board);
   color: var(--ink);
   font-family: var(--font-sans);
-  font-size: 15.5px;
-  line-height: 1.5;
+  font-size: 15px;
+  line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -156,14 +184,14 @@ pre {
 }
 
 ::selection {
-  background: var(--sun);
-  color: #322419;
+  background: var(--pf-ai);
+  color: #ffffff;
 }
 
 :focus-visible {
   outline: 3px solid var(--focus);
-  outline-offset: 3px;
-  border-radius: 6px;
+  outline-offset: 2px;
+  border-radius: 3px;
 }
 
 .visually-hidden {

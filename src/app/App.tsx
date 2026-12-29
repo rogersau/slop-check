@@ -60,7 +60,7 @@ import {
   type VisualScanStatus,
 } from "./useDetectionLayers";
 import { useKeyboardShortcuts } from "./useKeyboardShortcuts";
-import { AlertIcon, BrandMark, CheckIcon, InfoIcon, LockIcon, PlusIcon } from "./icons";
+import { AlertIcon, InfoIcon, LockIcon, PlusIcon } from "./icons";
 import "./App.css";
 
 const MAX_SESSION_ITEMS = 12;
@@ -1282,31 +1282,48 @@ export default function App() {
 
   return (
     <div className={`app${hasActiveSurface ? " has-result" : ""}`}>
-      <header className="site-header">
-        <div className="brand">
-          <BrandMark className="brand-mark" />
-          <p className="product-name">Slop Check</p>
-        </div>
-        <nav className="header-actions" aria-label="About this tool">
-          <InfoDialogButton id="coverage" label="What we check" />
-          <InfoDialogButton id="privacy" label="Privacy" />
+      <header className="site-header-bar">
+        <div className="site-header">
           <button
-            ref={shortcutsBtnRef}
             type="button"
-            className="ghost-button shortcuts-trigger"
-            aria-label="Keyboard shortcuts"
-            title="Keyboard shortcuts (?)"
-            onClick={() => setShortcutsOpen(true)}
+            className="brand brand-btn"
+            onClick={hasActiveSurface ? onReset : undefined}
+            aria-label={hasActiveSurface ? "Slop Check — return to drop page" : "Slop Check"}
           >
-            Shortcuts
+            <span className="pf-mark">
+              Slop
+              <br />
+              Check
+              <small>Provenance facts</small>
+            </span>
           </button>
-        </nav>
-        {offline ? (
-          <span className="offline-chip" role="status">
-            Offline · local checks work
-          </span>
-        ) : null}
-        <ThemeToggle />
+          {offline ? (
+            <span className="offline-chip pf-stamp" role="status">
+              <i aria-hidden="true" />
+              Offline · local checks work
+            </span>
+          ) : (
+            <span className="pf-stamp">
+              <i aria-hidden="true" />
+              On this device · 0 bytes sent
+            </span>
+          )}
+          <nav className="header-actions" aria-label="About this tool">
+            <InfoDialogButton id="coverage" label="What we check" />
+            <InfoDialogButton id="privacy" label="Privacy" />
+            <button
+              ref={shortcutsBtnRef}
+              type="button"
+              className="ghost-button shortcuts-trigger"
+              aria-label="Keyboard shortcuts"
+              title="Keyboard shortcuts (?)"
+              onClick={() => setShortcutsOpen(true)}
+            >
+              Shortcuts
+            </button>
+          </nav>
+          <ThemeToggle />
+        </div>
       </header>
 
       <main>
@@ -1334,47 +1351,50 @@ export default function App() {
             </>
           ) : null}
 
-          <div
-            id="compact-intake-fields"
-            className={`intake-fields${
-              hasActiveSurface
-                ? mobileIntakeOpen
-                  ? ""
-                  : " intake-fields-mobile-collapsed"
-                : " intake-card"
-            }`}
-          >
-            <DropZone
-              onFiles={(files) => onFiles(files, "file")}
-              onNotice={setInputError}
-              compact={hasActiveSurface}
-            />
-            <UrlField
-              inputRef={urlInputRef}
-              checkRef={urlCheckRef}
-              value={urlValue}
-              onChange={setUrlValue}
-              onSubmit={runUrl}
-              hideSocialGuidance={Boolean(showScanErrorBanner || inputError)}
-            />
-          </div>
-
           {!hasActiveSurface ? (
-            <ul className="landing-trust-bar" aria-label="Privacy and capability highlights">
-              <li>
-                <LockIcon />
-                <span>Stays on your device — never uploaded</span>
-              </li>
-              <li>
-                <CheckIcon />
-                <span>Free, instant &amp; no account needed</span>
-              </li>
-              <li>
-                <InfoIcon />
-                <span>Checks signatures, metadata, privacy &amp; pixels</span>
-              </li>
-            </ul>
-          ) : null}
+            <div className="pf-drop-grid">
+              <div id="compact-intake-fields" className="intake-card pf-label-blank">
+                <DropZone
+                  onFiles={(files) => onFiles(files, "file")}
+                  onNotice={setInputError}
+                  compact={false}
+                />
+                <UrlField
+                  inputRef={urlInputRef}
+                  checkRef={urlCheckRef}
+                  value={urlValue}
+                  onChange={setUrlValue}
+                  onSubmit={runUrl}
+                  hideSocialGuidance={Boolean(showScanErrorBanner || inputError)}
+                />
+              </div>
+
+              {activeScanState.status !== "acquiring" && activeScanState.status !== "analyzing" ? (
+                <SamplePicker onSelect={(example) => void runExample(example)} />
+              ) : null}
+            </div>
+          ) : (
+            <div
+              id="compact-intake-fields"
+              className={`intake-fields${
+                mobileIntakeOpen ? "" : " intake-fields-mobile-collapsed"
+              }`}
+            >
+              <DropZone
+                onFiles={(files) => onFiles(files, "file")}
+                onNotice={setInputError}
+                compact
+              />
+              <UrlField
+                inputRef={urlInputRef}
+                checkRef={urlCheckRef}
+                value={urlValue}
+                onChange={setUrlValue}
+                onSubmit={runUrl}
+                hideSocialGuidance={Boolean(showScanErrorBanner || inputError)}
+              />
+            </div>
+          )}
 
           {activeScanState.source?.kind === "paste" ? (
             <p className="clipboard-warning">
@@ -1399,10 +1419,21 @@ export default function App() {
             </p>
           ) : null}
 
-          {!hasActiveSurface &&
-          activeScanState.status !== "acquiring" &&
-          activeScanState.status !== "analyzing" ? (
-            <SamplePicker onSelect={(example) => void runExample(example)} />
+          {!hasActiveSurface ? (
+            <ul className="pf-promises" aria-label="Privacy and honesty guarantees">
+              <li className="pf-promise">
+                <b>Private</b>
+                Checks run in your browser. Nothing is uploaded unless you tick a box asking us to.
+              </li>
+              <li className="pf-promise">
+                <b>Honest</b>
+                No made-up accuracy scores. Every line says if it&apos;s proof, a clue, or nothing.
+              </li>
+              <li className="pf-promise">
+                <b>Careful</b>
+                Finding nothing doesn&apos;t mean a person made it. Many AI images carry no labels.
+              </li>
+            </ul>
           ) : null}
         </section>
 

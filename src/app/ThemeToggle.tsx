@@ -21,9 +21,7 @@ function applyTheme(pref: Pref) {
   const root = document.documentElement;
   root.dataset.theme = dark ? "dark" : "light";
   root.dataset.themePref = pref;
-  document
-    .querySelector('meta[name="theme-color"]')
-    ?.setAttribute("content", dark ? "#281f1b" : "#fff9eb");
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", "#0e0e0c");
 }
 
 export function ThemeToggle() {
