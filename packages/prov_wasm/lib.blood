@@ -54,15 +54,13 @@ pub const PROV_WASM_ABI_VERSION: u32 = 2u32
 
 /// Default inspect flags: formats + C2PA + perceptual hashes + watermarks + EXIF thumbnail.
 pub const PROV_WASM_FLAG_NONE: u32 = 0u32
+/// Skip C2PA verification (fast format + metadata inspection; ABI v1 bit 0 = 1u32).
+pub const PROV_WASM_FLAG_SKIP_C2PA: u32 = 1u32
 /// Enable deep pixel forensics (ELA, SRM noise, 2D FFT, Bayer CFA, recapture, screenshot crop)
-/// and assemble the complete `FullAnalysisReport` matching `prov_web/pipeline.blood`.
-pub const PROV_WASM_FLAG_DEEP_FORENSICS: u32 = 1u32
-/// Legacy deep-forensics bit (ABI v1 value `2u32`); also accepted for backwards compatibility.
-pub const PROV_WASM_FLAG_LEGACY_DEEP_FORENSICS: u32 = 2u32
-/// Skip pixel-decoding forensics (perceptual hashes, watermarks, pixel forensics).
+/// and assemble the complete `FullAnalysisReport` matching `prov_web/pipeline.blood` (ABI v1 bit 1 = 2u32).
+pub const PROV_WASM_FLAG_DEEP_FORENSICS: u32 = 2u32
+/// Skip pixel-decoding forensics (perceptual hashes, watermarks, pixel forensics; ABI v1 bit 2 = 4u32).
 pub const PROV_WASM_FLAG_SKIP_FORENSICS: u32 = 4u32
-/// Skip C2PA verification (fast format + metadata inspection).
-pub const PROV_WASM_FLAG_SKIP_C2PA: u32 = 8u32
 
 priv const MAX_WASM_ERROR_LEN: u64 = 1024u64
 priv const LOCAL_ONLY_WARNING: str = "Local-only sensitive metadata reveal. Contains raw GPS, prompts, personal fields, and printable strings; never include in default reports or send to external services."
@@ -271,7 +269,7 @@ pub fn trust_snapshot_from_pem(trust_pem_bytes: [u8]) -> prov_types.C2paTrustSna
 /// Runs the pure in-memory inspection pipeline over exact received bytes.
 /// Guarantees zero external network egress and strictly sanitised report assembly
 /// (never leaks raw GPS coordinates, prompts, personal PII, or filenames).
-/// With `PROV_WASM_FLAG_DEEP_FORENSICS` (bit 0 = 1u32, or legacy bit 1 = 2u32), runs
+/// With `PROV_WASM_FLAG_DEEP_FORENSICS` (bit 1 = 2u32), runs
 /// deep pixel forensics (ELA, SRM noise, 2D FFT, Bayer CFA) plus recapture / screenshot
 /// crop context and produces a complete `FullAnalysisReport` matching `prov_web/pipeline.blood`.
 pub fn inspect_to_report(
@@ -287,7 +285,6 @@ pub fn inspect_to_report(
     let skip_c2pa = (flags & PROV_WASM_FLAG_SKIP_C2PA) != 0u32
     let skip_forensics = (flags & PROV_WASM_FLAG_SKIP_FORENSICS) != 0u32
     let deep_forensics = (flags & PROV_WASM_FLAG_DEEP_FORENSICS) != 0u32
-        || (flags & PROV_WASM_FLAG_LEGACY_DEEP_FORENSICS) != 0u32
 
     if !skip_c2pa && trust_pem_bytes.len() > 0u64 {
         if prov_c2pa.parse_pem_certificate_count(trust_pem_bytes) == 0u32 {

@@ -403,30 +403,42 @@ test "prov_wasm_alloc and free helper" {
     }
 }
 
-test "prov_wasm deep inspect flags (bit 1u32 and legacy 2u32) and privacy" {
+test "prov_wasm ABI v1/v2 flag bit compatibility (SKIP_C2PA=1, DEEP=2, SKIP_FORENSICS=4)" {
     provide { std.sys.SystemFs } {
         provide { std.Unsafe } {
             provide { WasmBufSys } {
                 let pem = read_fixture("assets/trust/c2pa-trust-list.pem")
                 let signed = read_fixture("public/examples/signed-photo.jpg")
-                assert PROV_WASM_FLAG_DEEP_FORENSICS == 1u32
-                assert PROV_WASM_FLAG_LEGACY_DEEP_FORENSICS == 2u32
+                assert PROV_WASM_FLAG_SKIP_C2PA == 1u32
+                assert PROV_WASM_FLAG_DEEP_FORENSICS == 2u32
+                assert PROV_WASM_FLAG_SKIP_FORENSICS == 4u32
 
-                for flags in [1u32, 2u32] {
-                    let out_len = 0u32
-                    let ptr = prov_wasm_inspect_json(
-                        signed.view_of(),
-                        pem.view_of(),
-                        flags,
-                        mut out_len,
-                    )
-                    let json = read_exported_str(ptr, out_len)
-                    assert json.contains("\"ValidUntrusted\"")
-                    assert json.contains("\"pixel_forensics\"")
-                    assert json.contains("\"ela\"")
-                    assert json.contains("\"noise\"")
-                    assert json.contains("\"fft\"")
-                }
+                // Bit 0 (1u32) MUST skip C2PA and NOT enable deep forensics (ABI v1 backwards compat)
+                let skip_len = 0u32
+                let skip_ptr = prov_wasm_inspect_json(
+                    signed.view_of(),
+                    pem.view_of(),
+                    PROV_WASM_FLAG_SKIP_C2PA,
+                    mut skip_len,
+                )
+                let skip_json = read_exported_str(skip_ptr, skip_len)
+                assert !skip_json.contains("\"ValidUntrusted\"")
+                assert !skip_json.contains("\"ela\"")
+
+                // Bit 1 (2u32) enables deep forensics while keeping C2PA active
+                let deep_len = 0u32
+                let deep_ptr = prov_wasm_inspect_json(
+                    signed.view_of(),
+                    pem.view_of(),
+                    PROV_WASM_FLAG_DEEP_FORENSICS,
+                    mut deep_len,
+                )
+                let deep_json = read_exported_str(deep_ptr, deep_len)
+                assert deep_json.contains("\"ValidUntrusted\"")
+                assert deep_json.contains("\"pixel_forensics\"")
+                assert deep_json.contains("\"ela\"")
+                assert deep_json.contains("\"noise\"")
+                assert deep_json.contains("\"fft\"")
             }
         }
     }

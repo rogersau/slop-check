@@ -1718,6 +1718,7 @@ priv fn parse_cms_sig_alg(
         return .Supported { alg: tls.SigAlg.Ecdsa { hash: .Sha384 } }
     }
     if std.bytes.eq(oid, OID_ECDSA_SHA512) {
+        if digest_alg != .Sha512 { return .Unsupported }
         return .EcdsaSha512P521
     }
     if std.bytes.eq(oid, OID_ED25519) {
