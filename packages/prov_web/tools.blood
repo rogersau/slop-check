@@ -1186,11 +1186,7 @@ priv fn handle_crop_screenshot(
                 )
             }
             // Render an honest no-detection card with full-frame editable bounds.
-            let full_x = "0"
-            let full_y = "0"
-            let full_w = "${decoded.w}"
-            let full_h = "${decoded.h}"
-            return render_crop_no_detection_page(tool_img, decoded, full_x, full_y, full_w, full_h)
+            return render_crop_no_detection_page(tool_img, decoded)
         }
     }
 
@@ -1349,11 +1345,11 @@ priv fn handle_crop_screenshot(
 priv fn render_crop_no_detection_page(
     tool_img: ToolImage,
     decoded: view image.Image,
-    fx: str,
-    fy: str,
-    fw: str,
-    fh: str,
 ) -> http.Response {
+    let fx = "0"
+    let fy = "0"
+    let fw = "${decoded.w}"
+    let fh = "${decoded.h}"
     let source_label = match tool_img.sample_name {
         .Some(sname) => "Bundled sample: $sname"
         .None => "Uploaded image (held in memory only for this response)"

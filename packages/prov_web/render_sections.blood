@@ -2126,7 +2126,7 @@ pub fn render_forensics_tab(bundle: InspectionBundle) -> html.Html {
                 bundle.selected_ghost_png,
                 bundle.selected_ghost_mean_diff,
                 bundle.selected_ghost_regional_variance,
-                bundle.selected_level_label.clone(),
+                bundle.selected_level_label,
                 bundle.selected_level_png,
             ))
         }

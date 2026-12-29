@@ -424,7 +424,10 @@ pub fn load_quota_state_file(path: str) -> QuotaStateLoad needs { std.sys.Fs } {
         let s = std.bytes.to_str(raw.view_of())?
         .Ok(s)
     } catch {
-        std.sys.IoError { .. } => .Err("missing")
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound => .Err("missing")
+            _other => .Err("corrupt")
+        }
         std.Malformed { .. } => .Err("corrupt")
     }
     let text = match text_res {
@@ -654,7 +657,19 @@ pub fn reserve_daily_quota_persisted(
     let res = reserve_daily_quota(mut store, provider_id, daily_quota, now_epoch_secs)
     if res.ok {
         if quota_state_path is .Some(path) {
-            let _ = persist_quota_state_from_store(store, path, res.day_key)
+            if !persist_quota_state_from_store(store, path, res.day_key) {
+                let prev = if res.used > 0u64 { res.used - 1u64 } else { 0u64 }
+                let key = "quota:$provider_id:${res.day_key}"
+                store.daily_counts.insert(move key, prev)
+                store.corrupt_state = true
+                return QuotaReservation {
+                    ok: false
+                    used: prev
+                    remaining: 0u64
+                    day_key: res.day_key
+                    retry_after_secs: res.retry_after_secs
+                }
+            }
         }
     }
     res

@@ -967,7 +967,7 @@ test "prov_web regression: HTTP 431 limits, Referrer-Policy, and Origin:null Sec
     // 3. Origin: null + Sec-Fetch-Site: same-origin (matching Host) accepted; cross-site/missing rejected.
     provide { std.sys.SystemFs, FixedTestClock(70_000_000_000u64) } {
         let state = make_test_state()
-        state.allowed_origins = ["http://127.0.0.1:8080".clone()]
+        state.allowed_origins = ["http://127.0.0.1:8080"]
         provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let ok_req = http.TestReq.post("/url-check")
                 .host("127.0.0.1:8080")
@@ -1039,7 +1039,7 @@ test "prov_web quota persistence: PROV_QUOTA_STATE_PATH write/reload, UTC rollov
 
         // 2. Reload from disk into a fresh store: quota enforcement continues across restart
         let qstore_reloaded = ProviderQuotaStore {}
-        let loaded = hydrate_quota_store_from_file(mut qstore_reloaded, state_path.clone())
+        let loaded = hydrate_quota_store_from_file(mut qstore_reloaded, state_path)
         assert loaded.status == .Loaded
         assert loaded.utc_day == "2026-12-29"
         assert loaded.openai == 1u64 && loaded.google == 0u64
@@ -1066,13 +1066,29 @@ test "prov_web quota persistence: PROV_QUOTA_STATE_PATH write/reload, UTC rollov
         assert !rm2.ok
 
         // 5. Corrupt state fails closed safely without crashing startup
-        std.sys.write_text(state_path.clone(), "{not-json")?
+        std.sys.write_text(state_path, "{not-json")?
         let corrupt_store = ProviderQuotaStore {}
-        let bad_load = hydrate_quota_store_from_file(mut corrupt_store, state_path.clone())
+        let bad_load = hydrate_quota_store_from_file(mut corrupt_store, state_path)
         assert bad_load.status == .Corrupt
         assert corrupt_store.corrupt_state
         let blocked = reserve_daily_quota(mut corrupt_store, "openai-provenance", 5u64, day1_ts)
         assert !blocked.ok
+
+        // 5b. Unreadable / directory path fails closed as Corrupt (never treated as Missing)
+        let dir_store = ProviderQuotaStore {}
+        let dir_load = hydrate_quota_store_from_file(mut dir_store, base)
+        assert dir_load.status == .Corrupt
+        assert dir_store.corrupt_state
+        let dir_blocked = reserve_daily_quota(mut dir_store, "openai-provenance", 5u64, day1_ts)
+        assert !dir_blocked.ok
+
+        // 5c. Missing parent directory write failure fails closed (rolls back and blocks reservation)
+        let missing_parent_path = std.path.join(base, "no-such-parent/quota-state.json")
+        let fail_write_store = ProviderQuotaStore {}
+        let fw = reserve_daily_quota_persisted(mut fail_write_store, .Some(missing_parent_path), "openai-provenance", 5u64, day1_ts)
+        assert !fw.ok
+        assert fw.used == 0u64
+        assert fail_write_store.corrupt_state
 
         // 6. Cleanup temp test file and directory
         std.sys.Fs.remove(state_path)?
