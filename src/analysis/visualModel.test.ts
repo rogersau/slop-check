@@ -231,11 +231,13 @@ describe("visualModel math & calibration", () => {
     expect(getVisualProfileForTier("deep")).toBe(DEEP_VISUAL_PROFILE);
     expect(DEEP_VISUAL_PROFILE!.models).toHaveLength(2);
     expect(DEEP_VISUAL_PROFILE!.ensembleMethod).toBe("log-odds");
-    expect(getDeepScanExtraBytes()).toBe(65_086_521);
+    expect(getDeepScanExtraBytes()).toBe(67_328_955);
     const orthoSpec = DEEP_VISUAL_PROFILE!.models[1]!;
     expect(orthoSpec.revision).toMatch(/^[a-f0-9]{40}$/);
     expect(orthoSpec.sha256).toMatch(/^[a-f0-9]{64}$/);
     expect(orthoSpec.shardCount).toBe(3);
+    expect(DEEP_VISUAL_PROFILE!.models[0]!.posterWeight).toBeCloseTo(0.3, 6);
+    expect(orthoSpec.posterWeight).toBeCloseTo(0.7, 6);
     const orthoUrls = buildModelUrls(orthoSpec, "https://slopcheck.example");
     expect(orthoUrls.localPartUrls).toHaveLength(3);
     expect(orthoUrls.hubUrl).toBeNull();
@@ -260,9 +262,9 @@ describe("visualModel math & calibration", () => {
       corpusSize: 51,
       aiRecall: 0.2857,
       nonAiFpr: 0.0,
-      evaluatedAt: "2026-12-28T02:45:00.000Z",
-      rocAuc: 0.8071,
-      tprAt5Fpr: 0.4762,
+      evaluatedAt: "2026-12-29T05:00:00.000Z",
+      rocAuc: 0.8238,
+      tprAt5Fpr: 0.381,
     });
     expect(PRINT_POSTER_BENCHMARK_SUMMARY.aiRecall).toBeLessThan(1.0);
     expect(PRINT_POSTER_BENCHMARK_SUMMARY.nonAiFpr).toBeGreaterThanOrEqual(0);

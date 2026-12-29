@@ -171,8 +171,10 @@ async function main() {
   // Load LIVE Standard + LIVE Deep Scan Orthogonal Partner (SHA-256 verified from public/models) + Legacy CommFor base
   const vitSpec = ACTIVE_VISUAL_PROFILE.models[0];
   const dinoSpec = DEEP_VISUAL_PROFILE.models[1];
-  const vitWeight = DEEP_VISUAL_PROFILE.models[0].weight;
-  const orthoWeight = DEEP_VISUAL_PROFILE.models[1].weight;
+  const vitWeight =
+    DEEP_VISUAL_PROFILE.models[0].posterWeight ?? DEEP_VISUAL_PROFILE.models[0].weight;
+  const orthoWeight =
+    DEEP_VISUAL_PROFILE.models[1].posterWeight ?? DEEP_VISUAL_PROFILE.models[1].weight;
   const ortOpts = { executionProviders: ["cpu"], intraOpNumThreads: 4 };
 
   console.log("Loading verified self-hosted ONNX shards...");

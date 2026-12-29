@@ -912,10 +912,14 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
       }
     }
 
+    const effectiveWeight =
+      scanMode === "printed-poster" && runtime.spec.posterWeight !== undefined
+        ? runtime.spec.posterWeight
+        : runtime.spec.weight;
     perModel.push({
       modelId: runtime.spec.id,
       modelLabel: runtime.spec.label,
-      weight: runtime.spec.weight,
+      weight: effectiveWeight,
       rawScore: finalScore,
       rawLogit: finalLogit,
       inferenceMs: Number((performance.now() - modelStart).toFixed(1)),

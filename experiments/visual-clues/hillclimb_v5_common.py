@@ -31,6 +31,8 @@ import os
 os.environ.setdefault("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
+from contextlib import contextmanager
+import ctypes
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
@@ -69,8 +71,38 @@ from train_colab_vit384_v3 import (
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-# Bound concurrent Parquet row-group reads to 3 at once so 12 GiB Colab T4 VMs never OOM!
-_PARQUET_IO_SEM = threading.Semaphore(int(os.environ.get("SLOP_MAX_PARQUET_CONCURRENCY", "3")))
+# Bound concurrent PyArrow batch decodes (NOT shard sleeps/retries!) so 12 GiB Colab T4 VMs never OOM or starve!
+_MAX_PARQUET_CONC = int(os.environ.get("SLOP_MAX_PARQUET_CONCURRENCY", "2"))
+_PARQUET_IO_SEM = threading.Semaphore(_MAX_PARQUET_CONC)
+_LIBC = None
+try:
+    _LIBC = ctypes.CDLL("libc.so.6")
+except Exception:
+    _LIBC = None
+
+
+@contextmanager
+def pause_parquet_io():
+    """Acquires all Parquet IO slots during validation so 1.4 GiB val_suite never collides with Arrow row-group spikes."""
+    acquired = 0
+    try:
+        for _ in range(_MAX_PARQUET_CONC):
+            _PARQUET_IO_SEM.acquire()
+            acquired += 1
+        release_native_memory()
+        yield
+    finally:
+        for _ in range(acquired):
+            _PARQUET_IO_SEM.release()
+
+
+def release_native_memory() -> None:
+    pa.default_memory_pool().release_unused()
+    if _LIBC is not None:
+        try:
+            _LIBC.malloc_trim(0)
+        except Exception:
+            pass
 
 
 def iter_parquet_rows(
@@ -83,9 +115,19 @@ def iter_parquet_rows(
     max_rgs_per_shard: int | None = 1,
     on_error: Any = None,
 ):
-    """Memory-bounded Parquet row iterator (limits concurrent row-group reads via semaphore)."""
+    """
+    Bounded-RAM streaming Parquet row iterator (safe on 12.7 GiB T4 VMs!):
+      - Holds `_PARQUET_IO_SEM` (default 2) around the brief shard open + reading
+        `max_rows_rg` (default 24) rows so AT MOST 2 Arrow row groups ever live
+        in RAM at once (instead of 16 threads x 300 MiB = 4.8 GiB!).
+      - Closes `ParquetFile` and calls `release_native_memory()` (`malloc_trim(0)`)
+        IMMEDIATELY before releasing the semaphore and yielding rows!
+      - Never holds `_PARQUET_IO_SEM` across exception retries/sleeps!
+    """
     fs = HfFileSystem(skip_instance_cache=True)
     batch_rows = int(os.environ.get("SLOP_PARQUET_BATCH_ROWS", "4"))
+    max_rows_rg = int(os.environ.get("SLOP_PARQUET_MAX_ROWS_PER_RG", "24"))
+    max_rg_mib = float(os.environ.get("SLOP_MAX_RG_MIB", "220"))
     while True:
         shards = list(shard_paths)
         rng.shuffle(shards)
@@ -97,16 +139,21 @@ def iter_parquet_rows(
                 with _PARQUET_IO_SEM:
                     if stop_event is not None and stop_event.is_set():
                         return
-                    with fs.open(path, "rb") as f:
+                    with fs.open(path, "rb", block_size=1024 * 1024) as f:
                         pf = pq.ParquetFile(f, pre_buffer=False)
-                        rgs = list(range(pf.num_row_groups))
+                        rgs = [
+                            i for i in range(pf.num_row_groups)
+                            if (pf.metadata.row_group(i).total_byte_size / 1048576.0) <= max_rg_mib
+                        ]
+                        if not rgs:
+                            del pf
+                            continue
                         rng.shuffle(rgs)
                         if max_rgs_per_shard is not None:
                             rgs = rgs[:max_rgs_per_shard]
                         for rg_idx in rgs:
                             if stop_event is not None and stop_event.is_set():
                                 return
-                            # Read up to 40 rows from this row group then release semaphore & buffers immediately!
                             taken = 0
                             for batch in pf.iter_batches(
                                 batch_size=batch_rows,
@@ -119,22 +166,33 @@ def iter_parquet_rows(
                                 cols = batch.to_pydict()
                                 n = len(cols[columns[0]])
                                 for i in range(n):
-                                    rows_buf.append({c: cols[c][i] for c in columns})
+                                    row_d: dict[str, Any] = {}
+                                    for c in columns:
+                                        v = cols[c][i]
+                                        # Skip ultra-huge >3.5MB raw PNGs before buffering!
+                                        if isinstance(v, dict) and isinstance(v.get("bytes"), (bytes, bytearray)) and len(v["bytes"]) > 3_500_000:
+                                            v = None
+                                        elif isinstance(v, (bytes, bytearray)) and len(v) > 3_500_000:
+                                            v = None
+                                        row_d[c] = v
+                                    rows_buf.append(row_d)
                                 del cols, batch
                                 taken += n
-                                if taken >= 36:
+                                if taken >= max_rows_rg:
                                     break
-                    pa.default_memory_pool().release_unused()
+                        del pf
+                    release_native_memory()
                 rng.shuffle(rows_buf)
                 for row in rows_buf:
                     if stop_event is not None and stop_event.is_set():
                         return
                     yield row
                 del rows_buf
+                release_native_memory()
             except Exception as exc:
                 if on_error is not None:
                     on_error(exc)
-                time.sleep(1.5)
+                time.sleep(2.0)
         if not infinite:
             return
 from train_colab_vit384_v4 import (
@@ -764,6 +822,10 @@ def discover_all_shards_v5() -> dict[str, list[str]]:
         "openmoji_real": _safe_glob(fs, "datasets/creative-graphic-design/OpenMoji/data/train-*.parquet"),
         "publaynet_real": _safe_glob(fs, "datasets/creative-graphic-design/PubLayNet/data/train-*.parquet"),
         "clevr_real": _safe_glob(fs, "datasets/kb049/clevr_rel/data/train-*.parquet"),
+        # NEW Phase-2 Pre-2021 Hard REAL (Hypersim 2020 photoreal CGI, RICO 2017 UI, Aus Historical Photos)
+        "hypersim_cgi_real": _safe_glob(fs, "datasets/OSResight/hypersim-episodes-v3-parquet/data/shard-*.parquet"),
+        "rico_ui_real": _safe_glob(fs, "datasets/bevaya/RICO-Screen2Words/data/train-*.parquet"),
+        "aus_hist_photo_real": _safe_glob(fs, "datasets/Mediocreatmybest/Miscellany_of_Australian_Historical_Photography/*.parquet"),
         # NEW DeepSeek Flash High verified 2025/2026 Frontier AI datasets (CDLA-Permissive-2.0!)
         "rapidata_flux2": _safe_glob(fs, "datasets/Rapidata/Flux-2-pro_t2i_human_preference/data/train-*.parquet"),
         "rapidata_imagen4": _safe_glob(fs, "datasets/Rapidata/Imagen-4-ultra-24-7-25_t2i_human_preference/data/train-*.parquet"),
@@ -771,14 +833,33 @@ def discover_all_shards_v5() -> dict[str, list[str]]:
         "rapidata_seedream3": _safe_glob(fs, "datasets/Rapidata/Seedream-3_t2i_human_preference/data/train-*.parquet"),
         "rapidata_gpt4o": _safe_glob(fs, "datasets/Rapidata/OpenAI-4o_t2i_human_preference/data/train-*.parquet"),
         "rapidata_bananamark": _safe_glob(fs, "datasets/Rapidata/bananamark-dataset/data/train-*.parquet"),
+        # NEW Phase-2 2025/2026 Frontier AI + Localized Inpainting streams (permissive!)
+        "rapidata_aurora": _safe_glob(fs, "datasets/Rapidata/xAI_Aurora_t2i_human_preferences/data/train-*.parquet"),
+        "rapidata_face2025": _safe_glob(fs, "datasets/Rapidata/Face_Generation_Benchmark/data/train-*.parquet"),
+        "rapidata_hunyuan21": _safe_glob(fs, "datasets/Rapidata/HunyuanImage-2.1_t2i_human_preference/data/train-*.parquet"),
+        "rapidata_hidream": _safe_glob(fs, "datasets/Rapidata/Hidream_t2i_human_preference/data/train-*.parquet"),
+        "rapidata_ideogram2": _safe_glob(fs, "datasets/Rapidata/Ideogram-V2_t2i_human_preference/data/train-*.parquet"),
+        "rapidata_halfmoon": _safe_glob(fs, "datasets/Rapidata/Reve-AI-Halfmoon_t2i_human_preference/data/train-*.parquet"),
+        "rapidata_runway": _safe_glob(fs, "datasets/Rapidata/Runway_Frames_t2i_human_preferences/data/train-*.parquet"),
+        "rapidata_lumina": _safe_glob(fs, "datasets/Rapidata/OpenGVLab_Lumina_t2i_human_preference/data/train-*.parquet"),
+        "rapidata_2026_edits": _safe_glob(fs, "datasets/Rapidata/multi-step-image-edit-identity-drift-human-feedback-benchmark/data/train-*.parquet"),
+        "magicbrush_edit": _safe_glob(fs, "datasets/osunlp/MagicBrush/data/train-*.parquet"),
+        "ultraedit_region": _safe_glob(fs, "datasets/BleachNick/UltraEdit_Region_Based_100k/data/RegionBase-*.parquet"),
+        "qwen_edit_mb": _safe_glob(fs, "datasets/manharg25/qwen-image-edit-magic-brush-results/data/train-*.parquet"),
     }
     print(f"[shards:v5] Resolved {len(shard_map)} streams: { {k: len(v) for k, v in shard_map.items()} } | RSS={rss_mb()}MB", flush=True)
     return shard_map
 
 
 def load_local_train_pack(pack_tar_or_dir: str | Path = "/content/hillclimb_train_pack_v1.tar.gz") -> dict[str, list[Path]]:
-    """Extracts and loads strictly-train curated Pre-2021 Real + Helium AI images."""
-    out: dict[str, list[Path]] = {"pre2021_printed_real": [], "pre2021_digital_real": [], "helium_ai": []}
+    """Extracts and loads strictly-train curated Pre-2021 Real, Modern ISP/C2PA Real, Real Printed-AI, & Helium AI images."""
+    out: dict[str, list[Path]] = {
+        "pre2021_printed_real": [],
+        "pre2021_digital_real": [],
+        "modern_isp_real": [],
+        "helium_ai": [],
+        "printed_ai_real_world": [],
+    }
     p = Path(pack_tar_or_dir)
     base_dir = Path("/content/train_pack_v2") if "v2" in p.name else Path("/content/train_pack_v1")
     if p.is_file() and str(p).endswith(".tar.gz"):
@@ -796,7 +877,8 @@ def load_local_train_pack(pack_tar_or_dir: str | Path = "/content/hillclimb_trai
         man = json.loads(man_path.read_text())
         for k in out:
             for item in man.get(k, []):
-                fp = base_dir / item["relPath"]
+                rel = item if isinstance(item, str) else item["relPath"]
+                fp = base_dir / rel
                 if fp.exists():
                     out[k].append(fp)
     elif any((base_dir / k).is_dir() for k in out):
@@ -843,6 +925,7 @@ class ExactBalancedStreamingPoolV6:
         cartoon_train_paths: list[Path],
         local_pack: dict[str, list[Path]] | None = None,
         *,
+        local_pack_dir: str | Path | None = None,
         img_size: int = 384,
         resize_short: int = 440,
     ) -> None:
@@ -850,29 +933,38 @@ class ExactBalancedStreamingPoolV6:
         self.seed = seed
         self.shard_map = shard_map
         self.cartoon_train_paths = cartoon_train_paths
-        self.local_pack = local_pack or {"pre2021_printed_real": [], "pre2021_digital_real": [], "helium_ai": []}
+        self.local_pack_dir = Path(local_pack_dir) if local_pack_dir else None
+        self.local_pack = local_pack or {
+            "pre2021_printed_real": [],
+            "pre2021_digital_real": [],
+            "modern_isp_real": [],
+            "helium_ai": [],
+            "printed_ai_real_world": [],
+        }
         self.img_size = img_size
         self.resize_short = resize_short
-        self.scene_ring = RealSceneDonorRing(cap=64)
-        self.real_donor_ring = RealSceneDonorRing(cap=40)
-        self.fake_donor_ring = RealSceneDonorRing(cap=40)
+        self.scene_ring = RealSceneDonorRing(cap=28)
+        self.real_donor_ring = RealSceneDonorRing(cap=20)
+        self.fake_donor_ring = RealSceneDonorRing(cap=20)
 
         self.real_queues: dict[str, queue.Queue] = {
-            "openfake_core": queue.Queue(maxsize=16),
-            "openfake_reddit": queue.Queue(maxsize=14),
-            "pre2021_photo_hq": queue.Queue(maxsize=14),
-            "art_engravings": queue.Queue(maxsize=14),
-            "vector_cartoon_cgi": queue.Queue(maxsize=14),
-            "real_posters_ads": queue.Queue(maxsize=16),
-            "real_street_prints": queue.Queue(maxsize=12),
+            "openfake_core": queue.Queue(maxsize=10),
+            "openfake_reddit": queue.Queue(maxsize=8),
+            "pre2021_photo_hq": queue.Queue(maxsize=8),
+            "art_engravings": queue.Queue(maxsize=8),
+            "vector_cartoon_cgi": queue.Queue(maxsize=8),
+            "real_posters_ads": queue.Queue(maxsize=10),
+            "real_street_prints": queue.Queue(maxsize=8),
+            "curated_hard_real_dig": queue.Queue(maxsize=10),
         }
         self.fake_queues: dict[str, queue.Queue] = {
-            "frontier_2026": queue.Queue(maxsize=14),
-            "rapidata_frontier": queue.Queue(maxsize=18),
-            "helium_nb3": queue.Queue(maxsize=12),
-            "openfake_core": queue.Queue(maxsize=16),
-            "openfake_reddit": queue.Queue(maxsize=14),
-            "openfake_civitai": queue.Queue(maxsize=12),
+            "frontier_2026": queue.Queue(maxsize=8),
+            "rapidata_frontier": queue.Queue(maxsize=12),
+            "helium_nb3": queue.Queue(maxsize=8),
+            "printed_ai_real": queue.Queue(maxsize=8),
+            "openfake_core": queue.Queue(maxsize=10),
+            "openfake_reddit": queue.Queue(maxsize=8),
+            "openfake_civitai": queue.Queue(maxsize=8),
         }
         self.counts: dict[str, int] = {}
         self.errors: dict[str, int] = {}
@@ -893,23 +985,25 @@ class ExactBalancedStreamingPoolV6:
             ("reddit_fake", self._stream_reddit_single, ("openfake_reddit_fake", "fake", 401)),
             ("civitai", self._stream_openfake_fake_only, ("openfake_supp_civitai", "openfake_civitai", 501)),
             # NEW Pre-2021 HQ real photos: COCO2017, Flickr30k, FairFace, DIV2K, ImageNet-A (2 threads)
+            # (Note: aus_hist_photo_real excluded because its single 1,840 MiB Parquet row group OOMs 12 GiB VMs!)
             ("pre21_photos_1", self._stream_multi_keys, (["coco2017_real", "flickr30k_real"], "image", self.real_queues["pre2021_photo_hq"], "real:coco_flickr", 601)),
             ("pre21_photos_2", self._stream_multi_keys, (["fairface_real", "div2k_real", "imagenet_a_real"], "image", self.real_queues["pre2021_photo_hq"], "real:fairface_div2k", 602)),
             # Pre-2021 Art / Paintings / Engravings / Cooper Hewitt (2 threads)
             ("art_wiki_bl", self._stream_multi_keys, (["wikiart_train", "bl_prints"], "image", self.real_queues["art_engravings"], "real:wikiart_bl", 701)),
             ("cooper_hewitt", self._stream_cooper_hewitt, (703,)),
-            # Pre-2021 Vectors / Cartoons / OpenMoji / CLEVR CGI (2 threads)
+            # Pre-2021 Vectors / Cartoons / OpenMoji / CLEVR & Hypersim Photoreal 3D CGI (2 threads)
             ("vec_svg_cgi", self._stream_vector_cgi_bundle, (801,)),
             ("cartoonset", self._stream_cartoonset, (802,)),
-            # Pre-2021 Real Posters / Ads / Layouts / Menus (2 threads)
+            # Pre-2021 Real Posters / Ads / Layouts / Menus / RICO UI Screenshots (2 threads)
             ("posters_pku_mov", self._stream_posters_bundle, (901,)),
-            ("posters_adgaze_loc", self._stream_multi_keys, (["adgaze_real", "loc_beyond_words_real", "illustrated_ads_real", "publaynet_real"], "image", self.real_queues["real_posters_ads"], "real:adgaze_loc_pub", 904)),
+            ("posters_adgaze_loc", self._stream_multi_keys, (["adgaze_real", "loc_beyond_words_real", "illustrated_ads_real", "publaynet_real", "rico_ui_real"], "image", self.real_queues["real_posters_ads"], "real:adgaze_loc_pub_rico", 904)),
             # Street signage / real photographed prints (Mode 0/1 only! 1 thread)
             ("textocr", self._stream_textocr, (1001,)),
-            # Frontier 2025/2026 AI streams (2 threads + local pack thread)
+            # Frontier 2025/2026 AI + Localized Inpainting streams (3 threads + local pack thread)
             ("frontier_1", self._stream_single_img, ("frontier_train", "image", self.fake_queues["frontier_2026"], "fake:frontier_2026", 1101, False, False)),
-            ("rapidata_mix", self._stream_rapidata_bundle, (["rapidata_flux2", "rapidata_imagen4", "rapidata_recraft3", "rapidata_seedream3", "rapidata_gpt4o", "rapidata_bananamark", "rapidata_t2i", "nano_banana"], 1201)),
-            # Curated zero-leakage local train pack (Pre-2021 Real + Helium Nano Banana 3!)
+            ("rapidata_mix_1", self._stream_rapidata_bundle, (["rapidata_flux2", "rapidata_imagen4", "rapidata_recraft3", "rapidata_seedream3", "rapidata_gpt4o", "rapidata_bananamark", "rapidata_t2i", "nano_banana"], 1201)),
+            ("rapidata_mix_2", self._stream_rapidata_bundle, (["rapidata_aurora", "rapidata_face2025", "rapidata_hunyuan21", "rapidata_hidream", "rapidata_ideogram2", "rapidata_halfmoon", "rapidata_2026_edits", "magicbrush_edit", "ultraedit_region", "qwen_edit_mb"], 1251)),
+            # Curated zero-leakage local train pack (Pre-2021 Real + Modern ISP + Real Printed-AI + Helium NB3!)
             ("local_pack", self._stream_local_pack, (1301,)),
         ]
         for idx, (name, fn, args) in enumerate(specs):
@@ -997,20 +1091,27 @@ class ExactBalancedStreamingPoolV6:
         key_shards = [(k, s) for k, s in key_shards if s]
         if not key_shards:
             return
+        single_col_map = {
+            "nano_banana": "image",
+            "magicbrush_edit": "target_img",
+            "ultraedit_region": "edited_image",
+            "qwen_edit_mb": "generated_img",
+        }
         while not self.stop_event.is_set():
             k, shards = rng.choice(key_shards)
             s = rng.choice(shards)
-            cols = ["image"] if k == "nano_banana" else ["image1", "image2"]
+            scol = single_col_map.get(k)
+            cols = [scol] if scol else ["image1", "image2"]
             for row in iter_parquet_rows([s], cols, rng, self.stop_event, infinite=False, max_rgs_per_shard=1, on_error=lambda e: self._inc(self.errors, f"{k}:{type(e).__name__}")):
-                if k == "nano_banana":
-                    self._put_pil(row.get("image"), self.fake_queues["rapidata_frontier"], "fake:nano_banana", rng, donor_ring=self.fake_donor_ring)
+                if scol:
+                    self._put_pil(row.get(scol), self.fake_queues["rapidata_frontier"], f"fake:{k}", rng, donor_ring=self.fake_donor_ring)
                 else:
-                    pick = row.get("image1") if rng.random() < 0.70 else row.get("image2")
+                    pick = row.get("image1") if rng.random() < 0.55 else row.get("image2")
                     self._put_pil(pick, self.fake_queues["rapidata_frontier"], f"fake:{k}", rng, donor_ring=self.fake_donor_ring)
 
     def _stream_vector_cgi_bundle(self, offset_seed: int) -> None:
         rng = random.Random(self.seed + offset_seed)
-        key_shards = [(k, self.shard_map.get(k) or []) for k in ("mmsvg_train", "openmoji_real", "clevr_real")]
+        key_shards = [(k, self.shard_map.get(k) or []) for k in ("mmsvg_train", "openmoji_real", "clevr_real", "hypersim_cgi_real")]
         key_shards = [(k, s) for k, s in key_shards if s]
         if not key_shards:
             return
@@ -1025,6 +1126,9 @@ class ExactBalancedStreamingPoolV6:
                     dt = str(row.get("openmoji_date") or "").strip()
                     if len(dt) >= 4 and dt[:4].isdigit() and int(dt[:4]) < 2021:
                         self._put_pil(row.get("image_color"), self.real_queues["vector_cartoon_cgi"], "real:openmoji", rng, is_svg=True)
+            elif k == "hypersim_cgi_real":
+                for row in iter_parquet_rows([s], ["jpeg"], rng, self.stop_event, infinite=False, max_rgs_per_shard=1, on_error=lambda e: self._inc(self.errors, f"hypersim:{type(e).__name__}")):
+                    self._put_pil(row.get("jpeg"), self.real_queues["vector_cartoon_cgi"], "real:hypersim_cgi", rng, donor_ring=self.real_donor_ring)
             else:
                 for row in iter_parquet_rows([s], ["image"], rng, self.stop_event, infinite=False, max_rgs_per_shard=1, on_error=lambda e: self._inc(self.errors, f"clevr:{type(e).__name__}")):
                     self._put_pil(row.get("image"), self.real_queues["vector_cartoon_cgi"], "real:clevr", rng)
@@ -1087,7 +1191,8 @@ class ExactBalancedStreamingPoolV6:
             if im is None:
                 continue
             self.scene_ring.push(im)
-            if not self.real_queues["real_street_prints"].full():
+            # Leave half of real_street_prints capacity open for curated pre2021_printed_real!
+            if self.real_queues["real_street_prints"].qsize() < 4:
                 if max(im.width, im.height) > 896:
                     im = im.copy()
                     im.thumbnail((896, 896), Image.Resampling.BILINEAR)
@@ -1130,11 +1235,13 @@ class ExactBalancedStreamingPoolV6:
                 self._put_pil(row.get("image"), self.real_queues["real_posters_ads"], "real:movie_posters", rng, donor_ring=self.real_donor_ring)
 
     def _stream_local_pack(self, offset_seed: int) -> None:
-        """Streams our strictly-train curated Pre-2021 Real + Helium Nano Banana 3 images."""
+        """Streams our strictly-train curated Pre-2021 Real, Modern ISP/C2PA Real, Real Printed-AI, & Helium Nano Banana 3 images."""
         rng = random.Random(self.seed + offset_seed)
         pr_real = list(self.local_pack.get("pre2021_printed_real") or [])
         dig_real = list(self.local_pack.get("pre2021_digital_real") or [])
+        mod_real = list(self.local_pack.get("modern_isp_real") or [])
         hel_ai = list(self.local_pack.get("helium_ai") or [])
+        pr_ai = list(self.local_pack.get("printed_ai_real_world") or [])
 
         def _open_local(fp: Path) -> Image.Image | None:
             try:
@@ -1146,7 +1253,19 @@ class ExactBalancedStreamingPoolV6:
             except Exception:
                 return None
 
+        last_scan = time.time()
+        img_exts = {".jpg", ".jpeg", ".png", ".webp"}
         while not self.stop_event.is_set():
+            if self.local_pack_dir is not None and self.local_pack_dir.is_dir() and (time.time() - last_scan) >= 25.0:
+                last_scan = time.time()
+                for b_key, lst in (("modern_isp_real", mod_real), ("printed_ai_real_world", pr_ai)):
+                    sub = self.local_pack_dir / b_key
+                    if sub.is_dir():
+                        found = sorted(fp for fp in sub.iterdir() if fp.is_file() and fp.suffix.lower() in img_exts)
+                        if len(found) > len(lst):
+                            lst[:] = found
+                            self.local_pack[b_key] = list(found)
+                            print(f"[train-pack] Hot-loaded {len(found)} images into `{b_key}`!", flush=True)
             did_work = False
             if hel_ai and not self.fake_queues["helium_nb3"].full():
                 im = _open_local(rng.choice(hel_ai))
@@ -1154,27 +1273,27 @@ class ExactBalancedStreamingPoolV6:
                     _put_with_stop(self.fake_queues["helium_nb3"], im, self.stop_event)
                     self._inc(self.counts, "fake:helium_nb3_local")
                     did_work = True
-            if pr_real and not self.real_queues["real_street_prints"].full() and rng.random() < 0.50:
+            if pr_ai and not self.fake_queues["printed_ai_real"].full():
+                im = _open_local(rng.choice(pr_ai))
+                if im is not None:
+                    _put_with_stop(self.fake_queues["printed_ai_real"], im, self.stop_event)
+                    self._inc(self.counts, "fake:printed_ai_real_local")
+                    did_work = True
+            if pr_real and not self.real_queues["real_street_prints"].full():
                 im = _open_local(rng.choice(pr_real))
                 if im is not None:
                     _put_with_stop(self.real_queues["real_street_prints"], im, self.stop_event)
                     self._inc(self.counts, "real:pre2021_printed_local")
                     did_work = True
-            if dig_real and rng.random() < 0.55:
-                fp = rng.choice(dig_real)
+            # Dedicated 1:1 symmetric curated hard-real digital queue (65% Pre-2021 food/vector/art/CGI + 35% 2024-2026 modern ISP!)
+            if (dig_real or mod_real) and not self.real_queues["curated_hard_real_dig"].full():
+                use_mod = bool(mod_real) and ((not dig_real) or (rng.random() < 0.35))
+                fp = rng.choice(mod_real if use_mod else dig_real)
                 im = _open_local(fp)
                 if im is not None:
-                    name_l = fp.name.lower()
-                    if any(w in name_l for w in ("vector", "illust", "cgi", "3d", "render")):
-                        target_q = self.real_queues["vector_cartoon_cgi"]
-                    elif any(w in name_l for w in ("paint", "print", "art")):
-                        target_q = self.real_queues["art_engravings"]
-                    else:
-                        target_q = self.real_queues["real_posters_ads"]
-                    if not target_q.full():
-                        _put_with_stop(target_q, im, self.stop_event)
-                        self._inc(self.counts, "real:pre2021_digital_local")
-                        did_work = True
+                    _put_with_stop(self.real_queues["curated_hard_real_dig"], im, self.stop_event)
+                    self._inc(self.counts, "real:modern_isp_local" if use_mod else "real:pre2021_digital_local")
+                    did_work = True
             if not did_work:
                 self.stop_event.wait(0.05)
 
@@ -1193,9 +1312,18 @@ class ExactBalancedStreamingPoolV6:
         assert batch_size % 32 == 0
         mult = batch_size // 32
         has_helium = len(self.local_pack.get("helium_ai") or []) > 0
+        has_pr_ai = (
+            (len(self.local_pack.get("printed_ai_real_world") or []) > 0)
+            and (not self.fake_queues["printed_ai_real"].empty())
+            and (rng.random() < 0.55)
+        )
+        has_curated_dig = (
+            (len(self.local_pack.get("pre2021_digital_real") or []) + len(self.local_pack.get("modern_isp_real") or [])) > 0
+            and (not self.real_queues["curated_hard_real_dig"].empty())
+        )
 
         real_plan = [
-            ("openfake_core", 3 * mult, False),
+            ("openfake_core", (2 if has_curated_dig else 3) * mult, False),
             ("openfake_reddit", 3 * mult, False),
             ("pre2021_photo_hq", 2 * mult, True),
             ("art_engravings", 2 * mult, True),
@@ -1203,15 +1331,20 @@ class ExactBalancedStreamingPoolV6:
             ("real_posters_ads", 3 * mult, True),
             ("real_street_prints", 1 * mult, True),
         ]
+        if has_curated_dig:
+            real_plan.append(("curated_hard_real_dig", 1 * mult, True))
+        rapidata_slots = 5 - (1 if has_helium else 0) - (1 if has_pr_ai else 0)
         fake_plan = [
             ("frontier_2026", 3 * mult),
-            ("rapidata_frontier", (4 if has_helium else 5) * mult),
+            ("rapidata_frontier", rapidata_slots * mult),
             ("openfake_core", 3 * mult),
             ("openfake_reddit", 3 * mult),
             ("openfake_civitai", 2 * mult),
         ]
         if has_helium:
             fake_plan.append(("helium_nb3", 1 * mult))
+        if has_pr_ai:
+            fake_plan.append(("printed_ai_real", 1 * mult))
 
         half = batch_size // 2
         n_print = max(2, min(half - 2, int(round(half * print_frac))))
@@ -1233,12 +1366,18 @@ class ExactBalancedStreamingPoolV6:
             for _ in range(cnt):
                 fake_imgs.append((self.fake_queues[k].get(timeout=240.0), k))
 
-        # NEVER double-print already-photographed street/print photos (`real_street_prints`)!
+        # NEVER double-print already-photographed street/print photos (`real_street_prints` & `printed_ai_real`)!
         for i, (_, src_k, _) in enumerate(real_imgs):
             if src_k == "real_street_prints" and real_modes[i] == 2:
                 for j, (_, other_k, _) in enumerate(real_imgs):
                     if other_k != "real_street_prints" and real_modes[j] != 2:
                         real_modes[i], real_modes[j] = real_modes[j], real_modes[i]
+                        break
+        for i, (_, src_k) in enumerate(fake_imgs):
+            if src_k == "printed_ai_real" and fake_modes[i] == 2:
+                for j, (_, other_k) in enumerate(fake_imgs):
+                    if other_k != "printed_ai_real" and fake_modes[j] != 2:
+                        fake_modes[i], fake_modes[j] = fake_modes[j], fake_modes[i]
                         break
 
         real_donors = [d for _ in range(4) if (d := self.real_donor_ring.sample(rng)) is not None]

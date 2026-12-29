@@ -71,13 +71,13 @@ test("built Worker serves sharded same-origin visual model and runs real on-devi
   });
   page.on("response", (resp) => {
     const url = resp.url();
-    if (url.includes("/models/slop-check-vit384-v8-fp16/")) {
+    if (url.includes("/models/slop-check-vit384-v10-fp16/")) {
       modelPartResponses.push({
         url,
         status: resp.status(),
         cacheControl: resp.headers()["cache-control"] ?? "",
       });
-    } else if (url.includes("/models/slop-check-siglip-b384-v6b-q4/")) {
+    } else if (url.includes("/models/slop-check-siglip2-srm-v7-q4/")) {
       dinoPartResponses.push({ url, status: resp.status() });
     }
   });
@@ -108,15 +108,15 @@ test("built Worker serves sharded same-origin visual model and runs real on-devi
   // Open details and verify our newly trained model label & revision rendered
   await resultCard.locator("details.visual-details summary").click();
   await expect(resultCard.locator("details.visual-details")).toContainText(
-    "Slop Check ViT-384 v8 (Distilled · FP16)",
+    "Slop Check ViT-384 v10 (Spatial-Distilled · FP16)",
   );
-  await expect(resultCard.locator("details.visual-details")).toContainText("6cada4651a1a");
+  await expect(resultCard.locator("details.visual-details")).toContainText("6bb662ca1ff2");
 
   expect(modelPartResponses.map((r) => r.status)).toEqual([200, 200]);
   expect(modelPartResponses.some((r) => r.url.endsWith(".part0"))).toBe(true);
   expect(modelPartResponses.some((r) => r.url.endsWith(".part1"))).toBe(true);
 
-  // Now click opt-in Deep Scan (+62.1 MB once) and verify real 2-model orthogonal inference (ViT-384 v8 + SigLIP-Base 384 v6b Q4)
+  // Now click opt-in Deep Scan (+64.2 MB once) and verify real 2-model orthogonal inference (ViT-384 v10 + SigLIP2-SRM 384 v7 Q4)
   const deepBtn = page
     .locator("#visual-model-panel")
     .getByRole("button", { name: /run deep scan/i });
@@ -129,10 +129,10 @@ test("built Worker serves sharded same-origin visual model and runs real on-devi
     timeout: 90_000,
   });
   await expect(resultCard.locator(".visual-ensemble-breakdown")).toContainText(
-    "Slop Check ViT-384 v8",
+    "Slop Check ViT-384 v10",
   );
   await expect(resultCard.locator(".visual-ensemble-breakdown")).toContainText(
-    "Slop Check SigLIP-Base 384 v6b",
+    "Slop Check SigLIP2-SRM 384 v7",
   );
 
   // Only the 3 new SigLIP shards should be downloaded; ViT-384 stayed warm in memory (still 2 responses)!
