@@ -193,7 +193,7 @@ pub fn analyze_image_bytes(
     bytes: [u8],
     trust_pem_bytes: [u8],
     opts: PipelineOptions,
-) -> Result<PipelineResult, prov_types.ValidationError> needs { prov_avif.AvifSys } {
+) -> Result<PipelineResult, prov_types.ValidationError> needs { prov_avif.AvifSys, prov_openssl.OpenSslSys } {
     let image_info = prov_formats.validate_image_bytes(bytes)?
     let sha256 = prov_formats.sha256_hex(bytes)
     let preview_ok = prov_formats.can_preview(image_info)
@@ -224,20 +224,40 @@ pub fn analyze_image_bytes(
                     .None
                 }
             }
+            let use_openssl = prov_openssl.openssl_available()
             let (c2pa_rep, c2pa_chk) = match eval_epoch_opt {
-                .Some(ep) => prov_c2pa.check_c2pa_with_snapshot_at_time(
-                    opts.scan_id,
-                    bytes,
-                    trust_pem_bytes,
-                    snap,
-                    ep,
-                )
-                .None => prov_c2pa.check_c2pa_with_snapshot(
-                    opts.scan_id,
-                    bytes,
-                    trust_pem_bytes,
-                    snap,
-                )
+                .Some(ep) => if use_openssl {
+                    prov_openssl.check_c2pa_with_snapshot_at_time_openssl(
+                        opts.scan_id,
+                        bytes,
+                        trust_pem_bytes,
+                        snap,
+                        ep,
+                    )
+                } else {
+                    prov_c2pa.check_c2pa_with_snapshot_at_time(
+                        opts.scan_id,
+                        bytes,
+                        trust_pem_bytes,
+                        snap,
+                        ep,
+                    )
+                }
+                .None => if use_openssl {
+                    prov_openssl.check_c2pa_with_snapshot_openssl(
+                        opts.scan_id,
+                        bytes,
+                        trust_pem_bytes,
+                        snap,
+                    )
+                } else {
+                    prov_c2pa.check_c2pa_with_snapshot(
+                        opts.scan_id,
+                        bytes,
+                        trust_pem_bytes,
+                        snap,
+                    )
+                }
             }
             checks.push(move c2pa_chk)
             checks.push(move meta_check)

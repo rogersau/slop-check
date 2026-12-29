@@ -828,6 +828,13 @@ test "e2e C2PA parity: all 6 C2PA PNG fixtures + signed-photo.jpg with test root
             assert c.trust_status == .ValidUntrusted
             assert c.ingredients.len() == 1u64
             assert c.ingredients[0u64].title is .None
+            let saw_audited_openssl = false
+            for lim in c.limitations {
+                if std.text.contains(lim, "audited backend openssl-3 (") {
+                    saw_audited_openssl = true
+                }
+            }
+            assert saw_audited_openssl
         } else { assert false }
         if r_sp_prod.report.jpeg_fingerprint is .Some(jf) {
             assert jf.estimated_quality == .Some(75u32)
