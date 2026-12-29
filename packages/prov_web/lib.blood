@@ -5,6 +5,7 @@ namespace prov_web
 // expected by `prov_cli`.
 
 /// Server configuration contract shared between `prov_web` and `prov_cli`.
+/// All newly-added fields carry safe defaults so existing callers compile untouched.
 @derive(std.Json, Eq, Show)
 pub struct WebConfig {
     pub host: str = "127.0.0.1"
@@ -12,6 +13,9 @@ pub struct WebConfig {
     pub trust_pem_path: str = "assets/trust/c2pa-trust-list.pem"
     pub examples_dir: str = "public/examples"
     pub max_body_bytes: u64 = prov_types.MAX_MULTIPART_BODY_BYTES
+    pub allowed_origins: Vec<str> = []
+    pub trust_proxy_headers: bool = false
+    pub poster_quad_weights_path: str = "assets/weights/poster-quad-v1.bin"
 }
 
 /// Parses an IPv4 bind host ("127.0.0.1", "localhost", "0.0.0.0", or dotted-quad IPv4)
@@ -42,6 +46,15 @@ priv const ROUTE_COMPARE: u32 = 8u32
 priv const ROUTE_SCRUB: u32 = 9u32
 priv const ROUTE_URL_CHECK: u32 = 10u32
 priv const ROUTE_SAMPLE_ASSET: u32 = 11u32
+priv const ROUTE_BATCH: u32 = 12u32
+priv const ROUTE_EXPORT_JSON_GET: u32 = 13u32
+priv const ROUTE_EXPORT_JSON_POST: u32 = 14u32
+priv const ROUTE_EXPORT_MD_GET: u32 = 15u32
+priv const ROUTE_EXPORT_MD_POST: u32 = 16u32
+priv const ROUTE_EXPORT_HTML_GET: u32 = 17u32
+priv const ROUTE_EXPORT_HTML_POST: u32 = 18u32
+priv const ROUTE_EXPORT_VCARD_GET: u32 = 19u32
+priv const ROUTE_EXPORT_VCARD_POST: u32 = 20u32
 
 /// Registers all `prov_web` routes into `b`.
 pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -56,6 +69,15 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(http.Method.Post, "/compare", ROUTE_COMPARE)?
     b.add(http.Method.Post, "/scrub", ROUTE_SCRUB)?
     b.add(http.Method.Post, "/url-check", ROUTE_URL_CHECK)?
+    b.add(http.Method.Post, "/batch", ROUTE_BATCH)?
+    b.add(http.Method.Get, "/export/json", ROUTE_EXPORT_JSON_GET)?
+    b.add(http.Method.Post, "/export/json", ROUTE_EXPORT_JSON_POST)?
+    b.add(http.Method.Get, "/export/markdown", ROUTE_EXPORT_MD_GET)?
+    b.add(http.Method.Post, "/export/markdown", ROUTE_EXPORT_MD_POST)?
+    b.add(http.Method.Get, "/export/html", ROUTE_EXPORT_HTML_GET)?
+    b.add(http.Method.Post, "/export/html", ROUTE_EXPORT_HTML_POST)?
+    b.add(http.Method.Get, "/export/verdict-card", ROUTE_EXPORT_VCARD_GET)?
+    b.add(http.Method.Post, "/export/verdict-card", ROUTE_EXPORT_VCARD_POST)?
 }
 
 /// Compiles a standalone `http.Router` for the full `prov_web` route table.
@@ -73,11 +95,19 @@ priv fn html_error(status: u16, title: str, badge: str, message: str, tip: Optio
     html_response(status, render_error_page(title, badge, message, tip))
 }
 
+priv fn state_poster_weights(state: WebState) -> Option<[u8]> {
+    match state.poster_quad_weights_bytes {
+        .Some(wb) => .Some(wb.view_of())
+        .None => .None
+    }
+}
+
 priv fn handle_inspect(
     req: http.Request,
     state: WebState,
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
+    eval_epoch_secs: i64,
 ) -> http.Response needs { std.sys.Clock } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
@@ -104,6 +134,8 @@ priv fn handle_inspect(
         state.trust_snapshot,
         scan_id,
         now_utc,
+        eval_epoch_secs,
+        state_poster_weights(state),
     ) {
         .Ok(bundle) => {
             let t1 = std.sys.Clock.now()
@@ -128,6 +160,7 @@ priv fn handle_sample(
     state: WebState,
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
+    eval_epoch_secs: i64,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let params = parse_query_params(req.query())
     let raw_name = form_field(params.view_of(), "name") ?? ""
@@ -170,6 +203,8 @@ priv fn handle_sample(
         state.trust_snapshot,
         scan_id,
         now_utc,
+        eval_epoch_secs,
+        state_poster_weights(state),
     ) {
         .Ok(bundle) => {
             let t1 = std.sys.Clock.now()
@@ -206,11 +241,20 @@ priv fn handle_sample_asset(req: http.Request, state: WebState) -> http.Response
     apply_security_headers_with_cache(move res, API_CSP, "private, max-age=300")
 }
 
+priv fn parse_compare_gain(raw: Option<str>) -> u32 {
+    let .Some(s) = raw else { return 5u32 }
+    let t = s.trim()
+    if t == "1" || t == "1x" { return 1u32 }
+    if t == "15" || t == "15x" { return 15u32 }
+    5u32
+}
+
 priv fn handle_compare(
     req: http.Request,
     state: WebState,
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
+    eval_epoch_secs: i64,
 ) -> http.Response {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
@@ -226,6 +270,7 @@ priv fn handle_compare(
     let .Some(part_b) = form.find_part("image_b") else {
         return html_error(400u16, "Missing Image B", "Missing File", "Select both Image A and Image B to compare them.")
     }
+    let gain = parse_compare_gain(form.text_field("gain"))
     let scan_a = next_scan_id(store)
     let scan_b = next_scan_id(store)
     match run_local_compare(
@@ -236,6 +281,10 @@ priv fn handle_compare(
         scan_a,
         scan_b,
         now_utc,
+        gain,
+        1u8,
+        eval_epoch_secs,
+        state_poster_weights(state),
     ) {
         .Ok(bundle) => html_response(200u16, render_compare_page(bundle))
         .Err(ve) => html_error(422u16, "Could not compare images", "Validation Error", ve.message, ve.tip)
@@ -261,7 +310,7 @@ priv fn handle_scrub(req: http.Request, state: WebState) -> http.Response {
         }
     }
     let .Some(img_part) = form.find_part("image") else {
-        return html_error(400u16, "No image received", "Missing File", "Choose a JPEG, PNG, or WebP image to scrub losslessly.")
+        return html_error(400u16, "No image received", "Missing File", "Choose a JPEG, PNG, or WebP image to scrub.")
     }
     if img_part.data.is_empty() {
         return html_error(400u16, "Empty image file", "Validation Error", "That file is empty.")
@@ -279,18 +328,33 @@ priv fn handle_scrub(req: http.Request, state: WebState) -> http.Response {
         return html_error(st, "Image could not be scrubbed", "Validation Error", ve.message, ve.tip)
     }
     let keep_icc = form.checkbox_enabled("keep_icc")
-    let out = prov_forensics.scrub_lossless_with(img_part.data.view_of(), keep_icc)
+    let show_summary = form.checkbox_enabled("summary")
+    let raw_mode = std.text.ascii_lower_str((form.text_field("mode") ?? "lossless").trim())
+
+    let (mode_label, out, verify_keep_icc): (str, prov_types.ScrubOutput, bool) = if raw_mode == "reencode_png" {
+        ("Re-encode clean PNG", prov_forensics.scrub_reencode(img_part.data.view_of(), .Png, 92u32), false)
+    } else if raw_mode == "reencode_jpeg" {
+        ("Re-encode clean JPEG (Q92)", prov_forensics.scrub_reencode(img_part.data.view_of(), .Jpeg, 92u32), false)
+    } else {
+        ("Lossless byte strip", prov_forensics.scrub_lossless_with(img_part.data.view_of(), keep_icc), keep_icc)
+    }
+
     if !out.result.ok {
-        let msg = out.result.error ?? "Lossless metadata scrubbing is not supported for this file."
+        let msg = out.result.error ?? "Metadata scrubbing is not supported for this file."
+        let tip = if out.result.format == .Some(.Avif) {
+            "Lossless byte-level stripping supports JPEG, PNG, and WebP. Pure-Blood pkg/image does not yet include an AV1/AVIF pixel decoder for re-encoding either — convert AVIF externally to PNG, JPEG, or WebP first."
+        } else {
+            "Choose a JPEG, PNG, or WebP file within the 10 MiB / 16 MP re-encode bounds."
+        }
         return html_error(
             422u16,
-            "Lossless scrubbing unavailable for this file",
+            "Scrubbing unavailable for this file",
             "Scrub Refused",
             msg,
-            .Some("Lossless byte-level stripping supports JPEG, PNG, and WebP. AVIF requires re-encoding to strip metadata."),
+            .Some(tip),
         )
     }
-    let verified = prov_forensics.verify_scrubbed_bytes(out.bytes.view_of(), keep_icc)
+    let verified = prov_forensics.verify_scrubbed_bytes(out.bytes.view_of(), verify_keep_icc)
     if !verified {
         return html_error(
             500u16,
@@ -299,6 +363,11 @@ priv fn handle_scrub(req: http.Request, state: WebState) -> http.Response {
             "The scrubbed copy did not pass post-strip verification and was not returned.",
         )
     }
+
+    if show_summary {
+        return html_response(200u16, render_scrub_summary_page(mode_label, out))
+    }
+
     let fmt = out.result.format ?? .Jpeg
     let mime = prov_types.ImageFormat.mime(fmt)
     let ext = scrub_download_ext(fmt)
@@ -315,6 +384,202 @@ priv fn handle_scrub(req: http.Request, state: WebState) -> http.Response {
     apply_security_headers(move res, API_CSP)
 }
 
+priv fn handle_batch(
+    req: http.Request,
+    state: WebState,
+    store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
+    now_utc: str,
+    eval_epoch_secs: i64,
+) -> http.Response {
+    let ct = req.header("content-type") ?? ""
+    let form = match parse_multipart_with_limits(ct, req.body_bytes(), MAX_BATCH_BODY_BYTES, MAX_BATCH_PARTS) {
+        .Ok(f) => move f
+        .Err(e) => {
+            let st = if e.code == .BodyTooLarge { 413u16 } else { 400u16 }
+            return html_error(st, "Batch upload could not be read", "Upload Error", e.message)
+        }
+    }
+    let raw_files = form.find_all_parts("images")
+    let files: Vec<MultipartPart> = []
+    for p in raw_files {
+        if !p.data.is_empty() {
+            files.push(p.clone())
+        }
+    }
+    if files.is_empty() {
+        return html_error(400u16, "No images received", "Missing Files", "Select 1 to 12 JPEG, PNG, WebP, or AVIF files for batch inspection.")
+    }
+    if files.len() > MAX_BATCH_FILES {
+        return html_error(400u16, "Too many images", "Batch Limit", "Batch inspection is bounded to at most 12 images (24 MiB total) per request.")
+    }
+
+    let bundle = run_local_batch(
+        files.view_of(),
+        state.trust_pem_bytes.view_of(),
+        state.trust_snapshot,
+        store,
+        now_utc,
+        eval_epoch_secs,
+        state_poster_weights(state),
+    )
+
+    let output = std.text.ascii_lower_str((form.text_field("output") ?? "html").trim())
+    if output == "csv" {
+        let res = http.Response.text(200u16, bundle.csv)
+            .with_content_type("text/csv; charset=utf-8")
+            .with_header("Content-Disposition", "attachment; filename=\"batch-summary.csv\"")
+        return apply_security_headers(move res, API_CSP)
+    }
+    if output == "json" {
+        let res = http.Response.text(200u16, bundle.json)
+            .with_content_type("application/json; charset=utf-8")
+            .with_header("Content-Disposition", "attachment; filename=\"batch-summary.json\"")
+        return apply_security_headers(move res, API_CSP)
+    }
+    html_response(200u16, render_batch_page(bundle))
+}
+
+@derive(Copy, Eq)
+priv enum ExportFormat {
+    Json
+    Markdown
+    Html
+    VerdictCard
+}
+
+priv fn build_export_attachment(fmt: ExportFormat, report: prov_types.FullAnalysisReport) -> http.Response {
+    match fmt {
+        .Json => {
+            let body = prov_domain.export_json(report)
+            let res = http.Response.text(200u16, move body)
+                .with_content_type("application/json; charset=utf-8")
+                .with_header("Content-Disposition", "attachment; filename=\"provenance-report.json\"")
+            apply_security_headers(move res, API_CSP)
+        }
+        .Markdown => {
+            let body = prov_domain.export_markdown(report)
+            let res = http.Response.text(200u16, move body)
+                .with_content_type("text/markdown; charset=utf-8")
+                .with_header("Content-Disposition", "attachment; filename=\"provenance-report.md\"")
+            apply_security_headers(move res, API_CSP)
+        }
+        .Html => {
+            let body = prov_domain.export_printable_html(report)
+            let res = http.Response.text(200u16, move body)
+                .with_content_type("text/html; charset=utf-8")
+                .with_header("Content-Disposition", "attachment; filename=\"provenance-report.html\"")
+            apply_security_headers(move res, API_CSP)
+        }
+        .VerdictCard => {
+            let body = prov_domain.render_verdict_card_svg(report)
+            let res = http.Response.text(200u16, move body)
+                .with_content_type("image/svg+xml; charset=utf-8")
+                .with_header("Content-Disposition", "attachment; filename=\"verdict-card.svg\"")
+            apply_security_headers(move res, API_CSP)
+        }
+    }
+}
+
+priv fn handle_export_get(
+    req: http.Request,
+    fmt: ExportFormat,
+    state: WebState,
+    store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
+    now_utc: str,
+    eval_epoch_secs: i64,
+) -> http.Response needs { std.sys.Fs } {
+    let params = parse_query_params(req.query())
+    let raw_sample = form_field(params.view_of(), "sample") ?? (form_field(params.view_of(), "name") ?? "")
+    let .Some(safe_name) = resolve_sample_filename(raw_sample) else {
+        return html_error(
+            400u16,
+            "Invalid export sample",
+            "Bad Request",
+            "GET export downloads require an allowlisted ?sample= name (signed-photo.jpg, ai-metadata.webp, unmarked-ai.webp, unmarked-photo.png). To export your own file, POST it to this endpoint.",
+        )
+    }
+    let full_path = std.path.join(state.examples_dir, safe_name)
+    let file_bytes: Vec<u8> = try {
+        std.sys.Fs.read(full_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return html_error(404u16, "Sample file unavailable", "Not Found", "The requested bundled sample file could not be read.")
+        }
+    }
+    let deep = match form_field(params.view_of(), "deep_forensics") {
+        .Some(v) => is_truthy_checkbox(v)
+        .None => false
+    }
+    let opts = InspectOptions {
+        deep_forensics: deep
+        reveal_sensitive: false
+        input_method: "sample"
+    }
+    let scan_id = next_scan_id(store)
+    match run_local_inspection(
+        file_bytes.view_of(),
+        opts,
+        state.trust_pem_bytes.view_of(),
+        state.trust_snapshot,
+        scan_id,
+        now_utc,
+        eval_epoch_secs,
+        state_poster_weights(state),
+    ) {
+        .Ok(bundle) => build_export_attachment(fmt, bundle.report)
+        .Err(ve) => html_error(422u16, "Export failed", "Validation Error", ve.message, ve.tip)
+    }
+}
+
+priv fn handle_export_post(
+    req: http.Request,
+    fmt: ExportFormat,
+    state: WebState,
+    store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
+    now_utc: str,
+    eval_epoch_secs: i64,
+) -> http.Response {
+    let ct = req.header("content-type") ?? ""
+    let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
+        .Ok(f) => move f
+        .Err(e) => {
+            let st = if e.code == .BodyTooLarge { 413u16 } else { 400u16 }
+            return html_error(st, "Export upload could not be read", "Upload Error", e.message)
+        }
+    }
+    let .Some(img_part) = form.find_part("image") else {
+        return html_error(400u16, "No image received", "Missing File", "Choose an image file to generate a downloadable report attachment.")
+    }
+    // Exports ALWAYS force `reveal_sensitive: false` so raw GPS, prompts, filenames, and printable strings NEVER leak.
+    let opts = InspectOptions {
+        deep_forensics: form.checkbox_enabled("deep_forensics")
+        reveal_sensitive: false
+        input_method: "file"
+    }
+    let scan_id = next_scan_id(store)
+    match run_local_inspection(
+        img_part.data.view_of(),
+        opts,
+        state.trust_pem_bytes.view_of(),
+        state.trust_snapshot,
+        scan_id,
+        now_utc,
+        eval_epoch_secs,
+        state_poster_weights(state),
+    ) {
+        .Ok(bundle) => build_export_attachment(fmt, bundle.report)
+        .Err(ve) => {
+            let st = match ve.code {
+                .TooLarge => 413u16
+                .Unsupported | .Animation => 415u16
+                .Dimensions | .Malformed => 422u16
+                .Empty | .ReadFailed => 400u16
+            }
+            html_error(st, "Export failed", "Validation Error", ve.message, ve.tip)
+        }
+    }
+}
+
 priv fn handle_url_check(req: http.Request) -> http.Response {
     let pairs = match parse_urlencoded_form(req.body_bytes()) {
         .Ok(p) => move p
@@ -324,8 +589,9 @@ priv fn handle_url_check(req: http.Request) -> http.Response {
     html_response(200u16, render_url_check_page(raw_url))
 }
 
-/// Full zero-JavaScript `http.App` layer backed by `WebState` and a thread-safe `KeyedLimiter`.
-pub layer ProvWebApp(move state: WebState): http.App needs { std.sys.Fs, std.sys.Clock } {
+/// Full zero-JavaScript `http.App` layer backed by `WebState`, thread-safe `KeyedLimiter`,
+/// atomic daily quota / replay store, and `http.Client` for gated remote provider checks.
+pub layer ProvWebApp(move state: WebState): http.App needs { std.sys.Fs, std.sys.Clock, http.Client } {
     let store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>> = create_runtime_store()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -346,6 +612,10 @@ pub layer ProvWebApp(move state: WebState): http.App needs { std.sys.Fs, std.sys
             return html_error(404u16, "Page not found", "404", "The requested page does not exist on this workbench.")
         }
 
+        let now_utc = current_utc_iso()
+        let eval_epoch_secs = current_utc_epoch_secs()
+        let eval_epoch_ms = current_utc_epoch_ms()
+
         match req.route_id() {
             ROUTE_HOME => html_response(200u16, render_home_page())
             ROUTE_STYLES => {
@@ -353,28 +623,62 @@ pub layer ProvWebApp(move state: WebState): http.App needs { std.sys.Fs, std.sys
                     .with_content_type("text/css; charset=utf-8")
                 apply_security_headers(move res, API_CSP)
             }
-            ROUTE_HEALTH => handle_health()
-            ROUTE_API_CAPABILITIES => handle_api_capabilities(current_utc_iso())
-            ROUTE_API_CHECK => handle_api_check(req, state, store, std.sys.Clock.now(), current_utc_iso())
+            ROUTE_HEALTH => handle_health(any_remote_provider_available(state.remote_env))
+            ROUTE_API_CAPABILITIES => handle_api_capabilities_with_env(state.remote_env, now_utc)
+            ROUTE_API_CHECK => handle_api_check(req, state, store, std.sys.Clock.now(), now_utc, eval_epoch_ms)
             ROUTE_INSPECT => {
                 if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
                     return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
                 }
-                handle_inspect(req, state, store, current_utc_iso())
+                handle_inspect(req, state, store, now_utc, eval_epoch_secs)
             }
-            ROUTE_SAMPLE => handle_sample(req, state, store, current_utc_iso())
+            ROUTE_SAMPLE => handle_sample(req, state, store, now_utc, eval_epoch_secs)
             ROUTE_SAMPLE_ASSET => handle_sample_asset(req, state)
             ROUTE_COMPARE => {
                 if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
                     return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
                 }
-                handle_compare(req, state, store, current_utc_iso())
+                handle_compare(req, state, store, now_utc, eval_epoch_secs)
             }
             ROUTE_SCRUB => {
                 if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
                     return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
                 }
                 handle_scrub(req, state)
+            }
+            ROUTE_BATCH => {
+                if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+                    return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
+                }
+                handle_batch(req, state, store, now_utc, eval_epoch_secs)
+            }
+            ROUTE_EXPORT_JSON_GET => handle_export_get(req, .Json, state, store, now_utc, eval_epoch_secs)
+            ROUTE_EXPORT_JSON_POST => {
+                if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+                    return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
+                }
+                handle_export_post(req, .Json, state, store, now_utc, eval_epoch_secs)
+            }
+            ROUTE_EXPORT_MD_GET => handle_export_get(req, .Markdown, state, store, now_utc, eval_epoch_secs)
+            ROUTE_EXPORT_MD_POST => {
+                if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+                    return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
+                }
+                handle_export_post(req, .Markdown, state, store, now_utc, eval_epoch_secs)
+            }
+            ROUTE_EXPORT_HTML_GET => handle_export_get(req, .Html, state, store, now_utc, eval_epoch_secs)
+            ROUTE_EXPORT_HTML_POST => {
+                if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+                    return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
+                }
+                handle_export_post(req, .Html, state, store, now_utc, eval_epoch_secs)
+            }
+            ROUTE_EXPORT_VCARD_GET => handle_export_get(req, .VerdictCard, state, store, now_utc, eval_epoch_secs)
+            ROUTE_EXPORT_VCARD_POST => {
+                if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+                    return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
+                }
+                handle_export_post(req, .VerdictCard, state, store, now_utc, eval_epoch_secs)
             }
             ROUTE_URL_CHECK => {
                 if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
@@ -387,8 +691,25 @@ pub layer ProvWebApp(move state: WebState): http.App needs { std.sys.Fs, std.sys
     }
 }
 
+/// Applies process environment reverse-proxy (`PROV_ALLOWED_ORIGINS`, `PROV_TRUST_PROXY_HEADERS`)
+/// and fail-closed remote provider config onto an initialized `WebState`.
+pub fn apply_env_to_web_state(mut state: WebState) needs { std.sys.Env } {
+    let env_origins = parse_allowed_origins_env(std.sys.Env.var("PROV_ALLOWED_ORIGINS"))
+    if !env_origins.is_empty() {
+        for o in env_origins {
+            if !state.allowed_origins.contains(o) {
+                state.allowed_origins.push(o.clone())
+            }
+        }
+    }
+    if parse_trust_proxy_headers_env(std.sys.Env.var("PROV_TRUST_PROXY_HEADERS")) {
+        state.trust_proxy_headers = true
+    }
+    state.remote_env = load_remote_env()
+}
+
 /// Starts the zero-JavaScript Blood HTTP server using `config`.
-/// `prov_cli` invokes this directly.
+/// `prov_cli` invokes this directly (exact signature & capability set preserved).
 pub fn serve_web(
     config: WebConfig,
 ) -> Result<(), str> needs {
@@ -404,19 +725,27 @@ pub fn serve_web(
         .Ok(a) => a
         .Err(msg) => return .Err(msg)
     }
-    let _ = std.sys.Env.var("PROV_REMOTE_ENABLED")
     let state = match load_web_state(config) {
         .Ok(s) => move s
         .Err(msg) => return .Err(msg)
     }
+    apply_env_to_web_state(mut state)
+
+    let effective_server_max = std.num.max<u64>(config.max_body_bytes, MAX_BATCH_BODY_BYTES)
     let opts = http.ServeOptions {
         addr: addr
-        config: http.Config { max_body: config.max_body_bytes }
+        config: http.Config { max_body: effective_server_max }
     }
     try {
         let _ = std.sys.Random.bytes(8u64)?
         std.sys.Stdio.write_out("Listening on http://${config.host}:${config.port}/\n")?
-        provide { ProvWebApp(move state) } {
+        provide {
+            std.sys.Dns.Live,
+            std.sys.TlsRoots.Live,
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig.default()),
+            ProvWebApp(move state),
+        } {
             http.serve_with(config.port, opts) { _now => http.TickAction.Continue }?
         }
         .Ok(())

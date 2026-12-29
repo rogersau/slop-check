@@ -1,0 +1,912 @@
+namespace prov_web
+
+// Comprehensive offline tests for ALL Bucket 1 deliverables in `packages/prov_web/`:
+// 1. Strict `style-src 'self'` CSP (zero `'unsafe-inline'`, zero `<style>`, zero `style=`)
+// 2. Real Server-Side PNG Forensic Lab Gallery (ELA, SRM, FFT, 256-bin SVG histogram,
+//    R/G/B/Y/Cb/Cr channels, Bit planes 0..7, Sobel, 360-deg HSV gradient, Copy-Move,
+//    JPEG Ghost Q45-Q95, Level Sweep) + EXIF thumbnail side-by-side + Orientation badge +
+//    Screenshot auto-crop + PosterQuadNet weights & fallback
+// 3. Compare View amplified Pixel Diff Heatmap PNG (`1x` / `5x` / `15x`)
+// 4. Inline 1200x630 Verdict Card SVG + `GET/POST /export/{json,markdown,html,verdict-card}`
+// 5. Web Multi-File Batch Inspection (`POST /batch` HTML / CSV / JSON, anonymized, bounded <= 12)
+// 6. Upgraded `/scrub` (`lossless` / `reencode_png` / `reencode_jpeg` / `summary=1` / honest AVIF)
+// 7. Opt-In Local-Only Printable Strings Viewer (`ContainerExplorer`)
+// 8. Reverse-proxy config, `?deep=1` / `X-Deep-Forensics: 1`, 8-point fail-closed activation gates,
+//    RS256 PKCS#8 JWT signing, Turnstile replay block (403), daily quota exhaustion (429) & UTC rollover,
+//    and stubbed OpenAI & Google Verify AI adapters via `http.Client.Stub` (ZERO real network calls).
+
+/// Strictly verifies zero JS AND zero inline `<style>` / `style="..."` attributes in HTML markup.
+priv fn assert_strict_csp_and_zero_js(html_body: str) {
+    assert_zero_js_html(html_body)
+    let low = std.text.ascii_lower_str(html_body)
+    assert !low.contains("<style")
+    assert !low.contains("style=\"")
+    assert !low.contains("style='")
+}
+
+priv fn build_multipart_batch(
+    boundary: str,
+    files: [(str, str, [u8])],
+    extra_fields: [(str, str)],
+) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    for (fname, ctype, data) in files {
+        buf.push_str("--")
+        buf.push_str(boundary)
+        buf.push_str("\r\nContent-Disposition: form-data; name=\"images\"; filename=\"")
+        buf.push_str(fname)
+        buf.push_str("\"\r\nContent-Type: ")
+        buf.push_str(ctype)
+        buf.push_str("\r\n\r\n")
+        buf.push_bytes(data)
+        buf.push_str("\r\n")
+    }
+    for (k, v) in extra_fields {
+        buf.push_str("--")
+        buf.push_str(boundary)
+        buf.push_str("\r\nContent-Disposition: form-data; name=\"")
+        buf.push_str(k)
+        buf.push_str("\"\r\n\r\n")
+        buf.push_str(v)
+        buf.push_str("\r\n")
+    }
+    buf.push_str("--")
+    buf.push_str(boundary)
+    buf.push_str("--\r\n")
+    buf.into_vec()
+}
+
+priv fn build_multipart_compare_with_gain(
+    boundary: str,
+    bytes_a: [u8],
+    bytes_b: [u8],
+    gain_opt: Option<str>,
+) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(bytes_a.len() + bytes_b.len() + 512u64)
+    buf.push_str("--")
+    buf.push_str(boundary)
+    buf.push_str("\r\nContent-Disposition: form-data; name=\"image_a\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n")
+    buf.push_bytes(bytes_a)
+    buf.push_str("\r\n--")
+    buf.push_str(boundary)
+    buf.push_str("\r\nContent-Disposition: form-data; name=\"image_b\"; filename=\"b.png\"\r\nContent-Type: image/png\r\n\r\n")
+    buf.push_bytes(bytes_b)
+    if gain_opt is .Some(g) {
+        buf.push_str("\r\n--")
+        buf.push_str(boundary)
+        buf.push_str("\r\nContent-Disposition: form-data; name=\"gain\"\r\n\r\n")
+        buf.push_str(g)
+    }
+    buf.push_str("\r\n--")
+    buf.push_str(boundary)
+    buf.push_str("--\r\n")
+    buf.into_vec()
+}
+
+priv fn b1_clamp_u8(v: f64) -> u8 {
+    if v <= 0.0 { return 0u8 }
+    if v >= 255.0 { return 255u8 }
+    std.f64.round(v).to_u8()
+}
+
+priv fn make_test_scene(w: u32, h: u32) -> image.Image {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let pix: Vec<u8> = Vec.with_capacity(wu * hu * 4u64)
+    for y in 0u64..hu {
+        for x in 0u64..wu {
+            let xf = x.to_f64() / wu.to_f64()
+            let yf = y.to_f64() / hu.to_f64()
+            let w1 = std.f64.sin(xf * 6.28318 * 1.5 + yf * 2.1)
+            let w2 = std.f64.cos(yf * 6.28318 * 2.0 - xf * 1.7)
+            pix.push(b1_clamp_u8(35.0 + 165.0 * (1.0 - xf) + 30.0 * (1.0 - yf) + 18.0 * w1))
+            pix.push(b1_clamp_u8(40.0 + 140.0 * (1.0 - yf) + 25.0 * xf + 22.0 * w2))
+            pix.push(b1_clamp_u8(50.0 + 120.0 * xf + 40.0 * yf + 15.0 * w1 * w2))
+            pix.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels: move pix }
+}
+
+priv fn inject_exif_ifd1_orient6(main_jpeg: [u8], thumb_jpeg: [u8]) -> Vec<u8> {
+    let tiff = std.bytes.Bytes.with_capacity(56u64 + thumb_jpeg.len())
+    tiff.push_str("II")
+    tiff.push_u16_le(42u16)
+    tiff.push_u32_le(8u32)
+    tiff.push_u16_le(1u16)
+    tiff.push_u16_le(0x0112u16)
+    tiff.push_u16_le(3u16)
+    tiff.push_u32_le(1u32)
+    tiff.push_u16_le(6u16)
+    tiff.push_u16_le(0u16)
+    tiff.push_u32_le(26u32)
+    tiff.push_u16_le(2u16)
+    tiff.push_u16_le(0x0201u16)
+    tiff.push_u16_le(4u16)
+    tiff.push_u32_le(1u32)
+    tiff.push_u32_le(56u32)
+    tiff.push_u16_le(0x0202u16)
+    tiff.push_u16_le(4u16)
+    tiff.push_u32_le(1u32)
+    tiff.push_u32_le(thumb_jpeg.len().to_u32())
+    tiff.push_u32_le(0u32)
+    tiff.push_bytes(thumb_jpeg)
+    let tiff_vec = std.bytes.Bytes.into_vec(move tiff)
+
+    let seg_len = (2u64 + 6u64 + tiff_vec.len()).to_u16()
+    let out = std.bytes.Bytes.with_capacity(main_jpeg.len() + 2u64 + seg_len.to_u64())
+    out.push_byte(0xFFu8)
+    out.push_byte(0xD8u8)
+    out.push_byte(0xFFu8)
+    out.push_byte(0xE1u8)
+    out.push_u16_be(seg_len)
+    out.push_str("Exif")
+    out.push_byte(0x00u8)
+    out.push_byte(0x00u8)
+    out.push_bytes(tiff_vec.view_of())
+    out.push_bytes(main_jpeg[2u64..main_jpeg.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_synthetic_phone_screenshot_png() -> Vec<u8> {
+    let w = 320u64
+    let h = 680u64
+    let pix: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let rng = 998877u64
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let r = 16u8
+            let g = 18u8
+            let b = 22u8
+            if (y >= 14u64 && y <= 24u64) || (y >= 62u64 && y <= 74u64) {
+                if (x >= 20u64 && x <= 300u64) && ((x / 8u64) & 1u64) == 0u64 && (x % 36u64) < 20u64 {
+                    r = 235u8
+                    g = 235u8
+                    b = 240u8
+                }
+            }
+            if y >= 136u64 && y < 496u64 && x >= 16u64 && x < 304u64 {
+                rng = (rng * 1_664_525u64 + 1_013_904_223u64) & 0xFFFF_FFFFu64
+                let n = ((rng >> 18u64) & 31u64).to_f64()
+                let xf = (x - 16u64).to_f64() / 288.0
+                let yf = (y - 136u64).to_f64() / 360.0
+                r = b1_clamp_u8(75.0 + 135.0 * xf + 25.0 * std.f64.sin(yf * 8.0) + n)
+                g = b1_clamp_u8(60.0 + 120.0 * yf + 30.0 * std.f64.cos(xf * 7.0) + n)
+                b = b1_clamp_u8(185.0 - 110.0 * xf + 20.0 * std.f64.sin((xf + yf) * 6.0) + n)
+            }
+            if (y >= 530u64 && y <= 544u64) || (y >= 625u64 && y <= 639u64) {
+                if (x >= 24u64 && x <= 296u64) && ((x / 10u64) & 1u64) == 0u64 && (x % 42u64) < 22u64 {
+                    r = 225u8
+                    g = 225u8
+                    b = 232u8
+                }
+            }
+            pix.push(r)
+            pix.push(g)
+            pix.push(b)
+            pix.push(255u8)
+        }
+    }
+    let img = image.Image { w: 320u32, h: 680u32, pixels: move pix }
+    try { image.png_encode(img)? } catch { err => { let _ = err; [] } }
+}
+
+// Synthetic test-only 1024-bit RSA PKCS#8 private key (generated strictly for offline JWT unit tests; never a real secret).
+priv const TEST_RSA_PKCS8_PEM: str = "-----BEGIN PRIVATE KEY-----\nMIICdgIBADANBgkqhkiG9w0BAQEFAASCAmAwggJcAgEAAoGBAL81PrQvIq+hcscl\nah1TIYt6O7bRlIo/nJ+x5+4sj7WIR1DXVD3rAaSMBFSfYqZ7+iAQDWP3D70gHVAK\nwctpW0aNuHowF11+VSSYYXcI+xcF4Fx/igVXgY4fqOFxSLIoL0B0xF6nghMnHjqX\n3BFnRn7IKXA2eNECfnekP//e0nFpAgMBAAECgYAVAyLq5isnpdRZMjFhG5uaGkqp\noopyTt9FZWWZdOguCNXdemxViZfan1ByhDlxFjq8f0cZbzMZk4flHemCEwfmnkMq\ns/sbjPxSe22AV5v3/8jFniFfMpwePb/P1hJEeG72daR+rqbJp7tVeor9qTLMZndJ\nByFs3L/8TX4DGjjnKQJBAOpjzIFPeJbX7MQXJrV+SfzcEjm6beZvV0FvoJwEDQp2\ntLBLNn6y2RdnG5zcnQY3moWtrs+Mrn2QhiKtgGC2WocCQQDQ1j5iSxMKC0cNPCy9\nr9vCia3EvrIaAjBC4xryDnRAXM5t/gPcsIEiYI9PJ0IukSUxOCpjotcDlYoWNo5F\ncyCPAkAN1W4Qg7w+SugyeptSQu3i+qoothQecZvYxNnZ23NZlr/7V7UTrUKa2v8K\nNwsdftKj6ShUH51807bW/R6ClsCpAkBbq6/2tb3Fyu2FgcSh/3AYFReSJaNIh21n\n7wkE+BNPrW1wGvDXDyOgU4KU3EbQ6iXJVT5GPlTj3eCfn5MUKVVBAkEAy4gUmxgU\ntnnX36Tw5Ni61dkPRgll2KVnfCitj8zZg1No//PWsTy0a8ZAjL+R2zFuzCexZNY2\nVwOwJt3KZBLxVg==\n-----END PRIVATE KEY-----"
+
+priv fn make_test_google_sa_json() -> str {
+    let pem_esc = std.text.replace(TEST_RSA_PKCS8_PEM, "\n", "\\n")
+    "{\"type\":\"service_account\",\"project_id\":\"test-verify-proj\",\"client_email\":\"verifier@test-verify-proj.iam.gserviceaccount.com\",\"token_uri\":\"https://oauth2.googleapis.com/token\",\"private_key\":\"$pem_esc\"}"
+}
+
+test "prov_web B1.1 strict CSP: style-src 'self', zero unsafe-inline, zero <style>, zero style= across pages" {
+    assert HTML_CSP == "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src 'none'"
+    assert !HTML_CSP.contains("unsafe-inline")
+
+    provide { std.sys.SystemFs, FixedTestClock(40_000_000_000u64) } {
+        let state = make_test_state()
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            let home = http.call(http.Method.Get, "/")
+            assert home.status == 200u16
+            assert_resp_security_headers(home, HTML_CSP)
+            let home_body = std.bytes.to_str(home.body.as_bytes())?
+            assert home_body.contains("<link rel=\"stylesheet\" href=\"/styles.css\">")
+            assert_strict_csp_and_zero_js(home_body)
+
+            let sample = http.call(http.Method.Get, "/sample?name=signed-photo.jpg")
+            assert sample.status == 200u16
+            assert_resp_security_headers(sample, HTML_CSP)
+            let sample_body = std.bytes.to_str(sample.body.as_bytes())?
+            assert_strict_csp_and_zero_js(sample_body)
+            assert sample_body.contains("viewBox=\"0 0 1200 630\"")
+
+            let nf = http.call(http.Method.Get, "/missing-page")
+            assert nf.status == 404u16
+            assert_resp_security_headers(nf, HTML_CSP)
+            assert_strict_csp_and_zero_js(std.bytes.to_str(nf.body.as_bytes())?)
+        }
+    }
+}
+
+test "prov_web B1.2 forensic visual PNG gallery, 256-bin SVG histogram, JPEG Ghost, Level Sweep, Channels & Bit Planes" {
+    provide { std.sys.SystemFs, FixedTestClock(41_000_000_000u64) } {
+        let state = make_test_state()
+        assert state.poster_quad_weights_bytes.is_some()
+        // Graceful fallback when weights path does not exist
+        let fallback_st = match load_web_state(WebConfig { poster_quad_weights_path: "assets/weights/does-not-exist.bin" }) {
+            .Ok(s) => move s
+            .Err(_) => { assert false; WebState {} }
+        }
+        assert fallback_st.poster_quad_weights_bytes.is_none()
+
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            let res = http.call(http.Method.Get, "/sample?name=signed-photo.jpg&deep_forensics=1")
+            assert res.status == 200u16
+            assert_resp_security_headers(res, HTML_CSP)
+            let body = std.bytes.to_str(res.body.as_bytes())?
+            assert_strict_csp_and_zero_js(body)
+            assert body.contains("256 bins (0–255)")
+            assert body.contains("Visual Forensic Maps Gallery")
+            assert body.contains("ELA Inferno Heatmap")
+            assert body.contains("p95_diff")
+            assert body.contains("hotspot")
+            assert body.contains("SRM 3×3 Noise Residual Map")
+            assert body.contains("chroma/luma")
+            assert body.contains("2D FFT Power Spectrum")
+            assert body.contains("Sobel Edge Map")
+            assert body.contains("360° HSV Luminance Gradient")
+            assert body.contains("Copy-Move Clone Overlay")
+            assert body.contains("JPEG Ghost Quality Sweep (Q45–Q95)")
+            assert body.contains("Peak unevenness: Q")
+            assert body.contains("Level Sweep (Shadows · Midtones · Highlights)")
+            assert body.contains("Shadows (0–85)")
+            assert body.contains("Midtones (85–170)")
+            assert body.contains("Highlights (170–255)")
+            assert body.contains("Color Channel Separations (R · G · B · Y · Cb · Cr)")
+            assert body.contains("Chroma Blue (Cb)")
+            assert body.contains("Chroma Red (Cr)")
+            assert body.contains("Luminance Bit Planes (Bit 0 LSB – Bit 7 MSB)")
+            assert body.contains("Bit Plane 0")
+            assert body.contains("Bit Plane 7")
+            assert body.contains("data:image/png;base64,")
+        }
+    }
+}
+
+test "prov_web B1.2 EXIF thumbnail side-by-side + orientation_adjusted badge + screenshot auto-crop preview" {
+    provide { std.sys.SystemFs, FixedTestClock(42_000_000_000u64) } {
+        let state = make_test_state()
+        let raw_scene = make_test_scene(160u32, 96u32)
+        let small_thumb = make_test_scene(40u32, 24u32)
+        let thumb_jpg = image.jpeg_encode_420(small_thumb, 90u32)?
+        let main_rot6 = prov_forensics.apply_exif_orientation(raw_scene, 6u32)
+        let main_jpg = image.jpeg_encode_420(main_rot6, 92u32)?
+        let orient6_file = inject_exif_ifd1_orient6(main_jpg.view_of(), thumb_jpg.view_of())
+
+        let phone_png = make_synthetic_phone_screenshot_png()
+
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            let bnd = "ExifCropBoundary"
+
+            // 1. EXIF Orientation 6 + IFD1 thumbnail JPEG -> side-by-side thumbnail + orientation_adjusted badge
+            let mp_thumb = build_multipart_single_file(bnd, "image", "rot6.jpg", "image/jpeg", orient6_file.view_of(), [])
+            let req1 = http.TestReq.post("/inspect")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_thumb.view_of())
+            let res1 = http.call_req(req1, test_http_cfg())
+            assert res1.status == 200u16
+            let html1 = res1.body_text()?
+            assert_strict_csp_and_zero_js(html1)
+            assert html1.contains("Orientation 6 · Adjusted")
+            assert html1.contains("Embedded EXIF Thumbnail")
+            assert html1.contains("alt=\"Embedded EXIF IFD1 JPEG thumbnail\"")
+            assert html1.contains("data:image/jpeg;base64,")
+
+            // 2. Synthetic phone screenshot -> auto-crop preview + real ScreenshotContext wired into fusion
+            let mp_sc = build_multipart_single_file(bnd, "image", "phone.png", "image/png", phone_png.view_of(), [])
+            let req2 = http.TestReq.post("/inspect")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_sc.view_of())
+            let res2 = http.call_req(req2, test_http_cfg())
+            assert res2.status == 200u16
+            let html2 = res2.body_text()?
+            assert_strict_csp_and_zero_js(html2)
+            assert html2.contains("Mobile Screenshot Chrome Detected")
+            assert html2.contains("Auto-cropped content")
+            assert html2.contains("data:image/png;base64,")
+        }
+    }
+}
+
+test "prov_web B1.3 POST /compare: amplified Pixel Diff Heatmap PNG with 1x / 5x / 15x gain" {
+    provide { std.sys.SystemFs, FixedTestClock(43_000_000_000u64) } {
+        let state = make_test_state()
+        let img_a = make_test_scene(128u32, 96u32)
+        let mod_pix: Vec<u8> = Vec.with_capacity(img_a.pixels.len())
+        for b in img_a.pixels { mod_pix.push(b) }
+        for y in 20u64..44u64 {
+            for x in 20u64..44u64 {
+                let p = (y * 128u64 + x) * 4u64
+                mod_pix[p] = if mod_pix[p] <= 220u8 { mod_pix[p] + 30u8 } else { mod_pix[p] - 30u8 }
+            }
+        }
+        let png_a = image.png_encode(img_a)?
+        let png_b = image.png_encode(image.Image { w: 128u32, h: 96u32, pixels: move mod_pix })?
+
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            let bnd = "CmpGainBoundary"
+            let body15 = build_multipart_compare_with_gain(bnd, png_a.view_of(), png_b.view_of(), .Some("15"))
+            let req15 = http.TestReq.post("/compare")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(body15.view_of())
+            let res15 = http.call_req(req15, test_http_cfg())
+            assert res15.status == 200u16
+            assert_test_res_security_headers(res15, HTML_CSP)
+            let html15 = res15.body_text()?
+            assert_strict_csp_and_zero_js(html15)
+            assert html15.contains("compare-plates-3")
+            assert html15.contains("Pixel Diff Heatmap (15×)")
+            assert html15.contains("Diff Gain 15×")
+            assert html15.contains("data:image/png;base64,")
+
+            // Default gain (omitted) -> 5x
+            let body_def = build_multipart_compare_with_gain(bnd, png_a.view_of(), png_b.view_of(), .None)
+            let req_def = http.TestReq.post("/compare")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(body_def.view_of())
+            let res_def = http.call_req(req_def, test_http_cfg())
+            assert res_def.status == 200u16
+            assert res_def.body_text()?.contains("Pixel Diff Heatmap (5×)")
+        }
+    }
+}
+
+test "prov_web B1.4 exports & Verdict Card SVG: GET/POST attachments, origin guard, zero sensitive leaks" {
+    provide { std.sys.SystemFs, FixedTestClock(44_000_000_000u64) } {
+        let state = make_test_state()
+        let gps_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+        let params_bytes = std.sys.Fs.read("tests/fixtures/images/metadata-params.png")?
+
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            // 1. GET /export/* with allowlisted sample
+            let r_json = http.call(http.Method.Get, "/export/json?sample=signed-photo.jpg")
+            assert r_json.status == 200u16
+            assert_resp_security_headers(r_json, API_CSP)
+            assert r_json.header("Content-Type") is .Some(ct) && ct.starts_with("application/json")
+            assert r_json.header("Content-Disposition") is .Some(cd) && cd.contains("attachment") && cd.contains(".json")
+
+            let r_md = http.call(http.Method.Get, "/export/markdown?sample=signed-photo.jpg")
+            assert r_md.status == 200u16
+            assert r_md.header("Content-Type") is .Some(ct) && ct.starts_with("text/markdown")
+            assert r_md.header("Content-Disposition") is .Some(cd) && cd.contains("attachment") && cd.contains(".md")
+
+            let r_html = http.call(http.Method.Get, "/export/html?sample=signed-photo.jpg")
+            assert r_html.status == 200u16
+            assert r_html.header("Content-Type") is .Some(ct) && ct.starts_with("text/html")
+            assert r_html.header("Content-Disposition") is .Some(cd) && cd.contains("attachment") && cd.contains(".html")
+            assert_zero_js_html(std.bytes.to_str(r_html.body.as_bytes())?)
+
+            let r_svg = http.call(http.Method.Get, "/export/verdict-card?sample=signed-photo.jpg")
+            assert r_svg.status == 200u16
+            assert r_svg.header("Content-Type") is .Some(ct) && ct.starts_with("image/svg+xml")
+            assert r_svg.header("Content-Disposition") is .Some(cd) && cd.contains("attachment") && cd.contains(".svg")
+            let svg_body = std.bytes.to_str(r_svg.body.as_bytes())?
+            assert svg_body.contains("viewBox=\"0 0 1200 630\"")
+
+            // Path traversal blocked on GET /export/*
+            let r_bad = http.call(http.Method.Get, "/export/json?sample=../AGENTS.md")
+            assert r_bad.status == 400u16
+
+            // 2. POST /export/* on GPS + prompt fixtures (even with reveal_sensitive=1) NEVER leaks raw GPS, prompts, or filenames
+            let bnd = "ExportPostBoundary"
+            let mp_gps = build_multipart_single_file(bnd, "image", "secret-leica-home.jpg", "image/jpeg", gps_bytes.view_of(), [("reveal_sensitive", "1")])
+            let mp_prm = build_multipart_single_file(bnd, "image", "secret-prompt-file.png", "image/png", params_bytes.view_of(), [("reveal_sensitive", "1")])
+
+            let paths: [str; 4] = ["/export/json", "/export/markdown", "/export/html", "/export/verdict-card"]
+            for p in paths {
+                let req_g = http.TestReq.post(p)
+                    .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                    .body_bytes(mp_gps.view_of())
+                let res_g = http.call_req(req_g, test_http_cfg())
+                assert res_g.status == 200u16
+                assert res_g.header("content-disposition") is .Some(cd) && cd.contains("attachment")
+                let body_g = res_g.body_text()?
+                assert !body_g.contains("151.")
+                assert !body_g.contains("-33.")
+                assert !body_g.contains("secret-leica-home")
+
+                let req_p = http.TestReq.post(p)
+                    .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                    .body_bytes(mp_prm.view_of())
+                let res_p = http.call_req(req_p, test_http_cfg())
+                assert res_p.status == 200u16
+                let body_p = res_p.body_text()?
+                assert !body_p.contains("__pwned")
+                assert !body_p.contains("secret-prompt-file")
+
+                // Cross-site POST blocked (403)
+                let req_xs = http.TestReq.post(p)
+                    .header("Sec-Fetch-Site", "cross-site")
+                    .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                    .body_bytes(mp_gps.view_of())
+                let res_xs = http.call_req(req_xs, test_http_cfg())
+                assert res_xs.status == 403u16
+            }
+        }
+    }
+}
+
+test "prov_web B1.5 POST /batch: anonymized summary table, CSV/JSON attachments, >12 files cap & origin guard" {
+    provide { std.sys.SystemFs, FixedTestClock(45_000_000_000u64) } {
+        let state = make_test_state()
+        let signed_bytes = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+        let gps_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+        let params_bytes = std.sys.Fs.read("tests/fixtures/images/metadata-params.png")?
+        let batch_cfg = http.Config { max_body: MAX_BATCH_BODY_BYTES }
+
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            let bnd = "BatchBoundary55"
+            let files: [(str, str, [u8]); 3] = [
+                ("private-trip-01.jpg", "image/jpeg", signed_bytes.view_of())
+                ("leica-gps-home.jpg", "image/jpeg", gps_bytes.view_of())
+                ("=CMD|calc.png", "image/png", params_bytes.view_of())
+            ]
+
+            // 1. HTML summary mode
+            let body_html = build_multipart_batch(bnd, files, [])
+            let req_html = http.TestReq.post("/batch")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(body_html.view_of())
+            let res_html = http.call_req(req_html, batch_cfg)
+            assert res_html.status == 200u16
+            assert_test_res_security_headers(res_html, HTML_CSP)
+            let htxt = res_html.body_text()?
+            assert_strict_csp_and_zero_js(htxt)
+            assert htxt.contains("Batch Provenance Summary")
+            assert htxt.contains("Image 1")
+            assert htxt.contains("Image 2")
+            assert htxt.contains("Image 3")
+            assert !htxt.contains("private-trip-01")
+            assert !htxt.contains("leica-gps-home")
+            assert !htxt.contains("151.")
+            assert !htxt.contains("__pwned")
+
+            // 2. Direct CSV download
+            let body_csv = build_multipart_batch(bnd, files, [("output", "csv")])
+            let req_csv = http.TestReq.post("/batch")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(body_csv.view_of())
+            let res_csv = http.call_req(req_csv, batch_cfg)
+            assert res_csv.status == 200u16
+            assert_test_res_security_headers(res_csv, API_CSP)
+            assert res_csv.content_type() is .Some(ct) && ct.starts_with("text/csv")
+            assert res_csv.header("content-disposition") is .Some(cd) && cd.contains("batch-summary.csv")
+            let csv_txt = res_csv.body_text()?
+            assert csv_txt.contains("Image 1") && csv_txt.contains("Image 3")
+            assert !csv_txt.contains("private-trip-01") && !csv_txt.contains("151.")
+
+            // 3. Direct JSON download
+            let body_json = build_multipart_batch(bnd, files, [("output", "json")])
+            let req_json = http.TestReq.post("/batch")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(body_json.view_of())
+            let res_json = http.call_req(req_json, batch_cfg)
+            assert res_json.status == 200u16
+            assert res_json.content_type() is .Some(ct) && ct.starts_with("application/json")
+            assert res_json.header("content-disposition") is .Some(cd) && cd.contains("batch-summary.json")
+            let jtxt = res_json.body_text()?
+            assert jtxt.contains("\"total_count\": 3")
+            assert !jtxt.contains("leica-gps-home")
+
+            // 4. Reject > 12 files cleanly
+            let thirteen: Vec<(str, str, [u8])> = []
+            for idx in 0u64..13u64 {
+                thirteen.push(("f$idx.jpg", "image/jpeg", gps_bytes.view_of()))
+            }
+            let body_13 = build_multipart_batch(bnd, thirteen.view_of(), [])
+            let req_13 = http.TestReq.post("/batch")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(body_13.view_of())
+            let res_13 = http.call_req(req_13, batch_cfg)
+            assert res_13.status == 400u16
+
+            // 5. Cross-site blocked (403)
+            let req_xs = http.TestReq.post("/batch")
+                .header("Sec-Fetch-Site", "cross-site")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(body_html.view_of())
+            assert http.call_req(req_xs, batch_cfg).status == 403u16
+        }
+    }
+}
+
+test "prov_web B1.6 /scrub upgraded: reencode_png, reencode_jpeg, summary view & honest AVIF refusal" {
+    provide { std.sys.SystemFs, FixedTestClock(46_000_000_000u64) } {
+        let state = make_test_state()
+        let gps_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+        let avif_bytes = std.sys.Fs.read("tests/fixtures/images/avif-exif-midjourney.avif")?
+
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            let bnd = "ScrubUpgradedBnd"
+
+            // 1. Re-encode to clean PNG
+            let mp_png = build_multipart_single_file(bnd, "image", "leica.jpg", "image/jpeg", gps_bytes.view_of(), [("mode", "reencode_png")])
+            let res_png = http.call_req(
+                http.TestReq.post("/scrub").header("Content-Type", "multipart/form-data; boundary=$bnd").body_bytes(mp_png.view_of()),
+                test_http_cfg(),
+            )
+            assert res_png.status == 200u16
+            assert res_png.content_type() is .Some(ct) && ct == "image/png"
+            assert res_png.header("content-disposition") is .Some(cd) && cd.contains("scrubbed.png")
+            assert prov_forensics.verify_scrubbed_bytes(res_png.body.view_of(), false)
+
+            // 2. Re-encode to clean JPEG
+            let mp_jpg = build_multipart_single_file(bnd, "image", "leica.jpg", "image/jpeg", gps_bytes.view_of(), [("mode", "reencode_jpeg")])
+            let res_jpg = http.call_req(
+                http.TestReq.post("/scrub").header("Content-Type", "multipart/form-data; boundary=$bnd").body_bytes(mp_jpg.view_of()),
+                test_http_cfg(),
+            )
+            assert res_jpg.status == 200u16
+            assert res_jpg.content_type() is .Some(ct) && ct == "image/jpeg"
+            assert prov_forensics.verify_scrubbed_bytes(res_jpg.body.view_of(), false)
+
+            // 3. Summary mode shows byte delta, stripped metadata block count, and verified_clean badge
+            let mp_sum = build_multipart_single_file(bnd, "image", "leica.jpg", "image/jpeg", gps_bytes.view_of(), [("mode", "lossless"), ("summary", "1")])
+            let res_sum = http.call_req(
+                http.TestReq.post("/scrub").header("Content-Type", "multipart/form-data; boundary=$bnd").body_bytes(mp_sum.view_of()),
+                test_http_cfg(),
+            )
+            assert res_sum.status == 200u16
+            assert_test_res_security_headers(res_sum, HTML_CSP)
+            let hsum = res_sum.body_text()?
+            assert_strict_csp_and_zero_js(hsum)
+            assert hsum.contains("Privacy Scrub Summary")
+            assert hsum.contains("Verified clean")
+            assert hsum.contains("Byte Delta")
+            assert hsum.contains("Removed Container Blocks")
+
+            // 4. Honest AVIF refusal in re-encode mode too
+            let mp_avif = build_multipart_single_file(bnd, "image", "mj.avif", "image/avif", avif_bytes.view_of(), [("mode", "reencode_png")])
+            let res_avif = http.call_req(
+                http.TestReq.post("/scrub").header("Content-Type", "multipart/form-data; boundary=$bnd").body_bytes(mp_avif.view_of()),
+                test_http_cfg(),
+            )
+            assert res_avif.status == 422u16
+            let havif = res_avif.body_text()?
+            assert_strict_csp_and_zero_js(havif)
+            assert havif.contains("AVIF")
+            assert havif.contains("pkg/image")
+        }
+    }
+}
+
+test "prov_web B1.7 opt-in ContainerExplorer printable strings: omitted by default, Local-Only boxed when revealed" {
+    provide { std.sys.SystemFs, FixedTestClock(47_000_000_000u64) } {
+        let state = make_test_state()
+        let params_bytes = std.sys.Fs.read("tests/fixtures/images/metadata-params.png")?
+
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            let bnd = "PrintStringsBnd"
+
+            // Default scan: 100% omitted
+            let mp_def = build_multipart_single_file(bnd, "image", "p.png", "image/png", params_bytes.view_of(), [])
+            let res_def = http.call_req(
+                http.TestReq.post("/inspect").header("Content-Type", "multipart/form-data; boundary=$bnd").body_bytes(mp_def.view_of()),
+                test_http_cfg(),
+            )
+            assert res_def.status == 200u16
+            let hdef = res_def.body_text()?
+            assert_strict_csp_and_zero_js(hdef)
+            assert !hdef.contains("Container Printable Strings")
+            assert !hdef.contains("__pwned")
+
+            // Opt-in reveal_sensitive=1: shown inside clearly boxed Local-Only section, STILL excluded from exports!
+            let mp_rev = build_multipart_single_file(bnd, "image", "p.png", "image/png", params_bytes.view_of(), [("reveal_sensitive", "1")])
+            let res_rev = http.call_req(
+                http.TestReq.post("/inspect").header("Content-Type", "multipart/form-data; boundary=$bnd").body_bytes(mp_rev.view_of()),
+                test_http_cfg(),
+            )
+            assert res_rev.status == 200u16
+            let hrev = res_rev.body_text()?
+            assert_strict_csp_and_zero_js(hrev)
+            assert hrev.contains("Local-Only (Excluded from Exports) — Container Printable Strings")
+            let tech_idx = hrev.find("<h4>Technical Details JSON</h4>")?
+            let exports_tail = hrev[tech_idx..hrev.len()]
+            assert !exports_tail.contains("__pwned")
+            assert !exports_tail.contains("Container Printable Strings")
+        }
+    }
+}
+
+test "prov_web B1.8 reverse-proxy env config, ?deep=1 / X-Deep-Forensics, 8-point gates, RS256 crypto, Turnstile replay, quota 429 & stubbed OpenAI/Google adapters" {
+    // 1. Reverse-proxy env parsers & WebConfig defaults
+    assert parse_allowed_origins_env(.None).is_empty()
+    let parsed_origins = parse_allowed_origins_env(.Some(" https://a.example , https://b.example , "))
+    assert parsed_origins.len() == 2u64
+    assert parsed_origins[0u64] == "https://a.example"
+    assert parsed_origins[1u64] == "https://b.example"
+    assert !parse_trust_proxy_headers_env(.None)
+    assert !parse_trust_proxy_headers_env(.Some("1"))
+    assert parse_trust_proxy_headers_env(.Some("true"))
+
+    // 2. Pure-Blood PKCS#8 RSA parser + RSASSA-PKCS1-v1_5-SHA256 cryptographic round-trip check
+    let sa_json = make_test_google_sa_json()
+    let parsed_sa = match parse_google_service_account_json(sa_json) {
+        .Ok(a) => move a
+        .Err(_) => { assert false; return }
+    }
+    assert parsed_sa.client_email == "verifier@test-verify-proj.iam.gserviceaccount.com"
+    let msg_bytes = std.bytes.of_str("header.payload")
+    let .Some(sig) = rsa_sign_pkcs1_v15_sha256(parsed_sa.rsa_key, msg_bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert sig.len() == parsed_sa.rsa_key.n.len()
+    // Verify s^e mod n recovers exact PKCS#1 v1.5 padded DigestInfo (0x00 0x01 0xFF... 0x00 <ASN1> <SHA256>)
+    let s_bi = bi_from_be_bytes(sig.view_of())
+    let e_bi = bi_from_be_bytes(parsed_sa.rsa_key.e.view_of())
+    let n_bi = bi_from_be_bytes(parsed_sa.rsa_key.n.view_of())
+    let recovered = bi_to_be_bytes(bi_mod_pow(s_bi.view_of(), e_bi.view_of(), n_bi.view_of()).view_of(), parsed_sa.rsa_key.n.len())
+    let digest = std.crypto.sha256(msg_bytes.view_of())
+    assert recovered[0u64] == 0x00u8 && recovered[1u64] == 0x01u8 && recovered[2u64] == 0xFFu8
+    for i in 0u64..32u64 {
+        assert recovered[recovered.len() - 32u64 + i] == digest[i]
+    }
+    // JWT formatting check (3 base64url segments)
+    let jwt = match create_google_service_account_jwt(parsed_sa, 1_798_545_600i64) {
+        .Ok(j) => move j
+        .Err(_) => { assert false; "" }
+    }
+    assert jwt.split(".").len() == 3u64
+
+    // 3. Strict 8-point fail-closed activation gates for BOTH OpenAI & Google Verify AI
+    let default_env = RemoteProviderEnv {}
+    assert !assess_openai_activation(default_env).available
+    assert !assess_google_activation(default_env).available
+
+    let valid_oa_env = RemoteProviderEnv {
+        environment: "production"
+        openai_public_approved: true
+        openai_feature_flag: true
+        openai_api_key: "sk-test-synthetic-key"
+        openai_daily_quota: "1"
+        turnstile_site_key: "0x4AAAAAAA_site"
+        turnstile_secret_key: "0x4AAAAAAA_secret"
+    }
+    assert assess_openai_activation(valid_oa_env).available
+    // Flip each OpenAI gate off individually -> MUST fail closed!
+    assert !assess_openai_activation(RemoteProviderEnv { environment: "preview", openai_public_approved: true, openai_feature_flag: true, openai_api_key: "k", openai_daily_quota: "5", turnstile_site_key: "s", turnstile_secret_key: "t" }).available
+    assert !assess_openai_activation(RemoteProviderEnv { environment: "production", openai_public_approved: false, openai_feature_flag: true, openai_api_key: "k", openai_daily_quota: "5", turnstile_site_key: "s", turnstile_secret_key: "t" }).available
+    assert !assess_openai_activation(RemoteProviderEnv { environment: "production", openai_public_approved: true, openai_feature_flag: false, openai_api_key: "k", openai_daily_quota: "5", turnstile_site_key: "s", turnstile_secret_key: "t" }).available
+    assert !assess_openai_activation(RemoteProviderEnv { environment: "production", openai_public_approved: true, openai_feature_flag: true, openai_api_key: "", openai_daily_quota: "5", turnstile_site_key: "s", turnstile_secret_key: "t" }).available
+    assert !assess_openai_activation(RemoteProviderEnv { environment: "production", openai_public_approved: true, openai_feature_flag: true, openai_api_key: "k", openai_daily_quota: "0", turnstile_site_key: "s", turnstile_secret_key: "t" }).available
+    assert !assess_openai_activation(RemoteProviderEnv { environment: "production", openai_public_approved: true, openai_feature_flag: true, openai_api_key: "k", openai_daily_quota: "5", turnstile_site_key: "s", turnstile_secret_key: "" }).available
+    assert !assess_openai_activation(valid_oa_env, ActivationRuntimeDeps { has_rate_limiter: false, has_quota_store: true }).available
+    assert !assess_openai_activation(valid_oa_env, ActivationRuntimeDeps { has_rate_limiter: true, has_quota_store: false }).available
+
+    let valid_google_env = RemoteProviderEnv {
+        environment: "production"
+        google_public_approved: true
+        google_feature_flag: true
+        google_project_id: "test-verify-proj"
+        google_location: "global"
+        google_service_account_json: sa_json.clone()
+        google_daily_quota: "2"
+        turnstile_site_key: "0x4AAAAAAA_site"
+        turnstile_secret_key: "0x4AAAAAAA_secret"
+    }
+    assert assess_google_activation(valid_google_env).available
+    // Missing location / invalid project / bad SA / zero quota -> fail closed!
+    assert !assess_google_activation(RemoteProviderEnv { environment: "production", google_public_approved: true, google_feature_flag: true, google_project_id: "test-verify-proj", google_location: "", google_service_account_json: sa_json.clone(), google_daily_quota: "2", turnstile_site_key: "s", turnstile_secret_key: "t" }).available
+    assert !assess_google_activation(RemoteProviderEnv { environment: "production", google_public_approved: true, google_feature_flag: true, google_project_id: "BAD_ID", google_location: "global", google_service_account_json: sa_json.clone(), google_daily_quota: "2", turnstile_site_key: "s", turnstile_secret_key: "t" }).available
+    assert !assess_google_activation(RemoteProviderEnv { environment: "production", google_public_approved: true, google_feature_flag: true, google_project_id: "test-verify-proj", google_location: "global", google_service_account_json: "{}", google_daily_quota: "2", turnstile_site_key: "s", turnstile_secret_key: "t" }).available
+    assert !assess_google_activation(RemoteProviderEnv { environment: "production", google_public_approved: true, google_feature_flag: true, google_project_id: "test-verify-proj", google_location: "global", google_service_account_json: sa_json.clone(), google_daily_quota: "0", turnstile_site_key: "s", turnstile_secret_key: "t" }).available
+
+    // 4. Atomic daily quota rollover across UTC midnight
+    let qstore = ProviderQuotaStore {}
+    let day1_ts = 1_798_588_700i64 // 2026-12-29T23:58:20Z
+    let r1 = reserve_daily_quota(mut qstore, "openai-provenance", 1u64, day1_ts)
+    assert r1.ok && r1.used == 1u64 && r1.remaining == 0u64 && r1.day_key == "2026-12-29"
+    let r2 = reserve_daily_quota(mut qstore, "openai-provenance", 1u64, day1_ts + 10i64)
+    assert !r2.ok && r2.retry_after_secs > 0u64
+    let day2_ts = day1_ts + 200i64 // 2026-12-30T00:01:40Z -> rolled over!
+    let r3 = reserve_daily_quota(mut qstore, "openai-provenance", 1u64, day2_ts)
+    assert r3.ok && r3.used == 1u64 && r3.day_key == "2026-12-30"
+
+    // 5. End-to-end POST /api/check?mode=local&deep=1, allowed_origins, Turnstile replay 403,
+    //    daily quota 429, and stubbed OpenAI + Google Verify AI via http.Client.Stub!
+    provide { std.sys.SystemFs, FixedTestClock(50_000_000_000u64) } {
+        let photo_bytes = std.sys.Fs.read("public/examples/unmarked-photo.png")?
+        let jpg_bytes = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+
+        // 5a. Local ?deep=1 and X-Deep-Forensics: 1 + custom allowed_origins
+        let local_st = make_test_state()
+        local_st.allowed_origins = ["https://checker.example"]
+        local_st.trust_proxy_headers = true
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move local_st) } {
+            let req_deep = http.TestReq.post("/api/check?mode=local&deep=1")
+                .header("Origin", "https://checker.example")
+                .header("Sec-Fetch-Site", "same-origin")
+                .header("CF-Connecting-IP", "198.51.100.51")
+                .header("Content-Type", "image/png")
+                .body_bytes(photo_bytes.view_of())
+            let res_deep = http.call_req(req_deep, test_http_cfg())
+            assert res_deep.status == 200u16
+            let nd_deep = res_deep.body_text()?
+            assert nd_deep.contains("\"pixel_forensics\":{\"analyzed\":true")
+
+            let req_hdr_deep = http.TestReq.post("/api/check?mode=local")
+                .header("Origin", "https://checker.example")
+                .header("X-Deep-Forensics", "1")
+                .header("CF-Connecting-IP", "198.51.100.52")
+                .header("Content-Type", "image/png")
+                .body_bytes(photo_bytes.view_of())
+            let res_hdr_deep = http.call_req(req_hdr_deep, test_http_cfg())
+            assert res_hdr_deep.status == 200u16
+            assert res_hdr_deep.body_text()?.contains("\"pixel_forensics\":{\"analyzed\":true")
+
+            // Disallowed origin rejected 403
+            let req_bad_o = http.TestReq.post("/api/check?mode=local")
+                .header("Origin", "https://other.example")
+                .body_bytes(photo_bytes.view_of())
+            assert http.call_req(req_bad_o, test_http_cfg()).status == 403u16
+        }
+
+        // 5b. OpenAI live gated path via http.Client.Stub (ZERO real network calls!)
+        let oa_stub_cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(
+                http.Method.Post,
+                http.StubMatch.Url { url: TURNSTILE_SITEVERIFY_URL },
+                200u16,
+                "{\"success\":true,\"hostname\":\"checker.example\",\"action\":\"remote_check\"}",
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Post,
+                http.StubMatch.Url { url: OPENAI_PROVENANCE_URL },
+                200u16,
+                "{\"object\":\"content_provenance_check\",\"created_at\":1798545600,\"results\":[{\"type\":\"c2pa\",\"outcome\":\"detected\",\"validation_state\":\"trusted\",\"issuer\":\"OpenAI\",\"model\":\"gpt-image-1\"},{\"type\":\"synthid\",\"outcome\":\"detected\",\"issuer\":\"OpenAI\"}]}",
+            ))
+        let oa_st = make_test_state()
+        oa_st.trust_proxy_headers = true
+        oa_st.remote_env = valid_oa_env
+        provide { http.Client.Stub(move oa_stub_cfg), ProvWebApp(move oa_st) } {
+            // Capabilities reflects OpenAI available + Turnstile site_key
+            let caps_res = http.call(http.Method.Get, "/api/capabilities")
+            assert caps_res.status == 200u16
+            let caps_parsed = std.json.decode<ApiCapabilitiesPayload>(std.bytes.to_str(caps_res.body.as_bytes())?)?
+            assert caps_parsed.remote_enabled
+            assert caps_parsed.turnstile.enabled
+            assert caps_parsed.turnstile.site_key == .Some("0x4AAAAAAA_site")
+
+            // Missing Turnstile token -> 403
+            let r_nots = http.TestReq.post("/api/check")
+                .host("checker.example")
+                .header("X-Providers", "openai-provenance")
+                .header("X-Consent-Policy", CONSENT_POLICY_VERSION)
+                .header("CF-Connecting-IP", "198.51.100.61")
+                .header("Content-Type", "image/jpeg")
+                .body_bytes(jpg_bytes.view_of())
+            let ans_nots = http.call_req(r_nots, test_http_cfg())
+            assert ans_nots.status == 403u16
+            assert ans_nots.body_text()?.contains("turnstile_required")
+            assert http.ClientStubCtrl.request_count() == 0u64
+
+            // Hostname mismatch on Turnstile token -> 403 turnstile_failed (never contacts OpenAI!)
+            let r_badhost = http.TestReq.post("/api/check")
+                .host("wrong-host.example")
+                .header("X-Providers", "openai-provenance")
+                .header("X-Consent-Policy", CONSENT_POLICY_VERSION)
+                .header("X-Turnstile-Token", "badhost-token-000")
+                .header("CF-Connecting-IP", "198.51.100.60")
+                .header("Content-Type", "image/jpeg")
+                .body_bytes(jpg_bytes.view_of())
+            let ans_badhost = http.call_req(r_badhost, test_http_cfg())
+            assert ans_badhost.status == 403u16
+            assert ans_badhost.body_text()?.contains("turnstile_failed")
+            assert http.ClientStubCtrl.request_count() == 1u64
+
+            // Valid Turnstile + OpenAI stub -> 200 NDJSON with 2 normalized findings
+            let r_ok = http.TestReq.post("/api/check")
+                .host("checker.example")
+                .header("X-Providers", "openai-provenance")
+                .header("X-Consent-Policy", CONSENT_POLICY_VERSION)
+                .header("X-Turnstile-Token", "fresh-token-alpha-001")
+                .header("CF-Connecting-IP", "198.51.100.62")
+                .header("Content-Type", "image/jpeg")
+                .body_bytes(jpg_bytes.view_of())
+            let ans_ok = http.call_req(r_ok, test_http_cfg())
+            assert ans_ok.status == 200u16
+            let nd_oa = ans_ok.body_text()?
+            assert nd_oa.contains("\"mode\":\"remote\"")
+            assert nd_oa.contains("\"checker_id\":\"openai-provenance\"")
+            assert nd_oa.contains("\"technique\":\"synthid\"")
+            assert nd_oa.contains("gpt-image-1")
+            assert http.ClientStubCtrl.request_count() == 3u64
+
+            // Replayed Turnstile token -> 403 turnstile_replayed (ZERO extra outbound calls!)
+            let r_rep = http.TestReq.post("/api/check")
+                .host("checker.example")
+                .header("X-Providers", "openai-provenance")
+                .header("X-Consent-Policy", CONSENT_POLICY_VERSION)
+                .header("X-Turnstile-Token", "fresh-token-alpha-001")
+                .header("CF-Connecting-IP", "198.51.100.63")
+                .header("Content-Type", "image/jpeg")
+                .body_bytes(jpg_bytes.view_of())
+            let ans_rep = http.call_req(r_rep, test_http_cfg())
+            assert ans_rep.status == 403u16
+            assert ans_rep.body_text()?.contains("turnstile_replayed")
+            assert http.ClientStubCtrl.request_count() == 3u64
+
+            // Fresh token after daily quota (1) exhausted -> 429 quota_exhausted + Retry-After!
+            let r_q = http.TestReq.post("/api/check")
+                .host("checker.example")
+                .header("X-Providers", "openai-provenance")
+                .header("X-Consent-Policy", CONSENT_POLICY_VERSION)
+                .header("X-Turnstile-Token", "fresh-token-alpha-002")
+                .header("CF-Connecting-IP", "198.51.100.64")
+                .header("Content-Type", "image/jpeg")
+                .body_bytes(jpg_bytes.view_of())
+            let ans_q = http.call_req(r_q, test_http_cfg())
+            assert ans_q.status == 429u16
+            assert ans_q.has_header("retry-after")
+            assert ans_q.body_text()?.contains("quota_exhausted")
+        }
+
+        // 5c. Google Verify AI live gated path via http.Client.Stub (OAuth2 RS256 exchange + token cache + detectContent!)
+        let google_url = build_google_verify_ai_url("test-verify-proj", "global") ?? ""
+        let go_stub_cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(
+                http.Method.Post,
+                http.StubMatch.Url { url: TURNSTILE_SITEVERIFY_URL },
+                200u16,
+                "{\"success\":true,\"hostname\":\"checker.example\",\"action\":\"remote_check\"}",
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Post,
+                http.StubMatch.Url { url: GOOGLE_OAUTH_TOKEN_URL },
+                200u16,
+                "{\"access_token\":\"ya29.test-stub-bearer\",\"expires_in\":3600,\"token_type\":\"Bearer\"}",
+            ))
+            .with_route(http.StubRoute.text(
+                http.Method.Post,
+                http.StubMatch.Url { url: google_url },
+                200u16,
+                "{\"aiGeneratedLikelihood\":\"VERY_HIGH\",\"modelVersion\":\"verify-ai-v1\",\"c2pa\":[{\"outcome\":\"VALID_MANIFEST\",\"manifest\":{\"creationTypes\":[\"FULLY_GENAI_CREATION\"],\"signerOrganization\":\"Google LLC\",\"signerCommonName\":\"Google C2PA\"}}]}",
+            ))
+        let go_st = make_test_state()
+        go_st.trust_proxy_headers = true
+        go_st.remote_env = valid_google_env
+        provide { http.Client.Stub(move go_stub_cfg), ProvWebApp(move go_st) } {
+            let r_g1 = http.TestReq.post("/api/check")
+                .host("checker.example")
+                .header("X-Providers", "google-watermark-check")
+                .header("X-Consent-Policy", CONSENT_POLICY_VERSION)
+                .header("X-Turnstile-Token", "google-token-001")
+                .header("CF-Connecting-IP", "198.51.100.71")
+                .header("Content-Type", "image/jpeg")
+                .body_bytes(jpg_bytes.view_of())
+            let ans_g1 = http.call_req(r_g1, test_http_cfg())
+            assert ans_g1.status == 200u16
+            let nd_g1 = ans_g1.body_text()?
+            assert nd_g1.contains("\"checker_id\":\"google-watermark-check\"")
+            assert nd_g1.contains("aiGeneratedLikelihood:VERY_HIGH")
+            assert nd_g1.contains("\"validation\":\"ValidUntrusted\"") || nd_g1.contains("\"validation\":\"valid_untrusted\"")
+            assert nd_g1.contains("Google LLC (Google C2PA)")
+            // 1 Turnstile + 1 OAuth2 token exchange + 1 Verify AI detectContent = 3 stub calls
+            assert http.ClientStubCtrl.request_count() == 3u64
+
+            // Second call reuses cached Google OAuth2 Bearer token (only +2 calls: Turnstile + detectContent, NOT OAuth2!)
+            let r_g2 = http.TestReq.post("/api/check")
+                .host("checker.example")
+                .header("X-Providers", "google-watermark-check")
+                .header("X-Consent-Policy", CONSENT_POLICY_VERSION)
+                .header("X-Turnstile-Token", "google-token-002")
+                .header("CF-Connecting-IP", "198.51.100.72")
+                .header("Content-Type", "image/jpeg")
+                .body_bytes(jpg_bytes.view_of())
+            let ans_g2 = http.call_req(r_g2, test_http_cfg())
+            assert ans_g2.status == 200u16
+            assert http.ClientStubCtrl.request_count() == 5u64
+        }
+    }
+}

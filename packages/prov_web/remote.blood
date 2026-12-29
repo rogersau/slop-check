@@ -1,0 +1,2249 @@
+namespace prov_web
+
+// Fail-closed remote provider activation gates, Turnstile siteverify + SHA-256 replay cache,
+// atomic per-provider daily quota store with UTC day rollover, OpenAI Content Provenance adapter,
+// and Google Cloud Verify AI adapter (with pure-Blood PKCS#8 RS256 JWT + OAuth2 token exchange).
+//
+// Security invariants:
+// - 100% disabled by default unless ALL activation gates pass simultaneously.
+// - Never logs or returns API keys, service account private keys, access tokens, or raw upstream bodies.
+// - Rejects all 3xx redirects, enforces strict response byte caps and per-phase timeouts.
+// - Outbound calls go exclusively through `http.Client` so tests run 100% offline with `http.Client.Stub`.
+
+pub const TURNSTILE_SITEVERIFY_URL: str = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+pub const TURNSTILE_ACTION: str = "remote_check"
+pub const TURNSTILE_REPLAY_TTL_MS: i64 = 300_000i64
+pub const TURNSTILE_TIMEOUT_MS: u64 = 10_000u64
+pub const TURNSTILE_MAX_RESPONSE_BYTES: u64 = 16_384u64
+
+pub const OPENAI_PROVENANCE_URL: str = "https://api.openai.com/v1/content_provenance_checks"
+pub const OPENAI_ADAPTER_DEADLINE_MS: u64 = 30_000u64
+pub const OPENAI_MAX_RESPONSE_BYTES: u64 = 65_536u64
+
+pub const GOOGLE_OAUTH_TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+pub const GOOGLE_CLOUD_PLATFORM_SCOPE: str = "https://www.googleapis.com/auth/cloud-platform"
+pub const GOOGLE_VERIFY_AI_ORIGIN: str = "https://aiplatform.googleapis.com"
+pub const GOOGLE_VERIFY_AI_MODEL: str = "ai-content-detection"
+pub const GOOGLE_VERIFY_AI_TECHNIQUE: str = "google-verify-ai"
+pub const GOOGLE_ADAPTER_DEADLINE_MS: u64 = 30_000u64
+pub const GOOGLE_TOKEN_DEADLINE_MS: u64 = 10_000u64
+pub const GOOGLE_MAX_RESPONSE_BYTES: u64 = 131_072u64
+pub const GOOGLE_TOKEN_MAX_RESPONSE_BYTES: u64 = 16_384u64
+priv const GOOGLE_TOKEN_LIFETIME_SECS: i64 = 3_600i64
+priv const GOOGLE_TOKEN_CACHE_MARGIN_MS: i64 = 300_000i64
+priv const GOOGLE_TOKEN_CACHE_MAX: u64 = 4u64
+
+priv const QUOTA_RETENTION_DAYS: i64 = 7i64
+priv const MAX_PROVIDER_RESULTS: u64 = 16u64
+priv const MAX_RETRY_AFTER_MS: u64 = 300_000u64
+
+// =========================================================================
+// 1. Reverse-Proxy & Remote Provider Environment Config
+// =========================================================================
+
+/// Parses comma-separated `PROV_ALLOWED_ORIGINS` into trimmed non-empty origin strings.
+pub fn parse_allowed_origins_env(raw: Option<str>) -> Vec<str> {
+    let .Some(s) = raw else { return [] }
+    let out: Vec<str> = []
+    for part in s.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Parses `PROV_TRUST_PROXY_HEADERS` (strictly `"true"`).
+pub fn parse_trust_proxy_headers_env(raw: Option<str>) -> bool {
+    match raw {
+        .Some(v) => v.trim() == "true"
+        .None => false
+    }
+}
+
+/// Explicit remote-provider configuration snapshot (100% disabled by default).
+@derive(Eq, Show)
+pub struct RemoteProviderEnv {
+    pub environment: str = ""
+    pub openai_public_approved: bool = false
+    pub openai_feature_flag: bool = false
+    pub openai_api_key: str = ""
+    pub openai_daily_quota: str = ""
+    pub google_public_approved: bool = false
+    pub google_feature_flag: bool = false
+    pub google_project_id: str = ""
+    pub google_location: str = ""
+    pub google_service_account_json: str = ""
+    pub google_daily_quota: str = ""
+    pub turnstile_site_key: str = ""
+    pub turnstile_secret_key: str = ""
+}
+
+/// Reads remote-provider activation env vars from process environment (fail-closed defaults).
+pub fn load_remote_env() -> RemoteProviderEnv needs { std.sys.Env } {
+    RemoteProviderEnv {
+        environment: (std.sys.Env.var("ENVIRONMENT") ?? "").trim()
+        openai_public_approved: (std.sys.Env.var("OPENAI_PUBLIC_APPROVED") ?? "").trim() == "true"
+        openai_feature_flag: (std.sys.Env.var("OPENAI_FEATURE_FLAG") ?? "").trim() == "true"
+        openai_api_key: (std.sys.Env.var("OPENAI_API_KEY") ?? "").trim()
+        openai_daily_quota: (std.sys.Env.var("OPENAI_DAILY_QUOTA") ?? "").trim()
+        google_public_approved: (std.sys.Env.var("GOOGLE_PUBLIC_APPROVED") ?? "").trim() == "true"
+        google_feature_flag: (std.sys.Env.var("GOOGLE_FEATURE_FLAG") ?? "").trim() == "true"
+        google_project_id: (std.sys.Env.var("GOOGLE_PROJECT_ID") ?? "").trim()
+        google_location: (std.sys.Env.var("GOOGLE_LOCATION") ?? "").trim()
+        google_service_account_json: (std.sys.Env.var("GOOGLE_SERVICE_ACCOUNT_JSON") ?? "").trim()
+        google_daily_quota: (std.sys.Env.var("GOOGLE_DAILY_QUOTA") ?? "").trim()
+        turnstile_site_key: (std.sys.Env.var("TURNSTILE_SITE_KEY") ?? "").trim()
+        turnstile_secret_key: (std.sys.Env.var("TURNSTILE_SECRET_KEY") ?? "").trim()
+    }
+}
+
+// =========================================================================
+// 2. Strict 8-Point Fail-Closed Activation Gates
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct TurnstileConfigStatus {
+    pub configured: bool
+    pub partial: bool
+    pub site_key: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ProviderActivation {
+    pub available: bool
+    pub reason_code: Option<str>
+    pub missing: Vec<str>
+}
+
+/// Parses a strict positive integer daily quota (`^[1-9][0-9]*$`). Zero or invalid -> `.None`.
+pub fn parse_daily_quota(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 12u64 {
+        return .None
+    }
+    let first = t.byte(0u64)
+    if first < 0x31u8 || first > 0x39u8 {
+        return .None
+    }
+    for i in 1u64..t.len() {
+        let b = t.byte(i)
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+    }
+    try {
+        let v = std.num.parse_u64(t)?
+        if v >= 1u64 { Option.Some(v) } else { Option.None }
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None
+    }
+}
+
+/// Validates a GCP project ID (`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`).
+pub fn is_valid_gcp_project_id(raw: str) -> bool {
+    let t = raw.trim()
+    let n = t.len()
+    if n < 6u64 || n > 30u64 {
+        return false
+    }
+    let first = t.byte(0u64)
+    if first < 0x61u8 || first > 0x7Au8 {
+        return false
+    }
+    let last = t.byte(n - 1u64)
+    let last_ok = (last >= 0x61u8 && last <= 0x7Au8) || (last >= 0x30u8 && last <= 0x39u8)
+    if !last_ok {
+        return false
+    }
+    for i in 1u64..(n - 1u64) {
+        let b = t.byte(i)
+        let ok = (b >= 0x61u8 && b <= 0x7Au8) || (b >= 0x30u8 && b <= 0x39u8) || b == 0x2Du8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a GCP location identifier (`global` or regional e.g. `us-central1`).
+pub fn is_valid_gcp_location(raw: str) -> bool {
+    let t = raw.trim()
+    let n = t.len()
+    if n < 2u64 || n > 64u64 {
+        return false
+    }
+    let first = t.byte(0u64)
+    if first < 0x61u8 || first > 0x7Au8 {
+        return false
+    }
+    let last = t.byte(n - 1u64)
+    let last_ok = (last >= 0x61u8 && last <= 0x7Au8) || (last >= 0x30u8 && last <= 0x39u8)
+    if !last_ok {
+        return false
+    }
+    for i in 1u64..(n - 1u64) {
+        let b = t.byte(i)
+        let ok = (b >= 0x61u8 && b <= 0x7Au8) || (b >= 0x30u8 && b <= 0x39u8) || b == 0x2Du8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Assesses Turnstile site + secret key pair configuration.
+pub fn assess_turnstile_config(env: RemoteProviderEnv) -> TurnstileConfigStatus {
+    let sk = env.turnstile_site_key.trim()
+    let sec = env.turnstile_secret_key.trim()
+    let has_site = !sk.is_empty()
+    let has_sec = !sec.is_empty()
+    let configured = has_site && has_sec
+    TurnstileConfigStatus {
+        configured
+        partial: has_site != has_sec
+        site_key: if configured { .Some(sk) } else { .None }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActivationRuntimeDeps {
+    pub has_rate_limiter: bool = true
+    pub has_quota_store: bool = true
+}
+
+/// Strict 8-point fail-closed activation gate for OpenAI Content Provenance:
+/// 1. `ENVIRONMENT == "production"`
+/// 2. `OPENAI_PUBLIC_APPROVED == "true"`
+/// 3. `OPENAI_FEATURE_FLAG == "true"`
+/// 4. `OPENAI_API_KEY` non-empty
+/// 5. `OPENAI_DAILY_QUOTA >= 1`
+/// 6. `TURNSTILE_SITE_KEY` & `TURNSTILE_SECRET_KEY` both set
+/// 7. Rate limiter available
+/// 8. Quota store available
+pub fn assess_openai_activation(
+    env: RemoteProviderEnv,
+    deps: ActivationRuntimeDeps = ActivationRuntimeDeps {},
+) -> ProviderActivation {
+    let missing: Vec<str> = []
+    if env.environment.trim() != "production" || !env.openai_public_approved {
+        missing.push("public_activation_not_approved")
+    }
+    let ts = assess_turnstile_config(env)
+    if !ts.configured {
+        missing.push("turnstile_not_configured")
+    }
+    if !deps.has_rate_limiter {
+        missing.push("rate_limiter_unavailable")
+    }
+    if !deps.has_quota_store {
+        missing.push("quota_unavailable")
+    }
+    if env.openai_api_key.trim().is_empty() {
+        missing.push("credential_missing")
+    }
+    if !env.openai_feature_flag {
+        missing.push("feature_flag_disabled")
+    }
+    if parse_daily_quota(env.openai_daily_quota).is_none() {
+        missing.push("quota_not_configured")
+    }
+    ProviderActivation {
+        available: missing.is_empty()
+        reason_code: if missing.is_empty() { .None } else { .Some(missing[0u64].clone()) }
+        missing: move missing
+    }
+}
+
+/// Strict 8-point fail-closed activation gate for Google Cloud Verify AI:
+/// 1. `ENVIRONMENT == "production"` & `GOOGLE_PUBLIC_APPROVED == "true"`
+/// 2. `GOOGLE_FEATURE_FLAG == "true"`
+/// 3. `GOOGLE_PROJECT_ID` valid GCP project ID
+/// 4. `GOOGLE_LOCATION` valid GCP location (e.g. `global`)
+/// 5. `GOOGLE_SERVICE_ACCOUNT_JSON` structurally valid PKCS#8 RSA service account
+/// 6. `GOOGLE_DAILY_QUOTA >= 1`
+/// 7. `TURNSTILE_SITE_KEY` & `TURNSTILE_SECRET_KEY` both set
+/// 8. Rate limiter & quota store available
+pub fn assess_google_activation(
+    env: RemoteProviderEnv,
+    deps: ActivationRuntimeDeps = ActivationRuntimeDeps {},
+) -> ProviderActivation {
+    let missing: Vec<str> = []
+    if env.environment.trim() != "production" || !env.google_public_approved {
+        missing.push("public_activation_not_approved")
+    }
+    let ts = assess_turnstile_config(env)
+    if !ts.configured {
+        missing.push("turnstile_not_configured")
+    }
+    if !deps.has_rate_limiter {
+        missing.push("rate_limiter_unavailable")
+    }
+    if !deps.has_quota_store {
+        missing.push("quota_unavailable")
+    }
+    if !is_valid_gcp_project_id(env.google_project_id) {
+        missing.push("project_not_configured")
+    }
+    if !is_valid_gcp_location(env.google_location) {
+        missing.push("location_not_configured")
+    }
+    if parse_google_service_account_json(env.google_service_account_json).is_err() {
+        missing.push("credential_missing")
+    }
+    if !env.google_feature_flag {
+        missing.push("feature_flag_disabled")
+    }
+    if parse_daily_quota(env.google_daily_quota).is_none() {
+        missing.push("quota_not_configured")
+    }
+    ProviderActivation {
+        available: missing.is_empty()
+        reason_code: if missing.is_empty() { .None } else { .Some(missing[0u64].clone()) }
+        missing: move missing
+    }
+}
+
+pub fn is_supported_remote_provider(provider_id: str) -> bool {
+    provider_id == "openai-provenance" || provider_id == "google-watermark-check"
+}
+
+pub fn assess_provider_activation(
+    env: RemoteProviderEnv,
+    provider_id: str,
+    deps: ActivationRuntimeDeps = ActivationRuntimeDeps {},
+) -> ProviderActivation {
+    if provider_id == "openai-provenance" {
+        return assess_openai_activation(env, deps)
+    }
+    if provider_id == "google-watermark-check" {
+        return assess_google_activation(env, deps)
+    }
+    ProviderActivation {
+        available: false
+        reason_code: .Some("invalid_provider")
+        missing: ["invalid_provider"]
+    }
+}
+
+pub fn any_remote_provider_available(env: RemoteProviderEnv) -> bool {
+    assess_openai_activation(env).available || assess_google_activation(env).available
+}
+
+pub fn daily_quota_for_provider(env: RemoteProviderEnv, provider_id: str) -> Option<u64> {
+    if provider_id == "openai-provenance" {
+        return parse_daily_quota(env.openai_daily_quota)
+    }
+    if provider_id == "google-watermark-check" {
+        return parse_daily_quota(env.google_daily_quota)
+    }
+    .None
+}
+
+// =========================================================================
+// 3. Atomic Daily Quota Store (UTC Rollover) + Turnstile SHA-256 Replay Cache
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct CachedGoogleToken {
+    pub access_token: str
+    pub expires_at_ms: i64
+}
+
+/// Atomic per-server store holding daily quota counts, 5-minute SHA-256 Turnstile replay IDs,
+/// and short-lived Google OAuth access tokens. Never stores image bytes, image hashes, or results.
+pub struct ProviderQuotaStore {
+    pub daily_counts: Map<str, u64> = Map.new<str, u64>()
+    pub replay_cache: Map<str, i64> = Map.new<str, i64>()
+    pub google_tokens: Map<str, CachedGoogleToken> = Map.new<str, CachedGoogleToken>()
+}
+
+@derive(Eq, Show)
+pub struct QuotaReservation {
+    pub ok: bool
+    pub used: u64
+    pub remaining: u64
+    pub day_key: str
+    pub retry_after_secs: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplayClaim {
+    pub ok: bool
+    pub replayed: bool
+}
+
+/// Formats UTC epoch seconds as `"YYYY-MM-DD"`.
+pub fn utc_day_key(epoch_secs: i64) -> str {
+    let safe = if epoch_secs < 0i64 { 0i64 } else { epoch_secs }
+    let dt = std.time.utc(std.time.Timestamp { ns: safe * 1_000_000_000i64 })
+    let iso = std.time.format_datetime_utc(dt)
+    if iso.len() >= 10u64 {
+        iso[0u64..10u64].clone()
+    } else {
+        "1970-01-01"
+    }
+}
+
+/// Computes whole seconds remaining until the next UTC midnight (`1..=86400`).
+pub fn seconds_until_next_utc_day(epoch_secs: i64) -> u64 {
+    let safe = if epoch_secs < 0i64 { 0i64 } else { epoch_secs }
+    let rem = (safe % 86_400i64).to_u64()
+    let left = 86_400u64 - rem
+    if left == 0u64 { 1u64 } else { left }
+}
+
+/// Atomically reserves one unit of daily quota for `provider_id` on UTC day `utc_day_key(now_epoch_secs)`.
+/// Automatically rolls over at UTC midnight and prunes counters older than 7 days.
+pub fn reserve_daily_quota(
+    mut store: ProviderQuotaStore,
+    provider_id: str,
+    daily_quota: u64,
+    now_epoch_secs: i64,
+) -> QuotaReservation {
+    let day = utc_day_key(now_epoch_secs)
+    let retry_s = seconds_until_next_utc_day(now_epoch_secs)
+    let cutoff_secs = if now_epoch_secs > QUOTA_RETENTION_DAYS * 86_400i64 {
+        now_epoch_secs - QUOTA_RETENTION_DAYS * 86_400i64
+    } else {
+        0i64
+    }
+    let cutoff_day = utc_day_key(cutoff_secs)
+    let prefix = "quota:$provider_id:"
+
+    // Prune stale daily keys older than 7 days.
+    let stale_keys: Vec<str> = []
+    let keys = store.daily_counts.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k.starts_with(prefix) && k.len() >= prefix.len() + 10u64 {
+            let kday = k[prefix.len()..k.len()]
+            if kday < cutoff_day {
+                stale_keys.push(k.clone())
+            }
+        }
+    }
+    for sk in stale_keys {
+        let _ = store.daily_counts.remove(sk)
+    }
+
+    let key = "$prefix$day"
+    let used = store.daily_counts.lookup(key) ?? 0u64
+    if daily_quota == 0u64 || used >= daily_quota {
+        return QuotaReservation {
+            ok: false
+            used
+            remaining: 0u64
+            day_key: move day
+            retry_after_secs: retry_s
+        }
+    }
+    let next = used + 1u64
+    store.daily_counts.insert(move key, next)
+    QuotaReservation {
+        ok: true
+        used: next
+        remaining: daily_quota - next
+        day_key: move day
+        retry_after_secs: retry_s
+    }
+}
+
+/// Claims a Turnstile token's SHA-256 hash in the 5-minute replay cache.
+/// Returns `ok: false, replayed: true` if already seen within TTL.
+pub fn claim_turnstile_replay(
+    mut store: ProviderQuotaStore,
+    token: str,
+    now_epoch_ms: i64,
+    ttl_ms: i64 = TURNSTILE_REPLAY_TTL_MS,
+) -> ReplayClaim {
+    let clamped_ttl = std.num.clamp<i64>(ttl_ms, 1_000i64, 3_600_000i64)
+    let token_bytes = std.bytes.of_str(token)
+    let replay_id = prov_formats.sha256_hex(token_bytes.view_of())
+
+    // Prune expired replay entries (bounded).
+    let expired: Vec<str> = []
+    let rkeys = store.replay_cache.keys_view()
+    let scan_lim = std.num.min<u64>(rkeys.len(), 256u64)
+    for i in 0u64..scan_lim {
+        let rk = rkeys[i]
+        if store.replay_cache.lookup(rk) is .Some(exp) {
+            if exp <= now_epoch_ms {
+                expired.push(rk.clone())
+            }
+        }
+    }
+    for ek in expired {
+        let _ = store.replay_cache.remove(ek)
+    }
+
+    if store.replay_cache.lookup(replay_id) is .Some(existing_exp) {
+        if existing_exp > now_epoch_ms {
+            return ReplayClaim { ok: false, replayed: true }
+        }
+    }
+    store.replay_cache.insert(move replay_id, now_epoch_ms + clamped_ttl)
+    ReplayClaim { ok: true, replayed: false }
+}
+
+// =========================================================================
+// 4. Cloudflare Turnstile `siteverify` Verification
+// =========================================================================
+
+@derive(Eq, Show)
+pub struct TurnstileVerification {
+    pub ok: bool
+    pub status: u16
+    pub code: str
+    pub message: str
+}
+
+/// Validates Turnstile token format (`1..=2048` printable ASCII bytes `0x21..=0x7E`).
+pub fn validate_turnstile_token_format(raw: Option<str>) -> Option<str> {
+    let .Some(s) = raw else { return .None }
+    let t = s.trim()
+    if t.is_empty() || t.len() > 2048u64 {
+        return .None
+    }
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 {
+            return .None
+        }
+    }
+    .Some(t)
+}
+
+priv fn url_form_encode_component(raw: str) -> str {
+    let b: [u8] = raw
+    let out = std.text.Builder.new()
+    let hex_digits = "0123456789ABCDEF"
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let safe = (c >= 0x30u8 && c <= 0x39u8)
+            || (c >= 0x41u8 && c <= 0x5Au8)
+            || (c >= 0x61u8 && c <= 0x7Au8)
+            || c == 0x2Du8 || c == 0x2Eu8 || c == 0x5Fu8 || c == 0x7Eu8
+        if safe {
+            out.push_str(raw[i..(i + 1u64)])
+        } else if c == 0x20u8 {
+            out.push_str("+")
+        } else {
+            let hi = ((c >> 4u8) & 0x0Fu8).to_u64()
+            let lo = (c & 0x0Fu8).to_u64()
+            out.push_str("%")
+            out.push_str(hex_digits[hi..(hi + 1u64)])
+            out.push_str(hex_digits[lo..(lo + 1u64)])
+        }
+    }
+    out.finish()
+}
+
+priv fn client_timeout_ms(total_ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: std.num.min<u64>(10_000u64, total_ms)
+        headers_ms: total_ms
+        total_ms: total_ms
+        idle_ms: total_ms
+    }
+}
+
+/// Verifies a Cloudflare Turnstile token via `siteverify` POST with SHA-256 replay protection,
+/// hostname binding, action binding, and strict fail-closed error handling.
+pub fn verify_turnstile_token(
+    store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
+    token_opt: Option<str>,
+    secret_key: str,
+    expected_hostname: str,
+    expected_action: str,
+    remote_ip: Option<str>,
+    now_epoch_ms: i64,
+) -> TurnstileVerification needs { http.Client } {
+    let sec = secret_key.trim()
+    if sec.is_empty() {
+        return TurnstileVerification {
+            ok: false
+            status: 503u16
+            code: "turnstile_not_configured"
+            message: "Verification is not configured for this deployment."
+        }
+    }
+    let .Some(token) = validate_turnstile_token_format(token_opt) else {
+        return TurnstileVerification {
+            ok: false
+            status: 403u16
+            code: "turnstile_required"
+            message: "A fresh Turnstile verification token is required."
+        }
+    }
+
+    // Claim SHA-256 replay ID BEFORE contacting siteverify.
+    let replay_claim = std.sync.Shared.with_mutex<WebRuntimeState, ReplayClaim>(
+        store,
+        |mut st: WebRuntimeState| -> ReplayClaim {
+            claim_turnstile_replay(mut st.quota_store, token, now_epoch_ms, TURNSTILE_REPLAY_TTL_MS)
+        },
+    )
+    if !replay_claim.ok {
+        return TurnstileVerification {
+            ok: false
+            status: 403u16
+            code: "turnstile_replayed"
+            message: "This verification token has already been used."
+        }
+    }
+
+    let form_body = "secret=${url_form_encode_component(sec)}&response=${url_form_encode_component(token)}"
+    if remote_ip is .Some(ip) {
+        let tip = ip.trim()
+        if !tip.is_empty() {
+            form_body = "$form_body&remoteip=${url_form_encode_component(tip)}"
+        }
+    }
+
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r = http.ClientRequest.post(TURNSTILE_SITEVERIFY_URL)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_header("Accept", "application/json")?
+            .with_text_body(form_body)
+            .with_timeout(client_timeout_ms(TURNSTILE_TIMEOUT_MS))
+            .with_max_response_bytes(TURNSTILE_MAX_RESPONSE_BYTES)
+        .Ok(move r)
+    } catch {
+        err => .Err(err)
+    }
+    let .Ok(req) = req_res else {
+        return TurnstileVerification {
+            ok: false
+            status: 503u16
+            code: "turnstile_unavailable"
+            message: "The verification request could not be constructed."
+        }
+    }
+
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => {
+            let _ = err
+            return TurnstileVerification {
+                ok: false
+                status: 503u16
+                code: "turnstile_unavailable"
+                message: "The verification service could not be reached."
+            }
+        }
+    }
+
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        return TurnstileVerification {
+            ok: false
+            status: 503u16
+            code: "turnstile_unavailable"
+            message: "The verification service returned an unexpected redirect."
+        }
+    }
+    if !resp.is_ok() {
+        return TurnstileVerification {
+            ok: false
+            status: 503u16
+            code: "turnstile_unavailable"
+            message: "The verification service is temporarily unavailable."
+        }
+    }
+
+    let cur = std.json.Cursor.new(resp.bytes())
+    let ok_kind = try { cur.kind()? == .Object } catch { std.json.Bad { .. } => false }
+    if !ok_kind {
+        return TurnstileVerification {
+            ok: false
+            status: 503u16
+            code: "turnstile_unavailable"
+            message: "The verification service returned an unreadable response."
+        }
+    }
+
+    let success_opt: Option<bool> = try { cur.opt_bool("success")? } catch { std.json.Bad { .. } => .None }
+    let .Some(success) = success_opt else {
+        return TurnstileVerification {
+            ok: false
+            status: 503u16
+            code: "turnstile_unavailable"
+            message: "The verification service returned an unreadable response."
+        }
+    }
+
+    if !success {
+        let is_dup = false
+        let ec_opt: Option<std.json.Cursor> = try { cur.opt_field("error-codes")? } catch { std.json.Bad { .. } => .None }
+        if ec_opt is .Some(ec_cur) {
+            let ec_iter = ec_cur
+            let is_arr = try { ec_iter.kind()? == .Array } catch { std.json.Bad { .. } => false }
+            if is_arr {
+                let count = 0u64
+                while count < 16u64 {
+                    count = count + 1u64
+                    let elem: Option<std.json.Cursor> = try { ec_iter.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    let .Some(el) = elem else { break }
+                    let code_opt: Option<str> = try { Option.Some(el.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+                    if code_opt == .Some("timeout-or-duplicate") {
+                        is_dup = true
+                    }
+                }
+            }
+        }
+        if is_dup {
+            return TurnstileVerification {
+                ok: false
+                status: 403u16
+                code: "turnstile_replayed"
+                message: "This verification token expired or was already used."
+            }
+        }
+        return TurnstileVerification {
+            ok: false
+            status: 403u16
+            code: "turnstile_failed"
+            message: "Human verification failed. Please try again."
+        }
+    }
+
+    let exp_host = std.text.ascii_lower_str(expected_hostname.trim())
+    let act_host = std.text.ascii_lower_str((try { cur.opt_str("hostname")? } catch { std.json.Bad { .. } => .None } ?? "").trim())
+    if exp_host.is_empty() || act_host != exp_host {
+        return TurnstileVerification {
+            ok: false
+            status: 403u16
+            code: "turnstile_failed"
+            message: "Verification token hostname did not match this site."
+        }
+    }
+
+    if !expected_action.is_empty() {
+        let act_action = (try { cur.opt_str("action")? } catch { std.json.Bad { .. } => .None } ?? "").trim()
+        if act_action != expected_action {
+            return TurnstileVerification {
+                ok: false
+                status: 403u16
+                code: "turnstile_failed"
+                message: "Verification token action did not match this request."
+            }
+        }
+    }
+
+    TurnstileVerification {
+        ok: true
+        status: 200u16
+        code: ""
+        message: ""
+    }
+}
+
+// =========================================================================
+// 5. Pure-Blood PKCS#8 RSA Private Key Parser + RSASSA-PKCS1-v1_5-SHA256
+// =========================================================================
+
+priv fn encode_base64_str(bytes: [u8], alphabet: std.enc.Base64) -> str {
+    let out = ""
+    let elen = std.enc.base64_encoded_len(bytes.len(), alphabet)
+    out.reserve(elen)
+    std.enc.push_base64(mut out, bytes, bytes.len(), alphabet)
+    out
+}
+
+priv fn decode_base64_clean(raw: str) -> Option<Vec<u8>> {
+    let cleaned = std.bytes.Bytes.with_capacity(raw.len())
+    let src: [u8] = raw
+    for i in 0u64..src.len() {
+        let b = src[i]
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 {
+            continue
+        }
+        cleaned.push_byte(b)
+    }
+    try {
+        let dec = std.enc.base64_decode_vec(cleaned.view_of(), .Standard)?
+        Option.Some(move dec)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+}
+
+/// Decodes a PKCS#8 `-----BEGIN PRIVATE KEY-----...-----END PRIVATE KEY-----` PEM string.
+pub fn decode_pkcs8_pem(pem: str) -> Option<Vec<u8>> {
+    let unescaped = std.text.replace(pem, "\\n", "\n")
+    let trimmed = unescaped.trim()
+    let hdr = "-----BEGIN PRIVATE KEY-----"
+    let ftr = "-----END PRIVATE KEY-----"
+    if !trimmed.starts_with(hdr) || !trimmed.ends_with(ftr) {
+        return .None
+    }
+    if trimmed.len() <= hdr.len() + ftr.len() {
+        return .None
+    }
+    let body = trimmed[hdr.len()..(trimmed.len() - ftr.len())].trim()
+    let .Some(der) = decode_base64_clean(body) else { return .None }
+    if der.len() < 64u64 {
+        return .None
+    }
+    .Some(move der)
+}
+
+@derive(Copy)
+priv struct DerTlv {
+    tag: u8
+    val_start: u64
+    val_end: u64
+    next_off: u64
+}
+
+priv fn read_der_tlv(data: [u8], pos: u64) -> Option<DerTlv> {
+    if pos + 2u64 > data.len() {
+        return .None
+    }
+    let tag = data[pos]
+    let len_byte = data[pos + 1u64]
+    let val_start = pos + 2u64
+    let length = 0u64
+    if (len_byte & 0x80u8) == 0u8 {
+        length = len_byte.to_u64()
+    } else {
+        let num_octets = (len_byte & 0x7Fu8).to_u64()
+        if num_octets == 0u64 || num_octets > 4u64 || val_start + num_octets > data.len() {
+            return .None
+        }
+        for i in 0u64..num_octets {
+            length = (length << 8u64) | data[val_start + i].to_u64()
+        }
+        val_start = val_start + num_octets
+    }
+    if val_start > data.len() || length > data.len() - val_start {
+        return .None
+    }
+    .Some(DerTlv {
+        tag
+        val_start
+        val_end: val_start + length
+        next_off: val_start + length
+    })
+}
+
+/// Unsigned big-endian bytes stripped of leading 0x00 sign padding.
+priv fn der_integer_magnitude(data: [u8], start: u64, end: u64) -> Option<Vec<u8>> {
+    if start >= end {
+        return .None
+    }
+    // Negative ASN.1 INTEGER not valid for RSA key components.
+    if (data[start] & 0x80u8) != 0u8 {
+        return .None
+    }
+    let cur = start
+    while cur + 1u64 < end && data[cur] == 0u8 {
+        cur = cur + 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(end - cur)
+    out.push_bytes(data[cur..end])
+    .Some(move out)
+}
+
+pub struct RsaPrivateKey {
+    pub n: Vec<u8>
+    pub e: Vec<u8>
+    pub d: Vec<u8>
+    pub p: Vec<u8>
+    pub q: Vec<u8>
+    pub dp: Vec<u8>
+    pub dq: Vec<u8>
+    pub qinv: Vec<u8>
+}
+
+/// Parses an unencrypted PKCS#8 DER `PrivateKeyInfo` wrapping an `RSAPrivateKey` (RFC 5958 / 8017).
+pub fn parse_pkcs8_rsa_private_key(der: [u8]) -> Option<RsaPrivateKey> {
+    let .Some(outer) = read_der_tlv(der, 0u64) else { return .None }
+    if outer.tag != 0x30u8 { return .None }
+    let p0 = outer.val_start
+
+    // version INTEGER (0)
+    let .Some(ver) = read_der_tlv(der, p0) else { return .None }
+    if ver.tag != 0x02u8 || ver.val_end <= ver.val_start || der[ver.val_start] != 0u8 { return .None }
+
+    // privateKeyAlgorithm SEQUENCE { OID 1.2.840.113549.1.1.1, ... }
+    let .Some(alg) = read_der_tlv(der, ver.next_off) else { return .None }
+    if alg.tag != 0x30u8 { return .None }
+    let .Some(oid) = read_der_tlv(der, alg.val_start) else { return .None }
+    let rsa_oid: [u8; 9] = [0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x01u8]
+    if oid.tag != 0x06u8 || !std.bytes.eq(der[oid.val_start..oid.val_end], rsa_oid) { return .None }
+
+    // privateKey OCTET STRING containing RSAPrivateKey SEQUENCE
+    let .Some(pk_oct) = read_der_tlv(der, alg.next_off) else { return .None }
+    if pk_oct.tag != 0x04u8 { return .None }
+    let inner = der[pk_oct.val_start..pk_oct.val_end]
+
+    let .Some(rsa_seq) = read_der_tlv(inner, 0u64) else { return .None }
+    if rsa_seq.tag != 0x30u8 { return .None }
+    let cur = rsa_seq.val_start
+
+    // RSAPrivateKey ::= SEQUENCE { version, n, e, d, p, q, dP, dQ, qInv }
+    let .Some(rver) = read_der_tlv(inner, cur) else { return .None }
+    if rver.tag != 0x02u8 { return .None }
+
+    let .Some(t_n) = read_der_tlv(inner, rver.next_off) else { return .None }
+    let .Some(t_e) = read_der_tlv(inner, t_n.next_off) else { return .None }
+    let .Some(t_d) = read_der_tlv(inner, t_e.next_off) else { return .None }
+    if t_n.tag != 0x02u8 || t_e.tag != 0x02u8 || t_d.tag != 0x02u8 { return .None }
+
+    let .Some(n_b) = der_integer_magnitude(inner, t_n.val_start, t_n.val_end) else { return .None }
+    let .Some(e_b) = der_integer_magnitude(inner, t_e.val_start, t_e.val_end) else { return .None }
+    let .Some(d_b) = der_integer_magnitude(inner, t_d.val_start, t_d.val_end) else { return .None }
+    if n_b.len() < 64u64 || n_b.len() > 512u64 { return .None }
+
+    let p_b: Vec<u8> = []
+    let q_b: Vec<u8> = []
+    let dp_b: Vec<u8> = []
+    let dq_b: Vec<u8> = []
+    let qinv_b: Vec<u8> = []
+
+    if t_d.next_off < rsa_seq.val_end {
+        if read_der_tlv(inner, t_d.next_off) is .Some(t_p) {
+            if read_der_tlv(inner, t_p.next_off) is .Some(t_q) {
+                if read_der_tlv(inner, t_q.next_off) is .Some(t_dp) {
+                    if read_der_tlv(inner, t_dp.next_off) is .Some(t_dq) {
+                        if read_der_tlv(inner, t_dq.next_off) is .Some(t_qi) {
+                            if t_p.tag == 0x02u8 && t_q.tag == 0x02u8 && t_dp.tag == 0x02u8
+                                && t_dq.tag == 0x02u8 && t_qi.tag == 0x02u8
+                            {
+                                p_b = der_integer_magnitude(inner, t_p.val_start, t_p.val_end) ?? []
+                                q_b = der_integer_magnitude(inner, t_q.val_start, t_q.val_end) ?? []
+                                dp_b = der_integer_magnitude(inner, t_dp.val_start, t_dp.val_end) ?? []
+                                dq_b = der_integer_magnitude(inner, t_dq.val_start, t_dq.val_end) ?? []
+                                qinv_b = der_integer_magnitude(inner, t_qi.val_start, t_qi.val_end) ?? []
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Some(RsaPrivateKey {
+        n: move n_b
+        e: move e_b
+        d: move d_b
+        p: move p_b
+        q: move q_b
+        dp: move dp_b
+        dq: move dq_b
+        qinv: move qinv_b
+    })
+}
+
+// --- Compact unsigned BigInt (little-endian base 2^32 limbs) for RS256 signing ---
+
+priv fn bi_trim(mut a: Vec<u32>) {
+    while a.len() > 0u64 && a[a.len() - 1u64] == 0u32 {
+        let _ = try { a.pop()? } catch { std.NotFound => 0u32 }
+    }
+}
+
+priv fn bi_from_be_bytes(bytes: [u8]) -> Vec<u32> {
+    let n = bytes.len()
+    let limbs_len = (n + 3u64) / 4u64
+    let limbs: Vec<u32> = Vec.filled(limbs_len, 0u32)
+    for i in 0u64..n {
+        let rev = n - 1u64 - i
+        let li = rev / 4u64
+        let shift = ((rev % 4u64) * 8u64).to_u32()
+        limbs[li] = limbs[li] | (bytes[i].to_u32() << shift)
+    }
+    bi_trim(mut limbs)
+    limbs
+}
+
+priv fn bi_to_be_bytes(a: [u32], out_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    for i in 0u64..out_len {
+        let rev = out_len - 1u64 - i
+        let li = rev / 4u64
+        if li < a.len() {
+            let shift = ((rev % 4u64) * 8u64).to_u32()
+            out[i] = ((a[li] >> shift) & 0xFFu32).to_u8()
+        }
+    }
+    out
+}
+
+priv fn bi_cmp(a: [u32], b: [u32]) -> i32 {
+    let al = a.len()
+    while al > 0u64 && a[al - 1u64] == 0u32 { al = al - 1u64 }
+    let bl = b.len()
+    while bl > 0u64 && b[bl - 1u64] == 0u32 { bl = bl - 1u64 }
+    if al < bl { return -1i32 }
+    if al > bl { return 1i32 }
+    let i = al
+    while i > 0u64 {
+        i = i - 1u64
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    0i32
+}
+
+priv fn bi_add(a: [u32], b: [u32]) -> Vec<u32> {
+    let n = std.num.max<u64>(a.len(), b.len())
+    let out: Vec<u32> = Vec.with_capacity(n + 1u64)
+    let carry = 0u64
+    for i in 0u64..n {
+        let av = if i < a.len() { a[i].to_u64() } else { 0u64 }
+        let bv = if i < b.len() { b[i].to_u64() } else { 0u64 }
+        let s = av + bv + carry
+        out.push((s & 0xFFFF_FFFFu64).to_u32())
+        carry = s >> 32u64
+    }
+    if carry > 0u64 {
+        out.push(carry.to_u32())
+    }
+    bi_trim(mut out)
+    out
+}
+
+priv fn bi_sub(a: [u32], b: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(a.len())
+    let borrow = 0u64
+    for i in 0u64..a.len() {
+        let av = a[i].to_u64()
+        let bv = (if i < b.len() { b[i].to_u64() } else { 0u64 }) + borrow
+        if av >= bv {
+            out.push((av - bv).to_u32())
+            borrow = 0u64
+        } else {
+            out.push(((av + 0x1_0000_0000u64) - bv).to_u32())
+            borrow = 1u64
+        }
+    }
+    bi_trim(mut out)
+    out
+}
+
+priv fn bi_mul(a: [u32], b: [u32]) -> Vec<u32> {
+    if a.is_empty() || b.is_empty() {
+        return []
+    }
+    let out: Vec<u32> = Vec.filled(a.len() + b.len(), 0u32)
+    for i in 0u64..a.len() {
+        let av = a[i].to_u64()
+        let carry = 0u64
+        for j in 0u64..b.len() {
+            let prod = out[i + j].to_u64() + av * b[j].to_u64() + carry
+            out[i + j] = (prod & 0xFFFF_FFFFu64).to_u32()
+            carry = prod >> 32u64
+        }
+        out[i + b.len()] = (out[i + b.len()].to_u64() + carry).to_u32()
+    }
+    bi_trim(mut out)
+    out
+}
+
+priv fn bi_bit_len(a: [u32]) -> u64 {
+    let n = a.len()
+    while n > 0u64 && a[n - 1u64] == 0u32 { n = n - 1u64 }
+    if n == 0u64 { return 0u64 }
+    let top = a[n - 1u64]
+    let bits = 0u64
+    let v = top
+    while v > 0u32 {
+        bits = bits + 1u64
+        v = v >> 1u32
+    }
+    (n - 1u64) * 32u64 + bits
+}
+
+priv fn bi_get_bit(a: [u32], bit_idx: u64) -> bool {
+    let li = bit_idx / 32u64
+    if li >= a.len() { return false }
+    let bi = (bit_idx % 32u64).to_u32()
+    ((a[li] >> bi) & 1u32) != 0u32
+}
+
+priv fn bi_shl1_add_bit(mut a: Vec<u32>, bit: bool) {
+    let carry = if bit { 1u32 } else { 0u32 }
+    for i in 0u64..a.len() {
+        let v = a[i]
+        let next_carry = v >> 31u32
+        a[i] = (v << 1u32) | carry
+        carry = next_carry
+    }
+    if carry != 0u32 {
+        a.push(carry)
+    }
+}
+
+priv fn bi_mod(a: [u32], m: [u32]) -> Vec<u32> {
+    if bi_cmp(a, m) < 0i32 {
+        let cp: Vec<u32> = Vec.with_capacity(a.len())
+        for x in a { cp.push(x) }
+        bi_trim(mut cp)
+        return cp
+    }
+    let rem: Vec<u32> = []
+    let bits = bi_bit_len(a)
+    let i = bits
+    while i > 0u64 {
+        i = i - 1u64
+        bi_shl1_add_bit(mut rem, bi_get_bit(a, i))
+        if bi_cmp(rem.view_of(), m) >= 0i32 {
+            rem = bi_sub(rem.view_of(), m)
+        }
+    }
+    bi_trim(mut rem)
+    rem
+}
+
+pub fn bi_mod_pow(base: [u32], exp: [u32], modulus: [u32]) -> Vec<u32> {
+    if modulus.is_empty() { return [] }
+    let result: Vec<u32> = [1u32]
+    let cur = bi_mod(base, modulus)
+    let bits = bi_bit_len(exp)
+    for i in 0u64..bits {
+        if bi_get_bit(exp, i) {
+            let prod = bi_mul(result.view_of(), cur.view_of())
+            result = bi_mod(prod.view_of(), modulus)
+        }
+        let sq = bi_mul(cur.view_of(), cur.view_of())
+        cur = bi_mod(sq.view_of(), modulus)
+    }
+    result
+}
+
+/// Computes an RFC 8017 RSASSA-PKCS1-v1_5-SHA256 signature over `message`.
+pub fn rsa_sign_pkcs1_v15_sha256(key: RsaPrivateKey, message: [u8]) -> Option<Vec<u8>> {
+    let k = key.n.len()
+    // SHA-256 DigestInfo DER prefix (19 bytes) + 32-byte digest = 51 bytes; need k >= 62
+    if k < 62u64 {
+        return .None
+    }
+    let digest = std.crypto.sha256(message)
+    let prefix: [u8; 19] = [
+        0x30u8, 0x31u8, 0x30u8, 0x0Du8, 0x06u8, 0x09u8, 0x60u8, 0x86u8, 0x48u8, 0x01u8,
+        0x65u8, 0x03u8, 0x04u8, 0x02u8, 0x01u8, 0x05u8, 0x00u8, 0x04u8, 0x20u8,
+    ]
+    let em: Vec<u8> = Vec.with_capacity(k)
+    em.push(0x00u8)
+    em.push(0x01u8)
+    let ps_len = k - 3u64 - 51u64
+    for _ in 0u64..ps_len {
+        em.push(0xFFu8)
+    }
+    em.push(0x00u8)
+    for b in prefix {
+        em.push(b)
+    }
+    for i in 0u64..32u64 {
+        em.push(digest[i])
+    }
+
+    let m_bi = bi_from_be_bytes(em.view_of())
+    let n_bi = bi_from_be_bytes(key.n.view_of())
+    let use_crt = !key.p.is_empty() && !key.q.is_empty() && !key.dp.is_empty()
+        && !key.dq.is_empty() && !key.qinv.is_empty()
+
+    let sig_bi: Vec<u32> = if use_crt {
+        let p_bi = bi_from_be_bytes(key.p.view_of())
+        let q_bi = bi_from_be_bytes(key.q.view_of())
+        let dp_bi = bi_from_be_bytes(key.dp.view_of())
+        let dq_bi = bi_from_be_bytes(key.dq.view_of())
+        let qi_bi = bi_from_be_bytes(key.qinv.view_of())
+
+        let s1 = bi_mod_pow(m_bi.view_of(), dp_bi.view_of(), p_bi.view_of())
+        let s2 = bi_mod_pow(m_bi.view_of(), dq_bi.view_of(), q_bi.view_of())
+        let s2_mod_p = bi_mod(s2.view_of(), p_bi.view_of())
+        let diff = if bi_cmp(s1.view_of(), s2_mod_p.view_of()) >= 0i32 {
+            bi_sub(s1.view_of(), s2_mod_p.view_of())
+        } else {
+            let s1_plus_p = bi_add(s1.view_of(), p_bi.view_of())
+            bi_sub(s1_plus_p.view_of(), s2_mod_p.view_of())
+        }
+        let qi_diff = bi_mul(qi_bi.view_of(), diff.view_of())
+        let h = bi_mod(qi_diff.view_of(), p_bi.view_of())
+        let qh = bi_mul(q_bi.view_of(), h.view_of())
+        let s_raw = bi_add(s2.view_of(), qh.view_of())
+        bi_mod(s_raw.view_of(), n_bi.view_of())
+    } else {
+        let d_bi = bi_from_be_bytes(key.d.view_of())
+        bi_mod_pow(m_bi.view_of(), d_bi.view_of(), n_bi.view_of())
+    }
+
+    .Some(bi_to_be_bytes(sig_bi.view_of(), k))
+}
+
+// =========================================================================
+// 6. Google Service Account JSON Parser & OAuth 2.0 Token Exchange
+// =========================================================================
+
+pub struct ParsedGoogleServiceAccount {
+    pub client_email: str
+    pub private_key_pem: str
+    pub rsa_key: RsaPrivateKey
+    pub project_id: Option<str>
+}
+
+/// Strictly parses and validates a Google Cloud service account JSON credential.
+/// Pins `token_uri` to `https://oauth2.googleapis.com/token` and validates the PKCS#8 RSA private key.
+pub fn parse_google_service_account_json(raw: str) -> Result<ParsedGoogleServiceAccount, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("missing_json")
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let is_obj = try { cur.kind()? == .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj {
+        return .Err("invalid_json")
+    }
+    if (try { cur.opt_str("type")? } catch { std.json.Bad { .. } => return .Err("invalid_type") }) is .Some(t) {
+        if t != "service_account" {
+            return .Err("invalid_type")
+        }
+    }
+    let email = (try { cur.opt_str("client_email")? } catch { std.json.Bad { .. } => return .Err("invalid_client_email") } ?? "").trim()
+    if email.is_empty() || !email.contains("@") || email.len() > 256u64 {
+        return .Err("invalid_client_email")
+    }
+    if (try { cur.opt_str("token_uri")? } catch { std.json.Bad { .. } => return .Err("invalid_token_uri") }) is .Some(uri) {
+        if uri.trim() != GOOGLE_OAUTH_TOKEN_URL {
+            return .Err("invalid_token_uri")
+        }
+    }
+    let pk_pem = try { cur.opt_str("private_key")? } catch { std.json.Bad { .. } => return .Err("invalid_private_key") } ?? ""
+    let .Some(der) = decode_pkcs8_pem(pk_pem) else {
+        return .Err("invalid_private_key")
+    }
+    let .Some(rsa_key) = parse_pkcs8_rsa_private_key(der.view_of()) else {
+        return .Err("invalid_private_key")
+    }
+    let pid_opt = try { cur.opt_str("project_id")? } catch { std.json.Bad { .. } => .None }
+    .Ok(ParsedGoogleServiceAccount {
+        client_email: move email
+        private_key_pem: move pk_pem
+        rsa_key: move rsa_key
+        project_id: move pid_opt
+    })
+}
+
+@derive(std.Json)
+priv struct JwtHeader {
+    alg: str
+    typ: str
+}
+
+@derive(std.Json)
+priv struct GoogleJwtClaims {
+    iss: str
+    scope: str
+    aud: str
+    iat: i64
+    exp: i64
+}
+
+/// Builds and signs a short-lived RS256 Google OAuth 2.0 JWT assertion.
+pub fn create_google_service_account_jwt(
+    acct: ParsedGoogleServiceAccount,
+    now_epoch_secs: i64,
+) -> Result<str, str> {
+    let hdr_json = std.json.encode(JwtHeader { alg: "RS256", typ: "JWT" })
+    let claims_json = std.json.encode(GoogleJwtClaims {
+        iss: acct.client_email.clone()
+        scope: GOOGLE_CLOUD_PLATFORM_SCOPE
+        aud: GOOGLE_OAUTH_TOKEN_URL
+        iat: now_epoch_secs
+        exp: now_epoch_secs + GOOGLE_TOKEN_LIFETIME_SECS
+    })
+    let hdr_b = std.bytes.of_str(hdr_json)
+    let claims_b = std.bytes.of_str(claims_json)
+    let signing_input = "${encode_base64_str(hdr_b.view_of(), .UrlNoPad)}.${encode_base64_str(claims_b.view_of(), .UrlNoPad)}"
+    let si_bytes = std.bytes.of_str(signing_input)
+    let .Some(sig) = rsa_sign_pkcs1_v15_sha256(acct.rsa_key, si_bytes.view_of()) else {
+        return .Err("jwt_sign_failed")
+    }
+    let sig_b64 = encode_base64_str(sig.view_of(), .UrlNoPad)
+    .Ok("$signing_input.$sig_b64")
+}
+
+@derive(Eq, Show)
+pub struct GoogleAccessTokenOutcome {
+    pub ok: bool
+    pub access_token: str
+    pub error_code: str
+    pub message: str
+    pub cached: bool
+}
+
+/// Exchanges a Google service account JSON credential for an OAuth 2.0 Bearer access token,
+/// reusing a valid cached token keyed by SHA-256 credential fingerprint when available.
+pub fn get_google_access_token(
+    store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
+    service_account_json: str,
+    now_epoch_ms: i64,
+) -> GoogleAccessTokenOutcome needs { http.Client } {
+    let acct = match parse_google_service_account_json(service_account_json) {
+        .Ok(a) => move a
+        .Err(_) => return GoogleAccessTokenOutcome {
+            ok: false
+            access_token: ""
+            error_code: "activation_missing"
+            message: "Google Cloud service account credentials are not configured."
+            cached: false
+        }
+    }
+
+    let fp_in = std.bytes.of_str("${acct.client_email}:${acct.private_key_pem}")
+    let fingerprint = prov_formats.sha256_hex(fp_in.view_of())
+
+    let cached_opt = std.sync.Shared.with_mutex<WebRuntimeState, Option<str>>(
+        store,
+        |mut st: WebRuntimeState| -> Option<str> {
+            match st.quota_store.google_tokens.lookup(fingerprint) {
+                .Some(tok) => if tok.expires_at_ms - GOOGLE_TOKEN_CACHE_MARGIN_MS > now_epoch_ms {
+                    .Some(tok.access_token.clone())
+                } else {
+                    .None
+                }
+                .None => .None
+            }
+        },
+    )
+    if cached_opt is .Some(cached_tok) {
+        return GoogleAccessTokenOutcome {
+            ok: true
+            access_token: move cached_tok
+            error_code: ""
+            message: ""
+            cached: true
+        }
+    }
+
+    let now_secs = now_epoch_ms / 1_000i64
+    let assertion = match create_google_service_account_jwt(acct, now_secs) {
+        .Ok(j) => move j
+        .Err(_) => return GoogleAccessTokenOutcome {
+            ok: false
+            access_token: ""
+            error_code: "activation_missing"
+            message: "Google Cloud service account signing key could not be loaded."
+            cached: false
+        }
+    }
+
+    let form_body = "grant_type=${url_form_encode_component("urn:ietf:params:oauth:grant-type:jwt-bearer")}&assertion=${url_form_encode_component(assertion)}"
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r = http.ClientRequest.post(GOOGLE_OAUTH_TOKEN_URL)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_header("Accept", "application/json")?
+            .with_text_body(form_body)
+            .with_timeout(client_timeout_ms(GOOGLE_TOKEN_DEADLINE_MS))
+            .with_max_response_bytes(GOOGLE_TOKEN_MAX_RESPONSE_BYTES)
+        .Ok(move r)
+    } catch {
+        err => .Err(err)
+    }
+    let .Ok(req) = req_res else {
+        return GoogleAccessTokenOutcome {
+            ok: false
+            access_token: ""
+            error_code: "network_error"
+            message: "Google authentication request could not be constructed."
+            cached: false
+        }
+    }
+
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => return GoogleAccessTokenOutcome {
+            ok: false
+            access_token: ""
+            error_code: "timeout"
+            message: "Google authentication did not respond within the deadline."
+            cached: false
+        }
+        http.ClientError.Request { kind: .Cancelled, .. } => return GoogleAccessTokenOutcome {
+            ok: false
+            access_token: ""
+            error_code: "cancelled"
+            message: "The check was cancelled."
+            cached: false
+        }
+        err => {
+            let _ = err
+            return GoogleAccessTokenOutcome {
+                ok: false
+                access_token: ""
+                error_code: "network_error"
+                message: "Google authentication could not be reached."
+                cached: false
+            }
+        }
+    }
+
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        return GoogleAccessTokenOutcome {
+            ok: false
+            access_token: ""
+            error_code: "access_denied"
+            message: "Google authentication returned an unexpected redirect."
+            cached: false
+        }
+    }
+    if !resp.is_ok() {
+        return GoogleAccessTokenOutcome {
+            ok: false
+            access_token: ""
+            error_code: "access_denied"
+            message: "Google authentication rejected the service account credential."
+            cached: false
+        }
+    }
+
+    let cur = std.json.Cursor.new(resp.bytes())
+    let access_tok = (try { cur.opt_str("access_token")? } catch { std.json.Bad { .. } => .None } ?? "").trim()
+    if access_tok.is_empty() {
+        return GoogleAccessTokenOutcome {
+            ok: false
+            access_token: ""
+            error_code: "access_denied"
+            message: "Google authentication did not return an access token."
+            cached: false
+        }
+    }
+    let exp_in_f = try { cur.opt_f64("expires_in")? } catch { std.json.Bad { .. } => .None } ?? 3600.0
+    let exp_secs = if exp_in_f > 0.0 && exp_in_f < 3600.0 {
+        std.f64.round(exp_in_f).to_i64()
+    } else {
+        GOOGLE_TOKEN_LIFETIME_SECS
+    }
+    let expires_at_ms = now_epoch_ms + exp_secs * 1_000i64
+
+    std.sync.Shared.with_mutex<WebRuntimeState, ()>(store, |mut st: WebRuntimeState| {
+        if st.quota_store.google_tokens.len() >= GOOGLE_TOKEN_CACHE_MAX {
+            let ks = st.quota_store.google_tokens.keys_view()
+            if !ks.is_empty() {
+                let oldest = ks[0u64].clone()
+                let _ = st.quota_store.google_tokens.remove(oldest)
+            }
+        }
+        st.quota_store.google_tokens.insert(
+            fingerprint.clone(),
+            CachedGoogleToken { access_token: access_tok.clone(), expires_at_ms },
+        )
+    })
+
+    GoogleAccessTokenOutcome {
+        ok: true
+        access_token: move access_tok
+        error_code: ""
+        message: ""
+        cached: false
+    }
+}
+
+// =========================================================================
+// 7. OpenAI Content Provenance Adapter (`POST /v1/content_provenance_checks`)
+// =========================================================================
+
+pub struct RemoteProviderOutcome {
+    pub ok: bool
+    pub http_status: Option<u16> = .None
+    pub findings: Vec<prov_types.Finding> = []
+    pub limitations: Vec<str> = []
+    pub error_code: Option<str> = .None
+    pub message: str = ""
+    pub retry_after_ms: Option<u64> = .None
+}
+
+priv fn parse_retry_after_ms(hdr: Option<str>) -> Option<u64> {
+    let .Some(s) = hdr else { return .None }
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try {
+        let secs = std.num.parse_u64(t)?
+        if secs == 0u64 { return Option.None }
+        let ms = std.num.min<u64>(secs * 1_000u64, MAX_RETRY_AFTER_MS)
+        Option.Some(ms)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None
+    }
+}
+
+priv fn openai_supported_ext(media_type: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(media_type.trim())
+    if low == "image/jpeg" { return .Some("jpg") }
+    if low == "image/png" { return .Some("png") }
+    if low == "image/webp" { return .Some("webp") }
+    .None
+}
+
+priv fn normalise_technique(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = raw
+    for i in 0u64..b.len() {
+        if out.len() >= 32u64 { break }
+        let c = b[i]
+        let lc = if c >= 0x41u8 && c <= 0x5Au8 { c + 32u8 } else { c }
+        let ok = (lc >= 0x61u8 && lc <= 0x7Au8) || (lc >= 0x30u8 && lc <= 0x39u8)
+            || lc == 0x5Fu8 || lc == 0x2Du8
+        if ok { out.push_byte(lc) }
+    }
+    if out.is_empty() { return "unknown" }
+    try { out.to_str()? } catch { std.Malformed { .. } => "unknown" }
+}
+
+priv fn read_openai_opt_str(cur: std.json.Cursor, key: str, max_len: u64) -> Result<Option<str>, str> {
+    let opt = try { cur.opt_str(key)? } catch { std.json.Bad { .. } => return .Err("bad_field") }
+    match opt {
+        .Some(s) => if s.len() > max_len { .Err("too_long") } else { .Ok(.Some(s)) }
+        .None => .Ok(.None)
+    }
+}
+
+/// Maps a documented OpenAI `content_provenance_check` JSON payload into normalised findings.
+pub fn map_openai_provenance_response(body: [u8]) -> RemoteProviderOutcome {
+    let cur = std.json.Cursor.new(body)
+    let is_obj = try { cur.kind()? == .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj {
+        return RemoteProviderOutcome {
+            ok: false
+            http_status: .Some(200u16)
+            error_code: .Some("malformed_response")
+            message: "The provider response was not an object."
+        }
+    }
+    let obj_type = try { cur.opt_str("object")? } catch { std.json.Bad { .. } => .None } ?? ""
+    if obj_type != "content_provenance_check" {
+        return RemoteProviderOutcome {
+            ok: false
+            http_status: .Some(200u16)
+            error_code: .Some("malformed_response")
+            message: "The provider response had an unexpected object type."
+        }
+    }
+    let created_ok = try {
+        match cur.opt_f64("created_at")? {
+            .Some(v) => std.f64.is_finite(v)
+            .None => false
+        }
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !created_ok {
+        return RemoteProviderOutcome {
+            ok: false
+            http_status: .Some(200u16)
+            error_code: .Some("malformed_response")
+            message: "The provider response had an invalid creation time."
+        }
+    }
+
+    let res_field_opt = try { cur.opt_field("results")? } catch { std.json.Bad { .. } => .None }
+    let .Some(res_cur) = res_field_opt else {
+        return RemoteProviderOutcome {
+            ok: false
+            http_status: .Some(200u16)
+            error_code: .Some("malformed_response")
+            message: "The provider response had an invalid results list."
+        }
+    }
+    let is_arr = try { res_cur.kind()? == .Array } catch { std.json.Bad { .. } => false }
+    if !is_arr {
+        return RemoteProviderOutcome {
+            ok: false
+            http_status: .Some(200u16)
+            error_code: .Some("malformed_response")
+            message: "The provider response had an invalid results list."
+        }
+    }
+
+    let findings: Vec<prov_types.Finding> = []
+    let extra_notes: Vec<str> = []
+    let count = 0u64
+
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try {
+            res_cur.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return RemoteProviderOutcome {
+                ok: false
+                http_status: .Some(200u16)
+                error_code: .Some("malformed_response")
+                message: "The provider response contained a malformed result entry."
+            }
+        }
+        let .Some(entry) = elem_opt else { break }
+        count = count + 1u64
+        if count > MAX_PROVIDER_RESULTS {
+            return RemoteProviderOutcome {
+                ok: false
+                http_status: .Some(200u16)
+                error_code: .Some("malformed_response")
+                message: "The provider response exceeded maximum result count."
+            }
+        }
+        let entry_is_obj = try { entry.kind()? == .Object } catch { std.json.Bad { .. } => false }
+        if !entry_is_obj {
+            return RemoteProviderOutcome {
+                ok: false
+                http_status: .Some(200u16)
+                error_code: .Some("malformed_response")
+                message: "The provider response contained a non-object result entry."
+            }
+        }
+
+        let etype = try { entry.opt_str("type")? } catch { std.json.Bad { .. } => .None } ?? ""
+        let outcome_raw = try { entry.opt_str("outcome")? } catch { std.json.Bad { .. } => .None } ?? ""
+        let (det, rec): (prov_types.Detection, bool) = if outcome_raw == "detected" {
+            (.Detected, true)
+        } else if outcome_raw == "not_detected" {
+            (.NotDetected, true)
+        } else {
+            (.Inconclusive, false)
+        }
+
+        if etype == "c2pa" {
+            let .Ok(issuer) = read_openai_opt_str(entry, "issuer", 256u64) else {
+                return RemoteProviderOutcome { ok: false, http_status: .Some(200u16), error_code: .Some("malformed_response"), message: "Malformed C2PA issuer field." }
+            }
+            let .Ok(model) = read_openai_opt_str(entry, "model", 128u64) else {
+                return RemoteProviderOutcome { ok: false, http_status: .Some(200u16), error_code: .Some("malformed_response"), message: "Malformed C2PA model field." }
+            }
+            let .Ok(gen_at) = read_openai_opt_str(entry, "generated_at", 64u64) else {
+                return RemoteProviderOutcome { ok: false, http_status: .Some(200u16), error_code: .Some("malformed_response"), message: "Malformed C2PA timestamp field." }
+            }
+            let vs_opt = try { entry.opt_str("validation_state")? } catch { std.json.Bad { .. } => {
+                return RemoteProviderOutcome { ok: false, http_status: .Some(200u16), error_code: .Some("malformed_response"), message: "Malformed C2PA validation_state." }
+            } }
+            let val: prov_types.CredentialValidation = match vs_opt {
+                .Some("trusted") => .Trusted
+                .Some("valid") => .ValidUntrusted
+                .Some("invalid") => .Invalid
+                .Some("not_present") => .NotPresent
+                .Some(_) => {
+                    extra_notes.push("An unrecognised C2PA validation state was reported.")
+                    .Incomplete
+                }
+                .None => {
+                    extra_notes.push("The C2PA result did not include a validation state.")
+                    .Incomplete
+                }
+            }
+            if !rec {
+                extra_notes.push("An unrecognised result outcome was reported as inconclusive.")
+            }
+            let ai_rel = det == .Detected
+            let summary = if det == .Detected && val == .Trusted {
+                "OpenAI reports AI-generation Content Credentials (trusted)."
+            } else if det == .Detected && val == .ValidUntrusted {
+                "OpenAI reports AI-generation Content Credentials (valid; signer trust not established)."
+            } else if det == .Detected {
+                "OpenAI reports AI-generation Content Credentials."
+            } else if det == .NotDetected {
+                "OpenAI found no OpenAI-issued C2PA AI-generation credentials."
+            } else {
+                "OpenAI returned a C2PA result this app does not recognise."
+            }
+            findings.push(prov_types.Finding {
+                kind: .C2pa
+                technique: "c2pa"
+                detection: det
+                validation: val
+                scope: if ai_rel { .Generation } else { .Unknown }
+                ai_related: ai_rel
+                issuer: move issuer
+                model: move model
+                generated_at: move gen_at
+                field_path: .None
+                summary: move summary
+            })
+        } else if etype == "synthid" {
+            let .Ok(issuer) = read_openai_opt_str(entry, "issuer", 256u64) else {
+                return RemoteProviderOutcome { ok: false, http_status: .Some(200u16), error_code: .Some("malformed_response"), message: "Malformed SynthID issuer field." }
+            }
+            let .Ok(model) = read_openai_opt_str(entry, "model", 128u64) else {
+                return RemoteProviderOutcome { ok: false, http_status: .Some(200u16), error_code: .Some("malformed_response"), message: "Malformed SynthID model field." }
+            }
+            let .Ok(gen_at) = read_openai_opt_str(entry, "generated_at", 64u64) else {
+                return RemoteProviderOutcome { ok: false, http_status: .Some(200u16), error_code: .Some("malformed_response"), message: "Malformed SynthID timestamp field." }
+            }
+            if !rec {
+                extra_notes.push("An unrecognised result outcome was reported as inconclusive.")
+            }
+            let ai_rel = det == .Detected
+            let summary = if det == .Detected {
+                "OpenAI's SynthID watermark was detected."
+            } else if det == .NotDetected {
+                "OpenAI did not detect its SynthID watermark."
+            } else {
+                "OpenAI returned a SynthID result this app does not recognise."
+            }
+            findings.push(prov_types.Finding {
+                kind: .Watermark
+                technique: "synthid"
+                detection: det
+                validation: .NotApplicable
+                scope: if ai_rel { .Generation } else { .Unknown }
+                ai_related: ai_rel
+                issuer: move issuer
+                model: move model
+                generated_at: move gen_at
+                field_path: .None
+                summary: move summary
+            })
+        } else {
+            extra_notes.push("An unrecognised result type was reported as inconclusive.")
+            findings.push(prov_types.Finding {
+                kind: .Unknown
+                technique: normalise_technique(etype)
+                detection: det
+                validation: .Incomplete
+                scope: .Unknown
+                ai_related: false
+                issuer: .None
+                model: .None
+                generated_at: .None
+                field_path: .None
+                summary: "OpenAI returned a result type this app does not recognise."
+            })
+        }
+    }
+
+    let lims: Vec<str> = [
+        "The provider only reports its own signals; it does not detect other providers' provenance or watermarks."
+        "A not-detected result does not prove the image is human-made or unmodified."
+    ]
+    for n in extra_notes {
+        if !lims.contains(n) {
+            lims.push(n.clone())
+        }
+    }
+    RemoteProviderOutcome {
+        ok: true
+        http_status: .Some(200u16)
+        findings: move findings
+        limitations: move lims
+    }
+}
+
+/// Sends exact original image bytes to OpenAI Content Provenance (`POST /v1/content_provenance_checks`).
+pub fn run_openai_provenance_check(
+    api_key: str,
+    bytes: [u8],
+    media_type: str,
+) -> RemoteProviderOutcome needs { http.Client } {
+    let key = api_key.trim()
+    if key.is_empty() {
+        return RemoteProviderOutcome {
+            ok: false
+            error_code: .Some("activation_missing")
+            message: "OpenAI API credential is not configured."
+        }
+    }
+    let .Some(ext) = openai_supported_ext(media_type) else {
+        return RemoteProviderOutcome {
+            ok: false
+            error_code: .Some("invalid_input")
+            message: "The image format is not supported by OpenAI Content Provenance."
+        }
+    }
+    if bytes.is_empty() || bytes.len() > prov_types.MAX_BYTES {
+        return RemoteProviderOutcome {
+            ok: false
+            error_code: .Some("invalid_input")
+            message: "The image size is outside OpenAI adapter bounds."
+        }
+    }
+
+    let boundary = "----BloodOpenAIProvenanceCheckBoundary9f2a"
+    let mp = std.bytes.Bytes.with_capacity(bytes.len() + 256u64)
+    mp.push_str("--")
+    mp.push_str(boundary)
+    mp.push_str("\r\nContent-Disposition: form-data; name=\"file\"; filename=\"image.")
+    mp.push_str(ext)
+    mp.push_str("\"\r\nContent-Type: ")
+    mp.push_str(media_type)
+    mp.push_str("\r\n\r\n")
+    mp.push_bytes(bytes)
+    mp.push_str("\r\n--")
+    mp.push_str(boundary)
+    mp.push_str("--\r\n")
+    let mp_vec = mp.into_vec()
+
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r = http.ClientRequest.post(OPENAI_PROVENANCE_URL)
+            .with_bearer(key)?
+            .with_header("Content-Type", "multipart/form-data; boundary=$boundary")?
+            .with_header("Accept", "application/json")?
+            .with_bytes_body(move mp_vec)
+            .with_timeout(client_timeout_ms(OPENAI_ADAPTER_DEADLINE_MS))
+            .with_max_response_bytes(OPENAI_MAX_RESPONSE_BYTES)
+        .Ok(move r)
+    } catch {
+        err => .Err(err)
+    }
+    let .Ok(req) = req_res else {
+        return RemoteProviderOutcome {
+            ok: false
+            error_code: .Some("activation_missing")
+            message: "OpenAI credential header format is invalid."
+        }
+    }
+
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => return RemoteProviderOutcome {
+            ok: false
+            error_code: .Some("timeout")
+            message: "OpenAI did not respond within the deadline."
+        }
+        http.ClientError.Request { kind: .Cancelled, .. } => return RemoteProviderOutcome {
+            ok: false
+            error_code: .Some("cancelled")
+            message: "The check was cancelled."
+        }
+        err => {
+            let _ = err
+            return RemoteProviderOutcome {
+                ok: false
+                error_code: .Some("network_error")
+                message: "OpenAI could not be reached."
+            }
+        }
+    }
+
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        return RemoteProviderOutcome {
+            ok: false
+            http_status: .Some(resp.status)
+            error_code: .Some("provider_error")
+            message: "OpenAI returned an unexpected redirect."
+        }
+    }
+    if !resp.is_ok() {
+        let (ec, msg): (str, str) = if resp.status == 400u16 || resp.status == 415u16 || resp.status == 422u16 {
+            ("invalid_input", "OpenAI rejected the image as malformed or unsupported.")
+        } else if resp.status == 401u16 || resp.status == 403u16 || resp.status == 404u16 {
+            ("access_denied", "OpenAI denied access to Content Provenance checks.")
+        } else if resp.status == 429u16 {
+            ("rate_limited", "OpenAI rate limit or quota was reached; retry later with fresh consent.")
+        } else if resp.status == 504u16 {
+            ("timeout", "OpenAI timed out while processing the image.")
+        } else {
+            ("provider_error", "OpenAI reported a temporary server error.")
+        }
+        return RemoteProviderOutcome {
+            ok: false
+            http_status: .Some(resp.status)
+            error_code: .Some(ec)
+            message: msg
+            retry_after_ms: if resp.status == 429u16 { parse_retry_after_ms(resp.header("retry-after")) } else { .None }
+        }
+    }
+
+    let mapped = map_openai_provenance_response(resp.bytes())
+    mapped.http_status = .Some(resp.status)
+    mapped
+}
+
+// =========================================================================
+// 8. Google Cloud Verify AI Adapter (`ai-content-detection:detectContent`)
+// =========================================================================
+
+/// Builds the pinned Verify AI REST URL for validated `project_id` and `location`.
+pub fn build_google_verify_ai_url(project_id: str, location: str) -> Option<str> {
+    let pid = project_id.trim()
+    let loc = location.trim()
+    if !is_valid_gcp_project_id(pid) || !is_valid_gcp_location(loc) {
+        return .None
+    }
+    let origin = if loc == "global" {
+        GOOGLE_VERIFY_AI_ORIGIN
+    } else {
+        "https://$loc-aiplatform.googleapis.com"
+    }
+    .Some("$origin/v1/projects/$pid/locations/$loc/publishers/google/models/$GOOGLE_VERIFY_AI_MODEL:detectContent")
+}
+
+@derive(std.Json)
+priv struct GoogleInlineData {
+    mimeType: str
+    data: str
+}
+
+@derive(std.Json)
+priv struct GoogleContentPart {
+    inlineData: GoogleInlineData
+}
+
+@derive(std.Json)
+priv struct GoogleContentWrap {
+    parts: Vec<GoogleContentPart>
+}
+
+@derive(std.Json)
+priv struct GoogleDetectRequest {
+    content: GoogleContentWrap
+}
+
+priv fn read_opt_str_array(cur: std.json.Cursor, key: str, max_items: u64, max_len: u64) -> Result<Vec<str>, str> {
+    let f_opt = try { cur.opt_field(key)? } catch { std.json.Bad { .. } => return .Err("bad_array") }
+    let .Some(arr) = f_opt else { return .Ok([]) }
+    let is_arr = try { arr.kind()? == .Array } catch { std.json.Bad { .. } => false }
+    if !is_arr { return .Err("not_array") }
+    let out: Vec<str> = []
+    loop {
+        let el_opt = try { arr.next_elem()? } catch { std.json.Bad { .. } => return .Err("bad_elem") }
+        let .Some(el) = el_opt else { break }
+        if out.len() >= max_items { return .Err("too_many") }
+        let s = try { el.as_str()? } catch { std.json.Bad { .. } => return .Err("not_str") }
+        if s.len() > max_len { return .Err("too_long") }
+        out.push(move s)
+    }
+    .Ok(move out)
+}
+
+/// Maps a Google Cloud Verify AI `:detectContent` response conservatively:
+/// - `aiGeneratedLikelihood` -> `kind: .Unknown`, `validation: .NotApplicable` (statistical clue, never proof).
+/// - `c2pa[].outcome == "VALID_MANIFEST"` -> `validation: .ValidUntrusted` (issuing CA not exposed).
+/// - Never promotes `claimGenerator` to `issuer`.
+pub fn map_google_verify_ai_response(body: [u8]) -> RemoteProviderOutcome {
+    let cur = std.json.Cursor.new(body)
+    let is_obj = try { cur.kind()? == .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj {
+        return RemoteProviderOutcome {
+            ok: false
+            http_status: .Some(200u16)
+            error_code: .Some("malformed_response")
+            message: "Google Verify AI returned a non-object response."
+        }
+    }
+
+    let findings: Vec<prov_types.Finding> = []
+    let extra_notes: Vec<str> = []
+    let model_version = try { cur.opt_str("modelVersion")? } catch { std.json.Bad { .. } => .None }
+
+    if (try { cur.opt_str("aiGeneratedLikelihood")? } catch { std.json.Bad { .. } => .None }) is .Some(lh) {
+        let (det, scope, ai_rel, fp, summary): (prov_types.Detection, prov_types.FindingScope, bool, str, str) = if lh == "VERY_HIGH" {
+            (.Detected, .Generation, true, "aiGeneratedLikelihood:VERY_HIGH", "Google Verify AI reported a very high statistical AI-generation likelihood (VERY_HIGH). Statistical signal — not cryptographic proof.")
+        } else if lh == "HIGH" {
+            (.Detected, .Generation, true, "aiGeneratedLikelihood:HIGH", "Google Verify AI reported a high statistical AI-generation likelihood (HIGH). Statistical signal — not cryptographic proof.")
+        } else if lh == "MEDIUM" {
+            (.Detected, .Unknown, true, "aiGeneratedLikelihood:MEDIUM", "Google Verify AI reported a moderate/ambiguous AI-generation likelihood (MEDIUM), which can occur with partial AI edits, 3D/digital art, or heavy re-encoding.")
+        } else if lh == "LOW" {
+            (.NotDetected, .Unknown, false, "aiGeneratedLikelihood:LOW", "Google Verify AI reported a weak statistical AI-generation signal (LOW). Does not prove human authorship.")
+        } else if lh == "VERY_LOW" {
+            (.NotDetected, .Unknown, false, "aiGeneratedLikelihood:VERY_LOW", "Google Verify AI reported minimal to no statistical AI-generation signal (VERY_LOW). Does not prove human authorship.")
+        } else if lh == "AI_GENERATED_LIKELIHOOD_UNSPECIFIED" {
+            extra_notes.push("Google Verify AI returned AI_GENERATED_LIKELIHOOD_UNSPECIFIED.")
+            (.Inconclusive, .Unknown, false, "aiGeneratedLikelihood:AI_GENERATED_LIKELIHOOD_UNSPECIFIED", "Google Verify AI did not return a statistical AI-generation likelihood level.")
+        } else {
+            extra_notes.push("An unrecognised Verify AI likelihood level was reported as inconclusive.")
+            (.Inconclusive, .Unknown, false, "aiGeneratedLikelihood:unrecognised", "Google Verify AI returned an unrecognised likelihood level.")
+        }
+        findings.push(prov_types.Finding {
+            kind: .Unknown
+            technique: GOOGLE_VERIFY_AI_TECHNIQUE
+            detection: det
+            validation: .NotApplicable
+            scope
+            ai_related: ai_rel
+            issuer: .Some("Google Cloud Verify AI")
+            model: model_version.clone()
+            generated_at: .None
+            field_path: .Some(fp)
+            summary
+        })
+    }
+
+    if (try { cur.opt_field("c2pa")? } catch { std.json.Bad { .. } => .None }) is .Some(c2pa_arr) {
+        let c2pa_iter = c2pa_arr
+        let is_arr = try { c2pa_iter.kind()? == .Array } catch { std.json.Bad { .. } => false }
+        if !is_arr {
+            return RemoteProviderOutcome {
+                ok: false
+                http_status: .Some(200u16)
+                error_code: .Some("malformed_response")
+                message: "Google Verify AI returned a malformed c2pa list."
+            }
+        }
+        let count = 0u64
+        loop {
+            let el_opt = try { c2pa_iter.next_elem()? } catch { std.json.Bad { .. } => {
+                return RemoteProviderOutcome { ok: false, http_status: .Some(200u16), error_code: .Some("malformed_response"), message: "Malformed c2pa element." }
+            } }
+            let .Some(entry) = el_opt else { break }
+            count = count + 1u64
+            if count > MAX_PROVIDER_RESULTS {
+                return RemoteProviderOutcome { ok: false, http_status: .Some(200u16), error_code: .Some("malformed_response"), message: "Too many c2pa entries." }
+            }
+            let outcome = try { entry.opt_str("outcome")? } catch { std.json.Bad { .. } => .None } ?? ""
+            if outcome.is_empty() {
+                return RemoteProviderOutcome { ok: false, http_status: .Some(200u16), error_code: .Some("malformed_response"), message: "Missing c2pa outcome." }
+            }
+            if outcome == "NOT_DETECTED" {
+                findings.push(prov_types.Finding {
+                    kind: .C2pa
+                    technique: "c2pa"
+                    detection: .NotDetected
+                    validation: .NotPresent
+                    scope: .Unknown
+                    ai_related: false
+                    summary: "Google Verify AI found no C2PA Content Credentials manifest."
+                })
+            } else if outcome == "INVALID_MANIFEST" {
+                findings.push(prov_types.Finding {
+                    kind: .C2pa
+                    technique: "c2pa"
+                    detection: .Detected
+                    validation: .Invalid
+                    scope: .Unknown
+                    ai_related: false
+                    summary: "Google Verify AI found a C2PA manifest that failed cryptographic or structural validation."
+                })
+            } else if outcome == "UNSUPPORTED_FORMAT" {
+                extra_notes.push("Google Verify AI does not support C2PA extraction for this image format.")
+                findings.push(prov_types.Finding {
+                    kind: .C2pa
+                    technique: "c2pa"
+                    detection: .Inconclusive
+                    validation: .Incomplete
+                    scope: .Unknown
+                    ai_related: false
+                    summary: "Google Verify AI reported that C2PA extraction is unsupported for this format."
+                })
+            } else if outcome == "VALID_MANIFEST" {
+                let issuer_opt: Option<str> = .None
+                let sign_time: Option<str> = .None
+                let scope: prov_types.FindingScope = .Unknown
+                let ai_rel = false
+                let summary = "Google Verify AI verified a C2PA signature chain (issuing CA trust not independently confirmed)."
+
+                if (try { entry.opt_field("manifest")? } catch { std.json.Bad { .. } => .None }) is .Some(mcur) {
+                    let s_org = try { mcur.opt_str("signerOrganization")? } catch { std.json.Bad { .. } => .None }
+                    let s_cn = try { mcur.opt_str("signerCommonName")? } catch { std.json.Bad { .. } => .None }
+                    sign_time = try { mcur.opt_str("signTime")? } catch { std.json.Bad { .. } => .None }
+                    issuer_opt = match (s_org, s_cn) {
+                        (.Some(org), .Some(cn)) => if org != cn { .Some("$org ($cn)") } else { .Some(org) }
+                        (.Some(org), .None) => .Some(org)
+                        (.None, .Some(cn)) => .Some(cn)
+                        (.None, .None) => .None
+                    }
+                    let c_types = match read_opt_str_array(mcur, "creationTypes", 64u64, 96u64) {
+                        .Ok(v) => move v
+                        .Err(_) => []
+                    }
+                    let acts = match read_opt_str_array(mcur, "actions", 64u64, 96u64) {
+                        .Ok(v) => move v
+                        .Err(_) => []
+                    }
+                    let has_full = c_types.contains("FULLY_GENAI_CREATION")
+                    let has_part = c_types.contains("PARTLY_GENAI_CREATION")
+                    let has_act_ai = for a in acts {
+                        if a.contains("_USING_GENAI_") { break true }
+                    } else {
+                        false
+                    }
+                    let has_real_cap = c_types.contains("REAL_LIFE_CAPTURE")
+                        || c_types.contains("REAL_LIFE_CAPTURE_WITH_IN_LINE_NON_GENAI_ENHANCEMENTS")
+                        || c_types.contains("REAL_LIFE_STITCHED_CAPTURE")
+                    if has_full {
+                        scope = .Generation
+                        ai_rel = true
+                        summary = "Google Verify AI reports a valid C2PA manifest asserting full generative AI creation (signer CA not independently trusted)."
+                    } else if has_part || has_act_ai {
+                        scope = .Edit
+                        ai_rel = true
+                        summary = "Google Verify AI reports a valid C2PA manifest recording generative AI creation or editing (signer CA not independently trusted)."
+                    } else if has_real_cap {
+                        scope = .Capture
+                        ai_rel = false
+                        summary = "Google Verify AI reports a valid C2PA manifest asserting real-life capture with no generative AI actions recorded (signer CA not independently trusted)."
+                    }
+                }
+                findings.push(prov_types.Finding {
+                    kind: .C2pa
+                    technique: "c2pa"
+                    detection: .Detected
+                    validation: .ValidUntrusted
+                    scope
+                    ai_related: ai_rel
+                    issuer: move issuer_opt
+                    model: .None
+                    generated_at: move sign_time
+                    field_path: .None
+                    summary
+                })
+            } else {
+                extra_notes.push("An unrecognised Verify AI C2PA outcome was reported as inconclusive.")
+                findings.push(prov_types.Finding {
+                    kind: .C2pa
+                    technique: "c2pa"
+                    detection: .Inconclusive
+                    validation: .Incomplete
+                    scope: .Unknown
+                    ai_related: false
+                    summary: "Google Verify AI returned a C2PA outcome this app does not recognise."
+                })
+            }
+        }
+    }
+
+    if findings.is_empty() {
+        return RemoteProviderOutcome {
+            ok: false
+            http_status: .Some(200u16)
+            error_code: .Some("malformed_response")
+            message: "Google Verify AI returned no likelihood or C2PA fields."
+        }
+    }
+
+    let lims: Vec<str> = [
+        "Google Verify AI's likelihood level is a statistical detection signal, not cryptographic proof of AI or human authorship."
+        "A LOW or VERY_LOW likelihood, or absent C2PA manifest, does not prove an image is human-made."
+        "Verify AI's VALID_MANIFEST verifies the signature chain without exposing the issuing CA; signer trust is not independently established by this remote summary alone."
+    ]
+    for n in extra_notes {
+        if !lims.contains(n) {
+            lims.push(n.clone())
+        }
+    }
+    RemoteProviderOutcome {
+        ok: true
+        http_status: .Some(200u16)
+        findings: move findings
+        limitations: move lims
+    }
+}
+
+/// Sends exact original image bytes to Google Cloud Verify AI (`ai-content-detection:detectContent`),
+/// exchanging the configured service account JSON for an OAuth 2.0 Bearer access token via `http.Client`.
+pub fn run_google_verify_ai_check(
+    store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
+    project_id: str,
+    location: str,
+    service_account_json: str,
+    bytes: [u8],
+    media_type: str,
+    now_epoch_ms: i64,
+) -> RemoteProviderOutcome needs { http.Client } {
+    let .Some(endpoint_url) = build_google_verify_ai_url(project_id, location) else {
+        return RemoteProviderOutcome {
+            ok: false
+            error_code: .Some("activation_missing")
+            message: "Google Cloud project or location configuration is invalid."
+        }
+    }
+    if openai_supported_ext(media_type).is_none() || bytes.is_empty() || bytes.len() > prov_types.MAX_BYTES {
+        return RemoteProviderOutcome {
+            ok: false
+            error_code: .Some("invalid_input")
+            message: "The image type or size is not supported by Google Verify AI."
+        }
+    }
+
+    let tok_res = get_google_access_token(store, service_account_json, now_epoch_ms)
+    if !tok_res.ok {
+        return RemoteProviderOutcome {
+            ok: false
+            error_code: .Some(tok_res.error_code)
+            message: tok_res.message
+        }
+    }
+
+    let b64_img = encode_base64_str(bytes, .Standard)
+    let payload = GoogleDetectRequest {
+        content: GoogleContentWrap {
+            parts: [
+                GoogleContentPart {
+                    inlineData: GoogleInlineData {
+                        mimeType: media_type.clone()
+                        data: move b64_img
+                    }
+                }
+            ]
+        }
+    }
+
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r = http.ClientRequest.post(endpoint_url)
+            .with_bearer(tok_res.access_token)?
+            .with_header("X-Goog-User-Project", project_id.trim())?
+            .with_header("Content-Type", "application/json")?
+            .with_header("Accept", "application/json")?
+            .with_json(payload)
+            .with_timeout(client_timeout_ms(GOOGLE_ADAPTER_DEADLINE_MS))
+            .with_max_response_bytes(GOOGLE_MAX_RESPONSE_BYTES)
+        .Ok(move r)
+    } catch {
+        err => .Err(err)
+    }
+    let .Ok(req) = req_res else {
+        return RemoteProviderOutcome {
+            ok: false
+            error_code: .Some("activation_missing")
+            message: "Google Verify AI request headers could not be constructed."
+        }
+    }
+
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => return RemoteProviderOutcome {
+            ok: false
+            error_code: .Some("timeout")
+            message: "Google Verify AI did not respond within the deadline."
+        }
+        http.ClientError.Request { kind: .Cancelled, .. } => return RemoteProviderOutcome {
+            ok: false
+            error_code: .Some("cancelled")
+            message: "The check was cancelled."
+        }
+        err => {
+            let _ = err
+            return RemoteProviderOutcome {
+                ok: false
+                error_code: .Some("network_error")
+                message: "Google Verify AI could not be reached."
+            }
+        }
+    }
+
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        return RemoteProviderOutcome {
+            ok: false
+            http_status: .Some(resp.status)
+            error_code: .Some("provider_error")
+            message: "Google Verify AI returned an unexpected redirect."
+        }
+    }
+    if !resp.is_ok() {
+        let (ec, msg): (str, str) = if resp.status == 400u16 {
+            ("invalid_input", "Google Verify AI rejected the image as malformed or unsupported.")
+        } else if resp.status == 401u16 || resp.status == 403u16 || resp.status == 404u16 {
+            ("access_denied", "Google Cloud denied access to Verify AI (project may not be allowlisted or credentials lack permission).")
+        } else if resp.status == 429u16 {
+            ("rate_limited", "Google Verify AI rate limit or quota was reached; retry later with fresh consent.")
+        } else if resp.status == 504u16 {
+            ("timeout", "Google Verify AI timed out while processing the image.")
+        } else {
+            ("provider_error", "Google Verify AI reported a temporary server error.")
+        }
+        return RemoteProviderOutcome {
+            ok: false
+            http_status: .Some(resp.status)
+            error_code: .Some(ec)
+            message: msg
+            retry_after_ms: if resp.status == 429u16 { parse_retry_after_ms(resp.header("retry-after")) } else { .None }
+        }
+    }
+
+    let mapped = map_google_verify_ai_response(resp.bytes())
+    mapped.http_status = .Some(resp.status)
+    mapped
+}

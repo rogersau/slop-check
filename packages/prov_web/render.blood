@@ -241,9 +241,27 @@ pub fn render_home_page() -> html.Html {
                 </section>
 
                 <details class="pf-details">
-                  <summary><span class="pf-sum-left">Side-by-Side Image Compare</span><span class="pf-badge pf-badge-neutral">C2PA · Metadata · pHash · Pixel delta</span></summary>
+                  <summary><span class="pf-sum-left">Batch Inspect (Multiple Files)</span><span class="pf-badge pf-badge-neutral">Up to 12 images · 24 MiB · Anonymized CSV/JSON</span></summary>
                   <div class="pf-details-body">
-                    <p class="small muted">Upload two copies of an image (for example original vs. messaging/social re-saved copy) to inspect what was kept, changed, or stripped.</p>
+                    <p class="small muted">Inspect up to 12 images in one zero-JS pass. Results are strictly anonymized as <code>Image 1</code>, <code>Image 2</code>, … — filenames, raw GPS coordinates, and prompts are never included in batch tables or CSV/JSON exports.</p>
+                    <form method="post" action="/batch" enctype="multipart/form-data" class="pf-upload-zone">
+                      <div class="pf-field">
+                        <label for="batch-files">Choose up to 12 image files</label>
+                        <input id="batch-files" type="file" name="images" accept="image/jpeg,image/png,image/webp,image/avif" multiple required>
+                      </div>
+                      <div class="export-actions-row">
+                        <button type="submit" name="output" value="html" class="button-primary">Inspect batch</button>
+                        <button type="submit" name="output" value="csv" class="button">Download CSV</button>
+                        <button type="submit" name="output" value="json" class="button">Download JSON</button>
+                      </div>
+                    </form>
+                  </div>
+                </details>
+
+                <details class="pf-details">
+                  <summary><span class="pf-sum-left">Side-by-Side Image Compare</span><span class="pf-badge pf-badge-neutral">C2PA · Metadata · pHash · Pixel Diff Heatmap</span></summary>
+                  <div class="pf-details-body">
+                    <p class="small muted">Upload two copies of an image (for example original vs. messaging/social re-saved copy) to inspect what was kept, changed, or stripped — complete with an amplified Pixel Diff Heatmap.</p>
                     <form method="post" action="/compare" enctype="multipart/form-data" class="pf-upload-zone">
                       <div class="pf-split-2">
                         <div class="pf-field">
@@ -255,6 +273,14 @@ pub fn render_home_page() -> html.Html {
                           <input id="compare-b" type="file" name="image_b" accept="image/jpeg,image/png,image/webp,image/avif" required>
                         </div>
                       </div>
+                      <div class="pf-field">
+                        <label for="compare-gain">Pixel diff heatmap gain</label>
+                        <select id="compare-gain" name="gain">
+                          <option value="1">1× (Exact delta)</option>
+                          <option value="5" selected>5× (Balanced — default)</option>
+                          <option value="15">15× (High sensitivity)</option>
+                        </select>
+                      </div>
                       <div class="pf-cta-row">
                         <button type="submit" class="button-primary">Compare images</button>
                       </div>
@@ -263,20 +289,32 @@ pub fn render_home_page() -> html.Html {
                 </details>
 
                 <details class="pf-details">
-                  <summary><span class="pf-sum-left">Lossless Privacy Scrubber</span><span class="pf-badge pf-badge-ok">Strip EXIF · GPS · XMP · IPTC · C2PA</span></summary>
+                  <summary><span class="pf-sum-left">Privacy Scrubber (Lossless &amp; Re-encode)</span><span class="pf-badge pf-badge-ok">Strip EXIF · GPS · XMP · IPTC · C2PA</span></summary>
                   <div class="pf-details-body">
-                    <p class="small muted">Byte-level metadata removal for JPEG, PNG, and WebP without touching pixel quality. AVIF cannot be stripped losslessly and returns an honest refusal. Note: scrubbing also removes signed Content Credentials (C2PA).</p>
+                    <p class="small muted">Remove EXIF, GPS, XMP, IPTC, PNG text, and C2PA manifests losslessly for JPEG, PNG, and WebP, or re-encode to a fresh metadata-free PNG/JPEG. AVIF cannot be stripped losslessly and pure-Blood <code>pkg/image</code> does not yet decode AVIF pixels for re-encoding either. Note: scrubbing also removes signed Content Credentials (C2PA).</p>
                     <form method="post" action="/scrub" enctype="multipart/form-data" class="pf-upload-zone">
                       <div class="pf-field">
                         <label for="scrub-file">Image to scrub</label>
                         <input id="scrub-file" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif" required>
                       </div>
+                      <div class="pf-field">
+                        <label for="scrub-mode">Scrub mode</label>
+                        <select id="scrub-mode" name="mode">
+                          <option value="lossless" selected>Lossless byte strip (JPEG, PNG, WebP — exact pixels untouched)</option>
+                          <option value="reencode_png">Re-encode clean PNG (fresh metadata-free container)</option>
+                          <option value="reencode_jpeg">Re-encode clean JPEG (Q92 fresh metadata-free container)</option>
+                        </select>
+                      </div>
                       <label class="pf-check-row">
                         <input type="checkbox" name="keep_icc" value="1">
-                        <span>Keep ICC colour profile</span>
+                        <span>Keep ICC colour profile (lossless mode only)</span>
+                      </label>
+                      <label class="pf-check-row">
+                        <input type="checkbox" name="summary" value="1">
+                        <span>Show byte delta, stripped metadata count &amp; verified-clean summary page</span>
                       </label>
                       <div class="pf-cta-row">
-                        <button type="submit" class="button-primary">Download scrubbed copy</button>
+                        <button type="submit" class="button-primary">Scrub image</button>
                       </div>
                     </form>
                   </div>
@@ -627,6 +665,34 @@ pub fn render_compare_page(bundle: CompareBundle) -> html.Html {
     }
     let rows_html = html.Html.concat(rows.view_of())
 
+    let plate_diff_html = match bundle.diff_heatmap_url {
+        .Some(hurl) => {
+            let diff_metrics = match bundle.pixel_diff {
+                .Some(pd) => {
+                    let psnr_s = std.text.fmt_f64_fixed(pd.psnr_db, 1u64)
+                    let chg_s = std.text.fmt_f64_fixed(pd.changed_pixels_pct, 2u64)
+                    "Gain ${bundle.diff_gain}× · PSNR $psnr_s dB · $chg_s% changed · max Δ${pd.max_delta}"
+                }
+                .None => "Amplified ${bundle.diff_gain}× pixel diff heatmap"
+            }
+            try {
+                html.strict"""
+                    <figure class="compare-plate">
+                      <div class="compare-mat"><span class="slot-badge">Δ</span><img src="$hurl" alt="Amplified pixel diff heatmap (${bundle.diff_gain}x)"></div>
+                      <figcaption>
+                        <div><strong>Pixel Diff Heatmap (${bundle.diff_gain}×)</strong> · <span class="small muted">Inferno amplified delta</span></div>
+                        <div class="mono small muted">$diff_metrics</div>
+                      </figcaption>
+                    </figure>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+        }
+        .None => html.Html.empty()
+    }
+    let plates_cls = if bundle.diff_heatmap_url.is_some() { "compare-plates-3" } else { "compare-plates" }
+
     let body = try {
         html.strict"""
             <article class="result">
@@ -635,7 +701,7 @@ pub fn render_compare_page(bundle: CompareBundle) -> html.Html {
                   <h2 class="pf-lbl-h">Side-by-Side Comparison</h2>
                   <span class="pf-badge pf-badge-proof">Similarity: $sim_band</span>
                 </div>
-                <div class="pf-lbl-serving"><b>Specimens</b> Image A vs Image B · pHash $phash_txt · dHash $dhash_txt</div>
+                <div class="pf-lbl-serving"><b>Specimens</b> Image A vs Image B · pHash $phash_txt · dHash $dhash_txt · Diff Gain ${bundle.diff_gain}×</div>
                 <div class="pf-rule-xl" aria-hidden="true"></div>
                 <div class="pf-answer">
                   <h3><mark>${cmp.summary}</mark></h3>
@@ -648,7 +714,7 @@ pub fn render_compare_page(bundle: CompareBundle) -> html.Html {
                 <div class="pf-caveat-band"><strong>Important caveat:</strong> ${prov_types.NEGATIVE_CAVEAT}</div>
               </section>
 
-              <section class="compare-plates" aria-label="Compared image previews">
+              <section class="$plates_cls" aria-label="Compared image previews and pixel diff heatmap">
                 <figure class="compare-plate">
                   <div class="compare-mat"><span class="slot-badge">A</span>$plate_a_img</div>
                   <figcaption>
@@ -663,6 +729,7 @@ pub fn render_compare_page(bundle: CompareBundle) -> html.Html {
                     <div class="mono small muted">$right_facts</div>
                   </figcaption>
                 </figure>
+                $plate_diff_html
               </section>
 
               <section class="pf-card">
@@ -776,6 +843,216 @@ pub fn render_url_check_page(raw_url: str) -> html.Html {
     }
 
     render_page_shell("URL Check", card_html)
+}
+
+/// Renders the anonymized Swiss Batch Inspection Summary page (`POST /batch`).
+pub fn render_batch_page(bundle: BatchInspectionBundle) -> html.Html {
+    let rows: Vec<html.Html> = []
+    for item in bundle.items {
+        let fmt_s = item.format ?? "—"
+        let dims_s = match (item.width, item.height) {
+            (.Some(w), .Some(h)) => "$w × $h"
+            _ => "—"
+        }
+        let sha_short = if item.sha256.len() >= 16u64 {
+            "${item.sha256[0u64..16u64]}…"
+        } else {
+            item.sha256.clone()
+        }
+        let risk_cls = privacy_badge_class(item.privacy_risk)
+        let risk_lbl = privacy_risk_label(item.privacy_risk)
+        let note_txt = match item.error {
+            .Some(e) => e
+            .None => item.headline_title
+        }
+        let tr = try {
+            html.strict"""
+                <tr>
+                  <td><strong>${item.label}</strong></td>
+                  <td class="mono">$fmt_s</td>
+                  <td class="mono">$dims_s</td>
+                  <td class="mono">${fmt_bytes_short(item.bytes)}</td>
+                  <td>$note_txt</td>
+                  <td><span class="$risk_cls">$risk_lbl</span></td>
+                  <td class="mono small">$sha_short</td>
+                </tr>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        rows.push(move tr)
+    }
+    let rows_html = html.Html.concat(rows.view_of())
+    let c = bundle.counts
+
+    let body = try {
+        html.strict"""
+            <article class="result">
+              <section class="pf-label-sheet" data-tone="neutral">
+                <div class="pf-lbl-head">
+                  <h2 class="pf-lbl-h">Batch Provenance Summary</h2>
+                  <span class="pf-badge pf-badge-proof">${bundle.items.len()} specimens · Anonymized</span>
+                </div>
+                <div class="pf-lbl-serving"><b>Privacy</b> ${prov_domain.BATCH_PRIVACY_NOTICE} · ${bundle.scanned_at_utc}</div>
+                <div class="pf-rule-xl" aria-hidden="true"></div>
+                <dl class="batch-counts-grid">
+                  <div class="batch-count-tile"><dt>AI Provenance</dt><dd>${c.ai_provenance}</dd></div>
+                  <div class="batch-count-tile"><dt>AI Clues</dt><dd>${c.ai_related}</dd></div>
+                  <div class="batch-count-tile"><dt>Credentials</dt><dd>${c.credentials}</dd></div>
+                  <div class="batch-count-tile"><dt>Unverified Creds</dt><dd>${c.unverified_credentials}</dd></div>
+                  <div class="batch-count-tile"><dt>No Signals</dt><dd>${c.no_signals}</dd></div>
+                  <div class="batch-count-tile"><dt>Review / Conflict</dt><dd>${c.review}</dd></div>
+                  <div class="batch-count-tile"><dt>Incomplete</dt><dd>${c.incomplete}</dd></div>
+                  <div class="batch-count-tile"><dt>Total Inspected</dt><dd>${bundle.items.len()}</dd></div>
+                </dl>
+                <div class="pf-caveat-band"><strong>Important caveat:</strong> ${prov_types.NEGATIVE_CAVEAT}</div>
+              </section>
+
+              <section class="pf-card" aria-labelledby="batch-table-heading">
+                <div class="pf-card-head">
+                  <div class="pf-card-title-group">
+                    <span class="pf-card-eyebrow">Anonymized Specimen Index (Zero Filenames)</span>
+                    <h3 id="batch-table-heading" class="pf-card-title">Batch Results Table</h3>
+                  </div>
+                  <a class="button button-small" href="/">New batch</a>
+                </div>
+                <div class="table-wrap">
+                  <table>
+                    <thead><tr><th>Specimen</th><th>Format</th><th>Dimensions</th><th>Size</th><th>Outcome</th><th>Privacy</th><th>SHA-256</th></tr></thead>
+                    <tbody>$rows_html</tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section class="pf-card" aria-labelledby="batch-exports-heading">
+                <div class="pf-card-head">
+                  <div class="pf-card-title-group">
+                    <span class="pf-card-eyebrow">Anonymized Batch Exports · RFC 4180 CSV &amp; JSON</span>
+                    <h3 id="batch-exports-heading" class="pf-card-title">Downloadable &amp; Copyable Batch Data</h3>
+                  </div>
+                  <span class="pf-badge pf-badge-ok">Redacted</span>
+                </div>
+                <p class="small muted">Re-upload on the home page with "Download CSV" or "Download JSON" to save as a file attachment, or copy directly below:</p>
+                <h4>Batch CSV (Formula-Injection Safe)</h4>
+                <pre class="code-box">${bundle.csv}</pre>
+                <h4>Batch JSON</h4>
+                <pre class="code-box">${bundle.json}</pre>
+              </section>
+            </article>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    render_page_shell("Batch Summary", body)
+}
+
+/// Renders the Privacy Scrubber Summary page (`POST /scrub` with `summary=1`).
+pub fn render_scrub_summary_page(mode_label: str, out: prov_types.ScrubOutput) -> html.Html {
+    let r = out.result
+    let fmt = r.format ?? .Jpeg
+    let fmt_name = std.text.ascii_upper_str(prov_types.ImageFormat.as_str(fmt))
+    let mime = prov_types.ImageFormat.mime(fmt)
+    let delta_str = if r.original_bytes >= r.scrubbed_bytes {
+        let diff = r.original_bytes - r.scrubbed_bytes
+        "-${fmt_bytes(diff)}"
+    } else {
+        let diff = r.scrubbed_bytes - r.original_bytes
+        "+${fmt_bytes(diff)}"
+    }
+    let badge_cls = if r.verified_clean { "pf-badge pf-badge-ok" } else { "pf-badge pf-badge-warn" }
+    let badge_txt = if r.verified_clean { "Verified clean · 0 metadata blocks" } else { "Verification incomplete" }
+    let icc_txt = if r.retained_icc { "Kept" } else { "Stripped" }
+
+    let block_lis: Vec<html.Html> = []
+    for blk in r.removed_blocks {
+        let li = try { html.strict"<li class=\"mono\">${blk.name} (${blk.bytes_removed} bytes)</li>"? } catch { err => fallback_template_error(err) }
+        block_lis.push(move li)
+    }
+    let blocks_html = if block_lis.is_empty() {
+        try { html.strict"<p class=\"small muted\">0 discrete container chunks listed (re-encoded into a brand-new container or no metadata segments were present).</p>"? } catch { err => fallback_template_error(err) }
+    } else {
+        let inner = html.Html.concat(block_lis.view_of())
+        try { html.strict"<ul class=\"small\">$inner</ul>"? } catch { err => fallback_template_error(err) }
+    }
+
+    let note_lis: Vec<html.Html> = []
+    for n in r.notes {
+        let li = try { html.strict"<li>$n</li>"? } catch { err => fallback_template_error(err) }
+        note_lis.push(move li)
+    }
+    let notes_html = if note_lis.is_empty() {
+        html.Html.empty()
+    } else {
+        let inner = html.Html.concat(note_lis.view_of())
+        try { html.strict"<ul class=\"small muted\">$inner</ul>"? } catch { err => fallback_template_error(err) }
+    }
+
+    let can_prev = match prov_formats.validate_image_bytes(out.bytes.view_of()) {
+        .Ok(info) => prov_formats.can_preview(info)
+        .Err(_) => false
+    }
+    let preview_block = if can_prev {
+        match encode_image_data_url(mime, out.bytes.view_of()) {
+            .Some(u) => try {
+                html.strict"""
+                    <figure class="thumb-compare-slot">
+                      <div class="thumb-compare-mat"><img src="$u" alt="Scrubbed clean image preview"></div>
+                      <figcaption class="forensic-map-meta">Scrubbed $fmt_name preview (${fmt_bytes(r.scrubbed_bytes)}). Uncheck "Show summary page" on the scrubber form to download directly as an attachment.</figcaption>
+                    </figure>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+            .None => html.Html.empty()
+        }
+    } else {
+        try {
+            html.strict"<p class=\"preview-skipped\">Preview skipped (exceeds 16 MP preview cap). Uncheck \"Show summary page\" to download the scrubbed file directly.</p>"?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+
+    let body = try {
+        html.strict"""
+            <article class="result">
+              <section class="pf-label-sheet" data-tone="verified">
+                <div class="pf-lbl-head">
+                  <h2 class="pf-lbl-h">Privacy Scrub Summary</h2>
+                  <span class="$badge_cls">$badge_txt</span>
+                </div>
+                <div class="pf-lbl-serving"><b>Mode</b> $mode_label · Output $fmt_name · ICC profile: $icc_txt</div>
+                <div class="pf-rule-xl" aria-hidden="true"></div>
+                <dl class="scrub-delta-grid">
+                  <div class="batch-count-tile"><dt>Original Size</dt><dd>${fmt_bytes_short(r.original_bytes)}</dd></div>
+                  <div class="batch-count-tile"><dt>Scrubbed Size</dt><dd>${fmt_bytes_short(r.scrubbed_bytes)}</dd></div>
+                  <div class="batch-count-tile"><dt>Byte Delta</dt><dd>$delta_str</dd></div>
+                  <div class="batch-count-tile"><dt>Stripped Blocks</dt><dd>${r.removed_blocks.len()}</dd></div>
+                </dl>
+                <dl class="pf-fingerprint-strip">
+                  <div class="pf-fp-item pf-fp-item-wide"><dt>Before SHA-256</dt><dd>${r.sha256_before}</dd></div>
+                  <div class="pf-fp-item pf-fp-item-wide"><dt>After SHA-256</dt><dd>${r.sha256_after}</dd></div>
+                </dl>
+                $notes_html
+              </section>
+
+              <section class="pf-card" aria-labelledby="scrub-blocks-heading">
+                <div class="pf-card-head">
+                  <div class="pf-card-title-group">
+                    <span class="pf-card-eyebrow">Stripped Metadata Details</span>
+                    <h3 id="scrub-blocks-heading" class="pf-card-title">Removed Container Blocks (${r.removed_blocks.len()})</h3>
+                  </div>
+                  <a class="button button-small" href="/">Back to workbench</a>
+                </div>
+                $blocks_html
+                $preview_block
+              </section>
+            </article>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    render_page_shell("Scrub Summary", body)
 }
 
 /// Renders an honest, escaped Swiss HTML error page (validation failure, AVIF scrub refusal, 400/404/413/422).
