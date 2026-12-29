@@ -230,6 +230,15 @@ priv fn handle_scrub(req: http.Request, state: WebState) -> http.Response {
     if img_part.data.len() > prov_types.MAX_BYTES {
         return html_error(413u16, "Image too large", "Too Large", "That image exceeds the 10 MiB limit.")
     }
+    if prov_formats.validate_image_bytes(img_part.data.view_of()) is .Err(ve) {
+        let st = match ve.code {
+            .TooLarge => 413u16
+            .Unsupported | .Animation => 415u16
+            .Dimensions | .Malformed => 422u16
+            .Empty | .ReadFailed => 400u16
+        }
+        return html_error(st, "Image could not be scrubbed", "Validation Error", ve.message, ve.tip)
+    }
     let keep_icc = form.checkbox_enabled("keep_icc")
     let out = prov_forensics.scrub_lossless_with(img_part.data.view_of(), keep_icc)
     if !out.result.ok {
@@ -308,11 +317,31 @@ pub layer ProvWebApp(move state: WebState): http.App needs { std.sys.Fs, std.sys
             ROUTE_HEALTH => handle_health()
             ROUTE_API_CAPABILITIES => handle_api_capabilities(current_utc_iso())
             ROUTE_API_CHECK => handle_api_check(req, state, store, std.sys.Clock.now(), current_utc_iso())
-            ROUTE_INSPECT => handle_inspect(req, state, store, current_utc_iso())
+            ROUTE_INSPECT => {
+                if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+                    return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
+                }
+                handle_inspect(req, state, store, current_utc_iso())
+            }
             ROUTE_SAMPLE => handle_sample(req, state, store, current_utc_iso())
-            ROUTE_COMPARE => handle_compare(req, state, store, current_utc_iso())
-            ROUTE_SCRUB => handle_scrub(req, state)
-            ROUTE_URL_CHECK => handle_url_check(req)
+            ROUTE_COMPARE => {
+                if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+                    return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
+                }
+                handle_compare(req, state, store, current_utc_iso())
+            }
+            ROUTE_SCRUB => {
+                if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+                    return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
+                }
+                handle_scrub(req, state)
+            }
+            ROUTE_URL_CHECK => {
+                if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+                    return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
+                }
+                handle_url_check(req)
+            }
             _ => html_error(404u16, "Page not found", "404", "The requested page does not exist on this workbench.")
         }
     }
@@ -336,7 +365,10 @@ pub fn serve_web(
         .Err(msg) => return .Err(msg)
     }
     let _ = std.sys.Env.var("PROV_REMOTE_ENABLED")
-    let state = load_web_state(config)
+    let state = match load_web_state(config) {
+        .Ok(s) => move s
+        .Err(msg) => return .Err(msg)
+    }
     let opts = http.ServeOptions {
         addr: addr
         config: http.Config { max_body: config.max_body_bytes }

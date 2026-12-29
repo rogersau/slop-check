@@ -12,7 +12,19 @@ priv layer FixedTestClock(now_ns: u64): std.sys.Clock {
 }
 
 priv fn make_test_state() -> WebState needs { std.sys.Fs } {
-    load_web_state(WebConfig {})
+    match load_web_state(WebConfig {}) {
+        .Ok(st) => move st
+        .Err(_) => {
+            assert false
+            WebState {}
+        }
+    }
+}
+
+priv fn make_proxy_test_state() -> WebState needs { std.sys.Fs } {
+    let st = make_test_state()
+    st.trust_proxy_headers = true
+    st
 }
 
 priv fn test_http_cfg() -> http.Config {
@@ -184,6 +196,30 @@ test "prov_web multipart: exact binary byte preservation and hard resource bound
     assert form.checkbox_enabled("deep_forensics")
     assert form.checkbox_enabled("reveal_sensitive")
     assert !form.checkbox_enabled("keep_icc")
+
+    // RFC 2046 §5.1.1: binary payload containing `\r\n--<boundary>NOT_END` or `-x` must NOT truncate!
+    let trick_buf = std.bytes.Bytes.new()
+    trick_buf.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8])
+    trick_buf.push_str("\r\n--")
+    trick_buf.push_str(boundary)
+    trick_buf.push_str("NOT_END\r\n--")
+    trick_buf.push_str(boundary)
+    trick_buf.push_str("-also-not-close")
+    trick_buf.push_bytes([0x00u8, 0xFFu8])
+    let trick_vec = trick_buf.into_vec()
+    let mp_trick = build_multipart_single_file(boundary, "image", "trick.bin", "application/octet-stream", trick_vec.view_of(), [])
+    let trick_form = match parse_multipart("multipart/form-data; boundary=$boundary", mp_trick.view_of()) {
+        .Ok(f) => move f
+        .Err(_) => {
+            assert false
+            MultipartForm {}
+        }
+    }
+    let .Some(trick_part) = trick_form.find_part("image") else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(trick_part.data.view_of(), trick_vec.view_of())
 
     // Exceeds body cap
     let too_big = parse_multipart("multipart/form-data; boundary=$boundary", body.view_of(), 16u64)
@@ -450,6 +486,17 @@ test "prov_web POST /scrub: strips GPS losslessly from JPEG and honestly refuses
             let html2 = res2.body_text()?
             assert_zero_js_html(html2)
             assert html2.contains("AVIF")
+
+            // 3. Scrub invalid / unsupported SVG -> rejected by validate_image_bytes before scrubber
+            let svg_bytes = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")
+            let mp_svg = build_multipart_single_file(bnd, "image", "x.svg", "image/svg+xml", svg_bytes.view_of(), [])
+            let req3 = http.TestReq.post("/scrub")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_svg.view_of())
+            let res3 = http.call_req(req3, test_http_cfg())
+            assert res3.status == 415u16 || res3.status == 422u16
+            assert_test_res_security_headers(res3, HTML_CSP)
+            assert_zero_js_html(res3.body_text()?)
         }
     }
 }
@@ -540,11 +587,12 @@ test "prov_web POST /url-check: blocks loopback/private IP and guides social lin
 
 test "prov_web API: /api/capabilities fail-closed and /api/check origin, rate-limit, refusal, local NDJSON" {
     provide { std.sys.SystemFs, FixedTestClock(10_000_000_000u64) } {
-        let state = make_test_state()
         let gps_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
         let params_bytes = std.sys.Fs.read("tests/fixtures/images/metadata-params.png")?
 
-        provide { ProvWebApp(move state) } {
+        // Part A: Proxy-trusted mode (independent per-IP buckets via CF-Connecting-IP / X-Forwarded-For)
+        let proxy_state = make_proxy_test_state()
+        provide { ProvWebApp(move proxy_state) } {
             // 1. GET /api/capabilities -> all 5 remote providers disabled fail-closed
             let cap_res = http.call(http.Method.Get, "/api/capabilities")
             assert cap_res.status == 200u16
@@ -565,7 +613,7 @@ test "prov_web API: /api/capabilities fail-closed and /api/check origin, rate-li
             // 2. Origin & Sec-Fetch-Site enforcement (403 before rate-limit / body)
             let req_xsite = http.TestReq.post("/api/check")
                 .header("Sec-Fetch-Site", "cross-site")
-                .header("X-Client-Key", "origin-tester")
+                .header("CF-Connecting-IP", "198.51.100.1")
                 .body_bytes(gps_bytes.view_of())
             let res_xsite = http.call_req(req_xsite, test_http_cfg())
             assert res_xsite.status == 403u16
@@ -575,7 +623,7 @@ test "prov_web API: /api/capabilities fail-closed and /api/check origin, rate-li
             let req_bad_orig = http.TestReq.post("/api/check")
                 .host("localhost:8080")
                 .header("Origin", "https://evil.example")
-                .header("X-Client-Key", "origin-tester")
+                .header("CF-Connecting-IP", "198.51.100.1")
                 .body_bytes(gps_bytes.view_of())
             let res_bad_orig = http.call_req(req_bad_orig, test_http_cfg())
             assert res_bad_orig.status == 403u16
@@ -586,28 +634,46 @@ test "prov_web API: /api/capabilities fail-closed and /api/check origin, rate-li
                 .host("localhost:8080")
                 .header("Origin", "http://localhost:8080")
                 .header("Sec-Fetch-Site", "same-origin")
-                .header("X-Client-Key", "remote-refusal-client")
+                .header("CF-Connecting-IP", "198.51.100.2")
                 .body_bytes(gps_bytes.view_of())
             let res_remote = http.call_req(req_remote, test_http_cfg())
             assert res_remote.status == 503u16
             assert_test_res_security_headers(res_remote, API_CSP)
             assert res_remote.body_text()?.contains("remote_checks_disabled")
 
-            // 3b. Even with X-Check-Mode: local, requesting X-Providers refuses fail-closed (503)
+            // 3b. Even with X-Check-Mode: local or ?mode=local, requesting providers via header,
+            // query param, or multipart form field refuses fail-closed (503)
             let req_prov = http.TestReq.post("/api/check")
                 .header("X-Check-Mode", "local")
                 .header("X-Providers", "openai-provenance")
-                .header("X-Client-Key", "prov-refusal-client")
+                .header("CF-Connecting-IP", "198.51.100.3")
                 .body_bytes(gps_bytes.view_of())
             let res_prov = http.call_req(req_prov, test_http_cfg())
             assert res_prov.status == 503u16
             assert res_prov.body_text()?.contains("remote_checks_disabled")
 
+            let req_qprov = http.TestReq.post("/api/check?mode=local&providers=openai-provenance")
+                .header("CF-Connecting-IP", "198.51.100.4")
+                .body_bytes(gps_bytes.view_of())
+            let res_qprov = http.call_req(req_qprov, test_http_cfg())
+            assert res_qprov.status == 503u16
+            assert res_qprov.body_text()?.contains("remote_checks_disabled")
+
+            let bnd_mp = "ApiProvidersBoundary"
+            let mp_provs = build_multipart_single_file(bnd_mp, "image", "a.jpg", "image/jpeg", gps_bytes.view_of(), [("providers", "google-watermark-check")])
+            let req_mp_prov = http.TestReq.post("/api/check?mode=local")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd_mp")
+                .header("CF-Connecting-IP", "198.51.100.5")
+                .body_bytes(mp_provs.view_of())
+            let res_mp_prov = http.call_req(req_mp_prov, test_http_cfg())
+            assert res_mp_prov.status == 503u16
+            assert res_mp_prov.body_text()?.contains("remote_checks_disabled")
+
             // 3c. Invalid X-Scan-Id rejected (400) and magic-byte spoof rejected (415/422)
             let req_bad_sid = http.TestReq.post("/api/check")
                 .header("X-Check-Mode", "local")
                 .header("X-Scan-Id", "../bad/id!")
-                .header("X-Client-Key", "sid-client")
+                .header("CF-Connecting-IP", "198.51.100.6")
                 .body_bytes(gps_bytes.view_of())
             let res_bad_sid = http.call_req(req_bad_sid, test_http_cfg())
             assert res_bad_sid.status == 400u16
@@ -615,7 +681,7 @@ test "prov_web API: /api/capabilities fail-closed and /api/check origin, rate-li
 
             let req_spoof = http.TestReq.post("/api/check?mode=local")
                 .header("Content-Type", "image/jpeg")
-                .header("X-Client-Key", "spoof-client")
+                .header("CF-Connecting-IP", "198.51.100.7")
                 .body_text("<svg onload=alert(1)></svg>")
             let res_spoof = http.call_req(req_spoof, test_http_cfg())
             assert res_spoof.status == 415u16 || res_spoof.status == 422u16
@@ -628,7 +694,7 @@ test "prov_web API: /api/capabilities fail-closed and /api/check origin, rate-li
                 .header("Sec-Fetch-Site", "same-origin")
                 .header("X-Check-Mode", "local")
                 .header("X-Scan-Id", "scan-local-1")
-                .header("X-Client-Key", "ndjson-client")
+                .header("CF-Connecting-IP", "198.51.100.8")
                 .header("Content-Type", "image/jpeg")
                 .body_bytes(gps_bytes.view_of())
             let res_local1 = http.call_req(req_local1, test_http_cfg())
@@ -649,7 +715,7 @@ test "prov_web API: /api/capabilities fail-closed and /api/check origin, rate-li
 
             // 5. Local NDJSON mode via ?mode=local on metadata-params.png (zero prompt / script leak)
             let req_local2 = http.TestReq.post("/api/check?mode=local")
-                .header("X-Client-Key", "ndjson-client-2")
+                .header("CF-Connecting-IP", "198.51.100.9")
                 .header("Content-Type", "image/png")
                 .body_bytes(params_bytes.view_of())
             let res_local2 = http.call_req(req_local2, test_http_cfg())
@@ -658,16 +724,16 @@ test "prov_web API: /api/capabilities fail-closed and /api/check origin, rate-li
             assert !ndjson2.contains("__pwned")
             assert !ndjson2.contains("<script")
 
-            // 6. Rate limiter enforcement: 5 req / 60s allowed per client key; 6th returns 429 + Retry-After
+            // 6. Rate limiter enforcement in proxy mode: 5 req / 60s per proxy IP; 6th returns 429
             for _ in 0u64..5u64 {
                 let r = http.TestReq.post("/api/check")
-                    .header("X-Client-Key", "burst-client")
+                    .header("X-Forwarded-For", "203.0.113.10, 10.0.0.1")
                     .body_bytes(gps_bytes.view_of())
                 let ans = http.call_req(r, test_http_cfg())
                 assert ans.status == 503u16
             }
             let r6 = http.TestReq.post("/api/check")
-                .header("X-Client-Key", "burst-client")
+                .header("X-Forwarded-For", "203.0.113.10, 10.0.0.1")
                 .body_bytes(gps_bytes.view_of())
             let ans6 = http.call_req(r6, test_http_cfg())
             assert ans6.status == 429u16
@@ -675,12 +741,101 @@ test "prov_web API: /api/capabilities fail-closed and /api/check origin, rate-li
             assert ans6.has_header("retry-after")
             assert ans6.body_text()?.contains("rate_limited")
 
-            // Independent client key is not blocked by burst-client
+            // Independent proxy IP is not blocked by 203.0.113.10
             let r_other = http.TestReq.post("/api/check")
-                .header("X-Client-Key", "fresh-client")
+                .header("X-Forwarded-For", "203.0.113.11")
                 .body_bytes(gps_bytes.view_of())
             let ans_other = http.call_req(r_other, test_http_cfg())
             assert ans_other.status == 503u16
+        }
+
+        // Part B: Default mode (`trust_proxy_headers == false`) — rotating X-Client-Key and
+        // X-Forwarded-For MUST NOT bypass the 5/60s rate limit!
+        let default_state = make_test_state()
+        assert !default_state.trust_proxy_headers
+        provide { ProvWebApp(move default_state) } {
+            for idx in 0u64..5u64 {
+                let r = http.TestReq.post("/api/check")
+                    .header("X-Client-Key", "spoofed-key-$idx")
+                    .header("X-Forwarded-For", "192.0.2.$idx")
+                    .header("CF-Connecting-IP", "198.51.100.$idx")
+                    .body_bytes(gps_bytes.view_of())
+                let ans = http.call_req(r, test_http_cfg())
+                assert ans.status == 503u16
+            }
+            let r_bypass = http.TestReq.post("/api/check")
+                .header("X-Client-Key", "spoofed-key-999")
+                .header("X-Forwarded-For", "192.0.2.250")
+                .header("CF-Connecting-IP", "198.51.100.250")
+                .body_bytes(gps_bytes.view_of())
+            let ans_bypass = http.call_req(r_bypass, test_http_cfg())
+            assert ans_bypass.status == 429u16
+            assert_test_res_security_headers(ans_bypass, API_CSP)
+            assert ans_bypass.body_text()?.contains("rate_limited")
+        }
+    }
+}
+
+test "prov_web security: fail-closed trust store loading and HTML POST cross-site Origin/Sec-Fetch-Site guards" {
+    provide { std.sys.SystemFs, FixedTestClock(20_000_000_000u64) } {
+        // 1. Missing PEM file fails closed
+        let missing_res = load_web_state(WebConfig { trust_pem_path: "assets/trust/does-not-exist.pem" })
+        assert missing_res.is_err()
+
+        // 2. Non-PEM / 0-cert file fails closed
+        let zero_cert_res = load_web_state(WebConfig { trust_pem_path: "README.md" })
+        assert zero_cert_res.is_err()
+
+        // 3. Bundled prod PEM gets canonical snapshot source/date/sha/30 certs
+        let prod_st = match load_web_state(WebConfig {}) {
+            .Ok(s) => move s
+            .Err(_) => {
+                assert false
+                WebState {}
+            }
+        }
+        assert prod_st.trust_snapshot.source == prov_types.TRUST_SNAPSHOT_SOURCE
+        assert prod_st.trust_snapshot.retrieved_at == prov_types.TRUST_SNAPSHOT_DATE
+        assert prod_st.trust_snapshot.sha256 == prov_types.TRUST_SNAPSHOT_SHA256
+        assert prod_st.trust_snapshot.certificate_count == prov_types.TRUST_SNAPSHOT_CERT_COUNT
+
+        // 4. Custom PEM bundle reports honest custom source/date (never fakes production snapshot)
+        let custom_path = "tests/fixtures/trust/test-roots.pem"
+        let custom_st = match load_web_state(WebConfig { trust_pem_path: custom_path.clone() }) {
+            .Ok(s) => move s
+            .Err(_) => {
+                assert false
+                WebState {}
+            }
+        }
+        assert custom_st.trust_snapshot.source == custom_path
+        assert custom_st.trust_snapshot.retrieved_at == "custom"
+        assert custom_st.trust_snapshot.sha256 != prov_types.TRUST_SNAPSHOT_SHA256
+        assert custom_st.trust_snapshot.certificate_count > 0u32
+
+        // 5. Cross-site Sec-Fetch-Site and mismatched Origin blocked (403) on ALL HTML POST routes
+        provide { ProvWebApp(move prod_st) } {
+            let routes: [str; 4] = ["/inspect", "/compare", "/scrub", "/url-check"]
+            for path in routes {
+                let req_sfs = http.TestReq.post(path)
+                    .header("Sec-Fetch-Site", "cross-site")
+                    .body_text("url=https%3A%2F%2Fexample.com%2Fa.jpg")
+                let res_sfs = http.call_req(req_sfs, test_http_cfg())
+                assert res_sfs.status == 403u16
+                assert_test_res_security_headers(res_sfs, HTML_CSP)
+                let body_sfs = res_sfs.body_text()?
+                assert_zero_js_html(body_sfs)
+                assert body_sfs.contains("Cross-site request blocked")
+
+                let req_orig = http.TestReq.post(path)
+                    .host("127.0.0.1:8080")
+                    .header("Origin", "https://attacker.example")
+                    .body_text("url=https%3A%2F%2Fexample.com%2Fa.jpg")
+                let res_orig = http.call_req(req_orig, test_http_cfg())
+                assert res_orig.status == 403u16
+                assert_test_res_security_headers(res_orig, HTML_CSP)
+                assert_zero_js_html(res_orig.body_text()?)
+            }
         }
     }
 }

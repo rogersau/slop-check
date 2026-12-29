@@ -35,6 +35,7 @@ pub struct WebState {
     pub examples_dir: str = "public/examples"
     pub max_body_bytes: u64 = prov_types.MAX_MULTIPART_BODY_BYTES
     pub allowed_origins: Vec<str> = []
+    pub trust_proxy_headers: bool = false
 }
 
 /// Mutable per-server runtime state guarded by `std.sync.Shared<std.sync.Mutex<WebRuntimeState>>`.
@@ -61,36 +62,37 @@ pub fn create_runtime_store() -> std.sync.Shared<std.sync.Mutex<WebRuntimeState>
     })
 }
 
-/// Loads `WebState` from a `WebConfig`, reading the bundled C2PA trust PEM snapshot from disk.
-pub fn load_web_state(config: WebConfig) -> WebState needs { std.sys.Fs } {
+/// Loads `WebState` from a `WebConfig`, reading the C2PA trust PEM snapshot from disk.
+/// Fails closed if `config.trust_pem_path` is missing, unreadable, or contains 0 valid PEM certs.
+pub fn load_web_state(config: WebConfig) -> Result<WebState, str> needs { std.sys.Fs } {
     let pem_bytes: Vec<u8> = try {
         std.sys.Fs.read(config.trust_pem_path)?
     } catch {
-        std.sys.IoError { .. } => []
+        std.sys.IoError { kind, path } => {
+            return .Err("failed to read C2PA trust store at '$path' ($kind)")
+        }
     }
-    let cert_count = if pem_bytes.is_empty() {
-        0u32
-    } else {
-        prov_c2pa.parse_pem_certificate_count(pem_bytes.view_of())
+    let cert_count = prov_c2pa.parse_pem_certificate_count(pem_bytes.view_of())
+    if cert_count == 0u32 {
+        return .Err("C2PA trust store '${config.trust_pem_path}' contains 0 valid PEM certificates")
     }
-    let pem_sha = if pem_bytes.is_empty() {
-        ""
-    } else {
-        prov_formats.sha256_hex(pem_bytes.view_of())
-    }
+    let pem_sha = prov_formats.sha256_hex(pem_bytes.view_of())
+    let is_bundled_prod = pem_sha == prov_types.TRUST_SNAPSHOT_SHA256
+        && cert_count == prov_types.TRUST_SNAPSHOT_CERT_COUNT
     let snapshot = prov_types.C2paTrustSnapshot {
-        source: prov_types.TRUST_SNAPSHOT_SOURCE
-        retrieved_at: prov_types.TRUST_SNAPSHOT_DATE
-        sha256: if pem_sha.is_empty() { prov_types.TRUST_SNAPSHOT_SHA256 } else { pem_sha }
-        certificate_count: if cert_count > 0u32 { cert_count } else { prov_types.TRUST_SNAPSHOT_CERT_COUNT }
+        source: if is_bundled_prod { prov_types.TRUST_SNAPSHOT_SOURCE } else { config.trust_pem_path.clone() }
+        retrieved_at: if is_bundled_prod { prov_types.TRUST_SNAPSHOT_DATE } else { "custom" }
+        sha256: move pem_sha
+        certificate_count: cert_count
     }
-    WebState {
+    .Ok(WebState {
         trust_pem_bytes: move pem_bytes
         trust_snapshot: move snapshot
         examples_dir: config.examples_dir.clone()
         max_body_bytes: config.max_body_bytes
         allowed_origins: []
-    }
+        trust_proxy_headers: false
+    })
 }
 
 /// Strict 4-file allowlist for `GET /sample?name=...`.

@@ -269,9 +269,16 @@ pub fn check_origin_and_fetch_site(req: http.Request, allowed_origins: [str]) ->
 }
 
 /// Extracts a bounded client key for `ratelimit.KeyedLimiter<str>`.
-pub fn extract_client_key(req: http.Request) -> str {
-    let raw = match req.header("x-client-key") {
-        .Some(k) => k.trim()
+/// When `trust_proxy_headers` is false (default), ignores all caller-supplied headers and
+/// returns `"local"` so untrusted callers cannot rotate headers to bypass rate limits or
+/// exhaust the limiter key table. When true (behind a trusted reverse proxy), reads
+/// `CF-Connecting-IP` or the first entry of `X-Forwarded-For`.
+pub fn extract_client_key(req: http.Request, trust_proxy_headers: bool) -> str {
+    if !trust_proxy_headers {
+        return "local"
+    }
+    let raw = match req.header("cf-connecting-ip") {
+        .Some(ip) => ip.trim()
         .None => match req.header("x-forwarded-for") {
             .Some(xff) => {
                 let comma_opt: Option<u64> = try {
@@ -284,11 +291,11 @@ pub fn extract_client_key(req: http.Request) -> str {
                     .None => xff.trim()
                 }
             }
-            .None => "loopback"
+            .None => "local"
         }
     }
     if raw.is_empty() {
-        return "loopback"
+        return "local"
     }
     if raw.len() <= 64u64 {
         return raw
@@ -408,7 +415,7 @@ pub fn handle_api_check(
     }
 
     // 2. Per-client token-bucket rate limit (5 req / 60s).
-    let client_key = extract_client_key(req)
+    let client_key = extract_client_key(req, state.trust_proxy_headers)
     if check_rate_limit(store, client_key, now_ns) is .Err(retry_s) {
         let res = api_error(
             429u16,
@@ -420,14 +427,20 @@ pub fn handle_api_check(
 
     // 3. Reject any remote provider request fail-closed (never calls external networks).
     let local_mode = is_local_check_mode(req)
-    if req.header("x-providers") is .Some(provs) {
-        if !provs.trim().is_empty() {
-            return api_error(
-                503u16,
-                "remote_checks_disabled",
-                "Remote provider checks are disabled by default (fail-closed). No external providers were contacted.",
-            )
-        }
+    let qparams = parse_query_params(req.query())
+    let has_remote_provider_req = match req.header("x-providers") {
+        .Some(provs) => !provs.trim().is_empty()
+        .None => false
+    } || match form_field(qparams.view_of(), "providers") {
+        .Some(provs) => !provs.trim().is_empty()
+        .None => false
+    }
+    if has_remote_provider_req {
+        return api_error(
+            503u16,
+            "remote_checks_disabled",
+            "Remote provider checks are disabled by default (fail-closed). No external providers were contacted.",
+        )
     }
     if !local_mode {
         return api_error(
@@ -458,9 +471,20 @@ pub fn handle_api_check(
     let ct_hdr = req.header("content-type") ?? ""
     let img_bytes_vec: Vec<u8> = if std.text.ascii_lower_str(ct_hdr.trim()).starts_with("multipart/form-data") {
         match parse_multipart(ct_hdr, raw_body, state.max_body_bytes) {
-            .Ok(form) => match form.find_part("image") {
-                .Some(part) => move part.data
-                .None => return api_error(400u16, "missing_image", "Multipart upload is missing the 'image' field.")
+            .Ok(form) => {
+                if form.text_field("providers") is .Some(mp_provs) {
+                    if !mp_provs.trim().is_empty() {
+                        return api_error(
+                            503u16,
+                            "remote_checks_disabled",
+                            "Remote provider checks are disabled by default (fail-closed). No external providers were contacted.",
+                        )
+                    }
+                }
+                match form.find_part("image") {
+                    .Some(part) => move part.data
+                    .None => return api_error(400u16, "missing_image", "Multipart upload is missing the 'image' field.")
+                }
             }
             .Err(e) => {
                 let st = if e.code == .BodyTooLarge { 413u16 } else { 400u16 }

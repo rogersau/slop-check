@@ -291,6 +291,32 @@ priv fn skip_ows_bytes(data: [u8], pos: u64) -> u64 {
     cur
 }
 
+/// Checks RFC 2046 §5.1.1 boundary delimiter termination immediately after `--<boundary>`:
+/// valid only when followed by `--` (closing delimiter) or optional linear whitespace + CRLF.
+priv fn is_valid_delimiter_tail(body: [u8], after: u64) -> bool {
+    if after + 2u64 <= body.len() && body[after] == 0x2Du8 && body[after + 1u64] == 0x2Du8 {
+        return true
+    }
+    let cur = skip_ows_bytes(body, after)
+    cur + 2u64 <= body.len() && body[cur] == 0x0Du8 && body[cur + 1u64] == 0x0Au8
+}
+
+/// Finds the next valid RFC 2046 delimiter `\r\n--<boundary>` at or after `start`,
+/// skipping any coincidental `\r\n--<boundary>` bytes inside binary payloads that are
+/// not followed by `--` or optional OWS + `\r\n`.
+priv fn find_next_delimiter(body: [u8], crlf_dash_b: [u8], start: u64) -> Option<u64> {
+    let search = start
+    loop {
+        let .Some(idx) = find_bytes_from(body, crlf_dash_b, search) else {
+            return .None
+        }
+        if is_valid_delimiter_tail(body, idx + crlf_dash_b.len()) {
+            return .Some(idx)
+        }
+        search = idx + 1u64
+    }
+}
+
 priv struct ParsedPartHeaders {
     name: str
     filename: Option<str>
@@ -427,10 +453,13 @@ pub fn parse_multipart(
     let crlf_dash_b: [u8] = crlf_dash_boundary
 
     // Locate initial boundary delimiter (either at byte 0 or after an RFC 2046 preamble).
-    let start_delim = if body.len() >= dash_b.len() && std.bytes.eq(body[0u64..dash_b.len()], dash_b) {
+    let start_delim = if body.len() >= dash_b.len()
+        && std.bytes.eq(body[0u64..dash_b.len()], dash_b)
+        && is_valid_delimiter_tail(body, dash_b.len())
+    {
         0u64
     } else {
-        match find_bytes_from(body, crlf_dash_b, 0u64) {
+        match find_next_delimiter(body, crlf_dash_b, 0u64) {
             .Some(idx) => idx + 2u64
             .None => return .Err(MultipartError {
                 code: .TruncatedBody
@@ -499,8 +528,8 @@ pub fn parse_multipart(
         let parsed_hdrs = parse_part_header_block(body[hdr_start..hdr_end])?
         let data_start = hdr_end + 4u64
 
-        // Find exact `\r\n--<boundary>` ending this part's binary payload
-        let .Some(next_delim) = find_bytes_from(body, crlf_dash_b, data_start) else {
+        // Find exact RFC 2046 delimiter `\r\n--<boundary>` followed by `--` or OWS+CRLF
+        let .Some(next_delim) = find_next_delimiter(body, crlf_dash_b, data_start) else {
             return .Err(MultipartError {
                 code: .TruncatedBody
                 message: "Multipart upload ended before closing boundary."
