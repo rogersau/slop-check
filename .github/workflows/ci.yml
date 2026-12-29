@@ -8,52 +8,96 @@ on:
 permissions:
   contents: read
 
+env:
+  BLOOD_VERSION: "0.0.26"
+
 jobs:
   verify:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 12.4.1
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            clang \
+            curl \
+            libheif-plugin-aomdec \
+            libheif1 \
+            libssl-dev \
+            libssl3t64 \
+            lld
+
+      - name: Install pinned Blood toolchain (${{ env.BLOOD_VERSION }})
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.blood/bin/blood" --version
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 24.18.0
-          cache: pnpm
+          node-version: "24"
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Fetch locked Blood packages
+        run: blood pkg fetch
 
-      - name: Typecheck
-        run: pnpm typecheck
+      - name: Typecheck Blood workspace (frozen)
+        run: blood check --frozen
 
-      - name: Lint
-        run: pnpm lint
+      - name: Lint Blood workspace
+        run: blood lint
 
-      - name: Unit tests
-        run: pnpm test
+      - name: Run Blood test suite
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: blood test
 
-      - name: Worker runtime tests
-        run: pnpm test:workers
+      - name: Build native release CLI and zero-import Wasm
+        run: |
+          mkdir -p target/release assets/wasm
+          blood build --frozen --release -o target/release/blood-provenance prov_cli.main
+          blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib -o assets/wasm/prov_wasm.wasm prov_wasm
+          ls -lh target/release/blood-provenance assets/wasm/prov_wasm.wasm
 
-      - name: Trust-list health check (offline)
+      - name: Stage ONNX Runtime Web assets
+        env:
+          TMPDIR: /tmp
+        run: bash scripts/stage-ort-web.sh
+
+      - name: Syntax-check browser client modules
+        run: |
+          for file in packages/prov_web/client/*.js; do
+            node --check "${file}"
+          done
+
+      - name: Offline C2PA trust-list health check
         run: node scripts/check-trust-list.mjs
 
-      - name: Install Playwright Chromium
-        run: pnpm exec playwright install --with-deps chromium
+      - name: Run MV3 browser extension tests
+        env:
+          PROV_WASM_PATH: assets/wasm/prov_wasm.wasm
+        run: node --test extension/test_extension.mjs
 
-      - name: Chromium E2E tests
-        run: pnpm test:e2e
-
-      - name: Build and verify fail-closed output
+      - name: Install Playwright Chromium for E2E tests
         run: |
-          pnpm build
-          test ! -e dist/image_provenance/.dev.vars
+          mkdir -p /tmp/pw-ci
+          npm --prefix /tmp/pw-ci install --no-save playwright-core
+          /tmp/pw-ci/node_modules/.bin/playwright-core install --with-deps chromium
 
-      - name: Production preview smoke tests
-        run: |
-          pnpm test:preview
-          test ! -e dist/image_provenance/.dev.vars
+      - name: Run Playwright E2E suite against Blood server
+        env:
+          BLOOD_SERVER_BIN: target/release/blood-provenance
+          PLAYWRIGHT_MODULE: /tmp/pw-ci/node_modules/playwright-core/index.mjs
+        run: node tests/e2e/run-e2e.mjs
+
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify production Docker image build
+        run: docker build --tag slop-check:ci .

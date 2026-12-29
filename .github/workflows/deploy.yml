@@ -1,4 +1,4 @@
-name: Deploy to Cloudflare Workers
+name: Deploy to GCP Cloud Run
 
 on:
   workflow_dispatch:
@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: deploy-production
@@ -14,34 +15,61 @@ concurrency:
 
 jobs:
   deploy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     if: github.event_name == 'workflow_dispatch' || vars.AUTO_DEPLOY_ENABLED == 'true'
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_REGION: ${{ vars.GCP_REGION }}
+      CLOUD_RUN_SERVICE: ${{ vars.GCP_CLOUD_RUN_SERVICE || 'slop-check' }}
+      ARTIFACT_REPO: ${{ vars.GCP_ARTIFACT_REPO || 'slop-check' }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 12.4.1
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24.18.0
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Verify before deploy
+      - name: Validate required GCP deploy configuration
+        env:
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
         run: |
-          pnpm typecheck
-          pnpm test
-          pnpm test:workers
-          pnpm build
-          test ! -e dist/image_provenance/.dev.vars
+          for name in GCP_PROJECT_ID GCP_REGION GCP_WORKLOAD_IDENTITY_PROVIDER GCP_SERVICE_ACCOUNT; do
+            if [ -z "${!name:-}" ]; then
+              echo "error: required repository variable/secret '${name}' is not set." >&2
+              exit 1
+            fi
+          done
 
-      - name: Deploy Worker with static assets
-        uses: cloudflare/wrangler-action@v3
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        id: gcp-auth
+        uses: google-github-actions/auth@v2
         with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy --config dist/image_provenance/wrangler.json
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Configure Google Cloud SDK and Docker registry
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build and push container image to Artifact Registry
+        id: image
+        run: |
+          REGISTRY="${GCP_REGION}-docker.pkg.dev"
+          IMAGE="${REGISTRY}/${GCP_PROJECT_ID}/${ARTIFACT_REPO}/${CLOUD_RUN_SERVICE}:${GITHUB_SHA}"
+          gcloud auth configure-docker "${REGISTRY}" --quiet
+          docker build --tag "${IMAGE}" .
+          docker push "${IMAGE}"
+          echo "uri=${IMAGE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Deploy container image to Cloud Run
+        id: deploy
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ env.CLOUD_RUN_SERVICE }}
+          region: ${{ env.GCP_REGION }}
+          image: ${{ steps.image.outputs.uri }}
+          env_vars: ${{ vars.PROV_MODELS_BASE_URL != '' && format('PROV_MODELS_BASE_URL={0}', vars.PROV_MODELS_BASE_URL) || '' }}
+          flags: --port=8080
+
+      - name: Report Cloud Run service URL
+        env:
+          DEPLOYED_URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          echo "Deployed Cloud Run revision: ${DEPLOYED_URL}"

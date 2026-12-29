@@ -51,8 +51,15 @@ describe("MV3 manifest, CSP, and static XSS guardrails", () => {
 
   it("enforces a strict MV3 CSP with wasm-unsafe-eval and no unsafe-eval/unsafe-inline", () => {
     const csp = manifest.content_security_policy?.extension_pages ?? "";
-    assert.equal(csp, "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'");
+    assert.equal(
+      csp,
+      "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'; form-action 'none'; style-src 'self'",
+    );
     assert.equal(csp.includes("'wasm-unsafe-eval'"), true);
+    assert.equal(csp.includes("object-src 'none'"), true);
+    assert.equal(csp.includes("base-uri 'none'"), true);
+    assert.equal(csp.includes("form-action 'none'"), true);
+    assert.equal(csp.includes("style-src 'self'"), true);
     assert.equal(csp.split(/\s+/).includes("'unsafe-eval'"), false);
     assert.equal(csp.includes("'unsafe-inline'"), false);
     assert.equal(manifestRaw.includes("unsafe-inline"), false);
