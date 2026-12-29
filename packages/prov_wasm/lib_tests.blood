@@ -1,6 +1,393 @@
 namespace prov_wasm
 
-test "prov_wasm scaffold smoke: ABI version and probe mask" {
+priv fn read_fixture(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn read_exported_bytes(
+    ptr_opt: Option<std.ffi.Ptr<u8>>,
+    len: u32,
+) -> Vec<u8> needs { std.Unsafe, WasmBufSys } {
+    let .Some(ptr) = ptr_opt else {
+        assert false
+        return []
+    }
+    let n = len.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(ptr.read_at(i))
+    }
+    let mptr = std.ffi.MutPtr.from_raw<u8>(ptr.raw())
+    WasmBufSys.free_buf(mptr, std.ffi.CSize.from_u64(n))
+    out
+}
+
+priv fn read_exported_str(
+    ptr_opt: Option<std.ffi.Ptr<u8>>,
+    len: u32,
+) -> str needs { std.Unsafe, WasmBufSys } {
+    let bytes = read_exported_bytes(ptr_opt, len)
+    try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "prov_wasm ABI version and probe bitmask" {
     assert prov_wasm_abi_version() == 1u32
+    assert prov_wasm_probe_bytes([]) == 0u32
     assert probe_bytes_mask([]) == 0u32
+
+    provide { std.sys.SystemFs } {
+        let signed = read_fixture("public/examples/signed-photo.jpg")
+        let mask = prov_wasm_probe_bytes(signed.view_of())
+        assert mask == 7u32
+
+        let gps_jpg = read_fixture("tests/fixtures/images/jpeg-camera-leica-gps.jpg")
+        let gps_mask = prov_wasm_probe_bytes(gps_jpg.view_of())
+        // Valid container (bit 0), no C2PA manifest (bit 1 = 0)
+        assert (gps_mask & 1u32) == 1u32
+        assert (gps_mask & 2u32) == 0u32
+    }
+}
+
+test "prov_wasm_inspect_json: signed-photo valid-untrusted and ai-claim trusted with test-roots" {
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let prod_pem = read_fixture("assets/trust/c2pa-trust-list.pem")
+                let test_pem = read_fixture("tests/fixtures/trust/test-roots.pem")
+                let signed = read_fixture("public/examples/signed-photo.jpg")
+                let out_len = 0u32
+
+                // `signed-photo.jpg` uses a C2PA test cert: signature validates, signer is ValidUntrusted against prod trust list
+                let ptr = prov_wasm_inspect_json(
+                    signed.view_of(),
+                    prod_pem.view_of(),
+                    PROV_WASM_FLAG_NONE,
+                    mut out_len,
+                )
+                assert ptr.is_some()
+                assert out_len > 200u32
+                let json = read_exported_str(ptr, out_len)
+                assert json.contains("\"schema_version\"")
+                assert json.contains("\"ValidUntrusted\"")
+                assert json.contains("claimSignature.validated")
+                assert json.contains("assertion.dataHash.match")
+                let parsed = try {
+                    std.json.decode<prov_types.FullAnalysisReport>(json)?
+                } catch {
+                    std.json.Bad { .. } => {
+                        assert false
+                        return
+                    }
+                }
+                assert parsed.c2pa_report is .Some(prov_types.C2paReport { trust_status: .ValidUntrusted, .. })
+                let no_err_len = 99u32
+                let no_err_ptr = prov_wasm_last_error(mut no_err_len)
+                assert no_err_ptr.is_none()
+                assert no_err_len == 0u32
+
+                // Deep forensics flag populates pixel_forensics report cleanly
+                let out_len_deep = 0u32
+                let ptr_deep = prov_wasm_inspect_json(
+                    signed.view_of(),
+                    prod_pem.view_of(),
+                    PROV_WASM_FLAG_DEEP_FORENSICS,
+                    mut out_len_deep,
+                )
+                let json_deep = read_exported_str(ptr_deep, out_len_deep)
+                assert json_deep.contains("\"pixel_forensics\"")
+                assert json_deep.contains("\"ela\"")
+
+                // `ai-claim-test-root.png`: ValidUntrusted with prod PEM or empty PEM, Trusted with test-roots PEM
+                let ai_png = read_fixture("tests/fixtures/images/ai-claim-test-root.png")
+                let out_len_ai_prod = 0u32
+                let ptr_ai_prod = prov_wasm_inspect_json(
+                    ai_png.view_of(),
+                    prod_pem.view_of(),
+                    PROV_WASM_FLAG_NONE,
+                    mut out_len_ai_prod,
+                )
+                let json_ai_prod = read_exported_str(ptr_ai_prod, out_len_ai_prod)
+                assert json_ai_prod.contains("\"ValidUntrusted\"")
+
+                let out_len_ai_empty = 0u32
+                let ptr_ai_empty = prov_wasm_inspect_json(
+                    ai_png.view_of(),
+                    [],
+                    PROV_WASM_FLAG_NONE,
+                    mut out_len_ai_empty,
+                )
+                let json_ai_empty = read_exported_str(ptr_ai_empty, out_len_ai_empty)
+                assert json_ai_empty.contains("\"ValidUntrusted\"")
+
+                let out_len_ai_test = 0u32
+                let ptr_ai_test = prov_wasm_inspect_json(
+                    ai_png.view_of(),
+                    test_pem.view_of(),
+                    PROV_WASM_FLAG_NONE,
+                    mut out_len_ai_test,
+                )
+                let json_ai_test = read_exported_str(ptr_ai_test, out_len_ai_test)
+                let parsed_ai = try {
+                    std.json.decode<prov_types.FullAnalysisReport>(json_ai_test)?
+                } catch {
+                    std.json.Bad { .. } => {
+                        assert false
+                        return
+                    }
+                }
+                assert parsed_ai.c2pa_report is .Some(prov_types.C2paReport { trust_status: .Trusted, .. })
+                assert parsed_ai.headline.kind == .AiProvenance
+            }
+        }
+    }
+}
+
+test "prov_wasm_inspect_json: strict privacy sanitisation on Leica GPS fixture" {
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let gps_jpg = read_fixture("tests/fixtures/images/jpeg-camera-leica-gps.jpg")
+                let out_len = 0u32
+                let ptr = prov_wasm_inspect_json(
+                    gps_jpg.view_of(),
+                    [],
+                    PROV_WASM_FLAG_NONE,
+                    mut out_len,
+                )
+                let json = read_exported_str(ptr, out_len)
+                assert json.contains("\"has_gps\": true")
+                // Confirm raw Sydney GPS coordinates (-33.868611, 151.209167) NEVER leak into default JSON
+                assert !json.contains("-33.868")
+                assert !json.contains("33.868")
+                assert !json.contains("151.209")
+                assert !json.contains("33°52")
+                assert !json.contains("151°12")
+                assert !json.contains("jpeg-camera-leica-gps.jpg")
+
+                // Confirm prompt text NEVER leaks on prompt-bearing AI PNG fixture
+                let prompt_png = read_fixture("tests/fixtures/images/png-invokeai-metadata.png")
+                let p_len = 0u32
+                let p_ptr = prov_wasm_inspect_json(
+                    prompt_png.view_of(),
+                    [],
+                    PROV_WASM_FLAG_SKIP_C2PA,
+                    mut p_len,
+                )
+                let p_json = read_exported_str(p_ptr, p_len)
+                assert p_json.contains("\"redacted_prompt_count\"")
+                assert !p_json.contains("png-invokeai-metadata.png")
+            }
+        }
+    }
+}
+
+test "prov_wasm_verdict_card_svg: renders 1200x630 Swiss SVG card" {
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let pem = read_fixture("assets/trust/c2pa-trust-list.pem")
+                let signed = read_fixture("public/examples/signed-photo.jpg")
+                let out_len = 0u32
+                let ptr = prov_wasm_verdict_card_svg(signed.view_of(), pem.view_of(), mut out_len)
+                assert ptr.is_some()
+                assert out_len > 1000u32
+                let svg = read_exported_str(ptr, out_len)
+                assert svg.starts_with("<svg ")
+                assert svg.contains("viewBox=\"0 0 1200 630\"")
+                assert svg.contains("PROVENANCE FACTS")
+                assert svg.contains("</svg>")
+            }
+        }
+    }
+}
+
+test "prov_wasm_scrub_lossless: strips EXIF/GPS and verifies clean, rejects AVIF honestly" {
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let gps_jpg = read_fixture("tests/fixtures/images/jpeg-camera-leica-gps.jpg")
+                let out_len = 0u32
+                let ptr = prov_wasm_scrub_lossless(gps_jpg.view_of(), 0u32, mut out_len)
+                assert ptr.is_some()
+                assert out_len > 0u32
+                let scrubbed = read_exported_bytes(ptr, out_len)
+                assert scrubbed.len() < gps_jpg.len()
+                assert prov_forensics.verify_scrubbed_bytes(scrubbed.view_of(), false)
+
+                // Re-inspecting scrubbed JPEG confirms GPS is completely gone
+                let re_len = 0u32
+                let re_ptr = prov_wasm_inspect_json(
+                    scrubbed.view_of(),
+                    [],
+                    PROV_WASM_FLAG_SKIP_C2PA,
+                    mut re_len,
+                )
+                let re_json = read_exported_str(re_ptr, re_len)
+                assert re_json.contains("\"has_gps\": false")
+
+                // AVIF lossless scrub must fail honestly and populate prov_wasm_last_error
+                let avif = read_fixture("tests/fixtures/images/avif-exif-midjourney.avif")
+                let avif_len = 99u32
+                let avif_ptr = prov_wasm_scrub_lossless(avif.view_of(), 0u32, mut avif_len)
+                assert avif_ptr.is_none()
+                assert avif_len == 0u32
+
+                let err_len = 0u32
+                let err_ptr = prov_wasm_last_error(mut err_len)
+                assert err_ptr.is_some()
+                let err_msg = read_exported_str(err_ptr, err_len)
+                assert err_msg.contains("AVIF")
+            }
+        }
+    }
+}
+
+test "prov_wasm error handling and null-safe prov_wasm_free" {
+    prov_wasm_free(.None, std.ffi.CSize.from_u64(0u64))
+
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let out_len = 123u32
+                let p_empty = prov_wasm_inspect_json([], [], PROV_WASM_FLAG_NONE, mut out_len)
+                assert p_empty.is_none()
+                assert out_len == 0u32
+                let err_len = 0u32
+                let err_ptr = prov_wasm_last_error(mut err_len)
+                assert err_ptr.is_some()
+                assert err_len > 0u32
+                let .Some(ep_raw) = err_ptr else { assert false; return }
+                prov_wasm_free(
+                    .Some(std.ffi.MutPtr.from_raw<u8>(ep_raw.raw())),
+                    std.ffi.CSize.from_u64(err_len.to_u64()),
+                )
+
+                // Invalid trust PEM fails closed
+                let signed = read_fixture("public/examples/signed-photo.jpg")
+                let bad_pem = std.bytes.of_str("not a pem certificate")
+                let p_bad_pem = prov_wasm_inspect_json(
+                    signed.view_of(),
+                    bad_pem.view_of(),
+                    PROV_WASM_FLAG_NONE,
+                    mut out_len,
+                )
+                assert p_bad_pem.is_none()
+                assert out_len == 0u32
+                let pem_err_len = 0u32
+                let pem_err_ptr = prov_wasm_last_error(mut pem_err_len)
+                let pem_err_msg = read_exported_str(pem_err_ptr, pem_err_len)
+                assert pem_err_msg.contains("0 valid X.509 certificates")
+            }
+        }
+    }
+}
+
+test "WASI CLI argument parser and live inspect/scrub commands" {
+    assert parse_wasi_args(["--help"]) == .Ok(.Help)
+    assert parse_wasi_args(["--version"]) == .Ok(.Version)
+    assert parse_wasi_args(["unknown"]).is_err()
+    assert parse_wasi_args(["inspect"]).is_err()
+    assert parse_wasi_args(["scrub", "only_one"]).is_err()
+
+    let p_insp = parse_wasi_args([
+        "inspect"
+        "public/examples/signed-photo.jpg"
+        "--json"
+        "--trust-pem"
+        "assets/trust/c2pa-trust-list.pem"
+    ])
+    assert p_insp is .Ok(.Inspect(WasiInspectCmd { format: .Json, .. }))
+
+    provide { std.sys.SystemFs } {
+        provide { WasiIoSys } {
+            provide { std.sys.Stdio.Capture } {
+                let rc_json = run_wasi_cli([
+                    "inspect"
+                    "public/examples/signed-photo.jpg"
+                    "--json"
+                    "--trust-pem"
+                    "assets/trust/c2pa-trust-list.pem"
+                ])
+                assert rc_json == 0u8
+                let out_json = try {
+                    std.sys.Stdio.Capture.stdout_text()?
+                } catch {
+                    std.Malformed { .. } => {
+                        assert false
+                        ""
+                    }
+                }
+                assert out_json.contains("\"ValidUntrusted\"")
+                assert out_json.contains("claimSignature.validated")
+
+                std.sys.Stdio.Capture.clear_stdout()
+                let rc_svg = run_wasi_cli([
+                    "inspect"
+                    "public/examples/signed-photo.jpg"
+                    "--svg"
+                    "--trust-pem"
+                    "assets/trust/c2pa-trust-list.pem"
+                ])
+                assert rc_svg == 0u8
+                let out_svg = try {
+                    std.sys.Stdio.Capture.stdout_text()?
+                } catch {
+                    std.Malformed { .. } => {
+                        assert false
+                        ""
+                    }
+                }
+                assert out_svg.contains("viewBox=\"0 0 1200 630\"")
+
+                std.sys.Stdio.Capture.clear_stdout()
+                let rc_md = run_wasi_cli([
+                    "inspect"
+                    "tests/fixtures/images/ai-claim-test-root.png"
+                    "--md"
+                ])
+                assert rc_md == 0u8
+                let out_md = try {
+                    std.sys.Stdio.Capture.stdout_text()?
+                } catch {
+                    std.Malformed { .. } => {
+                        assert false
+                        ""
+                    }
+                }
+                assert out_md.contains("# ")
+
+                let out_path = "/tmp/prov-wasm-unit-scrub-clean.jpg"
+                std.sys.Stdio.Capture.clear_stdout()
+                let rc_scrub = run_wasi_cli([
+                    "scrub"
+                    "tests/fixtures/images/jpeg-camera-leica-gps.jpg"
+                    out_path.clone()
+                ])
+                assert rc_scrub == 0u8
+                let scrubbed_bytes = read_fixture(out_path)
+                assert prov_forensics.verify_scrubbed_bytes(scrubbed_bytes.view_of(), false)
+                try {
+                    std.sys.Fs.remove(out_path)?
+                } catch {
+                    std.sys.IoError { .. } => {
+                        assert false
+                    }
+                }
+            }
+        }
+    }
 }

@@ -1,9 +1,592 @@
 namespace prov_openssl
 
-test "prov_openssl scaffold smoke: OpenSSL 3 available and rejects malformed SPKI" {
+priv fn hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 97u8 + 10u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 65u8 + 10u8
+    } else {
+        0u8
+    }
+}
+
+priv fn decode_hex(s: str) -> Vec<u8> {
+    let n = s.len() / 2u64
+    let out = std.Vec.zeroed_u8(n)
+    let i = 0u64
+    while i < n {
+        let hi = hex_val(s.byte(i * 2u64))
+        let lo = hex_val(s.byte(i * 2u64 + 1u64))
+        out[i] = (hi << 4u8) | lo
+        i = i + 1u64
+    }
+    move out
+}
+
+priv fn clone_with_bit_flip(src: [u8], byte_idx: u64, bit_mask: u8) -> Vec<u8> {
+    let out = copy_prefix(src, src.len())
+    out[byte_idx] = out[byte_idx] ^ bit_mask
+    move out
+}
+
+priv fn append_byte(src: [u8], extra: u8) -> Vec<u8> {
+    let n = src.len()
+    let out = std.Vec.zeroed_u8(n + 1u64)
+    let i = 0u64
+    while i < n {
+        out[i] = src[i]
+        i = i + 1u64
+    }
+    out[n] = extra
+    move out
+}
+
+test "OpenSSL 3 availability, version banner, and malformed SPKI rejection" {
     provide { OpenSslSys } {
         assert openssl_available()
-        let res = verify_signature_openssl(.Es512, [0x30u8, 0x00u8], [1u8, 2u8], [3u8, 4u8])
-        assert res == .UnsupportedOrError
+        let ver = openssl_version_string()
+        assert ver.contains("OpenSSL 3")
+
+        assert verify_signature_openssl(.Es512, [0x30u8, 0x00u8], [1u8, 2u8], [3u8, 4u8])
+            == .UnsupportedOrError
+        assert verify_cose_signature_openssl(.Es512, [], [1u8, 2u8], [3u8, 4u8])
+            == .UnsupportedOrError
+        assert verify_x509_signature_openssl(.Es512, [0x30u8, 0x00u8], [1u8, 2u8], [3u8, 4u8])
+            == .UnsupportedOrError
+        assert verify_cose_signature_openssl(.Ed25519, [0xffu8, 0xffu8], [1u8], [])
+            == .UnsupportedOrError
+    }
+}
+
+test "OpenSSL 3 C selftests pass for ES512 (P-521) and all 10 C2PA algorithms" {
+    provide { OpenSslSys } {
+        assert selftest_es512_openssl()
+        assert selftest_all_openssl()
+    }
+}
+
+test "ES512 (ECDSA P-521): 132-byte IEEE P1363 COSE + ASN.1 DER X.509 positive, 1-bit tamper, curve mismatch, and SPKI corruption" {
+    provide { OpenSslSys } {
+        let payload_vec = std.bytes.of_str("C2PA-COSE-Sign1-Sig_structure-ES512-P521-payload")
+        let payload = payload_vec.view_of()
+        let .Some(vec) = gen_test_vector(.Es512, payload) else {
+            assert false
+            return
+        }
+
+        // Exact 132-byte IEEE P1363 (66-byte r || 66-byte s) COSE signature
+        assert vec.cose_sig.len() == 132u64
+        assert verify_cose_signature_openssl(
+            .Es512,
+            vec.spki_der.view_of(),
+            payload,
+            vec.cose_sig.view_of(),
+        ) == .Valid
+
+        // COSE also accepts ASN.1 DER; X.509 accepts ASN.1 DER but rejects raw 132-byte P1363
+        assert verify_cose_signature_openssl(
+            .Es512,
+            vec.spki_der.view_of(),
+            payload,
+            vec.x509_sig.view_of(),
+        ) == .Valid
+        assert verify_x509_signature_openssl(
+            .Es512,
+            vec.spki_der.view_of(),
+            payload,
+            vec.x509_sig.view_of(),
+        ) == .Valid
+        assert verify_x509_signature_openssl(
+            .Es512,
+            vec.spki_der.view_of(),
+            payload,
+            vec.cose_sig.view_of(),
+        ) == .Invalid
+
+        // 1-bit payload tamper -> Invalid
+        let bad_payload = clone_with_bit_flip(payload, 0u64, 0x01u8)
+        assert verify_cose_signature_openssl(
+            .Es512,
+            vec.spki_der.view_of(),
+            bad_payload.view_of(),
+            vec.cose_sig.view_of(),
+        ) == .Invalid
+        assert verify_x509_signature_openssl(
+            .Es512,
+            vec.spki_der.view_of(),
+            bad_payload.view_of(),
+            vec.x509_sig.view_of(),
+        ) == .Invalid
+
+        // 1-bit signature tamper (r-half and s-half) -> Invalid
+        let bad_cose_r = clone_with_bit_flip(vec.cose_sig.view_of(), 5u64, 0x01u8)
+        let bad_cose_s = clone_with_bit_flip(vec.cose_sig.view_of(), 131u64, 0x01u8)
+        let bad_x509 = clone_with_bit_flip(vec.x509_sig.view_of(), vec.x509_sig.len() - 1u64, 0x01u8)
+        assert verify_cose_signature_openssl(
+            .Es512,
+            vec.spki_der.view_of(),
+            payload,
+            bad_cose_r.view_of(),
+        ) == .Invalid
+        assert verify_cose_signature_openssl(
+            .Es512,
+            vec.spki_der.view_of(),
+            payload,
+            bad_cose_s.view_of(),
+        ) == .Invalid
+        assert verify_x509_signature_openssl(
+            .Es512,
+            vec.spki_der.view_of(),
+            payload,
+            bad_x509.view_of(),
+        ) == .Invalid
+
+        // Curve / algorithm mismatch: P-521 key MUST NOT pass under Es256, Es384, Ps512, or Ed25519
+        assert verify_cose_signature_openssl(
+            .Es256,
+            vec.spki_der.view_of(),
+            payload,
+            vec.cose_sig.view_of(),
+        ) == .Invalid
+        assert verify_cose_signature_openssl(
+            .Es384,
+            vec.spki_der.view_of(),
+            payload,
+            vec.cose_sig.view_of(),
+        ) == .Invalid
+        assert verify_x509_signature_openssl(
+            .Es256,
+            vec.spki_der.view_of(),
+            payload,
+            vec.x509_sig.view_of(),
+        ) == .Invalid
+        assert verify_cose_signature_openssl(
+            .Ed25519,
+            vec.spki_der.view_of(),
+            payload,
+            vec.cose_sig.view_of(),
+        ) == .Invalid
+
+        // Trailing garbage on DER sig -> Invalid; truncated / trailing SPKI -> UnsupportedOrError
+        let der_with_trailing = append_byte(vec.x509_sig.view_of(), 0x00u8)
+        assert verify_x509_signature_openssl(
+            .Es512,
+            vec.spki_der.view_of(),
+            payload,
+            der_with_trailing.view_of(),
+        ) == .Invalid
+        let trunc_spki = copy_prefix(vec.spki_der.view_of(), vec.spki_der.len() - 4u64)
+        assert verify_cose_signature_openssl(
+            .Es512,
+            trunc_spki.view_of(),
+            payload,
+            vec.cose_sig.view_of(),
+        ) == .UnsupportedOrError
+        let spki_with_trailing = append_byte(vec.spki_der.view_of(), 0x00u8)
+        assert verify_cose_signature_openssl(
+            .Es512,
+            spki_with_trailing.view_of(),
+            payload,
+            vec.cose_sig.view_of(),
+        ) == .UnsupportedOrError
+
+        // Zeroed 132-byte raw signature -> Invalid
+        let zero_sig = std.Vec.zeroed_u8(132u64)
+        assert verify_cose_signature_openssl(
+            .Es512,
+            vec.spki_der.view_of(),
+            payload,
+            zero_sig.view_of(),
+        ) == .Invalid
+
+        // Empty message ES512 signing & verification
+        let .Some(v_empty) = gen_test_vector(.Es512, []) else {
+            assert false
+            return
+        }
+        assert v_empty.cose_sig.len() == 132u64
+        assert verify_cose_signature_openssl(.Es512, v_empty.spki_der.view_of(), [], v_empty.cose_sig.view_of()) == .Valid
+        assert verify_x509_signature_openssl(.Es512, v_empty.spki_der.view_of(), [], v_empty.x509_sig.view_of()) == .Valid
+        assert verify_cose_signature_openssl(.Es512, v_empty.spki_der.view_of(), [0u8], v_empty.cose_sig.view_of()) == .Invalid
+    }
+}
+
+test "ES256 (P-256) and ES384 (P-384): positive, tampered, cross-curve mismatch, and non-NIST secp256k1 rejection" {
+    provide { OpenSslSys } {
+        let payload_vec = std.bytes.of_str("C2PA-ECDSA-P256-P384-test-payload")
+        let payload = payload_vec.view_of()
+
+        // ES256 (64-byte P1363 raw + DER)
+        let .Some(v256) = gen_test_vector(.Es256, payload) else {
+            assert false
+            return
+        }
+        assert v256.cose_sig.len() == 64u64
+        assert verify_cose_signature_openssl(.Es256, v256.spki_der.view_of(), payload, v256.cose_sig.view_of()) == .Valid
+        assert verify_x509_signature_openssl(.Es256, v256.spki_der.view_of(), payload, v256.x509_sig.view_of()) == .Valid
+        assert verify_x509_signature_openssl(.Es256, v256.spki_der.view_of(), payload, v256.cose_sig.view_of()) == .Invalid
+        assert verify_cose_signature_openssl(.Es512, v256.spki_der.view_of(), payload, v256.cose_sig.view_of()) == .Invalid
+        assert verify_cose_signature_openssl(.Es384, v256.spki_der.view_of(), payload, v256.cose_sig.view_of()) == .Invalid
+        let bad256 = clone_with_bit_flip(v256.cose_sig.view_of(), 0u64, 0x80u8)
+        assert verify_cose_signature_openssl(.Es256, v256.spki_der.view_of(), payload, bad256.view_of()) == .Invalid
+        let bad256_spki = copy_prefix(v256.spki_der.view_of(), v256.spki_der.len() - 3u64)
+        assert verify_cose_signature_openssl(.Es256, bad256_spki.view_of(), payload, v256.cose_sig.view_of()) == .UnsupportedOrError
+
+        // ES384 (96-byte P1363 raw + DER)
+        let .Some(v384) = gen_test_vector(.Es384, payload) else {
+            assert false
+            return
+        }
+        assert v384.cose_sig.len() == 96u64
+        assert verify_cose_signature_openssl(.Es384, v384.spki_der.view_of(), payload, v384.cose_sig.view_of()) == .Valid
+        assert verify_x509_signature_openssl(.Es384, v384.spki_der.view_of(), payload, v384.x509_sig.view_of()) == .Valid
+        assert verify_x509_signature_openssl(.Es384, v384.spki_der.view_of(), payload, v384.cose_sig.view_of()) == .Invalid
+        assert verify_cose_signature_openssl(.Es256, v384.spki_der.view_of(), payload, v384.cose_sig.view_of()) == .Invalid
+        assert verify_cose_signature_openssl(.Es512, v384.spki_der.view_of(), payload, v384.cose_sig.view_of()) == .Invalid
+        let bad384_msg = clone_with_bit_flip(payload, 7u64, 0x04u8)
+        assert verify_cose_signature_openssl(.Es384, v384.spki_der.view_of(), bad384_msg.view_of(), v384.cose_sig.view_of()) == .Invalid
+
+        // Non-NIST curve secp256k1 (code 106) MUST be rejected under Es256
+        let .Some(vk1) = gen_test_vector_by_code(106u32, payload) else {
+            assert false
+            return
+        }
+        assert verify_cose_signature_openssl(.Es256, vk1.spki_der.view_of(), payload, vk1.cose_sig.view_of()) == .Invalid
+        assert verify_x509_signature_openssl(.Es256, vk1.spki_der.view_of(), payload, vk1.x509_sig.view_of()) == .Invalid
+    }
+}
+
+test "RSA-PSS (Ps256/Ps384/Ps512) and RSA PKCS#1 v1.5 (Rs256/Rs384/Rs512): positive, tampered, and strict policy enforcement" {
+    provide { OpenSslSys } {
+        let payload_vec = std.bytes.of_str("C2PA-RSA-PSS-and-PKCS1v15-verification-payload")
+        let payload = payload_vec.view_of()
+
+        // PS256 / PS384 / PS512
+        let pss_algs: [OpenSslSigAlg; 3] = [.Ps256, .Ps384, .Ps512]
+        let pss_wrong: [OpenSslSigAlg; 3] = [.Rs256, .Rs384, .Rs512]
+        let i = 0u64
+        while i < 3u64 {
+            let alg = pss_algs[i]
+            let wrong = pss_wrong[i]
+            let .Some(v) = gen_test_vector(alg, payload) else {
+                assert false
+                return
+            }
+            assert v.cose_sig.len() == 256u64
+            assert verify_cose_signature_openssl(alg, v.spki_der.view_of(), payload, v.cose_sig.view_of()) == .Valid
+            assert verify_x509_signature_openssl(alg, v.spki_der.view_of(), payload, v.x509_sig.view_of()) == .Valid
+            // Cross-padding (PSS sig verified as PKCS#1 v1.5) -> Invalid
+            assert verify_cose_signature_openssl(wrong, v.spki_der.view_of(), payload, v.cose_sig.view_of()) == .Invalid
+            // 1-bit tamper -> Invalid
+            let bad_sig = clone_with_bit_flip(v.cose_sig.view_of(), 128u64, 0x01u8)
+            assert verify_cose_signature_openssl(alg, v.spki_der.view_of(), payload, bad_sig.view_of()) == .Invalid
+            let bad_msg = clone_with_bit_flip(payload, 0u64, 0x02u8)
+            assert verify_cose_signature_openssl(alg, v.spki_der.view_of(), bad_msg.view_of(), v.cose_sig.view_of()) == .Invalid
+            // Truncated SPKI -> UnsupportedOrError
+            let bad_spki = copy_prefix(v.spki_der.view_of(), v.spki_der.len() - 5u64)
+            assert verify_cose_signature_openssl(alg, bad_spki.view_of(), payload, v.cose_sig.view_of()) == .UnsupportedOrError
+            i = i + 1u64
+        }
+
+        // RS256 / RS384 / RS512
+        let pkcs_algs: [OpenSslSigAlg; 3] = [.Rs256, .Rs384, .Rs512]
+        let pkcs_wrong: [OpenSslSigAlg; 3] = [.Ps256, .Ps384, .Ps512]
+        let j = 0u64
+        while j < 3u64 {
+            let alg = pkcs_algs[j]
+            let wrong = pkcs_wrong[j]
+            let .Some(v) = gen_test_vector(alg, payload) else {
+                assert false
+                return
+            }
+            assert verify_cose_signature_openssl(alg, v.spki_der.view_of(), payload, v.cose_sig.view_of()) == .Valid
+            assert verify_x509_signature_openssl(alg, v.spki_der.view_of(), payload, v.x509_sig.view_of()) == .Valid
+            assert verify_cose_signature_openssl(wrong, v.spki_der.view_of(), payload, v.cose_sig.view_of()) == .Invalid
+            let bad_sig = clone_with_bit_flip(v.cose_sig.view_of(), 0u64, 0x01u8)
+            assert verify_cose_signature_openssl(alg, v.spki_der.view_of(), payload, bad_sig.view_of()) == .Invalid
+            j = j + 1u64
+        }
+
+        // Weak 1024-bit RSA MUST be rejected for both RS256 (101) and PS256 (102)
+        let .Some(w_rs) = gen_test_vector_by_code(101u32, payload) else {
+            assert false
+            return
+        }
+        assert verify_cose_signature_openssl(.Rs256, w_rs.spki_der.view_of(), payload, w_rs.cose_sig.view_of()) == .Invalid
+        assert verify_x509_signature_openssl(.Rs256, w_rs.spki_der.view_of(), payload, w_rs.x509_sig.view_of()) == .Invalid
+
+        let .Some(w_ps) = gen_test_vector_by_code(102u32, payload) else {
+            assert false
+            return
+        }
+        assert verify_cose_signature_openssl(.Ps256, w_ps.spki_der.view_of(), payload, w_ps.cose_sig.view_of()) == .Invalid
+
+        // RSA-PSS wrong salt length (20 != 32 code 103, 48 != 32 code 107) and wrong MGF1 hash (SHA-384 != SHA-256 code 104) MUST be rejected
+        let .Some(bad_salt) = gen_test_vector_by_code(103u32, payload) else {
+            assert false
+            return
+        }
+        assert verify_cose_signature_openssl(.Ps256, bad_salt.spki_der.view_of(), payload, bad_salt.cose_sig.view_of()) == .Invalid
+
+        let .Some(large_salt) = gen_test_vector_by_code(107u32, payload) else {
+            assert false
+            return
+        }
+        assert verify_cose_signature_openssl(.Ps256, large_salt.spki_der.view_of(), payload, large_salt.cose_sig.view_of()) == .Invalid
+
+        let .Some(bad_mgf1) = gen_test_vector_by_code(104u32, payload) else {
+            assert false
+            return
+        }
+        assert verify_cose_signature_openssl(.Ps256, bad_mgf1.spki_der.view_of(), payload, bad_mgf1.cose_sig.view_of()) == .Invalid
+
+        // Restricted id-RSASSA-PSS SPKI (code 105): valid for Ps256, rejected for Rs256 and Ps384
+        let .Some(pss_spki) = gen_test_vector_by_code(105u32, payload) else {
+            assert false
+            return
+        }
+        assert verify_cose_signature_openssl(.Ps256, pss_spki.spki_der.view_of(), payload, pss_spki.cose_sig.view_of()) == .Valid
+        assert verify_x509_signature_openssl(.Ps256, pss_spki.spki_der.view_of(), payload, pss_spki.x509_sig.view_of()) == .Valid
+        assert verify_cose_signature_openssl(.Rs256, pss_spki.spki_der.view_of(), payload, pss_spki.cose_sig.view_of()) == .Invalid
+        assert verify_cose_signature_openssl(.Ps384, pss_spki.spki_der.view_of(), payload, pss_spki.cose_sig.view_of()) == .Invalid
+    }
+}
+
+test "Ed25519: positive, empty message, 1-bit tamper, wrong alg, wrong sig length, and corrupt SPKI" {
+    provide { OpenSslSys } {
+        let payload_vec = std.bytes.of_str("C2PA-Ed25519-one-shot-EVP_DigestVerify")
+        let payload = payload_vec.view_of()
+        let .Some(v) = gen_test_vector(.Ed25519, payload) else {
+            assert false
+            return
+        }
+        assert v.cose_sig.len() == 64u64
+        assert verify_cose_signature_openssl(.Ed25519, v.spki_der.view_of(), payload, v.cose_sig.view_of()) == .Valid
+        assert verify_x509_signature_openssl(.Ed25519, v.spki_der.view_of(), payload, v.x509_sig.view_of()) == .Valid
+
+        let bad_sig = clone_with_bit_flip(v.cose_sig.view_of(), 63u64, 0x01u8)
+        assert verify_cose_signature_openssl(.Ed25519, v.spki_der.view_of(), payload, bad_sig.view_of()) == .Invalid
+        let bad_msg = clone_with_bit_flip(payload, 3u64, 0x10u8)
+        assert verify_cose_signature_openssl(.Ed25519, v.spki_der.view_of(), bad_msg.view_of(), v.cose_sig.view_of()) == .Invalid
+        assert verify_cose_signature_openssl(.Es256, v.spki_der.view_of(), payload, v.cose_sig.view_of()) == .Invalid
+
+        // Truncated 63-byte Ed25519 signature -> Invalid
+        let trunc_sig = copy_prefix(v.cose_sig.view_of(), 63u64)
+        assert verify_cose_signature_openssl(.Ed25519, v.spki_der.view_of(), payload, trunc_sig.view_of()) == .Invalid
+
+        // Truncated SPKI -> UnsupportedOrError
+        let trunc_spki = copy_prefix(v.spki_der.view_of(), v.spki_der.len() - 2u64)
+        assert verify_cose_signature_openssl(.Ed25519, trunc_spki.view_of(), payload, v.cose_sig.view_of()) == .UnsupportedOrError
+
+        // Empty message signing & verification
+        let .Some(v_empty) = gen_test_vector(.Ed25519, []) else {
+            assert false
+            return
+        }
+        assert verify_cose_signature_openssl(.Ed25519, v_empty.spki_der.view_of(), [], v_empty.cose_sig.view_of()) == .Valid
+        assert verify_cose_signature_openssl(.Ed25519, v_empty.spki_der.view_of(), [0u8], v_empty.cose_sig.view_of()) == .Invalid
+    }
+}
+
+test "Real C2PA trust-list fixture cross-verification: vivo P-521 (ES512) root CA and C2PA test P-256 (ES256) root CA" {
+    provide { OpenSslSys } {
+        // Real production C2PA Trust Anchor from `assets/trust/c2pa-trust-list.pem`:
+        // CN = vivo Content Provenance and Authenticity Root CA (ECDSA P-521 / ecdsa-with-SHA512)
+        let vivo_spki = decode_hex(
+            "30819b301006072a8648ce3d020106052b81040023038186000400d42280db90e919d81522b605691a92c4777d1145cad5f89f35f713884b57f37fee6fd7b6d347c4d0dab1ed1c017c11f693b6de9e9f6fff4d6e27c82efdb0ccf9f601232bdf4e98d9faeffd48c9e49e968077add8e172c1168f8c58c9591ba4e090b2d2aa12c72cb1db7d20f0661d69c67322a4b35535bbfd7cf89a39d60d3381fc36fe"
+        )
+        let vivo_tbs = decode_hex(
+            "30820234a003020102020900c20ddeddbfc530c0300a06082a8648ce3d04030430763139303706035504030c307669766f20436f6e74656e742050726f76656e616e636520616e642041757468656e74696369747920526f6f74204341312c302a060355040a0c237669766f204d6f62696c6520436f6d6d756e69636174696f6e20436f2e2c204c74642e310b300906035504061302434e3020170d3235303931383039303931335a180f32303535303931313039303931335a30763139303706035504030c307669766f20436f6e74656e742050726f76656e616e636520616e642041757468656e74696369747920526f6f74204341312c302a060355040a0c237669766f204d6f62696c6520436f6d6d756e69636174696f6e20436f2e2c204c74642e310b300906035504061302434e30819b301006072a8648ce3d020106052b81040023038186000400d42280db90e919d81522b605691a92c4777d1145cad5f89f35f713884b57f37fee6fd7b6d347c4d0dab1ed1c017c11f693b6de9e9f6fff4d6e27c82efdb0ccf9f601232bdf4e98d9faeffd48c9e49e968077add8e172c1168f8c58c9591ba4e090b2d2aa12c72cb1db7d20f0661d69c67322a4b35535bbfd7cf89a39d60d3381fc36fea366306430120603551d130101ff040830060101ff020102300e0603551d0f0101ff040403020106301d0603551d0e04160414801d1dc3051ca4ae2eedacf8daf282db2fa79d8f301f0603551d23041830168014801d1dc3051ca4ae2eedacf8daf282db2fa79d8f"
+        )
+        let vivo_sig = decode_hex(
+            "308188024201f5c8e545bc3c234fb454020e10d084cca39fa76ae2b07ba8dca56ac9a4952bf4fa2b330dbe9ab78a103a6639ee1fd8b9cb95d657ffdac166c52434ae4f406afa9c024201eeb610631a60e5fe7c9caf7331244ac35586418786f5e342d0054eb432d88f111558c267b4dee9062263d6fce29b1166269e11f23007f5ca6ff750afe53afdc6db"
+        )
+        assert verify_x509_signature_openssl(
+            .Es512,
+            vivo_spki.view_of(),
+            vivo_tbs.view_of(),
+            vivo_sig.view_of(),
+        ) == .Valid
+        // Exact 132-byte IEEE P1363 (r || s) extracted from vivo_sig verifies in COSE mode, rejected in X.509 DER-only mode
+        let vivo_raw_132 = decode_hex(
+            "01f5c8e545bc3c234fb454020e10d084cca39fa76ae2b07ba8dca56ac9a4952bf4fa2b330dbe9ab78a103a6639ee1fd8b9cb95d657ffdac166c52434ae4f406afa9c01eeb610631a60e5fe7c9caf7331244ac35586418786f5e342d0054eb432d88f111558c267b4dee9062263d6fce29b1166269e11f23007f5ca6ff750afe53afdc6db"
+        )
+        assert vivo_raw_132.len() == 132u64
+        assert verify_cose_signature_openssl(
+            .Es512,
+            vivo_spki.view_of(),
+            vivo_tbs.view_of(),
+            vivo_raw_132.view_of(),
+        ) == .Valid
+        assert verify_x509_signature_openssl(
+            .Es512,
+            vivo_spki.view_of(),
+            vivo_tbs.view_of(),
+            vivo_raw_132.view_of(),
+        ) == .Invalid
+        // Wrong alg Es256 with P-521 vivo root CA -> Invalid
+        assert verify_x509_signature_openssl(
+            .Es256,
+            vivo_spki.view_of(),
+            vivo_tbs.view_of(),
+            vivo_sig.view_of(),
+        ) == .Invalid
+        assert verify_cose_signature_openssl(
+            .Es256,
+            vivo_spki.view_of(),
+            vivo_tbs.view_of(),
+            vivo_raw_132.view_of(),
+        ) == .Invalid
+        // 1-bit tampered TBS -> Invalid
+        let vivo_bad_tbs = clone_with_bit_flip(vivo_tbs.view_of(), 20u64, 0x01u8)
+        assert verify_x509_signature_openssl(
+            .Es512,
+            vivo_spki.view_of(),
+            vivo_bad_tbs.view_of(),
+            vivo_sig.view_of(),
+        ) == .Invalid
+
+        // Real C2PA Test Root CA from `tests/fixtures/trust/test-roots.pem` (ECDSA P-256 / ecdsa-with-SHA256)
+        let root_spki = decode_hex(
+            "3059301306072a8648ce3d020106082a8648ce3d03010703420004adefcaa5c5b01841edfa60f8c6ca37c68b519d1c76204b0ca18c1520a23b88426b0c4c9e3dcbc9b81cb0034aa2330db2bc0bc63b35bf7ea513bb58c006b14893"
+        )
+        let root_tbs = decode_hex(
+            "308201f9a003020102021476692ae1bcaf824d854a775d1ea076ca3a03ebc8300a06082a8648ce3d0403023077310b3009060355040613025553310b300906035504080c0243413112301006035504070c09536f6d657768657265311a3018060355040a0c1143325041205465737420526f6f7420434131193017060355040b0c10464f522054455354494e475f4f4e4c593110300e06035504030c07526f6f74204341301e170d3232303631303138343634305a170d3332303630373138343634305a3077310b3009060355040613025553310b300906035504080c0243413112301006035504070c09536f6d657768657265311a3018060355040a0c1143325041205465737420526f6f7420434131193017060355040b0c10464f522054455354494e475f4f4e4c593110300e06035504030c07526f6f742043413059301306072a8648ce3d020106082a8648ce3d03010703420004adefcaa5c5b01841edfa60f8c6ca37c68b519d1c76204b0ca18c1520a23b88426b0c4c9e3dcbc9b81cb0034aa2330db2bc0bc63b35bf7ea513bb58c006b14893a3633061301d0603551d0e041604145e99b886e1781bd957155a750052b6290ecba88c301f0603551d230418301680145e99b886e1781bd957155a750052b6290ecba88c300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020186"
+        )
+        let root_sig = decode_hex(
+            "304502207042d712f09025921a15571654a7401c7d706662bd7cc26edf01bb046a3d2528022100b5e6500e4ebce7287d8e0393929e07f2802633502cfaa96444ad9bf821c04379"
+        )
+        assert verify_x509_signature_openssl(
+            .Es256,
+            root_spki.view_of(),
+            root_tbs.view_of(),
+            root_sig.view_of(),
+        ) == .Valid
+        assert verify_x509_signature_openssl(
+            .Es512,
+            root_spki.view_of(),
+            root_tbs.view_of(),
+            root_sig.view_of(),
+        ) == .Invalid
+        // Non-canonical BER overlong length (0x30 0x81 0x45 instead of 0x30 0x45) -> Invalid
+        let root_sig_ber = decode_hex(
+            "30814502207042d712f09025921a15571654a7401c7d706662bd7cc26edf01bb046a3d2528022100b5e6500e4ebce7287d8e0393929e07f2802633502cfaa96444ad9bf821c04379"
+        )
+        assert verify_x509_signature_openssl(
+            .Es256,
+            root_spki.view_of(),
+            root_tbs.view_of(),
+            root_sig_ber.view_of(),
+        ) == .Invalid
+        assert verify_cose_signature_openssl(
+            .Es256,
+            root_spki.view_of(),
+            root_tbs.view_of(),
+            root_sig_ber.view_of(),
+        ) == .Invalid
+    }
+}
+
+test "Audited sha2_digest_openssl matches NIST FIPS 180-4 SHA-256, SHA-384, and SHA-512 test vectors" {
+    provide { OpenSslSys } {
+        let abc_vec = std.bytes.of_str("abc")
+        let abc = abc_vec.view_of()
+
+        // SHA-256("") and SHA-256("abc")
+        let .Some(s256_empty) = sha2_digest_openssl(256u32, []) else {
+            assert false
+            return
+        }
+        let exp256_empty = decode_hex(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        )
+        assert std.bytes.eq(s256_empty.view_of(), exp256_empty.view_of())
+
+        let .Some(s256_abc) = sha2_digest_openssl(256u32, abc) else {
+            assert false
+            return
+        }
+        let exp256_abc = decode_hex(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
+        assert std.bytes.eq(s256_abc.view_of(), exp256_abc.view_of())
+
+        // SHA-384("") and SHA-384("abc")
+        let .Some(s384_empty) = sha2_digest_openssl(384u32, []) else {
+            assert false
+            return
+        }
+        let exp384_empty = decode_hex(
+            "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+        )
+        assert std.bytes.eq(s384_empty.view_of(), exp384_empty.view_of())
+
+        let .Some(s384_abc) = sha2_digest_openssl(384u32, abc) else {
+            assert false
+            return
+        }
+        let exp384_abc = decode_hex(
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        )
+        assert std.bytes.eq(s384_abc.view_of(), exp384_abc.view_of())
+
+        // SHA-512("") and SHA-512("abc")
+        let .Some(s512_empty) = sha2_digest_openssl(512u32, []) else {
+            assert false
+            return
+        }
+        let exp512_empty = decode_hex(
+            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+        )
+        assert std.bytes.eq(s512_empty.view_of(), exp512_empty.view_of())
+
+        let .Some(s512_abc) = sha2_digest_openssl(512u32, abc) else {
+            assert false
+            return
+        }
+        let exp512_abc = decode_hex(
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        )
+        assert std.bytes.eq(s512_abc.view_of(), exp512_abc.view_of())
+
+        // NIST 448-bit 2-block vector: "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        let msg448_vec = std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        let msg448 = msg448_vec.view_of()
+        let .Some(s256_448) = sha2_digest_openssl(256u32, msg448) else {
+            assert false
+            return
+        }
+        assert s256_448.len() == 32u64
+        let exp256_448 = decode_hex(
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        )
+        assert std.bytes.eq(s256_448.view_of(), exp256_448.view_of())
+
+        let .Some(s384_448) = sha2_digest_openssl(384u32, msg448) else {
+            assert false
+            return
+        }
+        assert s384_448.len() == 48u64
+        let exp384_448 = decode_hex(
+            "3391fdddfc8dc7393707a65b1b4709397cf8b1d162af05abfe8f450de5f36bc6b0455a8520bc4e6f5fe95b1fe3c8452b"
+        )
+        assert std.bytes.eq(s384_448.view_of(), exp384_448.view_of())
+
+        let .Some(s512_448) = sha2_digest_openssl(512u32, msg448) else {
+            assert false
+            return
+        }
+        assert s512_448.len() == 64u64
+        let exp512_448 = decode_hex(
+            "204a8fc6dda82f0a0ced7beb8e08a41657c16ef468b228a8279be331a703c33596fd15c13b1b07f9aa1d3bea57789ca031ad85c7a71dd70354ec631238ca3445"
+        )
+        assert std.bytes.eq(s512_448.view_of(), exp512_448.view_of())
+
+        // Unsupported bit widths return None
+        assert sha2_digest_openssl(0u32, abc) is .None
+        assert sha2_digest_openssl(224u32, abc) is .None
+        assert sha2_digest_openssl(1024u32, abc) is .None
     }
 }

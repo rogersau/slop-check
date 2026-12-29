@@ -1,6 +1,6 @@
 namespace prov_openssl
 
-/// Supported C2PA / X.509 signature algorithms verified via OpenSSL 3 `libcrypto`.
+/// Supported C2PA COSE_Sign1 / X.509 signature algorithms verified via OpenSSL 3 `libcrypto`.
 @derive(Copy, Eq, Show)
 pub enum OpenSslSigAlg {
     Es256
@@ -23,16 +23,54 @@ pub enum OpenSslVerifyResult {
     UnsupportedOrError
 }
 
+/// Package-private generated fixture bundle returned by OpenSSL 3 test keygen.
+priv struct TestVectorBundle {
+    spki_der: Vec<u8>
+    cose_sig: Vec<u8>
+    x509_sig: Vec<u8>
+}
+
 /// Narrow `extern service` binding the C11 OpenSSL 3 `libcrypto` shim.
 /// Zero `std.Unsafe`: all crossings use slices and integer scalars.
 pub shareable extern service OpenSslSys {
     priv fn available() -> i32 = "blood_ossl_available"
+    priv fn version(mut out: [u8], mut out_len: u32) -> i32 = "blood_ossl_version"
+    priv fn verify_cose_sig(
+        alg: u32,
+        spki_der: [u8],
+        message: [u8],
+        signature: [u8],
+    ) -> i32 = "blood_ossl_verify_cose_sig"
+    priv fn verify_x509_sig(
+        alg: u32,
+        spki_der: [u8],
+        tbs_der: [u8],
+        der_sig: [u8],
+    ) -> i32 = "blood_ossl_verify_x509_sig"
     priv fn verify_spki_sig(
         alg: u32,
         spki_der: [u8],
         message: [u8],
         signature: [u8],
     ) -> i32 = "blood_ossl_verify_spki_sig"
+    priv fn sha2_digest(
+        bits: u32,
+        data: [u8],
+        mut out: [u8],
+        mut out_len: u32,
+    ) -> i32 = "blood_ossl_sha2_digest"
+    priv fn selftest_es512() -> i32 = "blood_ossl_selftest_es512"
+    priv fn selftest_all() -> i32 = "blood_ossl_selftest_all"
+    priv fn gen_test_vector(
+        alg: u32,
+        message: [u8],
+        mut spki_out: [u8],
+        mut spki_len: u32,
+        mut cose_sig_out: [u8],
+        mut cose_sig_len: u32,
+        mut x509_sig_out: [u8],
+        mut x509_sig_len: u32,
+    ) -> i32 = "blood_ossl_gen_test_vector"
 }
 
 priv fn alg_code(alg: OpenSslSigAlg) -> u32 {
@@ -50,12 +88,80 @@ priv fn alg_code(alg: OpenSslSigAlg) -> u32 {
     }
 }
 
-/// Returns `true` when OpenSSL 3 `libcrypto` and its default provider initialize cleanly.
+priv fn map_verify_rc(rc: i32) -> OpenSslVerifyResult {
+    if rc == 1i32 {
+        .Valid
+    } else if rc == 0i32 {
+        .Invalid
+    } else {
+        .UnsupportedOrError
+    }
+}
+
+priv fn copy_prefix(buf: [u8], n: u64) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(n)
+    let i = 0u64
+    while i < n {
+        out[i] = buf[i]
+        i = i + 1u64
+    }
+    move out
+}
+
+/// Returns `true` when OpenSSL 3 `libcrypto` and its isolated `OSSL_LIB_CTX` initialize cleanly.
 pub fn openssl_available() -> bool needs { OpenSslSys } {
     OpenSslSys.available() == 1i32
 }
 
-/// Verifies a signature against an ASN.1 DER SubjectPublicKeyInfo (`spki_der`) using OpenSSL 3.
+/// Returns the runtime OpenSSL 3 library version banner (e.g. `"OpenSSL 3.0.13 30 Jan 2024"`).
+pub fn openssl_version_string() -> str needs { OpenSslSys } {
+    let buf = std.Vec.zeroed_u8(256u64)
+    let written = 0u32
+    if OpenSslSys.version(mut buf, mut written) != 0i32 {
+        return ""
+    }
+    let n = written.to_u64()
+    if n == 0u64 || n > buf.len() {
+        return ""
+    }
+    std.text.from_utf8_lossy(buf.view_of()[0..n])
+}
+
+/// Verifies a C2PA COSE_Sign1 signature against an ASN.1 DER SubjectPublicKeyInfo (`spki_der`).
+///
+/// For ECDSA (`Es256`/`Es384`/`Es512`), accepts IEEE P1363 raw `(r || s)` (64/96/132 bytes)
+/// as well as strict canonical ASN.1 DER signatures, enforcing exact SPKI curve NID matching.
+/// For RSA-PSS (`Ps256`/`Ps384`/`Ps512`) and RSA PKCS#1 v1.5 (`Rs256`/`Rs384`/`Rs512`),
+/// enforces minimum key size >= 2048 bits and exact padding/MGF1/salt-length policy.
+pub fn verify_cose_signature_openssl(
+    alg: OpenSslSigAlg,
+    spki_der: [u8],
+    message: [u8],
+    raw_or_der_sig: [u8],
+) -> OpenSslVerifyResult needs { OpenSslSys } {
+    if spki_der.len() == 0u64 || raw_or_der_sig.len() == 0u64 {
+        return .UnsupportedOrError
+    }
+    map_verify_rc(OpenSslSys.verify_cose_sig(alg_code(alg), spki_der, message, raw_or_der_sig))
+}
+
+/// Verifies an X.509 certificate signature over `tbs_der` against `spki_der`.
+///
+/// For ECDSA (`Es256`/`Es384`/`Es512`), strictly requires canonical ASN.1 DER `ECDSA_SIG`
+/// (rejecting raw IEEE P1363 signatures) and enforces exact SPKI curve NID matching.
+pub fn verify_x509_signature_openssl(
+    alg: OpenSslSigAlg,
+    spki_der: [u8],
+    tbs_der: [u8],
+    der_sig: [u8],
+) -> OpenSslVerifyResult needs { OpenSslSys } {
+    if spki_der.len() == 0u64 || der_sig.len() == 0u64 {
+        return .UnsupportedOrError
+    }
+    map_verify_rc(OpenSslSys.verify_x509_sig(alg_code(alg), spki_der, tbs_der, der_sig))
+}
+
+/// Backwards-compatible convenience entry point verifying a COSE raw or DER signature.
 pub fn verify_signature_openssl(
     alg: OpenSslSigAlg,
     spki_der: [u8],
@@ -65,12 +171,80 @@ pub fn verify_signature_openssl(
     if spki_der.len() == 0u64 || signature.len() == 0u64 {
         return .UnsupportedOrError
     }
-    let rc = OpenSslSys.verify_spki_sig(alg_code(alg), spki_der, message, signature)
-    if rc == 1i32 {
-        .Valid
-    } else if rc == 0i32 {
-        .Invalid
+    map_verify_rc(OpenSslSys.verify_spki_sig(alg_code(alg), spki_der, message, signature))
+}
+
+/// Computes an audited SHA-256 (`bits == 256`), SHA-384 (`bits == 384`), or SHA-512
+/// (`bits == 512`) digest using OpenSSL 3 `libcrypto`'s isolated `OSSL_LIB_CTX`.
+pub fn sha2_digest_openssl(bits: u32, data: [u8]) -> Option<Vec<u8>> needs { OpenSslSys } {
+    let expected_len: u64 = if bits == 256u32 {
+        32u64
+    } else if bits == 384u32 {
+        48u64
+    } else if bits == 512u32 {
+        64u64
     } else {
-        .UnsupportedOrError
+        return .None
     }
+    let out = std.Vec.zeroed_u8(expected_len)
+    let written = 0u32
+    if OpenSslSys.sha2_digest(bits, data, mut out, mut written) != 0i32 {
+        return .None
+    }
+    if written.to_u64() != expected_len {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Runs the OpenSSL 3 end-to-end ES512 (P-521) selftest (positive, tampered, and mismatch).
+pub fn selftest_es512_openssl() -> bool needs { OpenSslSys } {
+    OpenSslSys.selftest_es512() == 0i32
+}
+
+/// Runs the OpenSSL 3 end-to-end selftest across all 10 C2PA signature algorithms.
+pub fn selftest_all_openssl() -> bool needs { OpenSslSys } {
+    OpenSslSys.selftest_all() == 0i32
+}
+
+/// Package-private test fixture generator backed by OpenSSL 3 real keygen & signing.
+priv fn gen_test_vector_by_code(
+    code: u32,
+    message: [u8],
+) -> Option<TestVectorBundle> needs { OpenSslSys } {
+    let spki_buf = std.Vec.zeroed_u8(1024u64)
+    let cose_buf = std.Vec.zeroed_u8(1024u64)
+    let x509_buf = std.Vec.zeroed_u8(1024u64)
+    let spki_len = 0u32
+    let cose_len = 0u32
+    let x509_len = 0u32
+    let rc = OpenSslSys.gen_test_vector(
+        code,
+        message,
+        mut spki_buf,
+        mut spki_len,
+        mut cose_buf,
+        mut cose_len,
+        mut x509_buf,
+        mut x509_len,
+    )
+    if rc != 0i32 {
+        return .None
+    }
+    let sl = spki_len.to_u64()
+    let cl = cose_len.to_u64()
+    let xl = x509_len.to_u64()
+    if sl == 0u64 || sl > spki_buf.len() || cl == 0u64 || cl > cose_buf.len() ||
+        xl == 0u64 || xl > x509_buf.len() {
+        return .None
+    }
+    .Some(TestVectorBundle {
+        spki_der: copy_prefix(spki_buf.view_of(), sl)
+        cose_sig: copy_prefix(cose_buf.view_of(), cl)
+        x509_sig: copy_prefix(x509_buf.view_of(), xl)
+    })
+}
+
+priv fn gen_test_vector(alg: OpenSslSigAlg, message: [u8]) -> Option<TestVectorBundle> needs { OpenSslSys } {
+    gen_test_vector_by_code(alg_code(alg), message)
 }

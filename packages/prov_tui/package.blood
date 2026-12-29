@@ -7,6 +7,9 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "image", source: .Blood }
         Dep { name: "prov_types" }
         Dep { name: "prov_formats" }
         Dep { name: "prov_c2pa", caps: [.Fs] }

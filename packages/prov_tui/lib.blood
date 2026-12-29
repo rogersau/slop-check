@@ -1,36 +1,105 @@
 namespace prov_tui
 
-/// Interactive messages for the Slop Check Provenance Facts TUI viewer.
-@derive(Copy, Eq, Show)
-pub enum TuiMsg {
-    SelectTab { idx: u64 }
-    Quit
-}
+// Live interactive terminal entrypoint (`run_inspector_tui`) for the 100% pure-Blood
+// Swiss "SLOP CHECK · PROVENANCE FACTS" Provenance Inspector.
+//
+// Uses Blood's built-in `pkg/tui` retained `Runtime<TuiMsg>` + `render_with_canvas`
+// so live terminal sessions paint both the declarative 5-tab Elm UI and the direct
+// `terminal.Grid` Unicode block-character (`▁▂▃▄▅▆▇█`) Luma/RGB Histogram canvas.
 
-/// Immutable view state rendered by `draw_inspector`.
-pub struct InspectorViewState {
-    pub title: str
-    pub headline: str
-    pub active_tab: u64 = 0u64
-}
-
-/// Renders the Swiss Provenance Facts terminal frame into `v`.
-pub fn draw_inspector(state: InspectorViewState, mut v: tui.View<TuiMsg>) {
-    let tabs: Vec<tui.kit.TabItem> = [
-        tui.kit.TabItem { label: "1:Overview" }
-        tui.kit.TabItem { label: "2:Container" }
-        tui.kit.TabItem { label: "3:Forensics" }
-        tui.kit.TabItem { label: "4:C2PA" }
-    ]
-    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-        tui.kit.status_bar(mut v, "hdr", "SLOP CHECK · PROVENANCE FACTS", state.title)
-        tui.kit.tabs(mut v, "tabs", tabs, state.active_tab)
-        tui.kit.panel(mut v, "body", "Verdict") { mut v =>
-            v.text(state.headline, .{ bold: true })
-        }
-        tui.kit.key_hints(mut v, "keys", [
-            tui.kit.KeyHint { key: "1-4", label: "Tabs" }
-            tui.kit.KeyHint { key: "q", label: "Quit" }
-        ])
+/// Launches the interactive Swiss Provenance Facts TUI on the active TTY.
+/// Returns `0` on clean exit (`q`, `Esc`, `Ctrl+C`, or non-TTY graceful close)
+/// and `1` on terminal I/O failure.
+pub fn run_inspector_tui(
+    input_path: str,
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    weights_opt: Option<[u8]>,
+) -> u8 needs {
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    std.sys.Env,
+} {
+    let model = init_model(input_path, image_bytes, trust_pem_bytes, weights_opt)
+    let title = "SLOP CHECK · ${model.display_name}"
+    let config = tui.RunConfig {
+        alt_screen: true
+        mouse: true
+        kitty: true
+        probes: true
+        title
     }
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<TuiMsg>(80u16, 24u16, ui.tokens.Theme.Dark, caps, config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+
+    let h = tui.open_host(config)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        return 0u8
+    }
+    let ws = h.size()
+    if ws.ws_col > 0u16 && ws.ws_row > 0u16 {
+        rt.resize(ws.ws_col, ws.ws_row)
+        rt.note_host_size(ws)
+    }
+
+    let scratch: [u8; 4096] = [0; 4096]
+    let events: Vec<terminal.Event> = Vec.with_capacity(64u64)
+    let quit = false
+    let failed = false
+
+    while !quit && h.is_tty() {
+        if rt.is_dirty() {
+            let now = h.now()
+            let _ = render_inspector_frame(mut rt, model, now)
+            if !rt.flush(mut h) {
+                failed = true
+                break
+            }
+        }
+
+        let deadline = rt.keys.wait_deadline(0u64)
+        rt.compact_rx()
+        let ready = rt.poll_host(mut h, wake, deadline, mut scratch)
+        if ready < 0i32 {
+            failed = true
+            break
+        }
+
+        let input_ready = (ready & terminal.WAIT_INPUT) != 0i32 || rt.rx.len() > 0u64
+        let dl_due = !input_ready && rt.keys.deadline != 0u64 && (ready == 0i32 || h.now() >= rt.keys.deadline)
+        if input_ready || dl_due {
+            let ev_now = h.now()
+            events.clear()
+            rt.step_bytes(b"", ev_now, mut events)
+            h.sync_input_deadline(rt.keys.deadline)
+
+            for i in 0u64..events.len() {
+                let ev = events[i]
+                let routed = rt.route_event(ev)
+                let msg_opt: Option<TuiMsg> = match routed {
+                    .Some(ix) => rt.msg_at(ix)
+                    .None => map_event_to_msg(model, ev)
+                }
+                if msg_opt is .Some(msg) {
+                    let act = update_model(mut model, msg)
+                    match act {
+                        .Quit => {
+                            quit = true
+                            break
+                        }
+                        .Redraw => rt.mark_dirty()
+                        .None => ()
+                    }
+                }
+            }
+        }
+    }
+
+    let hc = terminal.Host.close(move h)
+    if failed || hc != 0i32 { 1u8 } else { 0u8 }
 }

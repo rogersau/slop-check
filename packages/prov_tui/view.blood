@@ -1,0 +1,1518 @@
+namespace prov_tui
+
+// Swiss "SLOP CHECK · PROVENANCE FACTS" responsive TUI view and direct `terminal.Grid`
+// Unicode block-character (`▁▂▃▄▅▆▇█`) Luma/RGB Histogram canvas renderer.
+//
+// Designed for crisp zero-clipping legibility across both standard `80×24` and wide
+// `120×40` terminals, using `v.text_untrusted` for all file-derived strings so hostile
+// metadata can never inject terminal escape sequences.
+
+// Swiss Provenance Facts accent palette (high-contrast on dark terminal surfaces)
+priv const COLOR_AI_ORANGE: u32 = 0xFF6B2B
+priv const COLOR_AI_BG: u32 = 0x3D180A
+priv const COLOR_VERIFIED_GREEN: u32 = 0x34D399
+priv const COLOR_VERIFIED_BG: u32 = 0x0B2E1E
+priv const COLOR_CAUTION_AMBER: u32 = 0xFBBF24
+priv const COLOR_CAUTION_BG: u32 = 0x382807
+priv const COLOR_CONFLICT_RED: u32 = 0xF87171
+priv const COLOR_CONFLICT_BG: u32 = 0x3B1010
+priv const COLOR_PROOF_BLUE: u32 = 0x60A5FA
+priv const COLOR_PROOF_BG: u32 = 0x0E1F3D
+priv const COLOR_MUTED_SLATE: u32 = 0x9CA3AF
+priv const COLOR_LOCAL_RED: u32 = 0xFB7185
+
+// =========================================================================
+// Semantic Tone & Badge Helpers
+// =========================================================================
+
+priv fn tone_fg(tone: prov_types.VerdictTone) -> ui.tokens.PackedColor {
+    match tone {
+        .Ai => ui.tokens.PackedColor.hex(COLOR_AI_ORANGE)
+        .Verified => ui.tokens.PackedColor.hex(COLOR_VERIFIED_GREEN)
+        .Caution => ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER)
+        .Conflict => ui.tokens.PackedColor.hex(COLOR_CONFLICT_RED)
+        .Neutral => ui.tokens.PackedColor.hex(COLOR_PROOF_BLUE)
+    }
+}
+
+priv fn tone_bg(tone: prov_types.VerdictTone) -> ui.tokens.PackedColor {
+    match tone {
+        .Ai => ui.tokens.PackedColor.hex(COLOR_AI_BG)
+        .Verified => ui.tokens.PackedColor.hex(COLOR_VERIFIED_BG)
+        .Caution => ui.tokens.PackedColor.hex(COLOR_CAUTION_BG)
+        .Conflict => ui.tokens.PackedColor.hex(COLOR_CONFLICT_BG)
+        .Neutral => ui.tokens.PackedColor.hex(COLOR_PROOF_BG)
+    }
+}
+
+priv fn tone_badge_style(tone: prov_types.VerdictTone) -> tui.Style {
+    tui.Style {
+        foreground: tone_fg(tone)
+        background: tone_bg(tone)
+        bold: true
+    }
+}
+
+priv fn fusion_status_style(status: prov_types.FusionLayerStatus, th: tui.Theme) -> tui.Style {
+    match status {
+        .AiVerified | .AiClue => tui.Style {
+            foreground: ui.tokens.PackedColor.hex(COLOR_AI_ORANGE)
+            background: ui.tokens.PackedColor.hex(COLOR_AI_BG)
+            bold: true
+        }
+        .AuthenticSignal => tui.Style {
+            foreground: ui.tokens.PackedColor.hex(COLOR_VERIFIED_GREEN)
+            background: ui.tokens.PackedColor.hex(COLOR_VERIFIED_BG)
+            bold: true
+        }
+        .Anomaly | .Error => tui.Style {
+            foreground: ui.tokens.PackedColor.hex(COLOR_CONFLICT_RED)
+            background: ui.tokens.PackedColor.hex(COLOR_CONFLICT_BG)
+            bold: true
+        }
+        .Inconclusive => tui.Style {
+            foreground: ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER)
+            background: ui.tokens.PackedColor.hex(COLOR_CAUTION_BG)
+            bold: true
+        }
+        .Clean | .NotRun => tui.Style {
+            foreground: th.quiet.foreground
+            background: th.raised
+            bold: false
+        }
+    }
+}
+
+priv fn cred_status_label(st: prov_types.CredentialCheckStatus) -> str {
+    match st {
+        .Passed => "PASSED"
+        .Failed => "FAILED"
+        .NotEstablished => "NOT ESTABLISHED"
+    }
+}
+
+priv fn cred_status_style(st: prov_types.CredentialCheckStatus) -> tui.Style {
+    match st {
+        .Passed => tui.Style {
+            foreground: ui.tokens.PackedColor.hex(COLOR_VERIFIED_GREEN)
+            background: ui.tokens.PackedColor.hex(COLOR_VERIFIED_BG)
+            bold: true
+        }
+        .Failed => tui.Style {
+            foreground: ui.tokens.PackedColor.hex(COLOR_CONFLICT_RED)
+            background: ui.tokens.PackedColor.hex(COLOR_CONFLICT_BG)
+            bold: true
+        }
+        .NotEstablished => tui.Style {
+            foreground: ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER)
+            background: ui.tokens.PackedColor.hex(COLOR_CAUTION_BG)
+            bold: true
+        }
+    }
+}
+
+priv fn pixel_status_label(st: prov_types.PixelSignalStatus) -> str {
+    match st {
+        .Elevated => "ELEVATED"
+        .Typical => "TYPICAL"
+        .Inconclusive => "INCONCLUSIVE"
+    }
+}
+
+priv fn pixel_status_style(st: prov_types.PixelSignalStatus) -> tui.Style {
+    match st {
+        .Elevated => tui.Style {
+            foreground: ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER)
+            background: ui.tokens.PackedColor.hex(COLOR_CAUTION_BG)
+            bold: true
+        }
+        .Typical => tui.Style {
+            foreground: ui.tokens.PackedColor.hex(COLOR_VERIFIED_GREEN)
+            background: ui.tokens.PackedColor.hex(COLOR_VERIFIED_BG)
+            bold: true
+        }
+        .Inconclusive => tui.Style {
+            foreground: ui.tokens.PackedColor.hex(COLOR_MUTED_SLATE)
+            bold: false
+        }
+    }
+}
+
+priv fn privacy_risk_label(risk: prov_types.PrivacyRiskLevel) -> str {
+    match risk {
+        .High => "High"
+        .Medium => "Medium"
+        .Low => "Low"
+        .Clear => "None"
+    }
+}
+
+priv fn privacy_risk_style(risk: prov_types.PrivacyRiskLevel) -> tui.Style {
+    match risk {
+        .High => tui.Style {
+            foreground: ui.tokens.PackedColor.hex(COLOR_CONFLICT_RED)
+            background: ui.tokens.PackedColor.hex(COLOR_CONFLICT_BG)
+            bold: true
+        }
+        .Medium => tui.Style {
+            foreground: ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER)
+            background: ui.tokens.PackedColor.hex(COLOR_CAUTION_BG)
+            bold: true
+        }
+        .Low => tui.Style {
+            foreground: ui.tokens.PackedColor.hex(COLOR_PROOF_BLUE)
+            background: ui.tokens.PackedColor.hex(COLOR_PROOF_BG)
+            bold: true
+        }
+        .Clear => tui.Style {
+            foreground: ui.tokens.PackedColor.hex(COLOR_VERIFIED_GREEN)
+            background: ui.tokens.PackedColor.hex(COLOR_VERIFIED_BG)
+            bold: true
+        }
+    }
+}
+
+priv fn effective_verdict_tone(report: prov_types.FullAnalysisReport) -> prov_types.VerdictTone {
+    if prov_domain.is_untrusted_signer_headline(report.headline) {
+        return .Caution
+    }
+    if report.headline.kind == .Review || report.signal_fusion.tier == .Conflicting {
+        return .Conflict
+    }
+    report.headline.tone
+}
+
+priv fn emit_section_header(mut v: tui.View<TuiMsg>, title: str, right_tag: str) {
+    let th = v.theme()
+    v.row(width: .Fill, gap: 1) { mut v =>
+        v.text(title, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+        v.spacer(.Fill, .fixed(1u16))
+        if !right_tag.is_empty() {
+            v.text(right_tag, foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        }
+    }
+    v.divider(foreground: th.border, border: .Single)
+}
+
+priv fn emit_kv_line(mut v: tui.View<TuiMsg>, label: str, value: str, untrusted: bool) {
+    let th = v.theme()
+    if untrusted && terminal.has_term_hazard(value) {
+        let safe_val = terminal.sanitize(value)
+        v.rich(width: .Fill, wrap: true) { mut v =>
+            v.span("${label}: ", tui.Style { foreground: th.quiet.foreground, bold: true })
+            v.span(safe_val, tui.Style { foreground: th.text.foreground })
+        }
+    } else {
+        v.rich(width: .Fill, wrap: true) { mut v =>
+            v.span("${label}: ", tui.Style { foreground: th.quiet.foreground, bold: true })
+            v.span(value, tui.Style { foreground: th.text.foreground })
+        }
+    }
+}
+
+priv fn header_right_spec(model: InspectorModel, vw: u16) -> str {
+    let info_part = match model.report.image_info {
+        .Some(info) => {
+            let fmt = std.text.ascii_upper_str(prov_types.ImageFormat.as_str(info.format))
+            "$fmt ${info.width}x${info.height} · ${format_bytes_human(info.bytes)}"
+        }
+        .None => "${format_bytes_human(model.image_bytes.len())}"
+    }
+    let budget = if vw > 36u16 { (vw - 36u16).to_u64() } else { 12u64 }
+    let full = "${model.display_name} · $info_part"
+    if full.len() <= budget {
+        return full
+    }
+    let name_budget = if budget > info_part.len() + 4u64 {
+        budget - info_part.len() - 3u64
+    } else {
+        0u64
+    }
+    if name_budget >= 6u64 {
+        let short_name = truncate_ascii_safe(model.display_name, name_budget)
+        "$short_name · $info_part"
+    } else {
+        truncate_ascii_safe(info_part, budget)
+    }
+}
+
+// =========================================================================
+// Tab 1: Overview
+// =========================================================================
+
+priv fn draw_tab_overview(model: InspectorModel, mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    let report = model.report
+    let tone = effective_verdict_tone(report)
+    let badge_label = std.text.ascii_upper_str(model.plain_explanation.badge_label)
+
+    // 1. Swiss Specimen Verdict Header Card
+    tui.kit.card(mut v, "verdict_card", tui.Box {
+        width: .Fill
+        border: .Rounded
+        border_color: tone_fg(tone)
+        padding: .xy(1, 0)
+        gap: 0
+    }) { mut v =>
+        v.row(width: .Fill, gap: 1) { mut v =>
+            v.badge(badge_label, tone_badge_style(tone))
+            v.spacer(.Fill, .fixed(1u16))
+            if report.sha256.len() >= 16u64 {
+                let sha_short = report.sha256[0u64..16u64].clone()
+                v.text("SHA256:$sha_short", foreground: th.quiet.foreground)
+            }
+        }
+        v.text_untrusted(report.headline.title, width: .Fill, wrap: true, foreground: th.title.foreground, bold: true)
+        v.text_untrusted(report.headline.detail, width: .Fill, wrap: true, foreground: th.text.foreground)
+
+        // Mandatory NEGATIVE_CAVEAT banner (always shown)
+        let caveat_txt = if report.caveat.is_empty() { prov_types.NEGATIVE_CAVEAT } else { report.caveat }
+        v.divider(foreground: th.border, border: .Single)
+        v.rich(width: .Fill, wrap: true) { mut v =>
+            v.span("CAVEAT: ", tui.Style { foreground: ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER), bold: true })
+            v.span(caveat_txt, tui.Style { foreground: th.quiet.foreground, italic: true })
+        }
+    }
+
+    if model.validation_error is .Some(verr) {
+        tui.kit.card(mut v, "val_err", tui.Box {
+            width: .Fill
+            border: .Single
+            border_color: ui.tokens.PackedColor.hex(COLOR_CONFLICT_RED)
+            padding: .xy(1, 0)
+        }) { mut v =>
+            v.text("VALIDATION ERROR", foreground: ui.tokens.PackedColor.hex(COLOR_CONFLICT_RED), bold: true)
+            v.text_untrusted(verr.message, width: .Fill, wrap: true, foreground: th.text.foreground)
+            if verr.tip is .Some(tip) {
+                v.text_untrusted("Tip: $tip", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+            }
+        }
+        return
+    }
+
+    // 2. 4-Layer Signal Fusion
+    emit_section_header(mut v, "4-LAYER SIGNAL FUSION", "${report.signal_fusion.strength_label}")
+    v.text_untrusted(report.signal_fusion.title, width: .Fill, wrap: true, foreground: th.title.foreground, bold: true)
+    v.text_untrusted(report.signal_fusion.subtitle, width: .Fill, wrap: true, foreground: th.quiet.foreground)
+
+    for i in 0u64..report.signal_fusion.layers.len() {
+        let layer = report.signal_fusion.layers[i]
+        let slot_num = i + 1u64
+        let kind_tag = if layer.id == .ProvenanceWatermarks { "PROOF" } else { "CLUE" }
+        v.indexed(i) { mut v =>
+            v.col(width: .Fill, padding: .x(1)) { mut v =>
+                v.row(width: .Fill, gap: 1) { mut v =>
+                    v.text("0$slot_num ${layer.title}", foreground: th.text.foreground, bold: true)
+                    v.text("[$kind_tag]", foreground: th.quiet.foreground)
+                    v.spacer(.Fill, .fixed(1u16))
+                    v.badge(layer.badge, fusion_status_style(layer.status, th))
+                }
+                v.text_untrusted("   ${layer.summary}", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+            }
+        }
+    }
+
+    // 3. Plain Explainer & Evidence Guide ("Do this")
+    emit_section_header(mut v, "PLAIN EXPLAINER & EVIDENCE GUIDE", model.evidence_guide.label)
+    v.text_untrusted(model.plain_explanation.heading, width: .Fill, wrap: true, foreground: th.title.foreground, bold: true)
+    v.text_untrusted(model.plain_explanation.meaning, width: .Fill, wrap: true, foreground: th.text.foreground)
+    if model.plain_explanation.why_blank_note is .Some(why) {
+        v.text_untrusted("Why blank: $why", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+    }
+    v.rich(width: .Fill, wrap: true) { mut v =>
+        v.span("Do this: ", tui.Style { foreground: ui.tokens.PackedColor.hex(COLOR_VERIFIED_GREEN), bold: true })
+        v.span(model.evidence_guide.next_step, tui.Style { foreground: th.text.foreground, bold: true })
+    }
+    for ci in 0u64..model.plain_explanation.action_cards.len() {
+        let card = model.plain_explanation.action_cards[ci]
+        v.rich(width: .Fill, wrap: true) { mut v =>
+            v.span("  • [${card.badge}] ${card.title}: ", tui.Style { foreground: th.accent.foreground, bold: true })
+            v.span(card.description, tui.Style { foreground: th.quiet.foreground })
+        }
+    }
+
+    // 4. Generator Attribution
+    let gen = report.generator_attribution
+    emit_section_header(mut v, "GENERATOR ATTRIBUTION", "confidence: ${gen.confidence}")
+    if gen.status == .None {
+        v.text("No AI generator tool or model was attributed from local signals.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+    } else {
+        if gen.primary_generator is .Some(pg) {
+            let fam = match gen.primary_family {
+                .Some(f) => " ($f)"
+                .None => ""
+            }
+            emit_kv_line(mut v, "Primary generator", "$pg$fam", true)
+        }
+        v.text_untrusted(gen.summary, width: .Fill, wrap: true, foreground: th.text.foreground)
+        for ei in 0u64..gen.entries.len() {
+            let ent = gen.entries[ei]
+            let trust_lbl = match ent.trust_level {
+                .Verified => "VERIFIED"
+                .Clue => "CLUE"
+            }
+            v.text_untrusted("  - [${trust_lbl}] ${ent.tool_name} (${ent.family}): ${ent.summary}", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        }
+    }
+
+    // 5. Camera Story (explicit editable non-proof framing)
+    let cam = report.camera_story
+    emit_section_header(mut v, "CAMERA STORY", if cam.has_camera_story { "EXIF present" } else { "none" })
+    if cam.has_camera_story {
+        v.text(prov_domain.CAMERA_FRAMING_NOTICE, width: .Fill, wrap: true, foreground: ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER), italic: true)
+        v.text_untrusted(cam.title, width: .Fill, wrap: true, foreground: th.title.foreground, bold: true)
+        if !cam.subtitle.is_empty() {
+            v.text_untrusted(cam.subtitle, width: .Fill, wrap: true, foreground: th.text.foreground)
+        }
+        if !cam.pills.is_empty() {
+            let pill_parts: Vec<str> = []
+            for p in cam.pills {
+                pill_parts.push("${p.label}: ${p.value}")
+            }
+            let joined = std.text.join(pill_parts, " · ")
+            v.text_untrusted(joined, width: .Fill, wrap: true, foreground: th.accent.foreground)
+        }
+        for cue in cam.consistency_cues {
+            let c_fg = match cue.tone {
+                .Caution => ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER)
+                .Info => th.quiet.foreground
+            }
+            v.text_untrusted("  ! ${cue.message}", width: .Fill, wrap: true, foreground: c_fg)
+        }
+        v.text(cam.caveat, width: .Fill, wrap: true, foreground: th.quiet.foreground, italic: true)
+    } else {
+        v.text("No camera make, model, or exposure EXIF tags found in this file.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+    }
+
+    // 6. Image Journey
+    let journey = report.image_journey
+    emit_section_header(mut v, "IMAGE JOURNEY", "${journey.steps.len()} steps")
+    v.text(prov_domain.NON_CHRONOLOGY_DISCLAIMER, width: .Fill, wrap: true, foreground: th.quiet.foreground, italic: true)
+    if !journey.has_any_steps || journey.steps.is_empty() {
+        v.text("No verifiable history or container journey steps were recorded.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+    } else {
+        for si in 0u64..journey.steps.len() {
+            let step = journey.steps[si]
+            let b_txt = match step.badge {
+                .VerifiedTrusted => "TRUSTED"
+                .VerifiedUntrusted => "UNTRUSTED"
+                .VerificationFailed => "FAILED"
+                .VerificationIncomplete => "INCOMPLETE"
+                .UnverifiedClue => "CLUE"
+            }
+            let ts_sfx = match step.timestamp {
+                .Some(ts) => " [$ts]"
+                .None => ""
+            }
+            v.text_untrusted("  ${si + 1u64}. [$b_txt] ${step.title}$ts_sfx — ${step.detail}", width: .Fill, wrap: true, foreground: th.text.foreground)
+        }
+    }
+}
+
+// =========================================================================
+// Tab 2: C2PA Content Credentials
+// =========================================================================
+
+priv fn find_cred_check(
+    checks: Vec<prov_types.CredentialCheck>,
+    target: prov_types.CredentialCheckId,
+) -> Option<prov_types.CredentialCheck> {
+    for c in checks {
+        if c.id == target {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn has_c2pa_code(codes: Vec<str>, needle: str) -> bool {
+    for c in codes {
+        if c == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn draw_tab_c2pa(model: InspectorModel, mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    let report = model.report
+
+    let c2pa = match report.c2pa_report {
+        .Some(c) => c.clone()
+        .None => prov_c2pa.empty_report()
+    }
+    let cred = report.credential_checks
+
+    // 1. Five Explicit Epistemic Verification Stamps
+    emit_section_header(mut v, "C2PA VERIFICATION STAMPS", "Parsing ≠ Signature ≠ Signer Trust")
+
+    // Stamp 1: Manifest Parsing
+    let (parse_lbl, parse_st) = if c2pa.manifest_present {
+        if c2pa.active_label.is_some() {
+            ("PARSED", tui.Style { foreground: ui.tokens.PackedColor.hex(COLOR_VERIFIED_GREEN), background: ui.tokens.PackedColor.hex(COLOR_VERIFIED_BG), bold: true })
+        } else {
+            ("MALFORMED / NO ACTIVE", tui.Style { foreground: ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER), background: ui.tokens.PackedColor.hex(COLOR_CAUTION_BG), bold: true })
+        }
+    } else if c2pa.remote_manifest_referenced {
+        ("REMOTE REFUSED", tui.Style { foreground: ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER), background: ui.tokens.PackedColor.hex(COLOR_CAUTION_BG), bold: true })
+    } else {
+        ("NOT PRESENT", tui.Style { foreground: th.quiet.foreground, background: th.raised })
+    }
+
+    v.row(width: .Fill, gap: 1) { mut v =>
+        v.text("1. Manifest Parsing", width: .fixed(22u16), foreground: th.text.foreground, bold: true)
+        v.badge(parse_lbl, parse_st)
+        v.spacer(.Fill, .fixed(1u16))
+    }
+
+    // Stamp 2: Signature Integrity
+    let sig_chk = find_cred_check(cred.checks, .SignatureIntegrity)
+    let (sig_lbl, sig_st, sig_detail) = match sig_chk {
+        .Some(c) => (cred_status_label(c.status), cred_status_style(c.status), c.detail.clone())
+        .None => ("NOT PRESENT", tui.Style { foreground: th.quiet.foreground, background: th.raised }, "No embedded C2PA claim signature.")
+    }
+    v.row(width: .Fill, gap: 1) { mut v =>
+        v.text("2. Signature", width: .fixed(22u16), foreground: th.text.foreground, bold: true)
+        v.badge(sig_lbl, sig_st)
+        v.spacer(.Fill, .fixed(1u16))
+    }
+    v.text_untrusted("   $sig_detail", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+
+    // Stamp 3: Asset Binding
+    let bind_chk = find_cred_check(cred.checks, .AssetBinding)
+    let (bind_lbl, bind_st, bind_detail) = match bind_chk {
+        .Some(c) => (cred_status_label(c.status), cred_status_style(c.status), c.detail.clone())
+        .None => ("NOT PRESENT", tui.Style { foreground: th.quiet.foreground, background: th.raised }, "No embedded asset hash binding.")
+    }
+    v.row(width: .Fill, gap: 1) { mut v =>
+        v.text("3. Asset Binding", width: .fixed(22u16), foreground: th.text.foreground, bold: true)
+        v.badge(bind_lbl, bind_st)
+        v.spacer(.Fill, .fixed(1u16))
+    }
+    v.text_untrusted("   $bind_detail", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+
+    // Stamp 4: Signer Trust
+    let trust_chk = find_cred_check(cred.checks, .SignerTrust)
+    let (trust_lbl, trust_st, trust_detail) = match trust_chk {
+        .Some(c) => {
+            let lbl = match c.status {
+                .Passed => "TRUSTED SIGNER"
+                .Failed => if c2pa.trust_status == .ValidUntrusted { "UNTRUSTED SIGNER" } else { "FAILED" }
+                .NotEstablished => "NOT ESTABLISHED"
+            }
+            let sty = if c2pa.trust_status == .ValidUntrusted {
+                tui.Style { foreground: ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER), background: ui.tokens.PackedColor.hex(COLOR_CAUTION_BG), bold: true }
+            } else {
+                cred_status_style(c.status)
+            }
+            (lbl, sty, c.detail.clone())
+        }
+        .None => ("NOT PRESENT", tui.Style { foreground: th.quiet.foreground, background: th.raised }, "No signer certificate chain to evaluate.")
+    }
+    v.row(width: .Fill, gap: 1) { mut v =>
+        v.text("4. Signer Trust", width: .fixed(22u16), foreground: th.text.foreground, bold: true)
+        v.badge(trust_lbl, trust_st)
+        v.spacer(.Fill, .fixed(1u16))
+    }
+    v.text_untrusted("   $trust_detail", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+
+    // Stamp 5: Verified Timestamp
+    let ts_validated = has_c2pa_code(c2pa.validation_codes.success, "timeStamp.validated")
+    let ts_trusted = has_c2pa_code(c2pa.validation_codes.success, "timeStamp.trusted")
+    let ts_chk = find_cred_check(cred.checks, .Timestamp)
+    let sig_time_str = match c2pa.signature {
+        .Some(s) => match s.time {
+            .Some(t) => t.clone()
+            .None => ""
+        }
+        .None => ""
+    }
+    let (ts_lbl, ts_st, ts_detail) = if ts_trusted && ts_validated {
+        ("VERIFIED TRUSTED", tui.Style { foreground: ui.tokens.PackedColor.hex(COLOR_VERIFIED_GREEN), background: ui.tokens.PackedColor.hex(COLOR_VERIFIED_BG), bold: true }, "RFC 3161 timestamp validated and trusted ($sig_time_str).")
+    } else if ts_validated {
+        ("VALIDATED", tui.Style { foreground: ui.tokens.PackedColor.hex(COLOR_VERIFIED_GREEN), background: ui.tokens.PackedColor.hex(COLOR_VERIFIED_BG), bold: true }, if sig_time_str.is_empty() { "RFC 3161 timestamp token signature validated." } else { "RFC 3161 timestamp validated: $sig_time_str" })
+    } else {
+        match ts_chk {
+            .Some(c) => (cred_status_label(c.status), cred_status_style(c.status), c.detail.clone())
+            .None => if !sig_time_str.is_empty() {
+                ("DECLARED TIME", tui.Style { foreground: ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER), background: ui.tokens.PackedColor.hex(COLOR_CAUTION_BG), bold: true }, "Signature timestamp present: $sig_time_str")
+            } else {
+                ("NOT PRESENT", tui.Style { foreground: th.quiet.foreground, background: th.raised }, "No verified RFC 3161 signing timestamp present.")
+            }
+        }
+    }
+    v.row(width: .Fill, gap: 1) { mut v =>
+        v.text("5. Verified Timestamp", width: .fixed(22u16), foreground: th.text.foreground, bold: true)
+        v.badge(ts_lbl, ts_st)
+        v.spacer(.Fill, .fixed(1u16))
+    }
+    v.text_untrusted("   $ts_detail", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+
+    // 2. Active Claim & Signer Summary
+    emit_section_header(mut v, "ACTIVE CLAIM & SIGNER SUMMARY", "${c2pa.trust_status}")
+    v.text_untrusted(cred.summary, width: .Fill, wrap: true, foreground: th.text.foreground)
+    if c2pa.active_label is .Some(lbl) {
+        emit_kv_line(mut v, "Active manifest", lbl, true)
+    }
+    if c2pa.signature is .Some(sig) {
+        if sig.common_name is .Some(cn) { emit_kv_line(mut v, "Signer CN", cn, true) }
+        if sig.issuer is .Some(iss) { emit_kv_line(mut v, "Issuer", iss, true) }
+        if sig.alg is .Some(alg) { emit_kv_line(mut v, "Algorithm", alg, true) }
+        if sig.time is .Some(t) { emit_kv_line(mut v, "Signed time", t, true) }
+    }
+    if !c2pa.claim_generators.is_empty() {
+        emit_kv_line(mut v, "Claim generators", std.text.join(c2pa.claim_generators, ", "), true)
+    }
+    let snap = c2pa.trust_snapshot
+    let snap_sha = if snap.sha256.len() >= 16u64 { snap.sha256[0u64..16u64].clone() } else { snap.sha256.clone() }
+    emit_kv_line(mut v, "Trust bundle", "${snap.certificate_count} roots · ${snap.retrieved_at} · sha256:$snap_sha", false)
+
+    if !c2pa.validation_codes.success.is_empty() {
+        emit_kv_line(mut v, "Success codes", std.text.join(c2pa.validation_codes.success, ", "), false)
+    }
+    if !c2pa.validation_codes.informational.is_empty() {
+        emit_kv_line(mut v, "Info codes", std.text.join(c2pa.validation_codes.informational, ", "), false)
+    }
+    if !c2pa.validation_codes.failure.is_empty() {
+        emit_kv_line(mut v, "Failure codes", std.text.join(c2pa.validation_codes.failure, ", "), false)
+    }
+
+    // 3. Recorded History
+    emit_section_header(mut v, "RECORDED HISTORY", "${c2pa.actions.len()} actions")
+    if model.recorded_history is .Some(hist) {
+        v.text_untrusted(hist.verification, width: .Fill, wrap: true, foreground: th.text.foreground)
+        v.text(hist.disclosure, width: .Fill, wrap: true, foreground: th.quiet.foreground, italic: true)
+        if hist.entries.is_empty() {
+            v.text("No individual C2PA actions recorded in active manifest.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        } else {
+            for ai in 0u64..hist.entries.len() {
+                let ent = hist.entries[ai]
+                let ai_tag = if ent.ai_related { " [AI]" } else { "" }
+                v.text_untrusted("  ${ai + 1u64}. ${ent.label} (${ent.action})$ai_tag — ${ent.description}", width: .Fill, wrap: true, foreground: th.text.foreground)
+            }
+            if hist.omitted_actions > 0u64 {
+                v.text("  ... +${hist.omitted_actions} additional recorded actions omitted", foreground: th.quiet.foreground)
+            }
+        }
+    } else {
+        v.text("No recorded C2PA action history available for this image.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+    }
+
+    // 4. Ingredient Chain
+    emit_section_header(mut v, "INGREDIENT CHAIN", "${c2pa.ingredients.len()} ingredients")
+    if c2pa.ingredients.is_empty() {
+        v.text("No C2PA source ingredients declared in the active manifest.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+    } else {
+        let ai_ing_count = 0u64
+        for ing in c2pa.ingredients {
+            if ing.ai_related { ai_ing_count = ai_ing_count + 1u64 }
+        }
+        v.text("Declared ingredients: ${c2pa.ingredients.len()} (AI-related: $ai_ing_count; original filenames omitted for privacy)", width: .Fill, wrap: true, foreground: th.text.foreground)
+        for ii in 0u64..c2pa.ingredients.len() {
+            let ing = c2pa.ingredients[ii]
+            let rel = match ing.relationship {
+                .Some(r) => r.clone()
+                .None => "component"
+            }
+            let dst = match ing.digital_source_type {
+                .Some(d) => " · $d"
+                .None => ""
+            }
+            let ai_flag = if ing.ai_related { " [AI SOURCE]" } else { "" }
+            v.text_untrusted("  ${ii + 1u64}. relationship=$rel$dst$ai_flag", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        }
+    }
+
+    // 5. Limitations
+    emit_section_header(mut v, "LIMITATIONS", "${c2pa.limitations.len()} notes")
+    for lim in c2pa.limitations {
+        v.text_untrusted("  • $lim", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+    }
+}
+
+// =========================================================================
+// Tab 3: Forensics (+ Direct `terminal.Grid` Unicode Histogram Canvas)
+// =========================================================================
+
+priv fn draw_tab_forensics(model: InspectorModel, mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    let report = model.report
+
+    // 1. Deep Pixel Forensics & Live Unicode Histogram Canvas
+    let deep_tag = if model.deep.enabled {
+        "ACTIVE (press 'd' to hide)"
+    } else {
+        "OFF (press 'd' to compute)"
+    }
+    emit_section_header(mut v, "DEEP PIXEL FORENSICS & TONE HISTOGRAM", deep_tag)
+
+    if !model.deep.enabled {
+        tui.kit.card(mut v, "deep_prompt", tui.Box {
+            width: .Fill
+            border: .Rounded
+            border_color: th.border
+            padding: .xy(1, 0)
+        }) { mut v =>
+            v.text("Deep pixel forensics are computed on demand to keep initial inspection instant.", width: .Fill, wrap: true, foreground: th.text.foreground)
+            v.rich(width: .Fill, wrap: true) { mut v =>
+                v.span("Press ", tui.Style { foreground: th.quiet.foreground })
+                v.span("d", tui.Style { foreground: th.accent.foreground, bold: true })
+                v.span(" to run 256-bin Luma/RGB Histogram (Unicode block canvas), ELA (p95/hotspots), SRM (chroma/luma), 2D FFT, Bayer CFA, Copy-Move, and Recapture.", tui.Style { foreground: th.quiet.foreground })
+            }
+        }
+    } else {
+        if model.deep.error is .Some(derr) {
+            v.text_untrusted("Deep forensics notice: $derr", width: .Fill, wrap: true, foreground: ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER))
+        }
+
+        // Direct `terminal.Grid` Canvas for Luma/RGB 256-Bin Unicode Block Histogram (`▁▂▃▄▅▆▇█`)
+        if model.deep.histogram is .Some(hist) {
+            v.canvas("hist_canvas", width: .Fill, height: .fixed(8u16), tag: HIST_CANVAS_TAG, background: th.sunken)
+            v.text_untrusted(
+                "Histogram: ${hist.total_pixels} px · clip shadow=${fmt_pct_ratio(hist.shadow_fraction, 1u64)} hi=${fmt_pct_ratio(hist.highlight_fraction, 1u64)} · comb_gaps=${hist.interior_comb_gaps} · span=${hist.active_luma_span}",
+                width: .Fill,
+                wrap: true,
+                foreground: th.quiet.foreground,
+            )
+            v.text_untrusted("  ${hist.caption}", width: .Fill, wrap: true, foreground: th.text.foreground)
+        }
+
+        // ELA Metrics
+        let ela_p95 = match model.deep.ela_p95_diff { .Some(x) => fmt_f64_clean(x, 2u64), .None => "n/a" }
+        let ela_hot = match model.deep.ela_hotspot_fraction { .Some(x) => fmt_pct_ratio(x, 2u64), .None => "n/a" }
+        let ela_mean = match model.deep.ela_mean_diff { .Some(x) => fmt_f64_clean(x, 2u64), .None => "n/a" }
+        let ela_reg = match model.deep.ela_regional_ratio { .Some(x) => fmt_f64_clean(x, 2u64), .None => "n/a" }
+        v.row(width: .Fill, gap: 1) { mut v =>
+            v.text("ELA (Q${model.deep.ela_quality})", foreground: th.title.foreground, bold: true)
+            v.spacer(.Fill, .fixed(1u16))
+            if model.deep.ela_status is .Some(es) {
+                v.badge(pixel_status_label(es), pixel_status_style(es))
+            }
+        }
+        v.text("  p95_diff=$ela_p95 · hotspot_fraction=$ela_hot · mean_diff=$ela_mean · regional_ratio=$ela_reg", width: .Fill, wrap: true, foreground: th.text.foreground)
+        if !model.deep.ela_summary.is_empty() {
+            v.text_untrusted("  ${model.deep.ela_summary}", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        }
+
+        // SRM Noise Metrics
+        let srm_std = match model.deep.srm_global_std { .Some(x) => fmt_f64_clean(x, 3u64), .None => "n/a" }
+        let srm_cv = match model.deep.srm_block_cv { .Some(x) => fmt_f64_clean(x, 3u64), .None => "n/a" }
+        let srm_clr = match model.deep.srm_chroma_luma_ratio { .Some(x) => fmt_f64_clean(x, 3u64), .None => "n/a" }
+        v.row(width: .Fill, gap: 1) { mut v =>
+            v.text("SRM Noise Residual", foreground: th.title.foreground, bold: true)
+            v.spacer(.Fill, .fixed(1u16))
+            if model.deep.srm_status is .Some(ss) {
+                v.badge(pixel_status_label(ss), pixel_status_style(ss))
+            }
+        }
+        v.text("  chroma_luma_ratio=$srm_clr · global_std=$srm_std · block_cv=$srm_cv", width: .Fill, wrap: true, foreground: th.text.foreground)
+        if !model.deep.srm_summary.is_empty() {
+            v.text_untrusted("  ${model.deep.srm_summary}", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        }
+
+        // FFT & Bayer CFA
+        let fft_sl = match model.deep.fft_slope { .Some(x) => fmt_f64_clean(x, 3u64), .None => "n/a" }
+        let fft_sp = match model.deep.fft_spike_ratio { .Some(x) => fmt_f64_clean(x, 2u64), .None => "n/a" }
+        let fft_mh = match model.deep.fft_mid_high_ratio { .Some(x) => fmt_f64_clean(x, 3u64), .None => "n/a" }
+        emit_kv_line(mut v, "2D FFT", "high_freq_slope=$fft_sl · periodic_spike_ratio=$fft_sp · mid_high_ratio=$fft_mh", false)
+        if !model.deep.fft_periodic_summary.is_empty() {
+            v.text_untrusted("  ${model.deep.fft_periodic_summary}", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        }
+        if model.deep.pixel_forensics is .Some(pf) {
+            if pf.cfa is .Some(cfa) {
+                emit_kv_line(
+                    mut v,
+                    "Bayer CFA",
+                    "demosaic_score=${fmt_f64_clean(cfa.demosaic_score, 3u64)} · green_channel_corr=${fmt_f64_clean(cfa.green_channel_corr, 3u64)}",
+                    false,
+                )
+            }
+        }
+
+        // Copy-Move Clone Detection
+        if model.deep.copy_move is .Some(cm) {
+            let cm_tag = if cm.suspicious { "SUSPICIOUS CLONES" } else { "NO CLONE CLUSTERS" }
+            emit_kv_line(
+                mut v,
+                "Copy-Move",
+                "$cm_tag · pairs=${cm.matched_block_pairs} · clusters=${cm.cluster_count} (largest=${cm.largest_cluster_pairs}) · textured=${cm.textured_blocks}",
+                false,
+            )
+            v.text_untrusted("  ${cm.summary}", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        }
+
+        // Multi-Patch Recapture Forensics
+        if model.deep.recapture is .Some(rc) {
+            emit_kv_line(
+                mut v,
+                "Recapture",
+                "tier=${rc.likelihood_tier} · surface=${rc.surface_classification} · patches=${rc.active_patches} · rosette=${fmt_f64_clean(rc.halftone.rosette_score, 2u64)} · moire=${fmt_f64_clean(rc.moire.score, 2u64)}",
+                false,
+            )
+            v.text_untrusted("  ${rc.summary}", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        }
+    }
+
+    // 2. Metadata Findings
+    emit_section_header(mut v, "METADATA FINDINGS", "Editable container clues")
+    if report.metadata_summary is .Some(md) {
+        if md.rule_matches.is_empty() && md.findings.is_empty() {
+            v.text("No curated AI or editing metadata rule matches found (${md.entries.len()} entries scanned).", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        } else {
+            for rm in md.rule_matches {
+                let ai_tag = if rm.ai_signal { " [AI]" } else { "" }
+                let tool = match rm.tool_name {
+                    .Some(t) => " ($t)"
+                    .None => ""
+                }
+                v.text_untrusted("  • ${rm.title}$tool$ai_tag [${rm.category}] — ${rm.summary}", width: .Fill, wrap: true, foreground: th.text.foreground)
+            }
+        }
+    } else {
+        v.text("No metadata summary available.", foreground: th.quiet.foreground)
+    }
+
+    // 3. JPEG DQT Fingerprint
+    emit_section_header(mut v, "JPEG DQT FINGERPRINT", "Quantization & subsampling")
+    if report.jpeg_fingerprint is .Some(jf) {
+        let q_str = match jf.estimated_quality { .Some(q) => "Q$q", .None => "unknown" }
+        let sub_str = prov_formats.jpeg_subsampling_str(jf.subsampling)
+        let enc_str = prov_formats.jpeg_encoder_hint_str(jf.encoder_hint)
+        let prog_str = if jf.is_progressive { "progressive" } else { "baseline" }
+        let luma_sum = match jf.luma_dqt_sum { .Some(s) => "$s", .None => "n/a" }
+        let chroma_sum = match jf.chroma_dqt_sum { .Some(s) => "$s", .None => "n/a" }
+        emit_kv_line(mut v, "JPEG profile", "est_quality=$q_str · subsampling=$sub_str · mode=$prog_str · tables=${jf.quant_table_count}", false)
+        emit_kv_line(mut v, "Encoder hint", "$enc_str · luma_dqt_sum=$luma_sum · chroma_dqt_sum=$chroma_sum", false)
+        for note in jf.notes {
+            v.text_untrusted("  • $note", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        }
+    } else {
+        v.text("Not applicable (image is not a JPEG with readable DQT tables).", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+    }
+
+    // 4. Local Watermarks
+    emit_section_header(mut v, "LOCAL WATERMARKS", "Stealth PNGInfo & SD DWT-DCT")
+    if report.watermark_report is .Some(wm) {
+        if wm.hits.is_empty() {
+            v.text("No local invisible watermarks detected (${wm.checked.len()} local detectors checked).", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        } else {
+            for hit in wm.hits {
+                let acc = match hit.bit_accuracy {
+                    .Some(a) => " (acc=${fmt_pct_ratio(a, 1u64)})"
+                    .None => ""
+                }
+                v.text_untrusted("  • ${hit.technique} [${hit.variant}]$acc — ${hit.summary}", width: .Fill, wrap: true, foreground: ui.tokens.PackedColor.hex(COLOR_AI_ORANGE))
+            }
+        }
+    } else {
+        v.text("Local watermark checks did not run.", foreground: th.quiet.foreground)
+    }
+
+    // 5. Perceptual Hashes (pHash / dHash)
+    emit_section_header(mut v, "PERCEPTUAL HASHES", "64-bit DCT pHash & gradient dHash")
+    if report.perceptual_hashes is .Some(ph) {
+        emit_kv_line(mut v, "pHash", "${ph.phash} (${ph.width}x${ph.height})", false)
+        emit_kv_line(mut v, "dHash", ph.dhash, false)
+    } else {
+        v.text("Perceptual hashes unavailable (pixel raster could not be decoded locally).", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+    }
+
+    // 6. EXIF Thumbnail (including `orientation_adjusted`)
+    let td = model.exif_thumb_detail
+    let tr = td.report
+    emit_section_header(mut v, "EXIF THUMBNAIL", "${tr.verdict}")
+    let adj_str = if td.orientation_adjusted { "yes (IFD0 orientation=${td.exif_orientation})" } else { "no (IFD0 orientation=${td.exif_orientation})" }
+    if tr.present {
+        let dims = match (tr.width, tr.height) {
+            (.Some(w), .Some(h)) => "${w}x${h}"
+            _ => "unknown"
+        }
+        let ddist = match tr.dhash_distance { .Some(d) => "$d/64", .None => "n/a" }
+        let mad = match tr.luma_mad { .Some(m) => fmt_f64_clean(m, 2u64), .None => "n/a" }
+        emit_kv_line(mut v, "Embedded thumb", "$dims · ${format_bytes_human(tr.byte_length)} · verdict=${tr.verdict}", false)
+        emit_kv_line(mut v, "Orientation", "orientation_adjusted=$adj_str · aspect_delta=${fmt_f64_clean(td.aspect_ratio_delta, 3u64)}", false)
+        emit_kv_line(mut v, "Comparison", "dhash_distance=$ddist · luma_mad=$mad", false)
+        if !tr.summary.is_empty() {
+            v.text_untrusted("  ${tr.summary}", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        }
+    } else {
+        emit_kv_line(mut v, "Status", "Not present · orientation_adjusted=$adj_str", false)
+        if !tr.summary.is_empty() {
+            v.text_untrusted("  ${tr.summary}", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+        }
+    }
+}
+
+// =========================================================================
+// Tab 4: Container Structure (Proportional Bar + Scrollable Segment Table)
+// =========================================================================
+
+priv fn seg_kind_label(kind: prov_types.ContainerSegmentKind) -> str {
+    match kind {
+        .Header => "HEADER"
+        .Marker => "MARKER"
+        .Metadata => "META"
+        .Credentials => "C2PA"
+        .Image => "IMAGE"
+        .Trailer => "TRAIL"
+        .Unknown => "OTHER"
+    }
+}
+
+priv fn seg_kind_color(kind: prov_types.ContainerSegmentKind) -> ui.tokens.PackedColor {
+    match kind {
+        .Credentials => ui.tokens.PackedColor.hex(COLOR_VERIFIED_GREEN)
+        .Metadata => ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER)
+        .Image => ui.tokens.PackedColor.hex(COLOR_PROOF_BLUE)
+        .Trailer => ui.tokens.PackedColor.hex(COLOR_CONFLICT_RED)
+        .Header => ui.tokens.PackedColor.hex(0xA78BFA)
+        .Marker | .Unknown => ui.tokens.PackedColor.hex(COLOR_MUTED_SLATE)
+    }
+}
+
+priv fn seg_kind_glyph(kind: prov_types.ContainerSegmentKind) -> str {
+    match kind {
+        .Image => "█"
+        .Credentials => "▓"
+        .Metadata => "▒"
+        .Trailer => "╳"
+        .Header | .Marker | .Unknown => "░"
+    }
+}
+
+priv fn repeat_glyph(glyph: str, count: u64) -> str {
+    let b = std.text.Builder.with_capacity(count * glyph.len())
+    for _ in 0u64..count {
+        b.push_str(glyph)
+    }
+    b.finish()
+}
+
+priv fn draw_tab_container(model: InspectorModel, mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    let vw = v.width()
+
+    let .Some(cs) = model.report.container_structure else {
+        emit_section_header(mut v, "CONTAINER STRUCTURE", "unavailable")
+        v.text("No container structure information is available for this file.", foreground: th.quiet.foreground)
+        return
+    }
+
+    let fmt_str = match cs.format {
+        .Jpeg => "JPEG"
+        .Png => "PNG"
+        .Webp => "WebP"
+        .Avif => "AVIF"
+        .Unknown => "Unknown"
+    }
+    emit_section_header(mut v, "CONTAINER STRUCTURE ($fmt_str)", "${cs.total_segment_count} segments · ${format_bytes_human(cs.total_bytes)}")
+
+    // Status badges: C2PA marker & trailing bytes
+    let c2pa_badge_txt = if cs.has_c2pa_marker { "C2PA MARKER: PRESENT" } else { "C2PA MARKER: ABSENT" }
+    let c2pa_badge_st = if cs.has_c2pa_marker {
+        tui.Style { foreground: ui.tokens.PackedColor.hex(COLOR_VERIFIED_GREEN), background: ui.tokens.PackedColor.hex(COLOR_VERIFIED_BG), bold: true }
+    } else {
+        tui.Style { foreground: th.quiet.foreground, background: th.raised }
+    }
+    let trail_txt = if cs.trailing_bytes > 0u64 {
+        let toff = match cs.trailing_offset { .Some(o) => " @ ${format_hex_offset(o)}", .None => "" }
+        "TRAILING BYTES: ${cs.trailing_bytes} B$toff"
+    } else {
+        "TRAILING BYTES: 0 B"
+    }
+    let trail_st = if cs.trailing_bytes > 0u64 {
+        tui.Style { foreground: ui.tokens.PackedColor.hex(COLOR_CONFLICT_RED), background: ui.tokens.PackedColor.hex(COLOR_CONFLICT_BG), bold: true }
+    } else {
+        tui.Style { foreground: th.quiet.foreground, background: th.raised }
+    }
+
+    v.row(width: .Fill, gap: 2) { mut v =>
+        v.badge(c2pa_badge_txt, c2pa_badge_st)
+        v.badge(trail_txt, trail_st)
+        v.spacer(.Fill, .fixed(1u16))
+    }
+
+    // Visual Proportional Unicode Segment Bar
+    let bar_cols: u64 = if vw > 10u16 { (vw - 6u16).to_u64() } else { 32u64 }
+    let total_b: u64 = if cs.total_bytes > 0u64 { cs.total_bytes } else { 1u64 }
+
+    let img_bytes = 0u64
+    let c2pa_bytes = 0u64
+    let meta_bytes = 0u64
+    let hdr_bytes = 0u64
+    let trail_bytes = cs.trailing_bytes
+    for seg in cs.segments {
+        match seg.kind {
+            .Image => { img_bytes = img_bytes + seg.length }
+            .Credentials => { c2pa_bytes = c2pa_bytes + seg.length }
+            .Metadata => { meta_bytes = meta_bytes + seg.length }
+            .Trailer => ()
+            .Header | .Marker | .Unknown => { hdr_bytes = hdr_bytes + seg.length }
+        }
+    }
+
+    let c_hdr = if hdr_bytes > 0u64 { std.num.max<u64>(1u64, (hdr_bytes * bar_cols) / total_b) } else { 0u64 }
+    let c_meta = if meta_bytes > 0u64 { std.num.max<u64>(1u64, (meta_bytes * bar_cols) / total_b) } else { 0u64 }
+    let c_c2pa = if c2pa_bytes > 0u64 { std.num.max<u64>(1u64, (c2pa_bytes * bar_cols) / total_b) } else { 0u64 }
+    let c_trail = if trail_bytes > 0u64 { std.num.max<u64>(1u64, (trail_bytes * bar_cols) / total_b) } else { 0u64 }
+    let used = c_hdr + c_meta + c_c2pa + c_trail
+    let c_img = if bar_cols > used { bar_cols - used } else if img_bytes > 0u64 { 1u64 } else { 0u64 }
+
+    v.rich(width: .Fill, wrap: false) { mut v =>
+        if c_hdr > 0u64 { v.span(repeat_glyph(seg_kind_glyph(.Header), c_hdr), tui.Style { foreground: seg_kind_color(.Header) }) }
+        if c_meta > 0u64 { v.span(repeat_glyph(seg_kind_glyph(.Metadata), c_meta), tui.Style { foreground: seg_kind_color(.Metadata) }) }
+        if c_c2pa > 0u64 { v.span(repeat_glyph(seg_kind_glyph(.Credentials), c_c2pa), tui.Style { foreground: seg_kind_color(.Credentials) }) }
+        if c_img > 0u64 { v.span(repeat_glyph(seg_kind_glyph(.Image), c_img), tui.Style { foreground: seg_kind_color(.Image) }) }
+        if c_trail > 0u64 { v.span(repeat_glyph(seg_kind_glyph(.Trailer), c_trail), tui.Style { foreground: seg_kind_color(.Trailer) }) }
+    }
+    v.rich(width: .Fill, wrap: true) { mut v =>
+        v.span("█ Image ${format_bytes_human(img_bytes)}  ", tui.Style { foreground: seg_kind_color(.Image) })
+        v.span("▓ C2PA ${format_bytes_human(c2pa_bytes)}  ", tui.Style { foreground: seg_kind_color(.Credentials) })
+        v.span("▒ Meta ${format_bytes_human(meta_bytes)}  ", tui.Style { foreground: seg_kind_color(.Metadata) })
+        v.span("░ Hdr/Mrk ${format_bytes_human(hdr_bytes)}", tui.Style { foreground: seg_kind_color(.Header) })
+        if trail_bytes > 0u64 {
+            v.span("  ╳ Trail ${format_bytes_human(trail_bytes)}", tui.Style { foreground: seg_kind_color(.Trailer) })
+        }
+    }
+
+    // Byte-offset segment table
+    let cols: Vec<tui.kit.TableCol> = [
+        tui.kit.TableCol { title: "Offset", width: .fixed(10u16), align: .Start, sortable: false }
+        tui.kit.TableCol { title: "Length", width: .fixed(10u16), align: .End, sortable: false }
+        tui.kit.TableCol { title: "Tag", width: .fixed(8u16), align: .Start, sortable: false }
+        tui.kit.TableCol { title: "Kind", width: .fixed(7u16), align: .Start, sortable: false }
+        tui.kit.TableCol { title: "Description", width: .Fill, align: .Start, sortable: false }
+    ]
+    let tst = tui.kit.TableState.new()
+    tui.kit.table_header(mut v, "seg_hdr", cols, tst, 1u8)
+
+    for i in 0u64..cs.segments.len() {
+        let seg = cs.segments[i]
+        let off_s = format_hex_offset(seg.offset)
+        let len_s = format_bytes_human(seg.length)
+        let kind_s = seg_kind_label(seg.kind)
+        let desc = match seg.detail {
+            .Some(d) => if !d.is_empty() { "${seg.label} — $d" } else { seg.label.clone() }
+            .None => seg.label.clone()
+        }
+        let safe_desc = if terminal.has_term_hazard(desc) { terminal.sanitize(desc) } else { move desc }
+        let safe_tag = if terminal.has_term_hazard(seg.tag) { terminal.sanitize(seg.tag) } else { seg.tag.clone() }
+        let k_col = seg_kind_color(seg.kind)
+        v.indexed(i) { mut v =>
+            v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
+                tui.kit.table_cell(mut v, off_s, cols[0u64], th.quiet.foreground, 0u16)
+                tui.kit.table_cell(mut v, len_s, cols[1u64], th.text.foreground, 0u16)
+                tui.kit.table_cell(mut v, safe_tag, cols[2u64], k_col, ui.tokens.ATTR_BOLD)
+                tui.kit.table_cell(mut v, kind_s, cols[3u64], k_col, 0u16)
+                tui.kit.table_cell(mut v, safe_desc, cols[4u64], th.text.foreground, 0u16)
+            }
+        }
+    }
+
+    if cs.truncated {
+        v.text("Note: container segment view is bounded; raw printable strings are withheld unless revealed in Privacy ('r').", width: .Fill, wrap: true, foreground: th.quiet.foreground, italic: true)
+    }
+    for lim in cs.limitations {
+        v.text_untrusted("  • $lim", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+    }
+}
+
+// =========================================================================
+// Tab 5: Privacy & Opt-In Local-Only Sensitive Reveal (`r`)
+// =========================================================================
+
+priv fn draw_tab_privacy(model: InspectorModel, mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    let priv_sum = model.report.privacy_summary
+    let risk_lbl = privacy_risk_label(priv_sum.risk_level)
+
+    // 1. Privacy Risk Banner
+    emit_section_header(mut v, "PRIVACY RISK SUMMARY", "Risk: $risk_lbl")
+    v.row(width: .Fill, gap: 1) { mut v =>
+        v.badge("PRIVACY RISK: ${std.text.ascii_upper_str(risk_lbl)}", privacy_risk_style(priv_sum.risk_level))
+        v.spacer(.Fill, .fixed(1u16))
+        if priv_sum.scrub_recommended {
+            v.text("Scrubbing recommended before sharing", foreground: ui.tokens.PackedColor.hex(COLOR_CAUTION_AMBER))
+        }
+    }
+    v.text_untrusted(priv_sum.title, width: .Fill, wrap: true, foreground: th.title.foreground, bold: true)
+    v.text_untrusted(priv_sum.summary, width: .Fill, wrap: true, foreground: th.text.foreground)
+
+    // 2. Redacted Privacy Flags Checklist
+    emit_section_header(mut v, "METADATA PRIVACY FLAGS", "Values redacted by default")
+    for i in 0u64..priv_sum.items.len() {
+        let item = priv_sum.items[i]
+        let flag_lbl = if item.present { "PRESENT" } else { "CLEAR" }
+        let flag_st = if item.present {
+            privacy_risk_style(item.risk)
+        } else {
+            tui.Style { foreground: ui.tokens.PackedColor.hex(COLOR_VERIFIED_GREEN), background: ui.tokens.PackedColor.hex(COLOR_VERIFIED_BG) }
+        }
+        v.indexed(i) { mut v =>
+            v.col(width: .Fill) { mut v =>
+                v.row(width: .Fill, gap: 1) { mut v =>
+                    v.text(item.label, foreground: th.text.foreground, bold: true)
+                    v.spacer(.Fill, .fixed(1u16))
+                    v.badge(flag_lbl, flag_st)
+                }
+                v.text_untrusted("  ${item.summary}", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+            }
+        }
+    }
+
+    // 3. Opt-In Local-Only Sensitive Reveal Panel (STRICTLY OFF by default!)
+    if !model.sensitive_revealed {
+        tui.kit.card(mut v, "sens_redacted_card", tui.Box {
+            width: .Fill
+            border: .Rounded
+            border_color: th.border
+            padding: .xy(1, 0)
+        }) { mut v =>
+            v.text("SENSITIVE DETAILS REDACTED (DEFAULT)", foreground: th.title.foreground, bold: true)
+            v.text("Exact GPS coordinates, unredacted AI prompts/workflows, personal/device IDs, and raw container printable strings are hidden by default and excluded from reports/exports.", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+            v.rich(width: .Fill, wrap: true) { mut v =>
+                v.span("Press ", tui.Style { foreground: th.text.foreground })
+                v.span("r", tui.Style { foreground: th.accent.foreground, bold: true })
+                v.span(" to toggle Local-Only Sensitive Reveal on this terminal.", tui.Style { foreground: th.text.foreground })
+            }
+        }
+        return
+    }
+
+    // Revealed state: clearly badged LOCAL ONLY — EXCLUDED FROM EXPORTS
+    tui.kit.card(mut v, "sens_revealed_card", tui.Box {
+        width: .Fill
+        border: .Double
+        border_color: ui.tokens.PackedColor.hex(COLOR_LOCAL_RED)
+        padding: .xy(1, 0)
+        gap: 0
+    }) { mut v =>
+        v.row(width: .Fill, gap: 1) { mut v =>
+            v.badge("LOCAL ONLY — EXCLUDED FROM EXPORTS", tui.Style {
+                foreground: ui.tokens.PackedColor.hex(COLOR_CONFLICT_RED)
+                background: ui.tokens.PackedColor.hex(COLOR_CONFLICT_BG)
+                bold: true
+            })
+            v.spacer(.Fill, .fixed(1u16))
+            v.text("press 'r' to hide", foreground: th.quiet.foreground)
+        }
+        v.divider(foreground: ui.tokens.PackedColor.hex(COLOR_LOCAL_RED), border: .Single)
+
+        if model.sensitive_details is .Some(sens) {
+            // Exact GPS coordinates
+            v.text("Exact GPS Location", foreground: th.title.foreground, bold: true)
+            if sens.gps is .Some(g) {
+                let dec = prov_forensics.format_gps_decimal(g)
+                let dms = prov_forensics.format_gps_dms(g)
+                emit_kv_line(mut v, "Coordinates (${g.source})", "$dec ($dms)", false)
+                if g.altitude_m is .Some(alt) {
+                    emit_kv_line(mut v, "Altitude", "${fmt_f64_clean(alt, 1u64)} m", false)
+                }
+            } else {
+                v.text("  No GPS coordinates found in EXIF or XMP.", foreground: th.quiet.foreground)
+            }
+
+            // Unredacted Prompts / Workflows
+            v.text("Unredacted Prompts & Parameters (${sens.prompts.len()})", foreground: th.title.foreground, bold: true)
+            if sens.prompts.is_empty() {
+                v.text("  No hidden AI prompts or parameter blocks found.", foreground: th.quiet.foreground)
+            } else {
+                for p in sens.prompts {
+                    let preview = truncate_ascii_safe(p.text, 600u64)
+                    v.text_untrusted("  • [${p.source}] ${p.label}: $preview", width: .Fill, wrap: true, foreground: th.text.foreground)
+                }
+            }
+
+            // Personal / Device PII
+            v.text("Personal & Device Identifiers (${sens.personal_fields.len()})", foreground: th.title.foreground, bold: true)
+            if sens.personal_fields.is_empty() {
+                v.text("  No personal or device serial fields found.", foreground: th.quiet.foreground)
+            } else {
+                for pf in sens.personal_fields {
+                    v.text_untrusted("  • ${pf.field_path}: ${pf.value}", width: .Fill, wrap: true, foreground: th.text.foreground)
+                }
+            }
+        }
+
+        // Container Printable Strings (local only!)
+        v.text("Container Printable Strings (${model.local_printable_strings.len()} shown)", foreground: th.title.foreground, bold: true)
+        if model.local_printable_strings.is_empty() {
+            v.text("  No printable container strings extracted.", foreground: th.quiet.foreground)
+        } else {
+            let show_n = std.num.min<u64>(model.local_printable_strings.len(), 24u64)
+            for si in 0u64..show_n {
+                let ps = model.local_printable_strings[si]
+                let snippet = truncate_ascii_safe(ps.text, 96u64)
+                v.text_untrusted("  ${format_hex_offset(ps.offset)}: $snippet", width: .Fill, wrap: true, foreground: th.quiet.foreground)
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Help Modal Overlay (`?`)
+// =========================================================================
+
+priv fn draw_help_modal(mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    let vw = v.width()
+    let modal_w = if vw > 66u16 { 62u16 } else if vw > 6u16 { vw - 4u16 } else { vw }
+
+    tui.kit.modal(
+        mut v,
+        "help_modal",
+        "SLOP CHECK · KEYBOARD SHORTCUTS",
+        tui.Overlay {
+            width: .fixed(modal_w)
+            height: .Hug
+            anchor: .Center
+            backdrop: true
+            trap_focus: true
+            padding: .xy(1, 0)
+        },
+    ) { mut v =>
+        emit_kv_line(mut v, "1 – 5", "Switch directly to Overview / C2PA / Forensics / Container / Privacy", false)
+        emit_kv_line(mut v, "Tab / Shift+Tab", "Cycle next / previous tab (also ← / →)", false)
+        emit_kv_line(mut v, "j / k / ↑ / ↓", "Scroll active tab down / up by 1 line", false)
+        emit_kv_line(mut v, "PgUp / PgDn", "Scroll active tab up / down by 10 lines (g / G top/bottom)", false)
+        emit_kv_line(mut v, "d", "Toggle Deep Forensics (Unicode histogram + ELA/SRM/FFT/CFA/Copy-Move/Recapture)", false)
+        emit_kv_line(mut v, "r", "Toggle Opt-In Local-Only Sensitive Reveal (OFF by default; never exported)", false)
+        emit_kv_line(mut v, "?", "Open or close this Keyboard Shortcuts overlay", false)
+        emit_kv_line(mut v, "q / Esc", "Close overlay or quit Slop Check TUI cleanly", false)
+        v.divider(foreground: th.border, border: .Single)
+        v.text("Press ? or Esc to close", foreground: th.accent.foreground, bold: true)
+    }
+}
+
+// =========================================================================
+// Main Declarative View Entrypoint (`draw_inspector`)
+// =========================================================================
+
+/// Renders the Swiss "SLOP CHECK · PROVENANCE FACTS" terminal frame into `v`.
+/// Pure and repeatable across focus/hover passes; responsive from `80×24` to `120×40+`.
+pub fn draw_inspector(model: InspectorModel, mut v: tui.View<TuiMsg>) {
+    let vw = v.width()
+    let right_hdr = header_right_spec(model, vw)
+
+    let tab_forensics_lbl = if model.deep.enabled { "3:Forensics*" } else { "3:Forensics" }
+    let tab_privacy_lbl = if model.sensitive_revealed {
+        "5:Privacy!"
+    } else if model.report.privacy_summary.risk_level == .High {
+        "5:Privacy(Hi)"
+    } else {
+        "5:Privacy"
+    }
+
+    let tabs: Vec<tui.kit.TabItem> = [
+        tui.kit.TabItem { label: "1:Overview" }
+        tui.kit.TabItem { label: "2:C2PA" }
+        tui.kit.TabItem { label: tab_forensics_lbl }
+        tui.kit.TabItem { label: "4:Container" }
+        tui.kit.TabItem { label: tab_privacy_lbl }
+    ]
+
+    let deep_hint_lbl = if model.deep.enabled { "Deep:ON" } else { "Deep" }
+    let reveal_hint_lbl = if model.sensitive_revealed { "Reveal:ON" } else { "Reveal" }
+
+    let hints: Vec<tui.kit.KeyHint> = [
+        tui.kit.KeyHint { key: "1-5", label: "Tabs" }
+        tui.kit.KeyHint { key: "j/k", label: "Scroll" }
+        tui.kit.KeyHint { key: "d", label: deep_hint_lbl }
+        tui.kit.KeyHint { key: "r", label: reveal_hint_lbl }
+        tui.kit.KeyHint { key: "?", label: "Help" }
+        tui.kit.KeyHint { key: "q", label: "Quit" }
+    ]
+
+    let scroll_off = active_scroll_y(model)
+    let th = v.theme()
+
+    v.col_keyed("root", width: .Fill, height: .Fill) { mut v =>
+        tui.kit.status_bar(mut v, "hdr", "SLOP CHECK · PROVENANCE FACTS", right_hdr)
+        tui.kit.tabs(mut v, "tabs", tabs, model.active_tab)
+
+        v.scroll(
+            "body_scroll",
+            width: .Fill,
+            height: .Fill,
+            offset_y: scroll_off,
+            padding: .xy(1, 0),
+            gap: 0,
+            scrollbar: true,
+        ) { mut v =>
+            if model.active_tab == TAB_OVERVIEW {
+                draw_tab_overview(model, mut v)
+            } else if model.active_tab == TAB_C2PA {
+                draw_tab_c2pa(model, mut v)
+            } else if model.active_tab == TAB_FORENSICS {
+                draw_tab_forensics(model, mut v)
+            } else if model.active_tab == TAB_CONTAINER {
+                draw_tab_container(model, mut v)
+            } else {
+                draw_tab_privacy(model, mut v)
+            }
+        }
+
+        v.row_keyed("telemetry_bar", width: .Fill, height: .fixed(1u16), gap: 1u8, background: th.sunken, padding: .x(1)) { mut v =>
+            v.text_untrusted(model.status_notice, width: .Fill, height: .fixed(1u16), foreground: th.quiet.foreground)
+            v.text("line:$scroll_off", height: .fixed(1u16), foreground: th.quiet.foreground)
+        }
+
+        tui.kit.key_hints(mut v, "keys", hints)
+
+        if model.show_help {
+            draw_help_modal(mut v)
+        }
+    }
+}
+
+// =========================================================================
+// Direct `terminal.Grid` Unicode Block-Character (`▁▂▃▄▅▆▇█`) Histogram Canvas
+// =========================================================================
+
+priv fn eighth_block_scalar(level_1_to_8: u64) -> u32 {
+    if level_1_to_8 <= 1u64 {
+        0x2581u32 // ▁
+    } else if level_1_to_8 == 2u64 {
+        0x2582u32 // ▂
+    } else if level_1_to_8 == 3u64 {
+        0x2583u32 // ▃
+    } else if level_1_to_8 == 4u64 {
+        0x2584u32 // ▄
+    } else if level_1_to_8 == 5u64 {
+        0x2585u32 // ▅
+    } else if level_1_to_8 == 6u64 {
+        0x2586u32 // ▆
+    } else if level_1_to_8 == 7u64 {
+        0x2587u32 // ▇
+    } else {
+        0x2588u32 // █
+    }
+}
+
+priv fn put_canvas_str_row(
+    mut g: terminal.Grid,
+    vis: ui.tokens.Area,
+    ox: i64,
+    y: i64,
+    max_w: u64,
+    text: str,
+    style: terminal.Style,
+) {
+    if y < vis.y.to_i64() || y >= vis.bottom().to_i64() || max_w == 0u64 {
+        return
+    }
+    let rx = if ox < 0i64 { 0u64 } else { ox.to_u64() }
+    let _ = terminal.put_str_clipped(mut g, rx, y.to_u64(), max_w, text, style)
+}
+
+priv fn put_canvas_char(
+    mut g: terminal.Grid,
+    vis: ui.tokens.Area,
+    x: i64,
+    y: i64,
+    scalar: u32,
+    style: terminal.Style,
+) {
+    if x < vis.x.to_i64() || x >= vis.right().to_i64() || y < vis.y.to_i64() || y >= vis.bottom().to_i64() {
+        return
+    }
+    if std.text.Char.check(scalar) is .Some(ch) {
+        terminal.put_char(mut g, x.to_u64(), y.to_u64(), ch, style)
+    }
+}
+
+priv fn paint_histogram_on_grid(
+    hist: prov_forensics.ChannelHistogram256,
+    vis: ui.tokens.Area,
+    ox: i64,
+    oy: i64,
+    full_w: u16,
+    mut g: terminal.Grid,
+) {
+    let fw = full_w.to_u64()
+    if fw < 8u64 || vis.is_empty() {
+        return
+    }
+
+    let bg = terminal.hex_color(0x111318)
+    let hdr_style = terminal.style_full(terminal.hex_color(0xE5E7EB), bg, terminal.ATTR_BOLD)
+    let axis_style = terminal.style_fg_bg(terminal.hex_color(0x9CA3AF), bg)
+    let red_style = terminal.style_fg_bg(terminal.hex_color(0xF87171), bg)
+    let green_style = terminal.style_fg_bg(terminal.hex_color(0x4ADE80), bg)
+    let blue_style = terminal.style_fg_bg(terminal.hex_color(0x60A5FA), bg)
+    let luma_style = terminal.style_fg_bg(terminal.hex_color(0xE2E8F0), bg)
+
+    // Row 0: Histogram title + channel means
+    let hdr_line = "Luma/RGB 256-Bin Histogram  Y=${fmt_f64_clean(hist.mean_luma, 1u64)}  R=${fmt_f64_clean(hist.mean_r, 1u64)} G=${fmt_f64_clean(hist.mean_g, 1u64)} B=${fmt_f64_clean(hist.mean_b, 1u64)}"
+    put_canvas_str_row(mut g, vis, ox + 1i64, oy, fw - 1u64, hdr_line, hdr_style)
+
+    // Rows 1..5 (5 rows = 40 vertical sub-levels using Unicode ▁▂▃▄▅▆▇█)
+    let chart_w = if fw > 4u64 { fw - 2u64 } else { fw }
+    let luma_buckets: Vec<u64> = Vec.filled(chart_w, 0u64)
+    let r_buckets: Vec<u64> = Vec.filled(chart_w, 0u64)
+    let g_buckets: Vec<u64> = Vec.filled(chart_w, 0u64)
+    let b_buckets: Vec<u64> = Vec.filled(chart_w, 0u64)
+
+    let max_luma_b = 1u64
+    let max_rgb_b = 1u64
+
+    if hist.bins_luma.len() >= 256u64
+        && hist.bins_r.len() >= 256u64
+        && hist.bins_g.len() >= 256u64
+        && hist.bins_b.len() >= 256u64
+    {
+        for col in 0u64..chart_w {
+            let b0 = (col * 256u64) / chart_w
+            let b1 = ((col + 1u64) * 256u64) / chart_w
+            let end_b = if b1 > b0 { std.num.min<u64>(b1, 256u64) } else { std.num.min<u64>(b0 + 1u64, 256u64) }
+            let sum_y = 0u64
+            let sum_r = 0u64
+            let sum_g = 0u64
+            let sum_b = 0u64
+            for bi in b0..end_b {
+                sum_y = sum_y + hist.bins_luma[bi].to_u64()
+                sum_r = sum_r + hist.bins_r[bi].to_u64()
+                sum_g = sum_g + hist.bins_g[bi].to_u64()
+                sum_b = sum_b + hist.bins_b[bi].to_u64()
+            }
+            luma_buckets[col] = sum_y
+            r_buckets[col] = sum_r
+            g_buckets[col] = sum_g
+            b_buckets[col] = sum_b
+            if sum_y > max_luma_b { max_luma_b = sum_y }
+            if sum_r > max_rgb_b { max_rgb_b = sum_r }
+            if sum_g > max_rgb_b { max_rgb_b = sum_g }
+            if sum_b > max_rgb_b { max_rgb_b = sum_b }
+        }
+    }
+
+    let chart_rows: u64 = 5u64
+    let max_levels: u64 = chart_rows * 8u64
+    for col in 0u64..chart_w {
+        let v_y = luma_buckets[col]
+        let levels = if v_y == 0u64 {
+            0u64
+        } else {
+            let scaled = (v_y * max_levels + (max_luma_b / 2u64)) / max_luma_b
+            std.num.clamp<u64>(scaled, 1u64, max_levels)
+        }
+
+        // Tint column by subtle dominant RGB channel if strongly biased, else crisp Swiss luma white
+        let rv = r_buckets[col]
+        let gv = g_buckets[col]
+        let bv = b_buckets[col]
+        let bar_style = if rv * 10u64 > gv * 13u64 && rv * 10u64 > bv * 13u64 {
+            red_style
+        } else if gv * 10u64 > rv * 13u64 && gv * 10u64 > bv * 13u64 {
+            green_style
+        } else if bv * 10u64 > rv * 13u64 && bv * 10u64 > gv * 13u64 {
+            blue_style
+        } else {
+            luma_style
+        }
+
+        for r in 0u64..chart_rows {
+            let row_from_bottom = chart_rows - 1u64 - r
+            let low_lvl = row_from_bottom * 8u64
+            let high_lvl = low_lvl + 8u64
+            let gy = oy + 1i64 + r.to_i64()
+            let gx = ox + 1i64 + col.to_i64()
+            if levels >= high_lvl {
+                put_canvas_char(mut g, vis, gx, gy, 0x2588u32, bar_style)
+            } else if levels > low_lvl {
+                put_canvas_char(mut g, vis, gx, gy, eighth_block_scalar(levels - low_lvl), bar_style)
+            }
+        }
+    }
+
+    // Row 6: Compact RGB per-channel sparklines (`R:` `G:` `B:`) using `▁▂▃▄▅▆▇█`
+    let spark_y = oy + 6i64
+    let seg_w = if chart_w >= 18u64 { (chart_w - 9u64) / 3u64 } else { 0u64 }
+    if seg_w >= 4u64 {
+        let x_r = ox + 1i64
+        put_canvas_str_row(mut g, vis, x_r, spark_y, 2u64, "R:", red_style)
+        for k in 0u64..seg_w {
+            let ci = (k * chart_w) / seg_w
+            let val = r_buckets[ci]
+            let lvl = if val == 0u64 { 1u64 } else { std.num.clamp<u64>((val * 8u64 + max_rgb_b / 2u64) / max_rgb_b, 1u64, 8u64) }
+            put_canvas_char(mut g, vis, x_r + 2i64 + k.to_i64(), spark_y, eighth_block_scalar(lvl), red_style)
+        }
+
+        let x_g = x_r + 3i64 + seg_w.to_i64()
+        put_canvas_str_row(mut g, vis, x_g, spark_y, 2u64, "G:", green_style)
+        for k in 0u64..seg_w {
+            let ci = (k * chart_w) / seg_w
+            let val = g_buckets[ci]
+            let lvl = if val == 0u64 { 1u64 } else { std.num.clamp<u64>((val * 8u64 + max_rgb_b / 2u64) / max_rgb_b, 1u64, 8u64) }
+            put_canvas_char(mut g, vis, x_g + 2i64 + k.to_i64(), spark_y, eighth_block_scalar(lvl), green_style)
+        }
+
+        let x_b = x_g + 3i64 + seg_w.to_i64()
+        put_canvas_str_row(mut g, vis, x_b, spark_y, 2u64, "B:", blue_style)
+        for k in 0u64..seg_w {
+            let ci = (k * chart_w) / seg_w
+            let val = b_buckets[ci]
+            let lvl = if val == 0u64 { 1u64 } else { std.num.clamp<u64>((val * 8u64 + max_rgb_b / 2u64) / max_rgb_b, 1u64, 8u64) }
+            put_canvas_char(mut g, vis, x_b + 2i64 + k.to_i64(), spark_y, eighth_block_scalar(lvl), blue_style)
+        }
+    }
+
+    // Row 7: Tonal Axis (`0 Shadows` ... `128 Mid` ... `255 Highlights`)
+    let axis_y = oy + 7i64
+    put_canvas_str_row(mut g, vis, ox + 1i64, axis_y, 12u64, "0 Shadows", axis_style)
+    if fw >= 34u64 {
+        let mid_x = ox + (fw / 2u64).to_i64() - 3i64
+        put_canvas_str_row(mut g, vis, mid_x, axis_y, 10u64, "128 Mid", axis_style)
+    }
+    if fw >= 26u64 {
+        let hi_lbl = "255 Highlights"
+        let hi_x = ox + fw.to_i64() - hi_lbl.len().to_i64() - 1i64
+        put_canvas_str_row(mut g, vis, hi_x, axis_y, hi_lbl.len(), hi_lbl, axis_style)
+    }
+}
+
+/// Paints all active direct-grid canvases (including the Unicode block-character
+/// Luma/RGB Histogram) onto `g` using `tui.paint_canvas`.
+pub fn paint_inspector_canvases(
+    model: InspectorModel,
+    d: tui.engine.Decl,
+    l: tui.engine.Laid,
+    mut g: terminal.Grid,
+) {
+    if model.active_tab != TAB_FORENSICS || !model.deep.enabled {
+        return
+    }
+    let .Some(hist) = model.deep.histogram else {
+        return
+    }
+    let (lo, hi) = tui.engine.active_canvas_range(d)
+    for i in lo..hi {
+        let slot = d.canvases[i]
+        if slot.tag == HIST_CANVAS_TAG {
+            let target_id = slot.id
+            let node_u = slot.node.to_u64()
+            let full_w = if node_u < l.inner.len() { l.inner[node_u].w } else { 0u16 }
+            if tui.canvas_origin(d, l, target_id) is .Some((ox, oy)) {
+                tui.paint_canvas(d, l, target_id, mut g) { vis, mut g =>
+                    paint_histogram_on_grid(hist, vis, ox, oy, full_w, mut g)
+                }
+            }
+            break
+        }
+    }
+}
+
+/// Renders one complete frame (declarative `draw_inspector` + direct `terminal.Grid`
+/// `paint_inspector_canvases`) into `rt` via `Runtime.render_with_canvas`.
+pub fn render_inspector_frame(
+    mut rt: tui.Runtime<TuiMsg>,
+    model: InspectorModel,
+    now_ns: u64,
+) -> u64 {
+    rt.render_with_canvas(
+        now_ns,
+        |mut v| { draw_inspector(model, mut v) },
+        |d, l, mut g| { paint_inspector_canvases(model, d, l, mut g) },
+    )
+}
