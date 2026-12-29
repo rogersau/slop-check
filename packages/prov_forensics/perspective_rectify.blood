@@ -567,30 +567,37 @@ priv fn estimate_rectify_dims(qpx: PosterQuad, opts: RectifyOptions) -> Option<(
     let bot_w = std.f64.hypot(qpx.br.x - qpx.bl.x, qpx.br.y - qpx.bl.y)
     let lft_h = std.f64.hypot(qpx.bl.x - qpx.tl.x, qpx.bl.y - qpx.tl.y)
     let rgt_h = std.f64.hypot(qpx.br.x - qpx.tr.x, qpx.br.y - qpx.tr.y)
-    let est_w = std.num.max<u32>(2u32, std.f64.round(std.f64.max(top_w, bot_w)).to_u32() + 1u32)
-    let est_h = std.num.max<u32>(2u32, std.f64.round(std.f64.max(lft_h, rgt_h)).to_u32() + 1u32)
+    let raw_w = std.f64.max(top_w, bot_w)
+    let raw_h = std.f64.max(lft_h, rgt_h)
+    if !std.f64.is_finite(raw_w) || !std.f64.is_finite(raw_h) { return .None }
+    let est_w_f = std.f64.max(2.0, std.f64.round(raw_w) + 1.0)
+    let est_h_f = std.f64.max(2.0, std.f64.round(raw_h) + 1.0)
 
     let has_single = opts.output_width is .Some(_) || opts.output_height is .Some(_)
     if opts.output_width is .Some(ow) {
         if ow < 2u32 || ow > MAX_SAFE_RECTIFY_DIMENSION { return .None }
-        est_h = std.num.max<u32>(2u32, std.f64.round((est_h.to_f64() * ow.to_f64()) / est_w.to_f64()).to_u32())
-        est_w = ow
+        est_h_f = std.f64.max(2.0, std.f64.round((est_h_f / est_w_f) * ow.to_f64()))
+        est_w_f = ow.to_f64()
     } else if opts.output_height is .Some(oh) {
         if oh < 2u32 || oh > MAX_SAFE_RECTIFY_DIMENSION { return .None }
-        est_w = std.num.max<u32>(2u32, std.f64.round((est_w.to_f64() * oh.to_f64()) / est_h.to_f64()).to_u32())
-        est_h = oh
+        est_w_f = std.f64.max(2.0, std.f64.round((est_w_f / est_h_f) * oh.to_f64()))
+        est_h_f = oh.to_f64()
     }
 
     let cap = match exp_max {
         .Some(c) => c
         .None => if has_single { MAX_SAFE_RECTIFY_DIMENSION } else { DEFAULT_MAX_RECTIFY_DIMENSION }
     }
-    let longest = std.num.max<u32>(est_w, est_h)
-    if longest > cap {
-        let sc = cap.to_f64() / longest.to_f64()
-        est_w = std.num.max<u32>(2u32, std.f64.round(est_w.to_f64() * sc).to_u32())
-        est_h = std.num.max<u32>(2u32, std.f64.round(est_h.to_f64() * sc).to_u32())
+    let cap_f = cap.to_f64()
+    let longest = std.f64.max(est_w_f, est_h_f)
+    if !std.f64.is_finite(longest) { return .None }
+    if longest > cap_f {
+        let sc = cap_f / longest
+        est_w_f = std.f64.max(2.0, std.f64.round(est_w_f * sc))
+        est_h_f = std.f64.max(2.0, std.f64.round(est_h_f * sc))
     }
+    let est_w = clamp_f64(est_w_f, 2.0, cap_f).to_u32()
+    let est_h = clamp_f64(est_h_f, 2.0, cap_f).to_u32()
     .Some((est_w, est_h))
 }
 

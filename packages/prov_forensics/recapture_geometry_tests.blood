@@ -566,4 +566,93 @@ test "PosterQuadNet: PQNT v1 parser, pure-Blood CPU forward pass, edge snapping 
     }
     assert !from_bytes.detected
     assert std.f64.abs(from_bytes.presence_prob - expected_p) < 0.001
+
+    // 5. Negative bounds/shape guards: crafted 31-tensor wrong-shape PQNT, trailing bytes,
+    // manually mutated PosterQuadNetWeights, zero-dim/truncated image, and huge Pixels quad
+    let with_trailing = synth.clone()
+    with_trailing.push(0u8)
+    assert parse_poster_quad_weights(with_trailing.view_of()) is .None
+
+    // Crafted 31-tensor PQNT with altered layer 0 shape (kh=1 instead of 3) & matching payload size
+    let bad_shape = std.bytes.Bytes.new()
+    bad_shape.push_str("PQNT")
+    bad_shape.push_u16_le(1u16)
+    bad_shape.push_u16_le(31u16)
+    let scale_bits = std.f32.to_bits(0.001f32)
+    for _ in 0u32..31u32 {
+        bad_shape.push_u16_le(1u16)
+        bad_shape.push_u16_le(1u16)
+        bad_shape.push_byte(1u8)
+        bad_shape.push_byte(1u8)
+        bad_shape.push_byte(1u8)
+        bad_shape.push_byte(1u8)
+        bad_shape.push_u32_le(scale_bits)
+        bad_shape.push_u32_le(0u32)
+        bad_shape.push_byte(0u8)
+    }
+    assert parse_poster_quad_weights(std.bytes.Bytes.into_vec(move bad_shape).view_of()) is .None
+
+    // Crafted 31-tensor PQNT with exact 120_816 bytes but altered stride=0 on layer 1
+    let bad_stride = synth.clone()
+    // Header(8) + layer0 header(8) + layer0 scales(96) + bias(96) + weights(648) = 856; stride is at +6
+    bad_stride[862u64] = 0u8
+    assert parse_poster_quad_weights(bad_stride.view_of()) is .None
+
+    // Direct call to `infer_poster_quad_net_raw` with mutated layer dimensions or truncated weight Vec -> .None
+    let .Some(mut_w) = parse_poster_quad_weights(synth.view_of()) else {
+        assert false
+        return
+    }
+    mut_w.layers[30u64].out_ch = 1u32
+    assert infer_poster_quad_net_raw(img, mut_w) is .None
+    mut_w.layers[30u64].out_ch = 5u32
+    mut_w.layers[0u64].weight.clear()
+    assert infer_poster_quad_net_raw(img, mut_w) is .None
+
+    // Zero-dim and truncated pixel buffer images -> .None (no panic, no silent zero tensor)
+    let zero_img = image.Image { w: 0u32, h: 0u32, pixels: [] }
+    assert infer_poster_quad_net_raw(zero_img, weights) is .None
+    let trunc_img = image.Image { w: 16u32, h: 16u32, pixels: [0u8, 0u8, 0u8, 255u8] }
+    assert infer_poster_quad_net_raw(trunc_img, weights) is .None
+
+    // Huge finite Pixels-mode quad (> u32::MAX) never wraps u32 dimensions in `estimate_rectify_dims`
+    // and never panics in `rectify_poster_region`
+    let huge_q = PosterQuad {
+        tl: Point2D { x: 0.0, y: 0.0 }
+        tr: Point2D { x: 10_000_000_000.0, y: 0.0 }
+        br: Point2D { x: 10_000_000_000.0, y: 5_000_000_000.0 }
+        bl: Point2D { x: 0.0, y: 5_000_000_000.0 }
+    }
+    let .Some((hw, hh)) = estimate_rectify_dims(
+        huge_q,
+        RectifyOptions { coordinate_mode: .Pixels, max_dimension: .Some(128u32) },
+    ) else {
+        assert false
+        return
+    }
+    assert hw == 128u32
+    assert hh == 64u32
+    // Overflow-scale quad does not panic in full rectify pipeline
+    let _ = rectify_poster_region(
+        img,
+        huge_q,
+        RectifyOptions { coordinate_mode: .Pixels, max_dimension: .Some(128u32) },
+    )
+    // Large finite quad (10M x 5M) completes end-to-end with exact clamped 128x64 aspect
+    let large_q = PosterQuad {
+        tl: Point2D { x: 0.0, y: 0.0 }
+        tr: Point2D { x: 10_000_000.0, y: 0.0 }
+        br: Point2D { x: 10_000_000.0, y: 5_000_000.0 }
+        bl: Point2D { x: 0.0, y: 5_000_000.0 }
+    }
+    let .Some(large_rect) = rectify_poster_region(
+        img,
+        large_q,
+        RectifyOptions { coordinate_mode: .Pixels, max_dimension: .Some(128u32) },
+    ) else {
+        assert false
+        return
+    }
+    assert large_rect.image.w == 128u32
+    assert large_rect.image.h == 64u32
 }

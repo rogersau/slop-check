@@ -81,6 +81,65 @@ priv fn sigmoid_f64(x: f64) -> f64 {
     }
 }
 
+priv const POSTER_QUAD_LAYER_SPECS: [(u32, u32, u32, u32, u32, u32); 31] = [
+    (24u32, 3u32, 3u32, 3u32, 2u32, 1u32),
+    (24u32, 24u32, 3u32, 3u32, 2u32, 24u32),
+    (32u32, 24u32, 1u32, 1u32, 1u32, 1u32),
+    (32u32, 32u32, 3u32, 3u32, 1u32, 32u32),
+    (32u32, 32u32, 1u32, 1u32, 1u32, 1u32),
+    (32u32, 32u32, 3u32, 3u32, 2u32, 32u32),
+    (56u32, 32u32, 1u32, 1u32, 1u32, 1u32),
+    (56u32, 56u32, 3u32, 3u32, 1u32, 56u32),
+    (56u32, 56u32, 1u32, 1u32, 1u32, 1u32),
+    (56u32, 56u32, 3u32, 3u32, 2u32, 56u32),
+    (88u32, 56u32, 1u32, 1u32, 1u32, 1u32),
+    (88u32, 88u32, 3u32, 3u32, 1u32, 88u32),
+    (88u32, 88u32, 1u32, 1u32, 1u32, 1u32),
+    (88u32, 88u32, 3u32, 3u32, 1u32, 88u32),
+    (88u32, 88u32, 1u32, 1u32, 1u32, 1u32),
+    (88u32, 88u32, 3u32, 3u32, 2u32, 88u32),
+    (128u32, 88u32, 1u32, 1u32, 1u32, 1u32),
+    (128u32, 128u32, 3u32, 3u32, 1u32, 128u32),
+    (128u32, 128u32, 1u32, 1u32, 1u32, 1u32),
+    (64u32, 256u32, 1u32, 1u32, 1u32, 1u32),
+    (1u32, 64u32, 1u32, 1u32, 1u32, 1u32),
+    (64u32, 216u32, 1u32, 1u32, 1u32, 1u32),
+    (64u32, 64u32, 3u32, 3u32, 1u32, 64u32),
+    (64u32, 64u32, 1u32, 1u32, 1u32, 1u32),
+    (40u32, 120u32, 1u32, 1u32, 1u32, 1u32),
+    (40u32, 40u32, 3u32, 3u32, 1u32, 40u32),
+    (40u32, 40u32, 1u32, 1u32, 1u32, 1u32),
+    (32u32, 72u32, 1u32, 1u32, 1u32, 1u32),
+    (32u32, 32u32, 3u32, 3u32, 1u32, 32u32),
+    (32u32, 32u32, 1u32, 1u32, 1u32, 1u32),
+    (5u32, 32u32, 1u32, 1u32, 1u32, 1u32),
+]
+
+priv fn validate_poster_quad_weights(weights: view PosterQuadNetWeights) -> bool {
+    if weights.version != 1u32 || weights.layers.len() != POSTER_QUAD_NET_EXPECTED_TENSORS.to_u64() {
+        return false
+    }
+    let l = weights.layers.view_of()
+    for idx in 0u64..31u64 {
+        let (eo, ei, ekh, ekw, est, egr) = POSTER_QUAD_LAYER_SPECS[idx]
+        let layer = l[idx]
+        if layer.out_ch != eo
+            || layer.in_ch != ei
+            || layer.kh != ekh
+            || layer.kw != ekw
+            || layer.stride != est
+            || layer.groups != egr
+        {
+            return false
+        }
+        let expected_w = eo.to_u64() * (ei.to_u64() / egr.to_u64()) * ekh.to_u64() * ekw.to_u64()
+        if layer.weight.len() != expected_w || layer.bias.len() != eo.to_u64() {
+            return false
+        }
+    }
+    true
+}
+
 /// Verifies exact byte length (`120_816`) and SHA-256 digest of a `poster-quad-v1.bin`
 /// weight buffer. Never mutates `weights_bytes`.
 pub fn verify_poster_quad_weights_bytes(weights_bytes: [u8]) -> bool {
@@ -89,9 +148,10 @@ pub fn verify_poster_quad_weights_bytes(weights_bytes: [u8]) -> bool {
 }
 
 /// Parses a `PQNT` v1 per-channel INT8 binary weight buffer into dequantized
-/// Float32 layers. Returns `.None` cleanly on truncated, corrupted, or unsupported files.
+/// Float32 layers. Validates the exact 31-layer PosterQuadNet-v1 topology and
+/// exact buffer end (rejecting altered shapes or trailing bytes).
 pub fn parse_poster_quad_weights(weights_bytes: [u8]) -> Option<PosterQuadNetWeights> {
-    if weights_bytes.len() < 8u64 { return .None }
+    if weights_bytes.len() != POSTER_QUAD_NET_BYTES { return .None }
     if weights_bytes[0u64] != 0x50u8
         || weights_bytes[1u64] != 0x51u8
         || weights_bytes[2u64] != 0x4Eu8
@@ -109,7 +169,7 @@ pub fn parse_poster_quad_weights(weights_bytes: [u8]) -> Option<PosterQuadNetWei
     let offset = 8u64
     let layers: Vec<QuantizedLayer> = Vec.with_capacity(num_tensors.to_u64())
 
-    for _ in 0u32..num_tensors {
+    for idx in 0u64..31u64 {
         if !can_read(weights_bytes, offset, 8u64) { return .None }
         let .Some(out_ch) = read_u16_le(weights_bytes, offset) else { return .None }
         let .Some(in_ch) = read_u16_le(weights_bytes, offset + 2u64) else { return .None }
@@ -119,7 +179,14 @@ pub fn parse_poster_quad_weights(weights_bytes: [u8]) -> Option<PosterQuadNetWei
         let groups = weights_bytes[offset + 7u64].to_u32()
         offset = offset + 8u64
 
-        if out_ch == 0u32 || in_ch == 0u32 || kh == 0u32 || kw == 0u32 || groups == 0u32 || (in_ch % groups) != 0u32 {
+        let (eo, ei, ekh, ekw, est, egr) = POSTER_QUAD_LAYER_SPECS[idx]
+        if out_ch != eo
+            || in_ch != ei
+            || kh != ekh
+            || kw != ekw
+            || stride != est
+            || groups != egr
+        {
             return .None
         }
 
@@ -173,6 +240,7 @@ pub fn parse_poster_quad_weights(weights_bytes: [u8]) -> Option<PosterQuadNetWei
         })
     }
 
+    if offset != weights_bytes.len() { return .None }
     .Some(PosterQuadNetWeights { version, layers: move layers })
 }
 
@@ -186,7 +254,8 @@ pub fn preprocess_poster_net_input(img: view image.Image) -> Vec<f32> {
     let out: Vec<f32> = Vec.filled(3u64 * plane, zero_f)
     let w = img.w.to_u64()
     let h = img.h.to_u64()
-    if w == 0u64 || h == 0u64 || img.pixels.len() < w * h * 4u64 { return out }
+    let px_cnt = w * h
+    if px_cnt == 0u64 || px_cnt > (img.pixels.len() / 4u64) { return out }
 
     let data = img.pixels.view_of()
     let scale_x = w.to_f64() / s.to_f64()
@@ -515,7 +584,9 @@ pub fn infer_poster_quad_net_raw(
     img: view image.Image,
     weights: view PosterQuadNetWeights,
 ) -> Option<PosterQuadNetRawPrediction> {
-    if weights.layers.len() != POSTER_QUAD_NET_EXPECTED_TENSORS.to_u64() { return .None }
+    let px_cnt = img.w.to_u64() * img.h.to_u64()
+    if px_cnt == 0u64 || px_cnt > (img.pixels.len() / 4u64) { return .None }
+    if !validate_poster_quad_weights(weights) { return .None }
     let l = weights.layers.view_of()
     let x0 = preprocess_poster_net_input(img)
 
@@ -674,7 +745,8 @@ priv fn intersect_line2d(l1: Line2D, l2: Line2D, wm1: f64, hm1: f64) -> Option<P
 pub fn snap_quad_to_edges(img: view image.Image, quad: PosterQuad) -> (PosterQuad, u32) {
     let sw = img.w.to_u64()
     let sh = img.h.to_u64()
-    if img.w < 48u32 || img.h < 48u32 || img.pixels.len() < sw * sh * 4u64 {
+    let px_cnt = sw * sh
+    if img.w < 48u32 || img.h < 48u32 || px_cnt > (img.pixels.len() / 4u64) {
         return (quad, 0u32)
     }
 
