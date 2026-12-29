@@ -24,13 +24,14 @@ test "prov_web SPA: CSP constants, /app shell, and zero-JS / preserved" {
     assert HTML_CSP == "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src 'none'"
     assert API_CSP == "default-src 'none'; script-src 'none'; frame-ancestors 'none'"
     assert HTML_CSP.contains("script-src 'none'")
-    assert APP_CSP == "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; worker-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+    assert APP_CSP == "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' https:; worker-src 'self' blob:; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
     assert APP_CSP.contains("'wasm-unsafe-eval'")
     assert !APP_CSP.contains("'unsafe-eval'")
     assert !APP_CSP.contains("unsafe-inline")
-    assert !APP_CSP.contains("https://")
-    assert !APP_CSP.contains("http://")
+    assert APP_CSP.contains("connect-src 'self' https:")
+    assert APP_CSP.contains("worker-src 'self' blob:")
     assert APP_TURNSTILE_CSP.contains("https://challenges.cloudflare.com")
+    assert APP_TURNSTILE_CSP.contains("connect-src 'self' https:")
     assert !APP_TURNSTILE_CSP.contains("'unsafe-eval'")
     assert !APP_TURNSTILE_CSP.contains("unsafe-inline")
 
@@ -52,7 +53,7 @@ test "prov_web SPA: CSP constants, /app shell, and zero-JS / preserved" {
         assert app_csp_for_state(configured_state) == APP_TURNSTILE_CSP
 
         let state = spa_load_state()
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let home = http.call(http.Method.Get, "/")
             assert home.status == 200u16
             let home_body = std.bytes.to_str(home.body.as_bytes())?
@@ -92,7 +93,7 @@ test "prov_web SPA: CSP constants, /app shell, and zero-JS / preserved" {
 test "prov_web SPA: allowlisted static routes, MIME types, honest wasm 503, traversal blocked" {
     provide { std.sys.SystemFs, FixedTestClock(4_000_000u64) } {
         let state = spa_load_state()
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let css = http.call(http.Method.Get, "/app/app.css")
             assert css.status == 200u16
             assert spa_header_is(css, "content-security-policy", APP_CSP)
@@ -185,7 +186,7 @@ test "prov_web SPA: allowlisted static routes, MIME types, honest wasm 503, trav
     provide { std.sys.SystemFs, FixedTestClock(4_100_000u64) } {
         let state_no_wasm = spa_load_state()
         state_no_wasm.wasm_path = .Some("assets/wasm/does-not-exist-test.wasm")
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state_no_wasm) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state_no_wasm) } {
             let wasm_res = http.call(http.Method.Get, "/app/prov_wasm.wasm")
             assert wasm_res.status == 503u16
             let wasm_body = std.bytes.to_str(wasm_res.body.as_bytes())?
@@ -198,7 +199,7 @@ test "prov_web SPA: allowlisted static routes, MIME types, honest wasm 503, trav
     provide { std.sys.SystemFs, FixedTestClock(4_200_000u64) } {
         let state_with_wasm = spa_load_state()
         state_with_wasm.wasm_path = .Some("assets/weights/poster-quad-v1.bin")
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state_with_wasm) } {
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state_with_wasm) } {
             let wasm_res = http.call(http.Method.Get, "/app/prov_wasm.wasm")
             assert wasm_res.status == 200u16
             assert (wasm_res.header("content-type") ?? "").contains("application/wasm")

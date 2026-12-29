@@ -285,6 +285,49 @@ export class ProvWasm {
     }
     return this._posterWeightsPromise;
   }
+
+  hasVisualExport(name) {
+    return typeof this.exports[name] === "function";
+  }
+
+  hasVisualExports() {
+    return (
+      this.hasVisualExport("prov_wasm_visual_specs_json") ||
+      this.hasVisualExport("prov_wasm_visual_plan_json") ||
+      this.hasVisualExport("prov_wasm_visual_preprocess_f32") ||
+      this.hasVisualExport("prov_wasm_visual_score_json")
+    );
+  }
+
+  visualSpecsJson() {
+    if (!this.hasVisualExport("prov_wasm_visual_specs_json")) return null;
+    return this._callJson("prov_wasm_visual_specs_json", []);
+  }
+
+  visualPlanJson(planOrJson) {
+    if (!this.hasVisualExport("prov_wasm_visual_plan_json")) return null;
+    const payload =
+      typeof planOrJson === "string" ? planOrJson : JSON.stringify(planOrJson || {});
+    return this._callJson("prov_wasm_visual_plan_json", [encodeText(payload)]);
+  }
+
+  visualPreprocessF32(bytes) {
+    if (!this.hasVisualExport("prov_wasm_visual_preprocess_f32")) return null;
+    const raw = this._callRaw("prov_wasm_visual_preprocess_f32", [bytes]);
+    if (raw.byteLength % 4 !== 0) throw new Error("Wasm visual preprocess returned invalid float bytes");
+    if (raw.byteOffset % 4 === 0) {
+      return new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4).slice();
+    }
+    const copy = new Uint8Array(raw);
+    return new Float32Array(copy.buffer, 0, copy.byteLength / 4).slice();
+  }
+
+  visualScoreJson(scoreRequest) {
+    if (!this.hasVisualExport("prov_wasm_visual_score_json")) return null;
+    const payload =
+      typeof scoreRequest === "string" ? scoreRequest : JSON.stringify(scoreRequest || {});
+    return this._callJson("prov_wasm_visual_score_json", [encodeText(payload)]);
+  }
 }
 
 export async function loadProvWasm(options = {}) {

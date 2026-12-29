@@ -86,6 +86,8 @@ pub struct WebState {
     pub client_dir: str = "packages/prov_web/client"
     pub public_dir: str = "public"
     pub wasm_path: Option<str> = .None
+    pub models_dir: str = "public/models"
+    pub ort_dir: str = "assets/ort"
 }
 
 /// Mutable per-server runtime state guarded by `std.sync.Shared<std.sync.Mutex<WebRuntimeState>>`.
@@ -184,6 +186,8 @@ pub fn load_web_state(config: WebConfig) -> Result<WebState, str> needs { std.sy
         client_dir: config.client_dir.clone()
         public_dir: config.public_dir.clone()
         wasm_path: .None
+        models_dir: config.models_dir.clone()
+        ort_dir: config.ort_dir.clone()
     })
 }
 

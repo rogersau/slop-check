@@ -31,6 +31,18 @@ pub const ROUTE_ICON_192: u32 = 53u32
 pub const ROUTE_ICON_512: u32 = 54u32
 pub const ROUTE_ICON_MASKABLE: u32 = 55u32
 pub const ROUTE_ICON_APPLE: u32 = 56u32
+pub const ROUTE_VISUAL_MODEL_JS: u32 = 57u32
+pub const ROUTE_MODEL_VIT_PART0: u32 = 60u32
+pub const ROUTE_MODEL_VIT_PART1: u32 = 61u32
+pub const ROUTE_MODEL_SIG_PART0: u32 = 62u32
+pub const ROUTE_MODEL_SIG_PART1: u32 = 63u32
+pub const ROUTE_MODEL_SIG_PART2: u32 = 64u32
+pub const ROUTE_ORT_WEBGPU_JS: u32 = 65u32
+pub const ROUTE_ORT_WASM_JS: u32 = 66u32
+pub const ROUTE_ORT_JSEP_JS: u32 = 67u32
+pub const ROUTE_ORT_JSEP_WASM: u32 = 68u32
+pub const ROUTE_ORT_THREADED_JS: u32 = 69u32
+pub const ROUTE_ORT_THREADED_WASM: u32 = 70u32
 
 pub const APP_WASM_BUILD_HINT: str = "Interactive app Wasm is not staged on this server yet. Build it with: blood build prov_wasm --target wasm32-unknown-unknown --emit cdylib --release -o assets/wasm/prov_wasm.wasm (or set PROV_WASM_PATH)."
 
@@ -52,6 +64,7 @@ pub fn resolve_client_asset_name(raw: str) -> Option<str> {
     if name == "privacy.js" { return .Some("privacy.js") }
     if name == "keyboard.js" { return .Some("keyboard.js") }
     if name == "pwa.js" { return .Some("pwa.js") }
+    if name == "visual-model.js" { return .Some("visual-model.js") }
     .None
 }
 
@@ -90,10 +103,43 @@ pub fn register_asset_routes(mut b: http.RouterBuilder) fails { http.RouteConfli
     b.add(http.Method.Get, "/icons/icon-512.png", ROUTE_ICON_512)?
     b.add(http.Method.Get, "/icons/maskable-512.png", ROUTE_ICON_MASKABLE)?
     b.add(http.Method.Get, "/icons/apple-touch-icon.png", ROUTE_ICON_APPLE)?
+    b.add(http.Method.Get, "/app/visual-model.js", ROUTE_VISUAL_MODEL_JS)?
+    b.add(
+        http.Method.Get,
+        "/models/slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part0",
+        ROUTE_MODEL_VIT_PART0,
+    )?
+    b.add(
+        http.Method.Get,
+        "/models/slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part1",
+        ROUTE_MODEL_VIT_PART1,
+    )?
+    b.add(
+        http.Method.Get,
+        "/models/slop-check-siglip2-srm-v7-q4/slop_check_siglip2_srm_v7_q4.onnx.part0",
+        ROUTE_MODEL_SIG_PART0,
+    )?
+    b.add(
+        http.Method.Get,
+        "/models/slop-check-siglip2-srm-v7-q4/slop_check_siglip2_srm_v7_q4.onnx.part1",
+        ROUTE_MODEL_SIG_PART1,
+    )?
+    b.add(
+        http.Method.Get,
+        "/models/slop-check-siglip2-srm-v7-q4/slop_check_siglip2_srm_v7_q4.onnx.part2",
+        ROUTE_MODEL_SIG_PART2,
+    )?
+    b.add(http.Method.Get, "/app/ort/ort.webgpu.min.mjs", ROUTE_ORT_WEBGPU_JS)?
+    b.add(http.Method.Get, "/app/ort/ort.wasm.min.mjs", ROUTE_ORT_WASM_JS)?
+    b.add(http.Method.Get, "/app/ort/ort-wasm-simd-threaded.jsep.mjs", ROUTE_ORT_JSEP_JS)?
+    b.add(http.Method.Get, "/app/ort/ort-wasm-simd-threaded.jsep.wasm", ROUTE_ORT_JSEP_WASM)?
+    b.add(http.Method.Get, "/app/ort/ort-wasm-simd-threaded.mjs", ROUTE_ORT_THREADED_JS)?
+    b.add(http.Method.Get, "/app/ort/ort-wasm-simd-threaded.wasm", ROUTE_ORT_THREADED_WASM)?
 }
 
 pub fn is_asset_route(route_id: u32) -> bool {
-    route_id >= ROUTE_APP && route_id <= ROUTE_ICON_APPLE
+    (route_id >= ROUTE_APP && route_id <= ROUTE_VISUAL_MODEL_JS)
+        || (route_id >= ROUTE_MODEL_VIT_PART0 && route_id <= ROUTE_ORT_THREADED_WASM)
 }
 
 pub fn handle_asset_route(route_id: u32, state: WebState) -> http.Response needs { std.sys.Fs } {
@@ -178,7 +224,73 @@ pub fn handle_asset_route(route_id: u32, state: WebState) -> http.Response needs
     if route_id == ROUTE_ICON_APPLE {
         return handle_public_asset(state, "icons/apple-touch-icon.png", "image/png", "public, max-age=3600")
     }
+    if route_id == ROUTE_VISUAL_MODEL_JS {
+        return handle_client_asset(state, "visual-model.js")
+    }
+    if route_id == ROUTE_MODEL_VIT_PART0 {
+        return handle_model_shard(state, "slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part0")
+    }
+    if route_id == ROUTE_MODEL_VIT_PART1 {
+        return handle_model_shard(state, "slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part1")
+    }
+    if route_id == ROUTE_MODEL_SIG_PART0 {
+        return handle_model_shard(state, "slop-check-siglip2-srm-v7-q4/slop_check_siglip2_srm_v7_q4.onnx.part0")
+    }
+    if route_id == ROUTE_MODEL_SIG_PART1 {
+        return handle_model_shard(state, "slop-check-siglip2-srm-v7-q4/slop_check_siglip2_srm_v7_q4.onnx.part1")
+    }
+    if route_id == ROUTE_MODEL_SIG_PART2 {
+        return handle_model_shard(state, "slop-check-siglip2-srm-v7-q4/slop_check_siglip2_srm_v7_q4.onnx.part2")
+    }
+    if route_id == ROUTE_ORT_WEBGPU_JS {
+        return handle_ort_web_asset(state, "ort.webgpu.min.mjs")
+    }
+    if route_id == ROUTE_ORT_WASM_JS {
+        return handle_ort_web_asset(state, "ort.wasm.min.mjs")
+    }
+    if route_id == ROUTE_ORT_JSEP_JS {
+        return handle_ort_web_asset(state, "ort-wasm-simd-threaded.jsep.mjs")
+    }
+    if route_id == ROUTE_ORT_JSEP_WASM {
+        return handle_ort_web_asset(state, "ort-wasm-simd-threaded.jsep.wasm")
+    }
+    if route_id == ROUTE_ORT_THREADED_JS {
+        return handle_ort_web_asset(state, "ort-wasm-simd-threaded.mjs")
+    }
+    if route_id == ROUTE_ORT_THREADED_WASM {
+        return handle_ort_web_asset(state, "ort-wasm-simd-threaded.wasm")
+    }
     asset_error(404u16, "Asset not found.")
+}
+
+pub fn handle_model_shard(state: WebState, relative_name: str) -> http.Response needs { std.sys.Fs } {
+    let .Some(bytes) = visual_shard_asset_bytes(state.models_dir, relative_name) else {
+        return asset_error(404u16, "Model shard is not staged on this server.")
+    }
+    let res = http.Response.bytes(200u16, move bytes)
+        .with_content_type("application/octet-stream")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+    apply_security_headers_with_cache(move res, APP_CSP, "public, max-age=31536000, immutable")
+}
+
+pub fn handle_ort_web_asset(state: WebState, raw_name: str) -> http.Response needs { std.sys.Fs } {
+    let .Some((safe_name, mime)) = resolve_ort_web_asset(raw_name) else {
+        return asset_error(404u16, "ONNX Runtime Web asset not found.")
+    }
+    let full_path = std.path.join(state.ort_dir, safe_name)
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(full_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return asset_error(404u16, "ONNX Runtime Web is not staged on this server. Run scripts/stage-ort-web.sh.")
+        }
+    }
+    let res = http.Response.bytes(200u16, move bytes)
+        .with_content_type(mime)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+    apply_security_headers_with_cache(move res, APP_CSP, "public, max-age=31536000, immutable")
 }
 
 priv fn asset_error(status: u16, message: str) -> http.Response {

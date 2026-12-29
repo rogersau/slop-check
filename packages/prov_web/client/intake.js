@@ -177,7 +177,7 @@ export function createIntake(ctx) {
     h(
       "p",
       { class: "field-help" },
-      "Validated offline first; fetched only in your browser with CORS, 15 second timeout, and a 10 MiB cap. The URL is never sent to our server.",
+      "Validated offline first; tried directly in your browser (CORS, 15 s timeout, 10 MiB cap), then fetched via this site's SSRF-hardened same-origin /api/fetch-url proxy only if CORS blocks it. Only exact original image bytes are accepted.",
     ),
     urlStatus,
     guidanceBox,
@@ -233,16 +233,16 @@ export function createIntake(ctx) {
     }
     if (check.normalized_url && check.normalized_url !== raw) urlInput.value = check.normalized_url;
 
-    const controller = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, URL_TIMEOUT_MS);
+    const targetUrl = check.normalized_url || raw;
+    const host = check.host || "link";
     urlButton.disabled = true;
     setStatus(urlStatus, "Fetching image directly in your browser…", "neutral");
+    let directBytes = null;
+    let directError = null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), URL_TIMEOUT_MS);
     try {
-      const response = await fetch(check.normalized_url, {
+      const response = await fetch(targetUrl, {
         mode: "cors",
         credentials: "omit",
         referrerPolicy: "no-referrer",
@@ -257,18 +257,77 @@ export function createIntake(ctx) {
       }
       const bytes = await readResponseCapped(response, MAX_BYTES);
       if (bytes.length === 0) throw new Error("That download was empty.");
-      const host = check.host || "link";
-      setStatus(urlStatus, `Downloaded ${bytes.length.toLocaleString("en-US")} bytes from ${host} locally.`, "ok");
-      await ctx.addBytes(bytes, "Downloaded image", "url");
+      directBytes = bytes;
     } catch (err) {
-      if (timedOut) {
+      directError = err;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (directBytes) {
+      try {
+        setStatus(urlStatus, `Downloaded ${directBytes.length.toLocaleString("en-US")} bytes from ${host} locally.`, "ok");
+        await ctx.addBytes(directBytes, "Downloaded image", "url");
+      } finally {
+        urlButton.disabled = false;
+      }
+      return;
+    }
+
+    if (directError && directError.code === "too_large") {
+      setStatus(urlStatus, directError.message || "That image is too big (over 10 MiB).", "error");
+      urlButton.disabled = false;
+      return;
+    }
+
+    // Browser CORS / redirect / network failure: fall back to the same-origin
+    // SSRF-hardened server fetch, which returns only exact untouched image bytes.
+    setStatus(urlStatus, "Browser CORS blocked direct reading — fetching via same-origin /api/fetch-url…", "neutral");
+    const serverController = new AbortController();
+    const serverTimer = setTimeout(() => serverController.abort(), URL_TIMEOUT_MS + 5_000);
+    try {
+      const res = await fetch("/api/fetch-url", {
+        method: "POST",
+        mode: "same-origin",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json", Accept: "image/*, application/json" },
+        body: JSON.stringify({ url: targetUrl }),
+        signal: serverController.signal,
+      });
+      const ctype = (res.headers.get("content-type") || "").toLowerCase();
+      if (res.ok && ctype.startsWith("image/")) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.length === 0) throw new Error("That download was empty.");
+        const finalHost = res.headers.get("x-fetched-final-url-host") || host;
+        setStatus(
+          urlStatus,
+          `Fetched ${bytes.length.toLocaleString("en-US")} exact image bytes from ${finalHost} via same-origin proxy.`,
+          "ok",
+        );
+        await ctx.addBytes(bytes, "Downloaded image", "url");
+        return;
+      }
+      let payload = null;
+      try {
+        payload = await res.json();
+      } catch {
+        payload = null;
+      }
+      const message =
+        (payload && payload.error) ||
+        `That link could not be fetched as an image (HTTP ${res.status}). Download the file and drop it here instead.`;
+      if (payload && payload.guidance) {
+        showGuidance(payload.guidance);
+      }
+      setStatus(urlStatus, message, "error");
+    } catch (err) {
+      if (err && err.name === "AbortError") {
         setStatus(
           urlStatus,
           "That download took too long. Download the file and drop it here instead.",
           "error",
         );
-      } else if (err && err.name === "AbortError") {
-        setStatus(urlStatus, "The download was cancelled.", "error");
       } else {
         setStatus(
           urlStatus,
@@ -277,7 +336,7 @@ export function createIntake(ctx) {
         );
       }
     } finally {
-      clearTimeout(timer);
+      clearTimeout(serverTimer);
       urlButton.disabled = false;
     }
   }

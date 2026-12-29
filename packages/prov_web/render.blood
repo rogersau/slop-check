@@ -227,20 +227,49 @@ pub fn render_home_page() -> html.Html {
                 <section class="pf-tool-card" aria-labelledby="url-heading">
                   <div class="pf-tool-card-head">
                     <div>
-                      <span class="pf-tool-kicker">Offline Safety &amp; Download Guide</span>
-                      <h2 id="url-heading" class="pf-tool-title">URL Guidance Check</h2>
+                      <span class="pf-tool-kicker">SSRF-Hardened Public Image Fetch</span>
+                      <h2 id="url-heading" class="pf-tool-title">URL Image Check</h2>
                     </div>
-                    <span class="pf-badge pf-badge-neutral">Never proxies URLs</span>
+                    <span class="pf-badge pf-badge-neutral">HTTPS only · Re-validated redirects</span>
                   </div>
-                  <p class="small muted">Validates public HTTPS safety and gives social-platform download instructions without issuing any server-side HTTP fetches.</p>
+                  <p class="small muted">Validates public HTTPS safety, fetches the exact original image bytes server-side with 10 MiB and 15-second limits (each redirect hop is re-validated; private/local/IP-literal addresses are blocked), then runs the full local provenance workbench. Social post pages return download guidance instead of HTML.</p>
                   <form method="post" action="/url-check" class="url-row">
                     <div class="pf-field">
                       <label for="url-input">Direct image or post URL</label>
                       <input id="url-input" type="url" name="url" placeholder="https://example.com/photo.jpg" required>
                     </div>
-                    <button type="submit" class="button">Check link</button>
+                    <button type="submit" class="button">Fetch &amp; check</button>
                   </form>
                 </section>
+
+                <details class="pf-details">
+                  <summary><span class="pf-sum-left">Visual AI Scan (Layer 4 · Native ONNX)</span><span class="pf-badge pf-badge-neutral">ViT-384 v10 · Printed Poster · 3×3 Hotspot</span></summary>
+                  <div class="pf-details-body">
+                    <p class="small muted">Optional opt-in neural visual screening using verified CC-BY-NC-4.0 model shards and native ONNX Runtime on this server. Scores are learned pattern indicators — not calibrated probabilities — and never override C2PA provenance. If ONNX Runtime or model shards are not staged, this reports an honest unavailable card.</p>
+                    <form method="post" action="/visual-check" enctype="multipart/form-data" class="pf-upload-zone">
+                      <div class="pf-field">
+                        <label for="visual-file">Image for Layer 4 visual scan</label>
+                        <input id="visual-file" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif" required>
+                      </div>
+                      <div class="pf-field">
+                        <label for="visual-mode">Visual scan mode</label>
+                        <select id="visual-mode" name="mode">
+                          <option value="standard" selected>Standard (ViT-384 v10)</option>
+                          <option value="deep">Deep Ensemble (ViT-384 + SigLIP2-SRM v7)</option>
+                          <option value="poster">Printed Poster</option>
+                        </select>
+                      </div>
+                      <label class="pf-check-row">
+                        <input type="checkbox" name="hotspots" value="1">
+                        <span>Include 3×3 spatial hotspot heatmap PNG</span>
+                      </label>
+                      <div class="pf-cta-row">
+                        <button type="submit" class="button-primary">Run Visual AI scan</button>
+                        <span class="small muted">Opt-in · Never overrides C2PA · Not a calibrated probability</span>
+                      </div>
+                    </form>
+                  </div>
+                </details>
 
                 <details class="pf-details">
                   <summary><span class="pf-sum-left">Batch Inspect (Multiple Files)</span><span class="pf-badge pf-badge-neutral">Up to 12 images · 24 MiB · Anonymized CSV/JSON</span></summary>
@@ -1232,4 +1261,233 @@ pub fn render_error_page(title: str, badge: str, message: str, tip: Option<str> 
         err => fallback_template_error(err)
     }
     render_page_shell(title, body)
+}
+
+/// Renders a clear zero-JS URL fetch / social-guidance error card (`POST /url-check`).
+pub fn render_url_fetch_error_page(
+    raw_url: str,
+    message: str,
+    code: str,
+    guidance: Option<prov_formats.SocialUrlGuidance>,
+) -> html.Html {
+    let is_social = guidance.is_some()
+    let badge_txt = if is_social { "Social Page Download Guide" } else { "URL Fetch Failed ($code)" }
+    let heading_txt = if is_social {
+        "This link points to a page, not the original image bytes"
+    } else {
+        "This link could not be fetched as a supported image"
+    }
+    let guidance_html = match guidance {
+        .Some(sg) => try {
+            html.strict"""
+                <div class="pf-caveat-band">
+                  <strong>${sg.platform_name} guidance:</strong> ${sg.message} ${sg.tip}
+                </div>
+                """?
+        } catch {
+            e => fallback_template_error(e)
+        }
+        .None => html.Html.empty()
+    }
+    let body = try {
+        html.strict"""
+            <section class="pf-label-sheet" data-tone="caution">
+              <div class="pf-lbl-head">
+                <h2 class="pf-lbl-h">URL Image Check</h2>
+                <span class="pf-badge pf-badge-caution">$badge_txt</span>
+              </div>
+              <div class="pf-rule-xl" aria-hidden="true"></div>
+              <div class="pf-answer">
+                <h3><mark>$heading_txt</mark></h3>
+                <p class="speech-answer">$message</p>
+                <p class="pf-headline-sub">Only direct public HTTPS image bytes (JPEG, PNG, WebP, AVIF up to 10 MiB) are fetched. Every redirect hop is re-validated and local/private/IP-literal targets are blocked. ${prov_formats.URL_DOWNLOAD_FALLBACK_PHRASE}.</p>
+              </div>
+              $guidance_html
+              <dl class="kv-list">
+                <dt>Submitted URL</dt><dd class="mono small">$raw_url</dd>
+              </dl>
+              <div class="pf-cta-row">
+                <a class="button-primary" href="/">Upload an image file instead</a>
+              </div>
+            </section>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    render_page_shell("URL Check", body)
+}
+
+/// Renders the zero-JS Layer 4 native ONNX visual AI result card (`POST /visual-check`).
+pub fn render_visual_check_result_page(result: VisualCheckPayload) -> html.Html {
+    let pct = std.f64.round(result.score * 100.0).to_i64()
+    let bench_txt = match result.benchmark_summary {
+        .Some(b) => {
+            let recall = std.text.fmt_f64_fixed(b.ai_recall * 100.0, 1u64)
+            let fpr = std.text.fmt_f64_fixed(b.non_ai_fpr * 100.0, 1u64)
+            let auc = match b.roc_auc {
+                .Some(a) => " · ROC-AUC ${std.text.fmt_f64_fixed(a, 3u64)}"
+                .None => ""
+            }
+            "Measured corpus: ${b.corpus_size} public images · AI recall ${recall}% · non-AI false positive rate ${fpr}%$auc · evaluated ${b.evaluated_at}"
+        }
+        .None => "Benchmark summary unavailable."
+    }
+    let model_rows: Vec<html.Html> = []
+    for m in result.models {
+        let raw_l = match m.raw_logit {
+            .Some(v) => std.text.fmt_f64_fixed(v, 3u64)
+            .None => "—"
+        }
+        let tr = try {
+            html.strict"""
+                <tr>
+                  <td><strong>${m.model_label}</strong></td>
+                  <td class="mono">${std.text.fmt_f64_fixed(m.weight, 2u64)}</td>
+                  <td class="mono">${std.text.fmt_f64_fixed(m.score, 3u64)}</td>
+                  <td class="mono">$raw_l</td>
+                </tr>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        model_rows.push(move tr)
+    }
+    let model_rows_html = html.Html.concat(model_rows.view_of())
+
+    let limit_lis: Vec<html.Html> = []
+    for l in result.limitations {
+        let li = try { html.strict"<li>$l</li>"? } catch { err => fallback_template_error(err) }
+        limit_lis.push(move li)
+    }
+    let limits_html = html.Html.concat(limit_lis.view_of())
+
+    let caveat_lis: Vec<html.Html> = []
+    for c in result.caveats {
+        let li = try { html.strict"<li>$c</li>"? } catch { err => fallback_template_error(err) }
+        caveat_lis.push(move li)
+    }
+    let caveats_html = html.Html.concat(caveat_lis.view_of())
+
+    let hotspot_html = match result.hotspot {
+        .Some(hs) => if hs.png_data_url.is_empty() {
+            try {
+                html.strict"""
+                    <section class="pf-card" aria-labelledby="visual-hotspot-heading">
+                      <div class="pf-card-head">
+                        <div class="pf-card-title-group">
+                          <span class="pf-card-eyebrow">3×3 Spatial Hotspot Map</span>
+                          <h3 id="visual-hotspot-heading" class="pf-card-title">Hotspot Heatmap Unavailable</h3>
+                        </div>
+                      </div>
+                      <p class="small muted">${hs.description}</p>
+                    </section>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+        } else {
+            try {
+                html.strict"""
+                    <section class="pf-card" aria-labelledby="visual-hotspot-heading">
+                      <div class="pf-card-head">
+                        <div class="pf-card-title-group">
+                          <span class="pf-card-eyebrow">3×3 Spatial Hotspot Map</span>
+                          <h3 id="visual-hotspot-heading" class="pf-card-title">Spatial Visual AI Hotspot Heatmap</h3>
+                        </div>
+                        <span class="pf-badge pf-badge-neutral">${hs.width} × ${hs.height} px</span>
+                      </div>
+                      <p class="small">${hs.description}</p>
+                      <figure class="pf-preview-frame">
+                        <img src="${hs.png_data_url}" alt="3x3 spatial AI hotspot heatmap overlay">
+                      </figure>
+                      <p class="small muted">Model response range ${std.text.fmt_f64_fixed(hs.min_score, 2u64)}–${std.text.fmt_f64_fixed(hs.max_score, 2u64)} · mean ${std.text.fmt_f64_fixed(hs.mean_score, 2u64)}. ${hs.honesty_note}</p>
+                    </section>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+        }
+        .None => html.Html.empty()
+    }
+
+    let tier_label = if result.requested_tier == "deep" { "Deep Ensemble (2 models)" } else { "Standard (ViT-384 v10)" }
+    let mode_label = if result.scan_mode == "printed-poster" { "Printed Poster" } else { "Standard" }
+
+    let body = try {
+        html.strict"""
+            <article class="result">
+              <section class="pf-label-sheet" data-tone="caution" aria-labelledby="visual-result-heading">
+                <div class="pf-lbl-head">
+                  <h2 id="visual-result-heading" class="pf-lbl-h">Layer 4 Visual AI Scan</h2>
+                  <span class="pf-badge pf-badge-caution">${result.verdict_label}</span>
+                </div>
+                <div class="pf-lbl-serving"><b>Profile</b> $tier_label · $mode_label · ${result.license} · revision <span class="mono">${result.revision}</span></div>
+                <div class="pf-rule-xl" aria-hidden="true"></div>
+                <div class="pf-answer">
+                  <h3><mark>${result.summary}</mark></h3>
+                  <p class="speech-answer">Pattern index: <code>${std.text.fmt_f64_fixed(result.score, 3u64)}</code> ($pct / 100, higher = more AI-like visual patterns; <strong>not a calibrated probability</strong>). Band: <code>${result.band_key}</code>.</p>
+                  <p class="pf-headline-sub"><strong>Model:</strong> ${result.model_label}</p>
+                </div>
+                <div class="pf-caveat-band"><strong>Mandatory caveats:</strong> Learned pattern indicator — NOT a calibrated probability. Never overrides C2PA. No strong signal does not prove human authorship. ${result.license}.</div>
+                <ul class="small">
+                  <li><strong>Calibrated probability:</strong> No</li>
+                  <li><strong>Overrides C2PA:</strong> No</li>
+                  <li><strong>Proves authorship:</strong> No</li>
+                  <li><strong>Model license:</strong> ${result.license} (weights never committed to this repository)</li>
+                </ul>
+                <div class="pf-rule-m" aria-hidden="true"></div>
+                <h4>Per-model scores</h4>
+                <div class="table-wrap">
+                  <table>
+                    <thead><tr><th>Model</th><th>Weight</th><th>Score index</th><th>Raw logit</th></tr></thead>
+                    <tbody>$model_rows_html</tbody>
+                  </table>
+                </div>
+                <h4>Measured benchmark &amp; limitations</h4>
+                <p class="small muted">$bench_txt</p>
+                <ul class="small muted">$limits_html</ul>
+                <h4>Honest caveats</h4>
+                <ul class="small">$caveats_html</ul>
+                <div class="pf-cta-row">
+                  <a class="button-primary" href="/">Back to provenance workbench</a>
+                </div>
+              </section>
+              $hotspot_html
+            </article>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    render_page_shell("Visual AI Scan", body)
+}
+
+/// Renders an honest zero-JS Layer 4 unavailable card when native ONNX Runtime or model shards are absent.
+pub fn render_visual_check_unavailable_page(message: str) -> html.Html {
+    let body = try {
+        html.strict"""
+            <section class="pf-label-sheet" data-tone="caution" aria-labelledby="visual-unavailable-heading">
+              <div class="pf-lbl-head">
+                <h2 id="visual-unavailable-heading" class="pf-lbl-h">Layer 4 Visual AI Scan</h2>
+                <span class="pf-badge pf-badge-neutral">Unavailable on this server</span>
+              </div>
+              <div class="pf-rule-xl" aria-hidden="true"></div>
+              <div class="pf-answer">
+                <h3><mark>Native ONNX Runtime visual scanning is not available</mark></h3>
+                <p class="speech-answer">$message</p>
+                <p class="pf-headline-sub">No mocked score was fabricated. Local C2PA, metadata, watermark, hash, and forensic checks remain fully available on the uploaded image.</p>
+              </div>
+              <div class="pf-caveat-band"><strong>Honesty note:</strong> Learned pattern indicator — NOT a calibrated probability. Never overrides C2PA. No strong signal does not prove human authorship. Visual model scores are learned pattern indicators, not calibrated probabilities or proof of authorship, and never override C2PA provenance.</div>
+              <ul class="small muted">
+                <li>Server mode requires a compatible native <code>libonnxruntime.so</code> (set <code>PROV_ONNX_LIB</code>) and verified model shards under <code>public/models/</code> (or <code>PROV_MODELS_DIR</code>).</li>
+                <li>The interactive <code>/app</code> page can run the same model locally in your browser when ONNX Runtime Web is staged with <code>scripts/stage-ort-web.sh</code>.</li>
+              </ul>
+              <div class="pf-cta-row">
+                <a class="button-primary" href="/">Back to provenance workbench</a>
+              </div>
+            </section>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    render_page_shell("Visual AI Scan Unavailable", body)
 }
