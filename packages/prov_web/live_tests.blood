@@ -1,0 +1,406 @@
+namespace prov_web
+
+// Focused tests for live SSRF-hardened URL image fetching, model/ORT static
+// allowlists, CSP updates, and graceful Layer 4 visual endpoint availability.
+
+priv layer LiveTestClock(now_ns: u64): std.sys.Clock {
+    fn now() -> u64 { now_ns }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 1_798_545_600_000_000_000i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn live_test_state() -> WebState needs { std.sys.Fs } {
+    match load_web_state(WebConfig {}) {
+        .Ok(st) => move st
+        .Err(_) => {
+            assert false
+            WebState {}
+        }
+    }
+}
+
+priv fn live_http_cfg() -> http.Config {
+    http.Config { max_body: prov_types.MAX_MULTIPART_BODY_BYTES }
+}
+
+priv fn live_header_is(res: http.Response, name: str, expected: str) -> bool {
+    match res.header(name) {
+        .Some(v) => v == expected
+        .None => false
+    }
+}
+
+priv fn live_test_res_header(res: http.TestRes, name: str, expected: str) -> bool {
+    match res.header(name) {
+        .Some(v) => v == expected
+        .None => false
+    }
+}
+
+priv fn live_redirect_headers(location: str) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    h.set("Location", location) ?? ()
+    h
+}
+
+priv fn live_build_multipart_image(boundary: str, bytes: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(bytes.len() + 256u64)
+    buf.push_str("--")
+    buf.push_str(boundary)
+    buf.push_str("\r\nContent-Disposition: form-data; name=\"image\"; filename=\"photo.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n")
+    buf.push_bytes(bytes)
+    buf.push_str("\r\n--")
+    buf.push_str(boundary)
+    buf.push_str("--\r\n")
+    buf.into_vec()
+}
+
+test "prov_web url_fetch: valid HTTPS image, redirect re-validation, non-image rejection, social guidance, size cap" {
+    provide { std.sys.SystemFs } {
+        let jpg_bytes = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+        let jpg_copy = jpg_bytes.clone()
+        let html_body = std.bytes.of_str("<html><body>Not an image</body></html>")
+        let html_social = std.bytes.of_str("<html><body>X post page</body></html>")
+        let huge = std.Vec.zeroed_u8(URL_FETCH_MAX_BYTES + 1u64)
+        let stub_cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Url { url: "https://cdn.example.com/photo.jpg" },
+                200u16,
+                http.ClientHeaders.new(),
+                move jpg_bytes,
+            ))
+            .with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Url { url: "https://cdn.example.com/redirect" },
+                302u16,
+                live_redirect_headers("https://cdn.example.com/final.jpg"),
+                std.Vec.zeroed_u8(0u64),
+            ))
+            .with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Url { url: "https://cdn.example.com/final.jpg" },
+                200u16,
+                http.ClientHeaders.new(),
+                move jpg_copy,
+            ))
+            .with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Url { url: "https://cdn.example.com/to-loopback" },
+                302u16,
+                live_redirect_headers("https://127.0.0.1/x"),
+                std.Vec.zeroed_u8(0u64),
+            ))
+            .with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Url { url: "https://cdn.example.com/to-http" },
+                302u16,
+                live_redirect_headers("http://example.com/a.jpg"),
+                std.Vec.zeroed_u8(0u64),
+            ))
+            .with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Url { url: "https://blog.example.com/page" },
+                200u16,
+                http.ClientHeaders.new(),
+                move html_body,
+            ))
+            .with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Url { url: "https://x.com/user/status/1" },
+                200u16,
+                http.ClientHeaders.new(),
+                move html_social,
+            ))
+            .with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Url { url: "https://cdn.example.com/huge" },
+                200u16,
+                http.ClientHeaders.new(),
+                move huge,
+            ))
+        provide { http.Client.Stub(move stub_cfg) } {
+            let ok = fetch_public_image_url("https://cdn.example.com/photo.jpg")
+            assert ok.ok
+            assert ok.http_status == 200u16
+            assert ok.mime == "image/jpeg"
+            assert ok.final_host == "cdn.example.com"
+            assert ok.final_url == "https://cdn.example.com/photo.jpg"
+            let expected = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+            assert std.bytes.eq(ok.bytes.view_of(), expected.view_of())
+
+            let redir = fetch_public_image_url("https://cdn.example.com/redirect")
+            assert redir.ok
+            assert redir.final_host == "cdn.example.com"
+            assert redir.final_url == "https://cdn.example.com/final.jpg"
+            assert std.bytes.eq(redir.bytes.view_of(), expected.view_of())
+
+            let before = http.ClientStubCtrl.request_count()
+            let loop_bad = fetch_public_image_url("https://cdn.example.com/to-loopback")
+            assert !loop_bad.ok
+            assert loop_bad.http_status == 400u16
+            assert loop_bad.error_code == "blocked_redirect"
+            assert http.ClientStubCtrl.request_count() == before + 1u64
+
+            let before2 = http.ClientStubCtrl.request_count()
+            let http_bad = fetch_public_image_url("https://cdn.example.com/to-http")
+            assert !http_bad.ok
+            assert http_bad.http_status == 400u16
+            assert http_bad.error_code == "blocked_redirect"
+            assert http.ClientStubCtrl.request_count() == before2 + 1u64
+
+            let private_bad = fetch_public_image_url("https://127.0.0.1/a.jpg")
+            assert !private_bad.ok
+            assert private_bad.http_status == 400u16
+            assert private_bad.error_code == "invalid_url"
+
+            let non_img = fetch_public_image_url("https://blog.example.com/page")
+            assert !non_img.ok
+            assert non_img.http_status == 415u16 || non_img.http_status == 422u16
+            assert non_img.guidance.is_none()
+            assert non_img.message.contains("did not return a supported still image")
+
+            let social = fetch_public_image_url("https://x.com/user/status/1")
+            assert !social.ok
+            assert social.http_status == 422u16
+            assert social.error_code == "social_page"
+            assert social.guidance.is_some()
+
+            let too_big = fetch_public_image_url("https://cdn.example.com/huge")
+            assert !too_big.ok
+            assert too_big.http_status == 413u16
+            assert too_big.error_code == "too_large"
+        }
+    }
+}
+
+test "prov_web live endpoints: POST /api/fetch-url and POST /url-check full zero-JS workbench" {
+    provide { std.sys.SystemFs, LiveTestClock(9_000_000_000u64) } {
+        let state = live_test_state()
+        let jpg_bytes = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+        let expected = jpg_bytes.clone()
+        let stub_cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Url { url: "https://cdn.example.com/photo.jpg" },
+                200u16,
+                http.ClientHeaders.new(),
+                move jpg_bytes,
+            ))
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(move stub_cfg), ProvWebApp(move state) } {
+            // Origin enforcement on /api/fetch-url
+            let bad_req = http.TestReq.post("/api/fetch-url")
+                .header("Origin", "https://other.example")
+                .header("Content-Type", "application/json")
+                .body_text("{\"url\":\"https://cdn.example.com/photo.jpg\"}")
+            let bad_res = http.call_req(bad_req, live_http_cfg())
+            assert bad_res.status == 403u16
+            assert bad_res.body_text()?.contains("forbidden_origin")
+
+            // Valid JSON request returns exact untouched image bytes + headers
+            let ok_req = http.TestReq.post("/api/fetch-url")
+                .header("Content-Type", "application/json")
+                .body_text("{\"url\":\"https://cdn.example.com/photo.jpg\"}")
+            let ok_res = http.call_req(ok_req, live_http_cfg())
+            assert ok_res.status == 200u16
+            assert live_test_res_header(ok_res, "content-type", "image/jpeg")
+            assert live_test_res_header(ok_res, "x-content-type-options", "nosniff")
+            assert live_test_res_header(ok_res, "cache-control", "no-store")
+            assert live_test_res_header(ok_res, "x-fetched-final-url-host", "cdn.example.com")
+            assert live_test_res_header(ok_res, "content-security-policy", API_CSP)
+            let got = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+            assert ok_res.body.view_of().len() == expected.len()
+            assert std.bytes.eq(ok_res.body.view_of(), got.view_of())
+
+            // Private URL rejected with structured JSON
+            let priv_req = http.TestReq.post("/api/fetch-url")
+                .header("Content-Type", "application/json")
+                .body_text("{\"url\":\"https://127.0.0.1/a.jpg\"}")
+            let priv_res = http.call_req(priv_req, live_http_cfg())
+            assert priv_res.status == 400u16
+            let priv_txt = priv_res.body_text()?
+            assert priv_txt.contains("\"ok\":false")
+            assert priv_txt.contains("\"error\"")
+
+            // Zero-JS POST /url-check fetches and renders full inspection workbench (input_method=url)
+            let url_req = http.TestReq.post("/url-check")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body_text("url=https%3A%2F%2Fcdn.example.com%2Fphoto.jpg")
+            let url_res = http.call_req(url_req, live_http_cfg())
+            assert url_res.status == 200u16
+            assert live_test_res_header(url_res, "content-security-policy", HTML_CSP)
+            let html_out = url_res.body_text()?
+            assert !html_out.contains("<script")
+            assert !html_out.contains("javascript:")
+            assert html_out.contains("Provenance Facts")
+            assert html_out.contains("Specimen</b> url")
+            assert html_out.contains(prov_types.NEGATIVE_CAVEAT)
+        }
+    }
+}
+
+test "prov_web static model and ORT allowlists: immutable headers, MIME, traversal blocked, health fields" {
+    provide { std.sys.SystemFs, LiveTestClock(10_000_000_000u64) } {
+        let base = "/tmp/opencode/prov-web-live-models-test"
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Fs.make_dir_all("$base/models/slop-check-vit384-v10-fp16")?
+        std.sys.Fs.make_dir_all("$base/models/slop-check-siglip2-srm-v7-q4")?
+        std.sys.Fs.make_dir_all("$base/ort")?
+        std.sys.Fs.write("$base/models/slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part0", std.bytes.of_str("vit-shard-0"))?
+        std.sys.Fs.write("$base/models/slop-check-siglip2-srm-v7-q4/slop_check_siglip2_srm_v7_q4.onnx.part2", std.bytes.of_str("sig-shard-2"))?
+        std.sys.Fs.write("$base/ort/ort.webgpu.min.mjs", std.bytes.of_str("export const env = {};"))?
+        std.sys.Fs.write("$base/ort/ort-wasm-simd-threaded.jsep.wasm", std.bytes.of_str("\x00asm\x01\x00\x00\x00"))?
+
+        let state = live_test_state()
+        state.models_dir = "$base/models"
+        state.ort_dir = "$base/ort"
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            let js = http.call(http.Method.Get, "/app/visual-model.js")
+            assert js.status == 200u16
+            assert (js.header("content-type") ?? "").contains("text/javascript")
+
+            let model = http.call(
+                http.Method.Get,
+                "/models/slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part0",
+            )
+            assert model.status == 200u16
+            assert live_header_is(model, "content-type", "application/octet-stream")
+            assert live_header_is(model, "cache-control", "public, max-age=31536000, immutable")
+            assert live_header_is(model, "x-content-type-options", "nosniff")
+            assert live_header_is(model, "cross-origin-resource-policy", "same-origin")
+
+            let sig = http.call(
+                http.Method.Get,
+                "/models/slop-check-siglip2-srm-v7-q4/slop_check_siglip2_srm_v7_q4.onnx.part2",
+            )
+            assert sig.status == 200u16
+            assert live_header_is(sig, "content-type", "application/octet-stream")
+
+            let ort_js = http.call(http.Method.Get, "/app/ort/ort.webgpu.min.mjs")
+            assert ort_js.status == 200u16
+            assert (ort_js.header("content-type") ?? "").contains("text/javascript")
+            assert live_header_is(ort_js, "cache-control", "public, max-age=31536000, immutable")
+
+            let ort_wasm = http.call(http.Method.Get, "/app/ort/ort-wasm-simd-threaded.jsep.wasm")
+            assert ort_wasm.status == 200u16
+            assert live_header_is(ort_wasm, "content-type", "application/wasm")
+            assert live_header_is(ort_wasm, "cache-control", "public, max-age=31536000, immutable")
+            assert live_header_is(ort_wasm, "x-content-type-options", "nosniff")
+            assert live_header_is(ort_wasm, "cross-origin-resource-policy", "same-origin")
+
+            // Unstaged shard returns clean 404
+            let missing = http.call(
+                http.Method.Get,
+                "/models/slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part1",
+            )
+            assert missing.status == 404u16
+
+            let blocked: [str; 5] = [
+                "/models/../AGENTS.md"
+                "/models/%2e%2e/AGENTS.md"
+                "/app/ort/../AGENTS.md"
+                "/app/ort/%2e%2e/app.js"
+                "/models/unknown-part.onnx.part0"
+            ]
+            for b in blocked {
+                let r = http.call(http.Method.Get, b)
+                assert r.status == 404u16
+                let txt = std.bytes.to_str(r.body.as_bytes())?
+                assert !txt.contains("# AGENTS.md")
+                assert !txt.contains("Treat unfamiliar files")
+            }
+
+            let health = http.call(http.Method.Get, "/health")
+            assert health.status == 200u16
+            let htxt = std.bytes.to_str(health.body.as_bytes())?
+            assert htxt.contains("\"visual_models_staged\":false")
+            assert htxt.contains("\"ort_web_staged\":false")
+            assert htxt.contains("\"onnx_native_available\":false")
+        }
+
+        // Default state also reports false health flags honestly.
+        let def_state = live_test_state()
+        def_state.models_dir = "$base/missing-models"
+        def_state.ort_dir = "$base/missing-ort"
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move def_state) } {
+            let health = http.call(http.Method.Get, "/health")
+            let htxt = std.bytes.to_str(health.body.as_bytes())?
+            assert htxt.contains("\"visual_models_staged\":false")
+            assert htxt.contains("\"ort_web_staged\":false")
+            assert htxt.contains("\"onnx_native_available\":false")
+        }
+
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+test "prov_web CSP + visual endpoints: strict / zero-JS CSP, graceful unavailable path, origin enforcement" {
+    assert HTML_CSP.contains("script-src 'none'")
+    assert APP_CSP.contains("connect-src 'self' https:")
+    assert APP_CSP.contains("worker-src 'self' blob:")
+    assert APP_CSP.contains("'wasm-unsafe-eval'")
+    assert !APP_CSP.contains("'unsafe-eval'")
+    assert !APP_CSP.contains("'unsafe-inline'")
+    assert !APP_CSP.contains("unsafe-inline")
+    assert APP_TURNSTILE_CSP.contains("connect-src 'self' https:")
+    assert !APP_TURNSTILE_CSP.contains("'unsafe-eval'")
+    assert !APP_TURNSTILE_CSP.contains("unsafe-inline")
+
+    provide { std.sys.SystemFs, LiveTestClock(11_000_000_000u64) } {
+        let jpg_bytes = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+        let state = live_test_state()
+        state.models_dir = "/tmp/opencode/prov-web-no-models-staged"
+        state.ort_dir = "/tmp/opencode/prov-web-no-ort-staged"
+        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            let bnd = "LiveVisualBoundary77"
+            let mp = live_build_multipart_image(bnd, jpg_bytes.view_of())
+
+            // Origin enforcement on /api/visual-check
+            let bad_api_req = http.TestReq.post("/api/visual-check")
+                .header("Origin", "https://evil.example")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp.view_of())
+            let bad_api = http.call_req(bad_api_req, live_http_cfg())
+            assert bad_api.status == 403u16
+            assert live_test_res_header(bad_api, "content-security-policy", API_CSP)
+
+            // Graceful unavailable JSON (no ONNX Runtime / no model shards)
+            let api_req = http.TestReq.post("/api/visual-check")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp.view_of())
+            let api_res = http.call_req(api_req, live_http_cfg())
+            assert api_res.status == 503u16
+            assert live_test_res_header(api_res, "content-security-policy", API_CSP)
+            assert live_test_res_header(api_res, "x-content-type-options", "nosniff")
+            let api_txt = api_res.body_text()?
+            assert api_txt.contains("\"ok\":false")
+            assert api_txt.contains("ONNX")
+
+            // Zero-JS /visual-check renders strict HTML unavailable card with zero JS
+            let bad_form_req = http.TestReq.post("/visual-check")
+                .header("Origin", "https://evil.example")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp.view_of())
+            let bad_form = http.call_req(bad_form_req, live_http_cfg())
+            assert bad_form.status == 403u16
+            assert live_test_res_header(bad_form, "content-security-policy", HTML_CSP)
+
+            let form_req = http.TestReq.post("/visual-check")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp.view_of())
+            let form_res = http.call_req(form_req, live_http_cfg())
+            assert form_res.status == 200u16
+            assert live_test_res_header(form_res, "content-security-policy", HTML_CSP)
+            let form_html = form_res.body_text()?
+            assert !form_html.contains("<script")
+            assert !form_html.contains("javascript:")
+            assert !form_html.contains("style=\"")
+            assert form_html.contains("Layer 4 Visual AI Scan")
+            assert form_html.contains("not available")
+            assert form_html.contains("never overrides C2PA") || form_html.contains("Never overrides C2PA")
+        }
+    }
+}

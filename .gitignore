@@ -23,6 +23,7 @@ user-uploads/
 .cache/poster-real-*/
 *.tar.gz
 public/models/
+assets/ort/
 __pycache__/
 
 # Vite+ / build output

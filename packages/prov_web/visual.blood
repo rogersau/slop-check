@@ -1,0 +1,419 @@
+namespace prov_web
+
+// Opt-in Layer 4 visual AI scan bridge for `prov_web` (native ONNX Runtime).
+// Model weights are pinned, assembled from shards, and verified by exact byte
+// length + SHA-256 before any session is created. Visual clues are learned
+// pattern indicators — never calibrated probabilities and never override C2PA.
+
+@derive(Eq, Show)
+pub struct VisualCheckFailure {
+    pub status: u16
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VisualCheckModelOutput {
+    pub model_id: str = ""
+    pub model_label: str = ""
+    pub weight: f64 = 0.0
+    pub score: f64 = 0.0
+    pub raw_logit: Option<f64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VisualCheckBenchmark {
+    pub corpus_size: u32 = 0u32
+    pub ai_recall: f64 = 0.0
+    pub non_ai_fpr: f64 = 0.0
+    pub evaluated_at: str = ""
+    pub roc_auc: Option<f64> = .None
+    pub tpr_at_5_fpr: Option<f64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VisualHotspotPayload {
+    pub description: str = ""
+    pub peak_regions: Vec<str> = []
+    pub min_score: f64 = 0.0
+    pub max_score: f64 = 0.0
+    pub mean_score: f64 = 0.0
+    pub uniform: bool = false
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub honesty_note: str = ""
+    pub png_data_url: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VisualCheckPayload {
+    pub status: str = "computed"
+    pub requested_tier: str = "standard"
+    pub scan_mode: str = "standard"
+    pub model_label: str = ""
+    pub revision: str = ""
+    pub license: str = ""
+    pub score: f64 = 0.0
+    pub band: str = ""
+    pub band_key: str = ""
+    pub verdict_label: str = ""
+    pub summary: str = ""
+    pub models: Vec<VisualCheckModelOutput> = []
+    pub limitations: Vec<str> = []
+    pub caveats: Vec<str> = []
+    pub honesty_note: str = ""
+    pub benchmark_summary: Option<VisualCheckBenchmark> = .None
+    pub calibrated_probability: bool = false
+    pub overrides_c2pa: bool = false
+    pub proves_authorship: bool = false
+    pub hotspot: Option<VisualHotspotPayload> = .None
+    pub hotspot_png_data_url: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VisualCheckResponse {
+    pub ok: bool = false
+    pub visual_clue: Option<VisualCheckPayload> = .None
+    pub error: Option<str> = .None
+}
+
+priv fn visual_base64_str(bytes: [u8]) -> str {
+    let out = ""
+    let elen = std.enc.base64_encoded_len(bytes.len(), .Standard)
+    out.reserve(elen)
+    std.enc.push_base64(mut out, bytes, bytes.len(), .Standard)
+    out
+}
+
+pub fn png_data_url(bytes: [u8]) -> str {
+    if bytes.is_empty() {
+        return ""
+    }
+    "data:image/png;base64,${visual_base64_str(bytes)}"
+}
+
+pub fn visual_models_staged_in_dir(models_dir: str) -> bool needs { std.sys.Fs } {
+    let specs: [prov_visual.VisualModelSpec; 2] = [
+        prov_visual.ACTIVE_VIT384_V10
+        prov_visual.DEEP_SIGLIP2_SRM_V7
+    ]
+    for spec in specs {
+        let i = 0u32
+        while i < spec.shard_count {
+            let dir = std.path.join(models_dir, spec.local_slug)
+            let name = "${spec.onnx_path}.part${i}"
+            let p = std.path.join(dir, name)
+            let present = try {
+                std.sys.Fs.exists(p)?
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !present {
+                return false
+            }
+            i = i + 1u32
+        }
+    }
+    true
+}
+
+pub fn visual_shard_asset_bytes(models_dir: str, relative: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let allowed: [str; 5] = [
+        "slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part0"
+        "slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part1"
+        "slop-check-siglip2-srm-v7-q4/slop_check_siglip2_srm_v7_q4.onnx.part0"
+        "slop-check-siglip2-srm-v7-q4/slop_check_siglip2_srm_v7_q4.onnx.part1"
+        "slop-check-siglip2-srm-v7-q4/slop_check_siglip2_srm_v7_q4.onnx.part2"
+    ]
+    let matched = for a in allowed {
+        if a == relative {
+            break true
+        }
+    } else {
+        false
+    }
+    if !matched {
+        return .None
+    }
+    let full = std.path.join(models_dir, relative)
+    let bytes = try {
+        std.sys.Fs.read(full)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(move bytes)
+}
+
+pub fn ort_web_staged_in_dir(ort_dir: str) -> bool needs { std.sys.Fs } {
+    let files: [str; 6] = [
+        "ort.webgpu.min.mjs"
+        "ort.wasm.min.mjs"
+        "ort-wasm-simd-threaded.jsep.mjs"
+        "ort-wasm-simd-threaded.jsep.wasm"
+        "ort-wasm-simd-threaded.mjs"
+        "ort-wasm-simd-threaded.wasm"
+    ]
+    for f in files {
+        let p = std.path.join(ort_dir, f)
+        let present = try {
+            std.sys.Fs.exists(p)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !present {
+            return false
+        }
+    }
+    true
+}
+
+pub fn resolve_ort_web_asset(raw_name: str) -> Option<(str, str)> {
+    if raw_name == "ort.webgpu.min.mjs" {
+        return .Some(("ort.webgpu.min.mjs", "text/javascript; charset=utf-8"))
+    }
+    if raw_name == "ort.wasm.min.mjs" {
+        return .Some(("ort.wasm.min.mjs", "text/javascript; charset=utf-8"))
+    }
+    if raw_name == "ort-wasm-simd-threaded.jsep.mjs" {
+        return .Some(("ort-wasm-simd-threaded.jsep.mjs", "text/javascript; charset=utf-8"))
+    }
+    if raw_name == "ort-wasm-simd-threaded.jsep.wasm" {
+        return .Some(("ort-wasm-simd-threaded.jsep.wasm", "application/wasm"))
+    }
+    if raw_name == "ort-wasm-simd-threaded.mjs" {
+        return .Some(("ort-wasm-simd-threaded.mjs", "text/javascript; charset=utf-8"))
+    }
+    if raw_name == "ort-wasm-simd-threaded.wasm" {
+        return .Some(("ort-wasm-simd-threaded.wasm", "application/wasm"))
+    }
+    .None
+}
+
+priv fn onnx_error_label(err: prov_onnx.OnnxError) -> str {
+    match err {
+        .Unavailable => "unavailable"
+        .InvalidArgument => "invalid-argument"
+        .ModelLengthMismatch => "model-length-mismatch"
+        .ModelHashMismatch => "model-hash-mismatch"
+        .PreprocessFailed => "preprocess-failed"
+        .InvalidInput => "invalid-input"
+        .InvalidHandle => "invalid-handle"
+        .SessionCreateFailed => "session-create-failed"
+        .InferenceFailed => "inference-failed"
+        .NonFinite => "non-finite-output"
+    }
+}
+
+priv fn visual_shard_path(models_dir: str, spec: prov_visual.VisualModelSpec, index: u32) -> str {
+    let dir = std.path.join(models_dir, spec.local_slug)
+    let name = "${spec.onnx_path}.part${index}"
+    std.path.join(dir, name)
+}
+
+priv fn load_visual_model_session(
+    models_dir: str,
+    spec: prov_visual.VisualModelSpec,
+) -> Result<u64, str> needs { std.sys.Fs, prov_onnx.OnnxSys } {
+    let shards: Vec<Vec<u8>> = Vec.with_capacity(spec.shard_count.to_u64())
+    let i = 0u32
+    while i < spec.shard_count {
+        let p = visual_shard_path(models_dir, spec, i)
+        let present = try {
+            std.sys.Fs.exists(p)?
+        } catch {
+            std.sys.IoError { .. } => {
+                return .Err("model shard missing: $p")
+            }
+        }
+        if !present {
+            return .Err("model shard missing: $p")
+        }
+        let shard_bytes = try {
+            std.sys.Fs.read(p)?
+        } catch {
+            std.sys.IoError { .. } => {
+                return .Err("failed to read model shard: $p")
+            }
+        }
+        shards.push(move shard_bytes)
+        i = i + 1u32
+    }
+    let merged = match prov_visual.assemble_sharded_model_verified(shards.view_of(), spec) {
+        .Ok(bytes) => bytes
+        .Err(msg) => return .Err(msg)
+    }
+    match prov_onnx.load_session_from_bytes(merged.view_of(), spec.sha256, spec.size_bytes) {
+        .Ok(handle) => .Ok(handle)
+        .Err(err) => .Err("ONNX session creation failed for '${spec.model_file_name}' (${onnx_error_label(err)})")
+    }
+}
+
+/// Runs the native Layer 4 visual scan on exact received image bytes.
+/// Returns a structured 503 failure when ONNX Runtime or model weights are absent,
+/// and a clean validation failure when bytes cannot be decoded.
+priv fn run_visual_check(
+    bytes: [u8],
+    tier_deep: bool,
+    poster_mode: bool,
+    want_hotspots: bool,
+    models_dir: str,
+) -> Result<VisualCheckPayload, VisualCheckFailure> needs {
+    std.sys.Fs,
+    prov_avif.AvifSys,
+    prov_onnx.OnnxSys,
+} {
+    if !prov_onnx.onnx_available() {
+        let detail = prov_onnx.onnx_last_error()
+        let base = "Native ONNX Runtime is unavailable on this server (libonnxruntime.so was not loaded). The browser-side ONNX Web panel can still run locally if staged. Set PROV_ONNX_LIB and stage verified model shards under '$models_dir'."
+        let msg = if detail.is_empty() { base.clone() } else { "$base ($detail)" }
+        return .Err(VisualCheckFailure { status: 503u16, message: move msg })
+    }
+
+    let .Some(decoded) = prov_avif.decode_any_image_with_avif(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else {
+        return .Err(VisualCheckFailure {
+            status: 422u16
+            message: "Image pixels could not be decoded within safety bounds for visual AI inference."
+        })
+    }
+
+    let vit_spec = if tier_deep {
+        prov_visual.DEEP_VIT384_V10
+    } else {
+        prov_visual.ACTIVE_VIT384_V10
+    }
+    let primary_handle = match load_visual_model_session(models_dir, vit_spec) {
+        .Ok(h) => h
+        .Err(msg) => {
+            return .Err(VisualCheckFailure { status: 503u16, message: move msg })
+        }
+    }
+
+    let secondary_opt: Option<u64> = .None
+    if tier_deep {
+        let sig_spec = prov_visual.DEEP_SIGLIP2_SRM_V7
+        match load_visual_model_session(models_dir, sig_spec) {
+            .Ok(h) => secondary_opt = .Some(h)
+            .Err(msg) => {
+                let _ = prov_onnx.release_session(primary_handle)
+                return .Err(VisualCheckFailure { status: 503u16, message: move msg })
+            }
+        }
+    }
+
+    let handles = prov_onnx.VisualModelHandles {
+        primary: primary_handle
+        secondary: secondary_opt
+    }
+    let options = prov_onnx.VisualInferenceOptions {
+        tier: if tier_deep { .Deep } else { .Standard }
+        scan_mode: if poster_mode { .PrintedPoster } else { .Standard }
+    }
+    let inference = prov_onnx.run_visual_inference_on_image(decoded, handles, options)
+
+    let hotspot_opt: Option<VisualHotspotPayload> = if want_hotspots {
+        match prov_onnx.run_visual_hotspots_on_image(decoded, primary_handle) {
+            .Ok(hs) => {
+                let url = png_data_url(hs.heatmap_png.view_of())
+                Option.Some(VisualHotspotPayload {
+                    description: hs.peak.description.clone()
+                    peak_regions: hs.peak.peak_regions.clone()
+                    min_score: hs.peak.min_score
+                    max_score: hs.peak.max_score
+                    mean_score: hs.peak.mean_score
+                    uniform: hs.peak.uniform
+                    width: hs.heatmap_width
+                    height: hs.heatmap_height
+                    honesty_note: hs.honesty_note.clone()
+                    png_data_url: move url
+                })
+            }
+            .Err(err) => .Some(VisualHotspotPayload {
+                description: "Hotspot heatmap unavailable (${onnx_error_label(err)})."
+                peak_regions: []
+                min_score: 0.0
+                max_score: 0.0
+                mean_score: 0.0
+                uniform: false
+                width: 0u32
+                height: 0u32
+                honesty_note: prov_visual.HOTSPOT_HONESTY_NOTE.clone()
+                png_data_url: ""
+            })
+        }
+    } else {
+        .None
+    }
+
+    let _ = prov_onnx.release_session(primary_handle)
+    if secondary_opt is .Some(sh) {
+        let _ = prov_onnx.release_session(sh)
+    }
+
+    let result = match inference {
+        .Ok(r) => r
+        .Err(err) => {
+            return .Err(VisualCheckFailure {
+                status: 503u16
+                message: "Visual AI inference failed (${onnx_error_label(err)})."
+            })
+        }
+    }
+
+    let model_outputs: Vec<VisualCheckModelOutput> = Vec.with_capacity(result.models.len())
+    for model in result.models {
+        model_outputs.push(VisualCheckModelOutput {
+            model_id: model.model_id.clone()
+            model_label: model.model_label.clone()
+            weight: model.weight
+            score: model.score
+            raw_logit: model.raw_logit
+        })
+    }
+
+    let bench = VisualCheckBenchmark {
+        corpus_size: result.benchmark_summary.corpus_size
+        ai_recall: result.benchmark_summary.ai_recall
+        non_ai_fpr: result.benchmark_summary.non_ai_fpr
+        evaluated_at: result.benchmark_summary.evaluated_at.clone()
+        roc_auc: result.benchmark_summary.roc_auc
+        tpr_at_5_fpr: result.benchmark_summary.tpr_at_5_fpr
+    }
+
+    let hotspot_png_opt: Option<str> = match hotspot_opt {
+        .Some(hs) => if hs.png_data_url.is_empty() {
+            .None
+        } else {
+            .Some(hs.png_data_url.clone())
+        }
+        .None => .None
+    }
+
+    let profile = if tier_deep {
+        prov_visual.DEEP_VISUAL_PROFILE
+    } else {
+        prov_visual.ACTIVE_VISUAL_PROFILE
+    }
+
+    .Ok(VisualCheckPayload {
+        status: "computed"
+        requested_tier: if tier_deep { "deep" } else { "standard" }
+        scan_mode: if poster_mode { "printed-poster" } else { "standard" }
+        model_label: profile.label.clone()
+        revision: profile.revision.clone()
+        license: profile.license.clone()
+        score: result.score
+        band: prov_visual.VisualBand.as_str(result.band)
+        band_key: result.band_key.clone()
+        verdict_label: result.verdict_label.clone()
+        summary: result.summary.clone()
+        models: move model_outputs
+        limitations: result.limitations.clone()
+        caveats: result.caveats.clone()
+        honesty_note: result.honesty_note.clone()
+        benchmark_summary: .Some(move bench)
+        calibrated_probability: false
+        overrides_c2pa: false
+        proves_authorship: false
+        hotspot: move hotspot_opt
+        hotspot_png_data_url: move hotspot_png_opt
+    })
+}

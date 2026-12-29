@@ -1,0 +1,289 @@
+namespace prov_web
+
+// SSRF-hardened live HTTPS image fetch for URL inspection on `/app` and `/`.
+// Every redirect hop is re-validated through `prov_formats.validate_image_url`
+// (HTTPS only, port 443, no credentials, no IP literals, no private/local hosts).
+// Non-image responses (HTML/JSON/text) are never returned to callers.
+
+pub const URL_FETCH_MAX_BYTES: u64 = 10_485_760u64
+pub const URL_FETCH_MAX_REDIRECTS: u32 = 4u32
+pub const URL_FETCH_TIMEOUT_MS: u64 = 15_000u64
+
+@derive(std.Json, Eq, Show)
+pub struct UrlFetchErrorBody {
+    pub ok: bool = false
+    pub error: str = ""
+    pub code: str = ""
+    pub guidance: Option<prov_formats.SocialUrlGuidance> = .None
+}
+
+pub struct UrlImageFetchResult {
+    pub ok: bool = false
+    pub bytes: Vec<u8> = []
+    pub mime: str = ""
+    pub final_url: str = ""
+    pub final_host: str = ""
+    pub message: str = ""
+    pub error_code: str = ""
+    pub http_status: u16 = 0u16
+    pub guidance: Option<prov_formats.SocialUrlGuidance> = .None
+}
+
+priv fn url_fetch_error(
+    status: u16,
+    code: str,
+    message: str,
+    guidance: Option<prov_formats.SocialUrlGuidance> = .None,
+) -> UrlImageFetchResult {
+    UrlImageFetchResult {
+        ok: false
+        bytes: []
+        mime: ""
+        final_url: ""
+        final_host: ""
+        message: message.clone()
+        error_code: code.clone()
+        http_status: status
+        guidance: guidance.clone()
+    }
+}
+
+priv fn url_fetch_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 10_000u64
+        headers_ms: URL_FETCH_TIMEOUT_MS
+        total_ms: URL_FETCH_TIMEOUT_MS
+        idle_ms: URL_FETCH_TIMEOUT_MS
+    }
+}
+
+priv fn url_fetch_validation_status(code: prov_types.ValidationErrorCode) -> u16 {
+    match code {
+        .TooLarge => 413u16
+        .Unsupported | .Animation => 415u16
+        .Dimensions | .Malformed => 422u16
+        .Empty | .ReadFailed => 400u16
+    }
+}
+
+priv fn url_fetch_error_code_for_validation(code: prov_types.ValidationErrorCode) -> str {
+    match code {
+        .TooLarge => "too_large"
+        .Unsupported => "unsupported_image"
+        .Animation => "animated_image"
+        .Dimensions => "invalid_dimensions"
+        .Malformed => "malformed_image"
+        .Empty => "empty_image"
+        .ReadFailed => "read_failed"
+    }
+}
+
+priv fn url_fetch_failure_from_client_error(err: http.ClientError) -> UrlImageFetchResult {
+    match err {
+        http.ClientError.Response { status, kind, .. } => match kind {
+            .BodyTooLarge { .. } => url_fetch_error(
+                413u16,
+                "too_large",
+                "That image is bigger than the 10 MiB download limit (HTTP $status).",
+            )
+            _ => url_fetch_error(
+                502u16,
+                "upstream_error",
+                "The remote server returned an unreadable response (HTTP $status).",
+            )
+        }
+        http.ClientError.Request { kind, .. } => match kind {
+            .Timeout { .. } => url_fetch_error(
+                504u16,
+                "timeout",
+                "That image download timed out after 15 seconds. Download the file and drop it here instead.",
+            )
+            .PrivateAddress { .. } => url_fetch_error(
+                400u16,
+                "blocked_private_address",
+                "That link resolves to a private or local network address and was blocked.",
+            )
+            .Insecure | .Downgrade { .. } => url_fetch_error(
+                400u16,
+                "blocked_insecure_redirect",
+                "That link redirected to an insecure or non-HTTPS address and was blocked.",
+            )
+            .InvalidUrl { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } => url_fetch_error(
+                400u16,
+                "invalid_redirect",
+                "That link redirected to an invalid or disallowed URL.",
+            )
+            .Tls { .. } => url_fetch_error(
+                502u16,
+                "tls_error",
+                "The remote server's TLS connection could not be verified.",
+            )
+            .Dns { .. } | .Connect { .. } | .Transport { .. } | .BodyRead { .. } => url_fetch_error(
+                502u16,
+                "network_error",
+                "The remote image could not be fetched. Check the link or download it and drop the file here.",
+            )
+            _ => url_fetch_error(
+                502u16,
+                "network_error",
+                "The remote image could not be fetched. Download the file and drop it here instead.",
+            )
+        }
+    }
+}
+
+/// Fetches a public HTTPS image URL with manual, re-validated redirects and strict
+/// image-byte verification. Never returns arbitrary HTML/JSON/text bytes.
+pub fn fetch_public_image_url(
+    raw_url: str,
+    max_bytes: u64 = URL_FETCH_MAX_BYTES,
+) -> UrlImageFetchResult needs { http.Client } {
+    let validated = match prov_formats.validate_image_url(raw_url) {
+        .Ok(v) => v
+        .Err(e) => {
+            return url_fetch_error(400u16, "invalid_url", e.message)
+        }
+    }
+    let current_url = validated.normalized.clone()
+    let current_host = validated.host.clone()
+    let hops = 0u32
+    while true {
+        let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+            let r = http.ClientRequest.get(current_url)
+                .with_header(
+                    "Accept",
+                    "image/jpeg,image/png,image/webp,image/avif,image/*;q=0.9,*/*;q=0.1",
+                )?
+                .with_header("Accept-Encoding", "identity")?
+                .with_header("User-Agent", "SlopCheck/0.1 (provenance-facts)")?
+                .with_timeout(url_fetch_timeout())
+                .with_max_response_bytes(max_bytes)
+            .Ok(move r)
+        } catch {
+            err => .Err(err)
+        }
+        let .Ok(req) = req_res else {
+            return url_fetch_error(400u16, "invalid_url", "That link could not be requested safely.")
+        }
+
+        let resp = try {
+            http.Client.execute(req)?
+        } catch {
+            err => return url_fetch_failure_from_client_error(err)
+        }
+
+        if http.is_redirect(resp.status) {
+            if hops >= URL_FETCH_MAX_REDIRECTS {
+                return url_fetch_error(
+                    422u16,
+                    "too_many_redirects",
+                    "That link redirected too many times (more than 4 hops) and was stopped.",
+                )
+            }
+            let .Some(location_raw) = resp.headers.get("Location") else {
+                return url_fetch_error(
+                    422u16,
+                    "invalid_redirect",
+                    "The remote server returned a redirect without a Location target.",
+                )
+            }
+            let location = location_raw.trim()
+            let base = try {
+                http.parse_url(current_url)?
+            } catch {
+                http.BadUrl { .. } => {
+                    return url_fetch_error(400u16, "invalid_redirect", "The redirect base URL was invalid.")
+                }
+            }
+            let resolved_text = try {
+                let next = http.resolve_location(base, location)?
+                http.url_text(next)
+            } catch {
+                err => {
+                    let _ = err
+                    return url_fetch_error(
+                        400u16,
+                        "invalid_redirect",
+                        "That link redirected to an invalid URL and was blocked.",
+                    )
+                }
+            }
+            let hop_validated = match prov_formats.validate_image_url(resolved_text) {
+                .Ok(v) => v
+                .Err(e) => {
+                    return url_fetch_error(
+                        400u16,
+                        "blocked_redirect",
+                        "Redirect blocked: ${e.message}",
+                    )
+                }
+            }
+            current_url = hop_validated.normalized.clone()
+            current_host = hop_validated.host.clone()
+            hops = hops + 1u32
+        } else {
+            if resp.status == 413u16 {
+                return url_fetch_error(
+                    413u16,
+                    "too_large",
+                    "That image is bigger than the 10 MiB download limit.",
+                )
+            }
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                return url_fetch_error(
+                    502u16,
+                    "upstream_http_error",
+                    "The remote server returned HTTP status ${resp.status}.",
+                )
+            }
+            let body = resp.body.view_of()
+            if body.len() > max_bytes {
+                return url_fetch_error(
+                    413u16,
+                    "too_large",
+                    "That image is bigger than the 10 MiB download limit.",
+                )
+            }
+            if body.len() == 0u64 {
+                return url_fetch_error(422u16, "empty_response", "That link returned an empty response.")
+            }
+            match prov_formats.validate_image_bytes(body) {
+                .Ok(info) => {
+                    let out_bytes: Vec<u8> = Vec.with_capacity(body.len())
+                    out_bytes.push_bytes(body)
+                    return UrlImageFetchResult {
+                        ok: true
+                        bytes: move out_bytes
+                        mime: info.mime.clone()
+                        final_url: current_url.clone()
+                        final_host: current_host.clone()
+                        message: ""
+                        error_code: ""
+                        http_status: 200u16
+                        guidance: .None
+                    }
+                }
+                .Err(ve) => {
+                    match prov_formats.get_social_url_guidance(raw_url) {
+                        .Some(sg) => {
+                            return url_fetch_error(
+                                422u16,
+                                "social_page",
+                                sg.message.clone(),
+                                .Some(sg),
+                            )
+                        }
+                        .None => {
+                            return url_fetch_error(
+                                url_fetch_validation_status(ve.code),
+                                "not_supported_image",
+                                "That link did not return a supported still image (JPEG, PNG, WebP, or AVIF). ${ve.message}",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    url_fetch_error(502u16, "network_error", "The remote image could not be fetched.")
+}

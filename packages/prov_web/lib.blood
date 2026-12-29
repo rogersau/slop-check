@@ -18,6 +18,8 @@ pub struct WebConfig {
     pub poster_quad_weights_path: str = "assets/weights/poster-quad-v1.bin"
     pub client_dir: str = "packages/prov_web/client"
     pub public_dir: str = "public"
+    pub models_dir: str = "public/models"
+    pub ort_dir: str = "assets/ort"
 }
 
 /// Parses an IPv4 bind host ("127.0.0.1", "localhost", "0.0.0.0", or dotted-quad IPv4)
@@ -60,6 +62,9 @@ priv const ROUTE_EXPORT_VCARD_POST: u32 = 20u32
 priv const ROUTE_LOUPE: u32 = 21u32
 priv const ROUTE_RECTIFY: u32 = 22u32
 priv const ROUTE_CROP_SCREENSHOT: u32 = 23u32
+priv const ROUTE_API_FETCH_URL: u32 = 24u32
+priv const ROUTE_API_VISUAL_CHECK: u32 = 25u32
+priv const ROUTE_VISUAL_CHECK: u32 = 26u32
 
 /// Registers all `prov_web` routes into `b`.
 pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -86,6 +91,9 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(http.Method.Post, "/loupe", ROUTE_LOUPE)?
     b.add(http.Method.Post, "/rectify", ROUTE_RECTIFY)?
     b.add(http.Method.Post, "/crop-screenshot", ROUTE_CROP_SCREENSHOT)?
+    b.add(http.Method.Post, "/api/fetch-url", ROUTE_API_FETCH_URL)?
+    b.add(http.Method.Post, "/api/visual-check", ROUTE_API_VISUAL_CHECK)?
+    b.add(http.Method.Post, "/visual-check", ROUTE_VISUAL_CHECK)?
     register_asset_routes(mut b)?
 }
 
@@ -623,13 +631,153 @@ priv fn handle_export_post(
     }
 }
 
-priv fn handle_url_check(req: http.Request) -> http.Response {
+priv fn handle_url_check(
+    req: http.Request,
+    state: WebState,
+    store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
+    now_ns: u64,
+    now_utc: str,
+    eval_epoch_secs: i64,
+) -> http.Response needs { std.sys.Clock, http.Client, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
     let pairs = match parse_urlencoded_form(req.body_bytes()) {
         .Ok(p) => move p
         .Err(msg) => return html_error(400u16, "Invalid form submission", "Bad Request", msg)
     }
+    let client_key = extract_client_key(req, state.trust_proxy_headers)
+    if check_rate_limit(store, client_key, now_ns) is .Err(retry_s) {
+        return html_error(
+            429u16,
+            "Rate limit exceeded",
+            "Too Many Requests",
+            "Please retry in $retry_s seconds.",
+        )
+    }
     let raw_url = form_field(pairs.view_of(), "url") ?? ""
-    html_response(200u16, render_url_check_page(raw_url))
+    let fetch_res = fetch_public_image_url(raw_url)
+    if !fetch_res.ok {
+        let UrlImageFetchResult {
+            ok: _,
+            bytes: _,
+            mime: _,
+            final_url: _,
+            final_host: _,
+            message,
+            error_code,
+            http_status: _,
+            guidance
+        } = move fetch_res
+        return html_response(200u16, render_url_fetch_error_page(raw_url, message, error_code, guidance))
+    }
+    let UrlImageFetchResult {
+        ok: _,
+        bytes,
+        mime,
+        final_url: _,
+        final_host,
+        message: _,
+        error_code: _,
+        http_status: _,
+        guidance: _
+    } = move fetch_res
+    let scan_id = next_scan_id(store)
+    let opts = InspectOptions {
+        deep_forensics: false
+        reveal_sensitive: false
+        input_method: "url"
+    }
+    let t0 = std.sys.Clock.now()
+    match run_local_inspection(
+        bytes.view_of(),
+        opts,
+        state.trust_pem_bytes.view_of(),
+        state.trust_snapshot,
+        scan_id,
+        now_utc,
+        eval_epoch_secs,
+        state_poster_weights(state),
+    ) {
+        .Ok(bundle) => {
+            let t1 = std.sys.Clock.now()
+            let elapsed_ms = if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+            bundle.scan_duration_ms = elapsed_ms
+            let _ = mime
+            let _ = final_host
+            html_response(200u16, render_inspection_page(bundle))
+        }
+        .Err(ve) => html_error(
+            422u16,
+            "Downloaded image could not be inspected",
+            "Validation Error",
+            ve.message,
+            ve.tip,
+        )
+    }
+}
+
+priv fn handle_visual_check_form(
+    req: http.Request,
+    state: WebState,
+    store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
+    now_ns: u64,
+) -> http.Response needs { std.sys.Fs, prov_avif.AvifSys, prov_onnx.OnnxSys } {
+    let client_key = extract_client_key(req, state.trust_proxy_headers)
+    if check_rate_limit(store, client_key, now_ns) is .Err(retry_s) {
+        return html_error(
+            429u16,
+            "Rate limit exceeded",
+            "Too Many Requests",
+            "Please retry in $retry_s seconds.",
+        )
+    }
+    let ct = req.header("content-type") ?? ""
+    let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
+        .Ok(f) => move f
+        .Err(e) => {
+            let st = if e.code == .BodyTooLarge { 413u16 } else { 400u16 }
+            return html_error(st, "Upload could not be read", "Upload Error", e.message)
+        }
+    }
+    let .Some(img_part) = form.find_part("image") else {
+        return html_error(
+            400u16,
+            "No image received",
+            "Missing File",
+            "Choose a JPEG, PNG, WebP, or AVIF image to run the Layer 4 visual scan.",
+        )
+    }
+    if img_part.data.is_empty() {
+        return html_error(400u16, "Empty image file", "Validation Error", "That file is empty.")
+    }
+    if img_part.data.len() > prov_types.MAX_BYTES {
+        return html_error(413u16, "Image too large", "Too Large", "That image exceeds the 10 MiB limit.")
+    }
+    if prov_formats.validate_image_bytes(img_part.data.view_of()) is .Err(ve) {
+        let st = match ve.code {
+            .TooLarge => 413u16
+            .Unsupported | .Animation => 415u16
+            .Dimensions | .Malformed => 422u16
+            .Empty | .ReadFailed => 400u16
+        }
+        return html_error(st, "Image could not be scanned", "Validation Error", ve.message, ve.tip)
+    }
+    let mode = std.text.ascii_lower_str((form.text_field("mode") ?? "standard").trim())
+    let deep = mode == "deep"
+    let poster = mode == "poster" || mode == "printed-poster"
+    let hotspots = form.checkbox_enabled("hotspots")
+        || match form.text_field("hotspots") {
+            .Some(v) => is_truthy_checkbox(v)
+            .None => false
+        }
+    match run_visual_check(img_part.data.view_of(), deep, poster, hotspots, state.models_dir) {
+        .Ok(payload) => html_response(200u16, render_visual_check_result_page(payload)),
+        .Err(failure) => {
+            if failure.status == 503u16 {
+                html_response(200u16, render_visual_check_unavailable_page(failure.message))
+            } else {
+                html_error(failure.status, "Visual AI scan failed", "Layer 4", failure.message)
+            }
+        }
+    }
 }
 
 /// Full zero-JavaScript `http.App` layer backed by `WebState`, thread-safe `KeyedLimiter`,
@@ -640,6 +788,7 @@ pub layer ProvWebApp(move state: WebState): http.App needs {
     http.Client,
     prov_avif.AvifSys,
     prov_openssl.OpenSslSys,
+    prov_onnx.OnnxSys,
 } {
     let store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>> =
         create_runtime_store_for_state(state)
@@ -683,6 +832,9 @@ pub layer ProvWebApp(move state: WebState): http.App needs {
                 avif_decode: prov_avif.is_avif_decoder_available()
                 openssl_available: prov_openssl.openssl_available()
                 openssl_version: prov_openssl.openssl_version_string()
+                visual_models_staged: visual_models_staged_in_dir(state.models_dir)
+                ort_web_staged: ort_web_staged_in_dir(state.ort_dir)
+                onnx_native_available: prov_onnx.onnx_available()
             })
             ROUTE_API_CAPABILITIES => handle_api_capabilities_with_env(state.remote_env, now_utc)
             ROUTE_API_CHECK => handle_api_check(req, state, store, std.sys.Clock.now(), now_utc, eval_epoch_ms)
@@ -744,7 +896,15 @@ pub layer ProvWebApp(move state: WebState): http.App needs {
                 if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
                     return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
                 }
-                handle_url_check(req)
+                handle_url_check(req, state, store, std.sys.Clock.now(), now_utc, eval_epoch_secs)
+            }
+            ROUTE_API_FETCH_URL => handle_api_fetch_url(req, state, store, std.sys.Clock.now())
+            ROUTE_API_VISUAL_CHECK => handle_api_visual_check(req, state, store, std.sys.Clock.now())
+            ROUTE_VISUAL_CHECK => {
+                if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+                    return html_error(403u16, "Cross-site request blocked", "Forbidden Origin", msg)
+                }
+                handle_visual_check_form(req, state, store, std.sys.Clock.now())
             }
             ROUTE_LOUPE => {
                 if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
@@ -802,6 +962,18 @@ pub fn apply_env_to_web_state(mut state: WebState) needs { std.sys.Env } {
             state.wasm_path = .Some(p.clone())
         }
     }
+    if std.sys.Env.var("PROV_MODELS_DIR") is .Some(models_raw) {
+        let p = models_raw.trim()
+        if !p.is_empty() {
+            state.models_dir = p.clone()
+        }
+    }
+    if std.sys.Env.var("PROV_ORT_DIR") is .Some(ort_raw) {
+        let p = ort_raw.trim()
+        if !p.is_empty() {
+            state.ort_dir = p.clone()
+        }
+    }
 }
 
 /// Bounded HTTP head/header limits roomy enough for cloud reverse proxies (Azure App Service,
@@ -833,6 +1005,7 @@ pub fn serve_web(
     std.sys.Env,
     prov_avif.AvifSys,
     prov_openssl.OpenSslSys,
+    prov_onnx.OnnxSys,
 } {
     let addr = match parse_bind_addr(config.host) {
         .Ok(a) => a

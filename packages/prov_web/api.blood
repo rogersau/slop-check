@@ -8,9 +8,9 @@ pub const HTML_CSP: str = "default-src 'none'; style-src 'self'; img-src 'self' 
 pub const API_CSP: str = "default-src 'none'; script-src 'none'; frame-ancestors 'none'"
 // Strict interactive SPA CSP: same-origin ES modules + WebAssembly only.
 // Zero 'unsafe-eval', zero 'unsafe-inline', zero external origins.
-pub const APP_CSP: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; worker-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+pub const APP_CSP: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' https:; worker-src 'self' blob:; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
 // Emitted ONLY when remote providers AND Turnstile are explicitly configured.
-pub const APP_TURNSTILE_CSP: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' https://challenges.cloudflare.com; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' https://challenges.cloudflare.com; worker-src 'self'; font-src 'self'; frame-src https://challenges.cloudflare.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+pub const APP_TURNSTILE_CSP: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' https://challenges.cloudflare.com; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' https:; worker-src 'self' blob:; font-src 'self'; frame-src https://challenges.cloudflare.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
 
 /// Selects the strict interactive-app CSP. Turnstile origin is added only when
 /// remote providers are active AND Turnstile site/secret keys are configured.
@@ -121,6 +121,9 @@ pub struct HealthPayload {
     pub avif_decode: bool = false
     pub openssl_available: bool = false
     pub openssl_version: str = ""
+    pub visual_models_staged: bool = false
+    pub ort_web_staged: bool = false
+    pub onnx_native_available: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -164,6 +167,11 @@ pub struct ApiErrorPayload {
     pub code: str
     pub message: str
     pub remote_enabled: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FetchUrlBody {
+    pub url: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -958,4 +966,199 @@ pub fn handle_api_check(
     let res = http.Response.text(200u16, move ndjson_str)
         .with_content_type("application/x-ndjson; charset=utf-8")
     apply_security_headers(move res, API_CSP)
+}
+
+priv fn fetch_url_json_error(
+    status: u16,
+    code: str,
+    message: str,
+    guidance: Option<prov_formats.SocialUrlGuidance>,
+) -> http.Response {
+    let body = UrlFetchErrorBody {
+        ok: false
+        error: message.clone()
+        code: code.clone()
+        guidance: guidance.clone()
+    }
+    apply_security_headers(http.Response.json(status, body), API_CSP)
+}
+
+/// Handles `POST /api/fetch-url`: same-origin SSRF-hardened public HTTPS image fetch
+/// with exact untouched bytes and verified image MIME, or structured JSON errors.
+pub fn handle_api_fetch_url(
+    req: http.Request,
+    state: WebState,
+    store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
+    now_ns: u64,
+) -> http.Response needs { http.Client } {
+    if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+        return fetch_url_json_error(403u16, "forbidden_origin", msg, .None)
+    }
+    let client_key = extract_client_key(req, state.trust_proxy_headers)
+    if check_rate_limit(store, client_key, now_ns) is .Err(retry_s) {
+        let res = fetch_url_json_error(
+            429u16,
+            "rate_limited",
+            "Rate limit exceeded (5 requests per 60 seconds). Please retry later.",
+            .None,
+        )
+        return res.with_header("Retry-After", "$retry_s")
+    }
+
+    let raw_body = req.body_bytes()
+    if raw_body.is_empty() {
+        return fetch_url_json_error(400u16, "empty_body", "Send a JSON body with a url field.", .None)
+    }
+    if raw_body.len() > 8192u64 {
+        return fetch_url_json_error(413u16, "too_large", "That request body is too large.", .None)
+    }
+    let ct = std.text.ascii_lower_str((req.header("content-type") ?? "").trim())
+    let url_raw = ""
+    if ct.starts_with("application/json") {
+        let body_str = try {
+            std.bytes.to_str(raw_body)?
+        } catch {
+            std.Malformed { .. } => return fetch_url_json_error(400u16, "invalid_json", "Request body must be valid UTF-8 JSON.", .None)
+        }
+        let parsed = try {
+            std.json.decode<FetchUrlBody>(body_str)?
+        } catch {
+            std.json.Bad { .. } => return fetch_url_json_error(400u16, "invalid_json", "Request body must be JSON like {\"url\":\"https://...\"}.", .None)
+        }
+        url_raw = parsed.url
+    } else {
+        match parse_urlencoded_form(raw_body) {
+            .Ok(pairs) => {
+                url_raw = (form_field(pairs.view_of(), "url") ?? "").trim()
+            }
+            .Err(_) => return fetch_url_json_error(400u16, "invalid_body", "Send JSON {\"url\":\"...\"} or form url=...", .None)
+        }
+    }
+
+    let result = fetch_public_image_url(url_raw)
+    if !result.ok {
+        let UrlImageFetchResult {
+            ok: _,
+            bytes: _,
+            mime: _,
+            final_url: _,
+            final_host: _,
+            message,
+            error_code,
+            http_status,
+            guidance
+        } = move result
+        return fetch_url_json_error(http_status, error_code, message, guidance)
+    }
+    let UrlImageFetchResult {
+        ok: _,
+        bytes,
+        mime,
+        final_url: _,
+        final_host,
+        message: _,
+        error_code: _,
+        http_status: _,
+        guidance: _
+    } = move result
+    let res = http.Response.bytes(200u16, move bytes)
+        .with_content_type(mime)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Fetched-Final-Url-Host", final_host)
+    apply_security_headers(move res, API_CSP)
+}
+
+/// Handles `POST /api/visual-check` with multipart `image` + `mode` + optional `hotspots`.
+/// Runs native ONNX Runtime only when staged; otherwise returns honest 503 JSON.
+pub fn handle_api_visual_check(
+    req: http.Request,
+    state: WebState,
+    store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
+    now_ns: u64,
+) -> http.Response needs {
+    std.sys.Fs,
+    prov_avif.AvifSys,
+    prov_onnx.OnnxSys,
+} {
+    if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
+        let body = VisualCheckResponse { ok: false, error: .Some(msg) }
+        return apply_security_headers(http.Response.json(403u16, body), API_CSP)
+    }
+    let client_key = extract_client_key(req, state.trust_proxy_headers)
+    if check_rate_limit(store, client_key, now_ns) is .Err(retry_s) {
+        let body = VisualCheckResponse {
+            ok: false
+            error: .Some("Rate limit exceeded (5 requests per 60 seconds). Please retry later.")
+        }
+        let res = apply_security_headers(http.Response.json(429u16, body), API_CSP)
+        return res.with_header("Retry-After", "$retry_s")
+    }
+
+    let raw_body = req.body_bytes()
+    if raw_body.is_empty() {
+        let body = VisualCheckResponse { ok: false, error: .Some("Request body is empty; send multipart form-data with an image field.") }
+        return apply_security_headers(http.Response.json(400u16, body), API_CSP)
+    }
+    let ct = req.header("content-type") ?? ""
+    if !std.text.ascii_lower_str(ct.trim()).starts_with("multipart/form-data") {
+        let body = VisualCheckResponse { ok: false, error: .Some("Send multipart/form-data with an image field.") }
+        return apply_security_headers(http.Response.json(400u16, body), API_CSP)
+    }
+    let form = match parse_multipart(ct, raw_body, state.max_body_bytes) {
+        .Ok(f) => move f
+        .Err(e) => {
+            let st = if e.code == .BodyTooLarge { 413u16 } else { 400u16 }
+            let body = VisualCheckResponse { ok: false, error: .Some(e.message) }
+            return apply_security_headers(http.Response.json(st, body), API_CSP)
+        }
+    }
+    let .Some(img_part) = form.find_part("image") else {
+        let body = VisualCheckResponse { ok: false, error: .Some("Multipart upload is missing the 'image' field.") }
+        return apply_security_headers(http.Response.json(400u16, body), API_CSP)
+    }
+    if img_part.data.is_empty() {
+        let body = VisualCheckResponse { ok: false, error: .Some("The uploaded image is empty.") }
+        return apply_security_headers(http.Response.json(400u16, body), API_CSP)
+    }
+    if img_part.data.len() > prov_types.MAX_BYTES {
+        let body = VisualCheckResponse { ok: false, error: .Some("Image exceeds the 10 MiB limit.") }
+        return apply_security_headers(http.Response.json(413u16, body), API_CSP)
+    }
+    let info = match prov_formats.validate_image_bytes(img_part.data.view_of()) {
+        .Ok(ii) => ii
+        .Err(ve) => {
+            let st = validation_error_http_status(ve.code)
+            let body = VisualCheckResponse { ok: false, error: .Some(ve.message) }
+            return apply_security_headers(http.Response.json(st, body), API_CSP)
+        }
+    }
+    let _ = info
+    let mode = std.text.ascii_lower_str((form.text_field("mode") ?? "standard").trim())
+    let deep = mode == "deep"
+    let poster = mode == "poster" || mode == "printed-poster"
+    let hotspots = form.checkbox_enabled("hotspots")
+        || match form.text_field("hotspots") {
+            .Some(v) => is_truthy_checkbox(v)
+            .None => false
+        }
+
+    match run_visual_check(img_part.data.view_of(), deep, poster, hotspots, state.models_dir) {
+        .Ok(payload) => {
+            let body = VisualCheckResponse {
+                ok: true
+                visual_clue: .Some(move payload)
+                error: .None
+            }
+            apply_security_headers(http.Response.json(200u16, body), API_CSP)
+        }
+        .Err(failure) => {
+            let body = VisualCheckResponse {
+                ok: false
+                visual_clue: .None
+                error: .Some(failure.message.clone())
+            }
+            apply_security_headers(http.Response.json(failure.status, body), API_CSP)
+        }
+    }
 }

@@ -18,6 +18,8 @@ const state = {
   capabilities: null,
   capabilitiesLoading: true,
   capabilitiesError: null,
+  health: null,
+  healthError: null,
   viewMode: "dossier",
   batchOpen: false,
   comparePair: [null, null],
@@ -206,6 +208,25 @@ async function loadCapabilities() {
     ctx.capabilities = caps;
     ctx.capabilitiesLoading = false;
     ctx.capabilitiesError = null;
+    try {
+      const healthRes = await fetch("/health", {
+        method: "GET",
+        mode: "same-origin",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (healthRes.ok) {
+        state.health = await healthRes.json();
+        state.healthError = null;
+        ctx.health = state.health;
+        ctx.healthError = null;
+      }
+    } catch {
+      state.health = null;
+      state.healthError = "Health status unavailable";
+      ctx.health = null;
+      ctx.healthError = state.healthError;
+    }
     const active = store && store.active();
     if (active && active.uiTab === "privacy" && state.viewMode === "dossier") scheduleRender();
   } catch (err) {
@@ -272,6 +293,8 @@ const ctx = {
   capabilities: null,
   capabilitiesLoading: true,
   capabilitiesError: null,
+  health: null,
+  healthError: null,
 
   get viewMode() {
     return state.viewMode;

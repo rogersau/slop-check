@@ -17,6 +17,7 @@ import { headlineKindKebab } from "./session.js";
 import { renderPrivacyTab } from "./privacy.js";
 import { mountForensics } from "./forensics.js";
 import { openPosterDrawer, openScreenshotDrawer } from "./drawers.js";
+import { mountVisualModelPanel } from "./visual-model.js";
 
 const TABS = [
   { id: "overview", label: "Overview", icon: "image" },
@@ -1269,12 +1270,21 @@ export function renderResultView(container, ctx, item) {
   );
 
   container.appendChild(header);
+  const visualHandle = mountVisualModelPanel(container, ctx, item);
+  header.insertBefore(visualHandle.el, tabList);
   setTab(activeTab);
 
   return {
     destroy() {
       destroyed = true;
       destroyForensics();
+      if (visualHandle) {
+        try {
+          visualHandle.destroy();
+        } catch {
+          // Ignore cleanup failures.
+        }
+      }
     },
   };
 }
