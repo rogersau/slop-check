@@ -1,0 +1,1521 @@
+namespace prov_visual
+
+// =========================================================================
+// Logistic scoring, ensemble blending, and threshold bands
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum VisualBand {
+    NoStrongSignal
+    Inconclusive
+    ModerateAiClue
+    StrongAiClue
+}
+
+pub fn VisualBand.as_str(band: VisualBand) -> str {
+    match band {
+        .NoStrongSignal => "no_strong_signal"
+        .Inconclusive => "inconclusive"
+        .ModerateAiClue => "moderate_ai_clue"
+        .StrongAiClue => "strong_ai_clue"
+    }
+}
+
+pub struct InterpretedScore {
+    pub band: VisualBand
+    pub band_key: str
+    pub verdict_label: str
+    pub summary: str
+}
+
+/// Numerically stable logistic sigmoid. Rejects non-finite inputs (failing closed).
+pub fn sigmoid(x: f64) -> Result<f64, str> {
+    if !std.f64.is_finite(x) {
+        return .Err("Expected finite logit for sigmoid.")
+    }
+    let value = if x >= 0.0 {
+        let z = std.f64.exp(-x)
+        1.0 / (1.0 + z)
+    } else {
+        let z = std.f64.exp(x)
+        z / (1.0 + z)
+    }
+    if !std.f64.is_finite(value) {
+        return .Err("Sigmoid produced a non-finite score.")
+    }
+    .Ok(value)
+}
+
+/// Maps a raw ONNX output logit to a bounded [0, 1] synthetic-pattern score.
+pub fn score_from_logit(raw_logit: f64, spec: VisualModelSpec) -> Result<f64, str> {
+    if !std.f64.is_finite(raw_logit) {
+        return .Err("Expected finite single logit.")
+    }
+    if !std.f64.is_finite(spec.slope) || !std.f64.is_finite(spec.intercept) {
+        return .Err("Model output calibration constants must be finite.")
+    }
+    let scaled = spec.slope * raw_logit + spec.intercept
+    sigmoid(scaled)
+}
+
+@derive(Copy, Show)
+pub struct WeightedScore {
+    pub score: f64
+    pub weight: f64
+}
+
+priv fn validate_weighted_entry(entry: WeightedScore) -> Result<(), str> {
+    if !std.f64.is_finite(entry.score) || entry.score < 0.0 || entry.score > 1.0 {
+        return .Err("Invalid model score: must be finite in [0, 1].")
+    }
+    if !std.f64.is_finite(entry.weight) || entry.weight <= 0.0 {
+        return .Err("Invalid model weight: must be finite and positive.")
+    }
+    .Ok(())
+}
+
+/// Combines multiple model scores with positive weights into a single [0, 1] score.
+pub fn combine_ensemble_scores(entries: [WeightedScore]) -> Result<f64, str> {
+    if entries.len() == 0u64 {
+        return .Err("At least one model score is required.")
+    }
+    let weighted_sum = 0.0
+    let weight_total = 0.0
+    for entry in entries {
+        validate_weighted_entry(entry)?
+        weighted_sum = weighted_sum + entry.score * entry.weight
+        weight_total = weight_total + entry.weight
+    }
+    if !std.f64.is_finite(weight_total) || weight_total <= 0.0 {
+        return .Err("Ensemble weight normalization failed.")
+    }
+    let result = weighted_sum / weight_total
+    if !std.f64.is_finite(result) {
+        return .Err("Ensemble score is non-finite.")
+    }
+    .Ok(clamp_unit(result))
+}
+
+priv fn clip_probability(score: f64) -> f64 {
+    let lo = 1e-6
+    let hi = 1.0 - 1e-6
+    if score < lo {
+        lo
+    } else if score > hi {
+        hi
+    } else {
+        score
+    }
+}
+
+/// Uncapped clamped log-odds (`p` clipped to [1e-6, 1 - 1e-6]), used by poster multi-view blend.
+priv fn clipped_log_odds(score: f64) -> Result<f64, str> {
+    if !std.f64.is_finite(score) || score < 0.0 || score > 1.0 {
+        return .Err("Visual score must be finite in [0, 1].")
+    }
+    let p = clip_probability(score)
+    let value = std.f64.ln(p / (1.0 - p))
+    if !std.f64.is_finite(value) {
+        return .Err("Log-odds transform produced a non-finite value.")
+    }
+    .Ok(value)
+}
+
+/// Clamped log-odds with an explicit magnitude cap.
+pub fn clamped_log_odds(score: f64, cap: f64) -> Result<f64, str> {
+    if !std.f64.is_finite(cap) || cap <= 0.0 {
+        return .Err("Invalid log-odds cap.")
+    }
+    let lo = clipped_log_odds(score)?
+    if lo > cap {
+        .Ok(cap)
+    } else if lo < -cap {
+        .Ok(-cap)
+    } else {
+        .Ok(lo)
+    }
+}
+
+/// Combines independent model scores in clamped Bayesian log-odds space with a custom cap.
+pub fn combine_ensemble_log_odds_with_cap(
+    entries: [WeightedScore],
+    cap: f64,
+) -> Result<f64, str> {
+    if entries.len() == 0u64 {
+        return .Err("At least one model score is required.")
+    }
+    if !std.f64.is_finite(cap) || cap <= 0.0 {
+        return .Err("Invalid log-odds cap.")
+    }
+    for entry in entries {
+        validate_weighted_entry(entry)?
+    }
+    if entries.len() == 1u64 {
+        return .Ok(entries[0u64].score)
+    }
+    let weighted_log_odds = 0.0
+    let weight_total = 0.0
+    for entry in entries {
+        let lo = clamped_log_odds(entry.score, cap)?
+        weighted_log_odds = weighted_log_odds + lo * entry.weight
+        weight_total = weight_total + entry.weight
+    }
+    if !std.f64.is_finite(weight_total) || weight_total <= 0.0 {
+        return .Err("Ensemble weight normalization failed.")
+    }
+    sigmoid(weighted_log_odds / weight_total)
+}
+
+/// Combines independent model scores in clamped Bayesian log-odds space (`cap = 6.0`).
+pub fn combine_ensemble_log_odds(entries: [WeightedScore]) -> Result<f64, str> {
+    combine_ensemble_log_odds_with_cap(entries, ENSEMBLE_LOG_ODDS_CAP)
+}
+
+priv fn validate_thresholds(thresholds: VisualThresholds) -> Result<(), str> {
+    if !std.f64.is_finite(thresholds.no_strong_max)
+        || !std.f64.is_finite(thresholds.moderate_min)
+        || !std.f64.is_finite(thresholds.strong_min)
+    {
+        return .Err("Visual thresholds must be finite.")
+    }
+    if thresholds.no_strong_max < 0.0
+        || thresholds.strong_min > 1.0
+        || thresholds.no_strong_max > thresholds.moderate_min
+        || thresholds.moderate_min > thresholds.strong_min
+    {
+        return .Err("Invalid threshold ordering.")
+    }
+    .Ok(())
+}
+
+/// Classifies a [0, 1] score into explicit threshold bands (fails closed on NaN/Inf).
+pub fn classify_score(score: f64, thresholds: VisualThresholds) -> Result<VisualBand, str> {
+    if !std.f64.is_finite(score) || score < 0.0 || score > 1.0 {
+        return .Err("Visual score must be finite and within [0, 1].")
+    }
+    validate_thresholds(thresholds)?
+    if score >= thresholds.strong_min {
+        return .Ok(.StrongAiClue)
+    }
+    if score >= thresholds.moderate_min {
+        return .Ok(.ModerateAiClue)
+    }
+    if score > thresholds.no_strong_max {
+        return .Ok(.Inconclusive)
+    }
+    .Ok(.NoStrongSignal)
+}
+
+/// Classifies a score using the standard or printed-poster threshold set.
+pub fn classify_band(score: f64, scan_mode: VisualScanMode) -> Result<VisualBand, str> {
+    let thresholds = match scan_mode {
+        .Standard => STANDARD_THRESHOLDS
+        .PrintedPoster => PRINT_POSTER_THRESHOLDS
+    }
+    classify_score(score, thresholds)
+}
+
+/// Converts a [0, 1] visual model score into a qualitative verdict with an explicit
+/// abstention band and honest epistemic framing (never a calibrated probability).
+pub fn interpret_visual_score(
+    score: f64,
+    thresholds: VisualThresholds,
+    scan_mode: VisualScanMode,
+) -> Result<InterpretedScore, str> {
+    let band = classify_score(score, thresholds)?
+    let (label, summary): (str, str) = match scan_mode {
+        .PrintedPoster => {
+            match band {
+                .StrongAiClue => (
+                    "Strong visual AI pattern (poster scan)",
+                    "Visual patterns in the straightened poster strongly match AI-generated images. Accuracy is substantially lower on photographed prints than on original digital files — treat as a screening clue, not proof.",
+                )
+                .ModerateAiClue => (
+                    "Moderate visual AI pattern (poster scan)",
+                    "Visual patterns in the straightened poster lean synthetic, though print dots and camera capture raise false positives. Accuracy is lower on photographed prints — treat as a screening clue, not proof.",
+                )
+                .Inconclusive => (
+                    "Inconclusive (poster scan)",
+                    "Score is inside the wide printed-poster abstention band where photographed real and AI prints overlap. Accuracy is lower on photographed prints than on original digital files.",
+                )
+                .NoStrongSignal => (
+                    "No strong AI pattern",
+                    "No strong AI visual patterns found in the straightened poster. Printing and camera capture can obscure AI cues — does not prove human authorship.",
+                )
+            }
+        }
+        .Standard => {
+            match band {
+                .StrongAiClue => (
+                    "Strong visual AI pattern",
+                    "Visual patterns strongly match AI-generated images. Heuristic signal — not proof.",
+                )
+                .ModerateAiClue => (
+                    "Moderate visual AI pattern",
+                    "Visual patterns lean synthetic. Check credentials or source context.",
+                )
+                .Inconclusive => (
+                    "Inconclusive",
+                    "Score is inside the abstention band where real and AI images overlap.",
+                )
+                .NoStrongSignal => (
+                    "No strong AI pattern",
+                    "No strong AI visual patterns found. Does not prove human authorship.",
+                )
+            }
+        }
+    }
+    .Ok(InterpretedScore {
+        band
+        band_key: band.as_str()
+        verdict_label: label
+        summary
+    })
+}
+
+priv fn clamp_unit(value: f64) -> f64 {
+    if !std.f64.is_finite(value) {
+        return 0.0
+    }
+    if value < 0.0 {
+        0.0
+    } else if value > 1.0 {
+        1.0
+    } else {
+        value
+    }
+}
+
+priv fn clamp_i64(value: i64, lo: i64, hi: i64) -> i64 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+// =========================================================================
+// Multi-crop geometry, detail scoring, and aggregation (visualMultiCrop.ts)
+// =========================================================================
+
+/// Normalized [0, 1] crop rectangle in source image coordinates.
+@derive(Copy, Show)
+pub struct NormalizedCropRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub const DEFAULT_NATIVE_PATCH_SIZE: u32 = 440
+pub const DEFAULT_MAX_NATIVE_PATCHES: u32 = 3
+pub const MIN_MULTICROP_SHORT_EDGE: u32 = 560
+pub const MIN_MULTICROP_LONG_EDGE: u32 = 720
+pub const MIN_PATCH_DETAIL_SCORE: f64 = 8.0
+pub const GLOBAL_LOGIT_WEIGHT: f64 = 0.55
+pub const LOCALIZED_PEAK_MIN_SCORE: f64 = 0.93
+pub const LOCALIZED_PEAK_MIN_DELTA: f64 = 0.25
+
+pub const POSTER_MULTIVIEW_CENTER_FRACTION: f64 = 0.75
+pub const POSTER_MULTIVIEW_MIN_TILE_EDGE: u32 = 640
+pub const POSTER_MULTIVIEW_TILE_FRACTION: f64 = 0.55
+pub const POSTER_MULTIVIEW_TILE_MARGIN: f64 = 0.05
+
+/// Dedicated contiguous RGBA crop extracted from an image without mutating the source.
+pub struct NativePatchCrop {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+    pub rect: NormalizedCropRect
+    pub detail_score: f64
+    pub image: image.Image
+}
+
+/// Slices an exact, contiguous RGBA copy from `src` (clamping origin to bounds).
+pub fn slice_rgba_exact(
+    src: view image.Image,
+    x0: i64,
+    y0: i64,
+    cw: u32,
+    ch: u32,
+) -> Result<image.Image, str> {
+    if src.w == 0u32 || src.h == 0u32 || cw == 0u32 || ch == 0u32 {
+        return .Err("Slice dimensions must be positive.")
+    }
+    if cw > src.w || ch > src.h {
+        return .Err("Slice is larger than source image.")
+    }
+    let expected = src.w.to_u64() * src.h.to_u64() * 4u64
+    if src.pixels.len() < expected {
+        return .Err("Source image pixel buffer is too small.")
+    }
+    let x = clamp_i64(x0, 0i64, (src.w - cw).to_i64()).to_u32()
+    let y = clamp_i64(y0, 0i64, (src.h - ch).to_i64()).to_u32()
+    let out: Vec<u8> = Vec.with_capacity(cw.to_u64() * ch.to_u64() * 4u64)
+    let row = 0u32
+    while row < ch {
+        let src_start = ((y.to_u64() + row.to_u64()) * src.w.to_u64() + x.to_u64()) * 4u64
+        let n = cw.to_u64() * 4u64
+        let b = 0u64
+        while b < n {
+            out.push(src.pixels[src_start + b])
+            b = b + 1u64
+        }
+        row = row + 1u32
+    }
+    .Ok(image.Image { w: cw, h: ch, pixels: move out })
+}
+
+/// Local edge gradient + luminance spread so uniform sky/borders are ignored.
+pub fn compute_patch_detail_score(
+    img: view image.Image,
+    x0: u32,
+    y0: u32,
+    cw: u32,
+    ch: u32,
+) -> Result<f64, str> {
+    if img.w == 0u32 || img.h == 0u32 || cw == 0u32 || ch == 0u32 {
+        return .Err("Patch dimensions must be positive.")
+    }
+    let expected = img.w.to_u64() * img.h.to_u64() * 4u64
+    if img.pixels.len() < expected {
+        return .Err("Image pixel buffer is too small.")
+    }
+    let step = 12i64
+    let w = img.w.to_i64()
+    let h = img.h.to_i64()
+    let raw_x_end = x0.to_i64() + cw.to_i64()
+    let cap_x_end = w - step
+    let x_end = if raw_x_end < cap_x_end { raw_x_end } else { cap_x_end }
+    let raw_y_end = y0.to_i64() + ch.to_i64()
+    let cap_y_end = h - step
+    let y_end = if raw_y_end < cap_y_end { raw_y_end } else { cap_y_end }
+
+    let sum = 0.0
+    let sum_sq = 0.0
+    let grad_sum = 0.0
+    let count = 0u64
+    let y = y0.to_i64()
+    while y < y_end {
+        let x = x0.to_i64()
+        while x < x_end {
+            let i = ((y * w + x) * 4i64).to_u64()
+            let ir = ((y * w + (x + step)) * 4i64).to_u64()
+            let id = (((y + step) * w + x) * 4i64).to_u64()
+            let l = 0.299 * img.pixels[i].to_f64()
+                + 0.587 * img.pixels[i + 1u64].to_f64()
+                + 0.114 * img.pixels[i + 2u64].to_f64()
+            let lr = 0.299 * img.pixels[ir].to_f64()
+                + 0.587 * img.pixels[ir + 1u64].to_f64()
+                + 0.114 * img.pixels[ir + 2u64].to_f64()
+            let ld = 0.299 * img.pixels[id].to_f64()
+                + 0.587 * img.pixels[id + 1u64].to_f64()
+                + 0.114 * img.pixels[id + 2u64].to_f64()
+            sum = sum + l
+            sum_sq = sum_sq + l * l
+            grad_sum = grad_sum + std.f64.abs(l - lr) + std.f64.abs(l - ld)
+            count = count + 1u64
+            x = x + step
+        }
+        y = y + step
+    }
+    if count == 0u64 {
+        return .Ok(0.0)
+    }
+    let count_f = count.to_f64()
+    let mean = sum / count_f
+    let variance = sum_sq / count_f - mean * mean
+    let std_dev = std.f64.sqrt(std.f64.max(0.0, variance))
+    let grad = grad_sum / count_f
+    let detail = 0.4 * std_dev + 0.6 * grad
+    if !std.f64.is_finite(detail) {
+        return .Err("Patch detail score is non-finite.")
+    }
+    .Ok(detail)
+}
+
+@derive(Copy)
+priv struct PatchCandidate {
+    x: u32
+    y: u32
+    detail_score: f64
+}
+
+/// Selects up to `max_patches` well-separated, detail-rich native 1:1 patches
+/// from `src` without mutating it. Returns `[]` on small images.
+pub fn extract_native_detail_patches(
+    src: view image.Image,
+    patch_size: u32,
+    max_patches: u32,
+) -> Result<Vec<NativePatchCrop>, str> {
+    if src.w == 0u32 || src.h == 0u32 {
+        return .Err("Source image dimensions must be positive.")
+    }
+    if patch_size == 0u32 {
+        return .Err("Patch size must be positive.")
+    }
+    let empty: Vec<NativePatchCrop> = Vec.with_capacity(0u64)
+    if max_patches == 0u32 {
+        return .Ok(move empty)
+    }
+    let min_dim = if src.w < src.h { src.w } else { src.h }
+    let max_dim = if src.w > src.h { src.w } else { src.h }
+    if min_dim < MIN_MULTICROP_SHORT_EDGE || max_dim < MIN_MULTICROP_LONG_EDGE {
+        return .Ok(move empty)
+    }
+    let ps = if patch_size < min_dim { patch_size } else { min_dim }
+    let ps_i = ps.to_i64()
+    let ps_f = ps.to_f64()
+    let margin_x_i = std.f64.floor(src.w.to_f64() * 0.04).to_i64()
+    let margin_y_i = std.f64.floor(src.h.to_f64() * 0.04).to_i64()
+    let raw_avail_w = src.w.to_i64() - 2i64 * margin_x_i - ps_i
+    let raw_avail_h = src.h.to_i64() - 2i64 * margin_y_i - ps_i
+    let avail_w_i = if raw_avail_w < 1i64 { 1i64 } else { raw_avail_w }
+    let avail_h_i = if raw_avail_h < 1i64 { 1i64 } else { raw_avail_h }
+    let margin_x = margin_x_i.to_u32()
+    let margin_y = margin_y_i.to_u32()
+    let avail_w = avail_w_i.to_u32()
+    let avail_h = avail_h_i.to_u32()
+    let width_f = src.w.to_f64()
+    let height_f = src.h.to_f64()
+    let cols = if width_f >= ps_f * 2.2 {
+        3u32
+    } else if width_f >= ps_f * 1.4 {
+        2u32
+    } else {
+        1u32
+    }
+    let rows = if height_f >= ps_f * 2.2 {
+        3u32
+    } else if height_f >= ps_f * 1.4 {
+        2u32
+    } else {
+        1u32
+    }
+
+    let candidates: Vec<PatchCandidate> = Vec.with_capacity(
+        rows.to_u64() * cols.to_u64() + 1u64,
+    )
+    let r = 0u32
+    while r < rows {
+        let fy = if rows == 1u32 {
+            0.5
+        } else {
+            r.to_f64() / (rows - 1u32).to_f64()
+        }
+        let y = std.f64.round(margin_y.to_f64() + fy * avail_h.to_f64()).to_u32()
+        let c = 0u32
+        while c < cols {
+            let fx = if cols == 1u32 {
+                0.5
+            } else {
+                c.to_f64() / (cols - 1u32).to_f64()
+            }
+            let x = std.f64.round(margin_x.to_f64() + fx * avail_w.to_f64()).to_u32()
+            let detail = compute_patch_detail_score(src, x, y, ps, ps)?
+            candidates.push(PatchCandidate { x, y, detail_score: detail })
+            c = c + 1u32
+        }
+        r = r + 1u32
+    }
+
+    let cx = std.f64.round((src.w - ps).to_f64() / 2.0).to_u32()
+    let cy = std.f64.round((src.h - ps).to_f64() / 2.0).to_u32()
+    let center_covered = false
+    for cand in candidates {
+        if std.f64.abs(cand.x.to_f64() - cx.to_f64()) < ps_f * 0.25
+            && std.f64.abs(cand.y.to_f64() - cy.to_f64()) < ps_f * 0.25
+        {
+            center_covered = true
+        }
+    }
+    if !center_covered {
+        let detail = compute_patch_detail_score(src, cx, cy, ps, ps)?
+        candidates.push(PatchCandidate { x: cx, y: cy, detail_score: detail })
+    }
+
+    let ranked: Vec<PatchCandidate> = Vec.with_capacity(candidates.len())
+    for cand in candidates {
+        if cand.detail_score >= MIN_PATCH_DETAIL_SCORE {
+            ranked.push(cand)
+        }
+    }
+    // Stable descending insertion sort by detail score.
+    let i = 1u64
+    while i < ranked.len() {
+        let key = ranked[i]
+        let j = i
+        while j > 0u64 && ranked[j - 1u64].detail_score < key.detail_score {
+            ranked[j] = ranked[j - 1u64]
+            j = j - 1u64
+        }
+        ranked[j] = key
+        i = i + 1u64
+    }
+
+    let picked: Vec<PatchCandidate> = Vec.with_capacity(max_patches.to_u64())
+    for cand in ranked {
+        if picked.len() >= max_patches.to_u64() {
+            break
+        }
+        let too_close = false
+        let min_sep = ps_f * 0.45
+        for prior in picked {
+            if std.f64.abs(prior.x.to_f64() - cand.x.to_f64()) < min_sep
+                && std.f64.abs(prior.y.to_f64() - cand.y.to_f64()) < min_sep
+            {
+                too_close = true
+            }
+        }
+        if !too_close {
+            picked.push(cand)
+        }
+    }
+
+    let results: Vec<NativePatchCrop> = Vec.with_capacity(picked.len())
+    for p in picked {
+        let crop = slice_rgba_exact(src, p.x.to_i64(), p.y.to_i64(), ps, ps)?
+        let rect = NormalizedCropRect {
+            x: p.x.to_f64() / width_f
+            y: p.y.to_f64() / height_f
+            width: ps_f / width_f
+            height: ps_f / height_f
+        }
+        results.push(NativePatchCrop {
+            x: p.x
+            y: p.y
+            width: ps
+            height: ps
+            rect
+            detail_score: p.detail_score
+            image: move crop
+        })
+    }
+    .Ok(move results)
+}
+
+@derive(Copy, Show)
+pub struct MultiViewScoreSample {
+    pub score: f64
+    pub raw_logit: Option<f64>
+    pub rect: Option<NormalizedCropRect>
+}
+
+@derive(Copy, Show)
+pub struct LocalizedPeak {
+    pub score: f64
+    pub rect: NormalizedCropRect
+}
+
+@derive(Show)
+pub struct VisualMultiCropSummary {
+    pub view_count: u32
+    pub patch_count: u32
+    pub global_score: f64
+    pub native_median_score: f64
+    pub native_max_score: f64
+    pub localized_peak: Option<LocalizedPeak>
+}
+
+@derive(Show)
+pub struct MultiViewAggregate {
+    pub score: f64
+    pub raw_logit: Option<f64>
+    pub summary: Option<VisualMultiCropSummary>
+}
+
+priv fn validate_score_sample(sample: MultiViewScoreSample) -> Result<(), str> {
+    if !std.f64.is_finite(sample.score) || sample.score < 0.0 || sample.score > 1.0 {
+        return .Err("Visual score must be finite and within [0, 1].")
+    }
+    match sample.raw_logit {
+        .Some(logit) => {
+            if !std.f64.is_finite(logit) {
+                return .Err("Raw model logit must be finite.")
+            }
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn median_f64_sorted(values: [f64]) -> f64 {
+    let n = values.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let sorted: Vec<f64> = Vec.with_capacity(n)
+    for v in values {
+        sorted.push(v)
+    }
+    let i = 1u64
+    while i < n {
+        let key = sorted[i]
+        let j = i
+        while j > 0u64 && sorted[j - 1u64] > key {
+            sorted[j] = sorted[j - 1u64]
+            j = j - 1u64
+        }
+        sorted[j] = key
+        i = i + 1u64
+    }
+    let mid = n / 2u64
+    if n % 2u64 == 1u64 {
+        return sorted[mid]
+    }
+    0.5 * (sorted[mid - 1u64] + sorted[mid])
+}
+
+/// Combines the global resized view score with native 1:1 patch scores in
+/// calibrated logit space (0.55 * global + 0.45 * median(nativePatches)),
+/// recording any localized high-scoring patch without inflating whole-image false positives.
+pub fn aggregate_multi_view_scores(
+    global_view: MultiViewScoreSample,
+    native_patches: [MultiViewScoreSample],
+    spec: VisualModelSpec,
+    moderate_threshold: f64,
+) -> Result<MultiViewAggregate, str> {
+    validate_score_sample(global_view)?
+    if !std.f64.is_finite(moderate_threshold) || moderate_threshold < 0.0 || moderate_threshold > 1.0 {
+        return .Err("Moderate threshold must be finite in [0, 1].")
+    }
+    if native_patches.len() == 0u64 {
+        return .Ok(MultiViewAggregate {
+            score: global_view.score
+            raw_logit: global_view.raw_logit
+            summary: .None
+        })
+    }
+    if !std.f64.is_finite(spec.slope) || !std.f64.is_finite(spec.intercept) {
+        return .Err("Model output calibration constants must be finite.")
+    }
+
+    let patch_scores: Vec<f64> = Vec.with_capacity(native_patches.len())
+    let patch_logits: Vec<f64> = Vec.with_capacity(native_patches.len())
+    let all_have_logits = true
+    for sample in native_patches {
+        validate_score_sample(sample)?
+        patch_scores.push(sample.score)
+        match sample.raw_logit {
+            .Some(logit) => {
+                patch_logits.push(logit)
+            }
+            .None => {
+                all_have_logits = false
+            }
+        }
+    }
+    match global_view.raw_logit {
+        .Some(_) => {}
+        .None => {
+            all_have_logits = false
+        }
+    }
+
+    let native_median = median_f64_sorted(patch_scores.view_of())
+    let best_idx = 0u64
+    let i = 1u64
+    while i < patch_scores.len() {
+        if patch_scores[i] > patch_scores[best_idx] {
+            best_idx = i
+        }
+        i = i + 1u64
+    }
+    let native_max = patch_scores[best_idx]
+
+    let w_global = GLOBAL_LOGIT_WEIGHT
+    let w_patch = 1.0 - w_global
+    let combined_score = 0.0
+    let combined_logit: Option<f64> = .None
+    if all_have_logits {
+        let global_raw = match global_view.raw_logit {
+            .Some(v) => v
+            .None => 0.0
+        }
+        let med_logit = median_f64_sorted(patch_logits.view_of())
+        let cl = w_global * global_raw + w_patch * med_logit
+        let scaled = spec.slope * cl + spec.intercept
+        combined_score = sigmoid(scaled)?
+        combined_logit = .Some(cl)
+    } else {
+        combined_score = clamp_unit(w_global * global_view.score + w_patch * native_median)
+    }
+
+    let peak: Option<LocalizedPeak> = .None
+    if combined_score < moderate_threshold
+        && native_max >= LOCALIZED_PEAK_MIN_SCORE
+        && native_max - global_view.score >= LOCALIZED_PEAK_MIN_DELTA
+    {
+        match native_patches[best_idx].rect {
+            .Some(rect) => {
+                peak = .Some(LocalizedPeak { score: native_max, rect })
+            }
+            .None => {}
+        }
+    }
+
+    .Ok(MultiViewAggregate {
+        score: combined_score
+        raw_logit: combined_logit
+        summary: .Some(VisualMultiCropSummary {
+            view_count: (1u64 + native_patches.len()).to_u32()
+            patch_count: native_patches.len().to_u32()
+            global_score: global_view.score
+            native_median_score: native_median
+            native_max_score: native_max
+            localized_peak: peak
+        })
+    })
+}
+
+// =========================================================================
+// Printed-poster multi-view crop extraction and log-odds aggregation
+// =========================================================================
+
+@derive(Copy, Show)
+pub struct PosterMultiViewResult {
+    pub score: f64
+    pub c75_score: f64
+    pub top2_tile_score: Option<f64>
+    pub view_count: u32
+}
+
+/// Extracts a centered interior crop without mutating the source (default 75%).
+pub fn extract_poster_center_crop(
+    src: view image.Image,
+    fraction: f64,
+) -> Result<image.Image, str> {
+    if !std.f64.is_finite(fraction) || fraction <= 0.0 || fraction > 1.0 {
+        return .Err("Poster center-crop fraction must be finite in (0, 1].")
+    }
+    if src.w == 0u32 || src.h == 0u32 {
+        return .Err("Source image dimensions must be positive.")
+    }
+    let rw = std.f64.round(src.w.to_f64() * fraction).to_i64()
+    let base_w = if rw < 32i64 { 32i64 } else { rw }
+    let capped_w = if base_w > src.w.to_i64() { src.w.to_i64() } else { base_w }
+    let cw_i = if capped_w < 1i64 { 1i64 } else { capped_w }
+    let rh = std.f64.round(src.h.to_f64() * fraction).to_i64()
+    let base_h = if rh < 32i64 { 32i64 } else { rh }
+    let capped_h = if base_h > src.h.to_i64() { src.h.to_i64() } else { base_h }
+    let ch_i = if capped_h < 1i64 { 1i64 } else { capped_h }
+    let x0 = std.f64.round((src.w.to_i64() - cw_i).to_f64() / 2.0).to_i64()
+    let y0 = std.f64.round((src.h.to_i64() - ch_i).to_f64() / 2.0).to_i64()
+    slice_rgba_exact(src, x0, y0, cw_i.to_u32(), ch_i.to_u32())
+}
+
+/// Convenience wrapper using the 75% default poster center-crop fraction.
+pub fn extract_poster_center_crop_default(src: view image.Image) -> Result<image.Image, str> {
+    extract_poster_center_crop(src, POSTER_MULTIVIEW_CENTER_FRACTION)
+}
+
+/// Extracts 4 overlapping interior quadrant tiles (55% size with 5% margin)
+/// when `min(width, height) >= min_edge`; otherwise returns `[]`.
+pub fn extract_poster_interior_tiles(
+    src: view image.Image,
+    min_edge: u32,
+    tile_fraction: f64,
+    margin_fraction: f64,
+) -> Result<Vec<image.Image>, str> {
+    if !std.f64.is_finite(tile_fraction) || tile_fraction <= 0.0 || tile_fraction > 1.0 {
+        return .Err("Poster tile fraction must be finite in (0, 1].")
+    }
+    if !std.f64.is_finite(margin_fraction) || margin_fraction < 0.0 || margin_fraction >= 0.45 {
+        return .Err("Poster margin fraction must be finite in [0, 0.45).")
+    }
+    if src.w == 0u32 || src.h == 0u32 {
+        return .Err("Source image dimensions must be positive.")
+    }
+    let min_dim = if src.w < src.h { src.w } else { src.h }
+    let empty: Vec<image.Image> = Vec.with_capacity(0u64)
+    if min_dim < min_edge {
+        return .Ok(move empty)
+    }
+    let raw_cw = std.f64.round(src.w.to_f64() * tile_fraction).to_i64()
+    let base_cw = if raw_cw < 32i64 { 32i64 } else { raw_cw }
+    let cw_l = if base_cw > src.w.to_i64() { src.w.to_i64() } else { base_cw }
+    let raw_ch = std.f64.round(src.h.to_f64() * tile_fraction).to_i64()
+    let base_ch = if raw_ch < 32i64 { 32i64 } else { raw_ch }
+    let ch_l = if base_ch > src.h.to_i64() { src.h.to_i64() } else { base_ch }
+    let mx = std.f64.round(src.w.to_f64() * margin_fraction).to_i64()
+    let my = std.f64.round(src.h.to_f64() * margin_fraction).to_i64()
+    let raw_rx = src.w.to_i64() - cw_l - mx
+    let raw_ry = src.h.to_i64() - ch_l - my
+    let rx = if raw_rx < 0i64 { 0i64 } else { raw_rx }
+    let ry = if raw_ry < 0i64 { 0i64 } else { raw_ry }
+    let cw = cw_l.to_u32()
+    let ch = ch_l.to_u32()
+
+    let tiles: Vec<image.Image> = Vec.with_capacity(4u64)
+    tiles.push(slice_rgba_exact(src, mx, my, cw, ch)?)
+    tiles.push(slice_rgba_exact(src, rx, my, cw, ch)?)
+    tiles.push(slice_rgba_exact(src, mx, ry, cw, ch)?)
+    tiles.push(slice_rgba_exact(src, rx, ry, cw, ch)?)
+    .Ok(move tiles)
+}
+
+/// Convenience wrapper using the resolution-gated printed-poster defaults.
+pub fn extract_poster_interior_tiles_default(src: view image.Image) -> Result<Vec<image.Image>, str> {
+    extract_poster_interior_tiles(
+        src,
+        POSTER_MULTIVIEW_MIN_TILE_EDGE,
+        POSTER_MULTIVIEW_TILE_FRACTION,
+        POSTER_MULTIVIEW_TILE_MARGIN,
+    )
+}
+
+/// Combines whole-poster, 75% interior center-crop, and optional resolution-gated
+/// interior tile scores in log-odds space.
+pub fn combine_poster_multi_view_scores(
+    whole_score: f64,
+    center_score: f64,
+    tile_scores: [f64],
+) -> Result<PosterMultiViewResult, str> {
+    let whole_lo = clipped_log_odds(whole_score)?
+    let center_lo = clipped_log_odds(center_score)?
+    let c75_logit = 0.5 * (whole_lo + center_lo)
+    let c75_score = sigmoid(c75_logit)?
+    if tile_scores.len() == 0u64 {
+        return .Ok(PosterMultiViewResult {
+            score: c75_score
+            c75_score
+            top2_tile_score: .None
+            view_count: 2u32
+        })
+    }
+
+    let sorted_tiles: Vec<f64> = Vec.with_capacity(tile_scores.len())
+    for score in tile_scores {
+        let _ = clipped_log_odds(score)?
+        sorted_tiles.push(score)
+    }
+    let i = 1u64
+    while i < sorted_tiles.len() {
+        let key = sorted_tiles[i]
+        let j = i
+        while j > 0u64 && sorted_tiles[j - 1u64] < key {
+            sorted_tiles[j] = sorted_tiles[j - 1u64]
+            j = j - 1u64
+        }
+        sorted_tiles[j] = key
+        i = i + 1u64
+    }
+    let top1 = sorted_tiles[0u64]
+    let top2_logit = if sorted_tiles.len() >= 2u64 {
+        0.65 * clipped_log_odds(top1)? + 0.35 * clipped_log_odds(sorted_tiles[1u64])?
+    } else {
+        clipped_log_odds(top1)?
+    }
+    let top2_tile_score = sigmoid(top2_logit)?
+    let score = sigmoid(0.5 * (c75_logit + top2_logit))?
+    .Ok(PosterMultiViewResult {
+        score
+        c75_score
+        top2_tile_score: .Some(top2_tile_score)
+        view_count: (2u64 + sorted_tiles.len()).to_u32()
+    })
+}
+
+// =========================================================================
+// 3x3 Spatial AI Hotspot Map (visualHotspots.ts)
+// =========================================================================
+
+pub const HOTSPOT_GRID_ROWS: u32 = 3
+pub const HOTSPOT_GRID_COLS: u32 = 3
+pub const HOTSPOT_TILE_FRACTION: f64 = 0.5
+pub const HOTSPOT_HEATMAP_MAX_EDGE: u32 = 512
+pub const HOTSPOT_UNIFORM_SPREAD: f64 = 0.06
+
+pub const HOTSPOT_HONESTY_NOTE: str =
+    "Shows which image regions scored highest in the on-device model — visual clue, not proof of tampering."
+
+pub const HOTSPOT_REGION_LABELS: [str; 9] = [
+    "Upper-left",
+    "Upper-center",
+    "Upper-right",
+    "Middle-left",
+    "Center",
+    "Middle-right",
+    "Lower-left",
+    "Lower-center",
+    "Lower-right",
+]
+
+pub struct HotspotTileRect {
+    pub index: u32
+    pub row: u32
+    pub col: u32
+    pub region_label: str
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+    pub rect: NormalizedCropRect
+    pub center_x: f64
+    pub center_y: f64
+}
+
+pub struct HotspotTileScore {
+    pub tile: HotspotTileRect
+    pub score: f64
+    pub raw_logit: Option<f64>
+}
+
+pub struct HotspotPeakSummary {
+    pub peak_regions: Vec<str>
+    pub description: str
+    pub max_score: f64
+    pub min_score: f64
+    pub mean_score: f64
+    pub spread: f64
+    pub uniform: bool
+}
+
+@derive(Copy, Show)
+pub struct HotspotCenterBounds {
+    pub min_x: f64
+    pub max_x: f64
+    pub min_y: f64
+    pub max_y: f64
+}
+
+priv fn hotspot_region_label(
+    row: u32,
+    col: u32,
+    rows: u32,
+    cols: u32,
+    center_x: f64,
+    center_y: f64,
+) -> str {
+    if rows == 3u32 && cols == 3u32 {
+        return HOTSPOT_REGION_LABELS[(row * 3u32 + col).to_u64()]
+    }
+    let v_idx = if center_y < 1.0 / 3.0 {
+        0u64
+    } else if center_y > 2.0 / 3.0 {
+        2u64
+    } else {
+        1u64
+    }
+    let h_idx = if center_x < 1.0 / 3.0 {
+        0u64
+    } else if center_x > 2.0 / 3.0 {
+        2u64
+    } else {
+        1u64
+    }
+    HOTSPOT_REGION_LABELS[v_idx * 3u64 + h_idx]
+}
+
+/// Generates an overlapping rows x cols grid (default 3x3, 50% tiles, 25% stride)
+/// of crop rectangles covering the entire image smoothly.
+pub fn build_hotspot_grid(
+    width: u32,
+    height: u32,
+    rows: u32,
+    cols: u32,
+    tile_fraction: f64,
+) -> Result<Vec<HotspotTileRect>, str> {
+    if width < 2u32 || height < 2u32 {
+        return .Err("Image dimensions must be integers >= 2.")
+    }
+    if rows < 1u32 || rows > 5u32 {
+        return .Err("Hotspot grid rows must be in [1, 5].")
+    }
+    if cols < 1u32 || cols > 5u32 {
+        return .Err("Hotspot grid cols must be in [1, 5].")
+    }
+    if !std.f64.is_finite(tile_fraction) || tile_fraction < 0.34 || tile_fraction > 0.95 {
+        return .Err("Hotspot tile fraction must be finite in [0.34, 0.95].")
+    }
+    let raw_w = std.f64.round(width.to_f64() * tile_fraction).to_i64()
+    let tile_w_i = if raw_w < 2i64 {
+        2i64
+    } else if raw_w > width.to_i64() {
+        width.to_i64()
+    } else {
+        raw_w
+    }
+    let raw_h = std.f64.round(height.to_f64() * tile_fraction).to_i64()
+    let tile_h_i = if raw_h < 2i64 {
+        2i64
+    } else if raw_h > height.to_i64() {
+        height.to_i64()
+    } else {
+        raw_h
+    }
+    let tile_w = tile_w_i.to_u32()
+    let tile_h = tile_h_i.to_u32()
+    let max_x = width - tile_w
+    let max_y = height - tile_h
+
+    let tiles: Vec<HotspotTileRect> = Vec.with_capacity(rows.to_u64() * cols.to_u64())
+    let index = 0u32
+    let row = 0u32
+    while row < rows {
+        let fy = if rows == 1u32 {
+            0.5
+        } else {
+            row.to_f64() / (rows - 1u32).to_f64()
+        }
+        let y = std.f64.round(fy * max_y.to_f64()).to_u32()
+        let col = 0u32
+        while col < cols {
+            let fx = if cols == 1u32 {
+                0.5
+            } else {
+                col.to_f64() / (cols - 1u32).to_f64()
+            }
+            let x = std.f64.round(fx * max_x.to_f64()).to_u32()
+            let center_x = (x.to_f64() + tile_w.to_f64() / 2.0) / width.to_f64()
+            let center_y = (y.to_f64() + tile_h.to_f64() / 2.0) / height.to_f64()
+            let rect = NormalizedCropRect {
+                x: x.to_f64() / width.to_f64()
+                y: y.to_f64() / height.to_f64()
+                width: tile_w.to_f64() / width.to_f64()
+                height: tile_h.to_f64() / height.to_f64()
+            }
+            tiles.push(HotspotTileRect {
+                index
+                row
+                col
+                region_label: hotspot_region_label(row, col, rows, cols, center_x, center_y)
+                x
+                y
+                width: tile_w
+                height: tile_h
+                rect
+                center_x
+                center_y
+            })
+            index = index + 1u32
+            col = col + 1u32
+        }
+        row = row + 1u32
+    }
+    .Ok(move tiles)
+}
+
+/// Convenience wrapper building the 3x3 50%-tile hotspot grid.
+pub fn build_hotspot_grid_3x3(width: u32, height: u32) -> Result<Vec<HotspotTileRect>, str> {
+    build_hotspot_grid(width, height, HOTSPOT_GRID_ROWS, HOTSPOT_GRID_COLS, HOTSPOT_TILE_FRACTION)
+}
+
+/// Slices a dedicated contiguous RGBA tile without mutating or aliasing the source.
+pub fn slice_hotspot_tile(
+    src: view image.Image,
+    tile: view HotspotTileRect,
+) -> Result<image.Image, str> {
+    if src.w == 0u32 || src.h == 0u32 {
+        return .Err("Source image dimensions must be positive.")
+    }
+    let cw = if tile.width == 0u32 {
+        1u32
+    } else if tile.width > src.w {
+        src.w
+    } else {
+        tile.width
+    }
+    let ch = if tile.height == 0u32 {
+        1u32
+    } else if tile.height > src.h {
+        src.h
+    } else {
+        tile.height
+    }
+    let x = if tile.x > src.w - cw { (src.w - cw).to_i64() } else { tile.x.to_i64() }
+    let y = if tile.y > src.h - ch { (src.h - ch).to_i64() } else { tile.y.to_i64() }
+    slice_rgba_exact(src, x, y, cw, ch)
+}
+
+/// Bilinearly interpolates a rows x cols grid of [0, 1] tile scores at normalized
+/// image coordinates (u, v), reproducing exact tile scores at each tile center.
+pub fn sample_bilinear_hotspot_score(
+    grid_scores: [f64],
+    rows: u32,
+    cols: u32,
+    u: f64,
+    v: f64,
+    center_bounds: Option<HotspotCenterBounds>,
+) -> Result<f64, str> {
+    if rows < 1u32 || cols < 1u32 || grid_scores.len() != rows.to_u64() * cols.to_u64() {
+        return .Err("Grid score count does not match rows x cols.")
+    }
+    if !std.f64.is_finite(u) || !std.f64.is_finite(v) {
+        return .Err("Sample coordinates must be finite.")
+    }
+    for score in grid_scores {
+        if !std.f64.is_finite(score) || score < 0.0 || score > 1.0 {
+            return .Err("Hotspot tile score must be finite in [0, 1].")
+        }
+    }
+    let min_x = match center_bounds {
+        .Some(b) => b.min_x
+        .None => if cols > 1u32 { 0.25 } else { 0.5 }
+    }
+    let max_x = match center_bounds {
+        .Some(b) => b.max_x
+        .None => if cols > 1u32 { 0.75 } else { 0.5 }
+    }
+    let min_y = match center_bounds {
+        .Some(b) => b.min_y
+        .None => if rows > 1u32 { 0.25 } else { 0.5 }
+    }
+    let max_y = match center_bounds {
+        .Some(b) => b.max_y
+        .None => if rows > 1u32 { 0.75 } else { 0.5 }
+    }
+    let cols_span = (cols - 1u32).to_f64()
+    let rows_span = (rows - 1u32).to_f64()
+    let gx_f = if cols <= 1u32 || max_x <= min_x {
+        0.0
+    } else {
+        clamp_range_f64(
+            ((u - min_x) / (max_x - min_x)) * cols_span,
+            0.0,
+            cols_span,
+        )
+    }
+    let gy_f = if rows <= 1u32 || max_y <= min_y {
+        0.0
+    } else {
+        clamp_range_f64(
+            ((v - min_y) / (max_y - min_y)) * rows_span,
+            0.0,
+            rows_span,
+        )
+    }
+    let x0 = std.f64.floor(gx_f).to_u32()
+    let y0 = std.f64.floor(gy_f).to_u32()
+    let x1 = if x0 + 1u32 < cols { x0 + 1u32 } else { cols - 1u32 }
+    let y1 = if y0 + 1u32 < rows { y0 + 1u32 } else { rows - 1u32 }
+    let tx = gx_f - x0.to_f64()
+    let ty = gy_f - y0.to_f64()
+    let s00 = grid_scores[y0.to_u64() * cols.to_u64() + x0.to_u64()]
+    let s10 = grid_scores[y0.to_u64() * cols.to_u64() + x1.to_u64()]
+    let s01 = grid_scores[y1.to_u64() * cols.to_u64() + x0.to_u64()]
+    let s11 = grid_scores[y1.to_u64() * cols.to_u64() + x1.to_u64()]
+    let top = s00 + (s10 - s00) * tx
+    let bottom = s01 + (s11 - s01) * tx
+    .Ok(clamp_range_f64(top + (bottom - top) * ty, 0.0, 1.0))
+}
+
+priv fn clamp_range_f64(value: f64, lo: f64, hi: f64) -> f64 {
+    if !std.f64.is_finite(value) {
+        return lo
+    }
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+priv fn round_byte(value: f64) -> u8 {
+    let v = clamp_range_f64(value, 0.0, 255.0)
+    std.f64.round(v).to_u32().to_u8()
+}
+
+priv fn hotspot_color_for_index(idx: u8) -> [u8; 4] {
+    let t = idx.to_f64() / 255.0
+    let stops_t: [f64; 6] = [0.0, 0.25, 0.45, 0.65, 0.82, 1.0]
+    let stops_r: [f64; 6] = [42.0, 46.0, 98.0, 244.0, 238.0, 220.0]
+    let stops_g: [f64; 6] = [86.0, 142.0, 184.0, 192.0, 104.0, 32.0]
+    let stops_b: [f64; 6] = [180.0, 188.0, 136.0, 54.0, 42.0, 48.0]
+    let stops_a: [f64; 6] = [96.0, 118.0, 144.0, 182.0, 214.0, 240.0]
+    let s0_idx = 0u64
+    let s1_idx = 5u64
+    let found = false
+    let k = 0u64
+    while k < 5u64 && !found {
+        let a = stops_t[k]
+        let b = stops_t[k + 1u64]
+        if t >= a && t <= b {
+            s0_idx = k
+            s1_idx = k + 1u64
+            found = true
+        }
+        k = k + 1u64
+    }
+    let span = stops_t[s1_idx] - stops_t[s0_idx]
+    let u = if span > 0.0 {
+        (t - stops_t[s0_idx]) / span
+    } else {
+        0.0
+    }
+    let r = round_byte(stops_r[s0_idx] + (stops_r[s1_idx] - stops_r[s0_idx]) * u)
+    let g = round_byte(stops_g[s0_idx] + (stops_g[s1_idx] - stops_g[s0_idx]) * u)
+    let b = round_byte(stops_b[s0_idx] + (stops_b[s1_idx] - stops_b[s0_idx]) * u)
+    let a = round_byte(stops_a[s0_idx] + (stops_a[s1_idx] - stops_a[s0_idx]) * u)
+    [r, g, b, a]
+}
+
+/// Maps a finite [0, 1] hotspot score to its perceptual [R, G, B, A] overlay color.
+pub fn score_to_hotspot_rgba(score: f64) -> Result<[u8; 4], str> {
+    if !std.f64.is_finite(score) {
+        return .Err("Hotspot score must be finite.")
+    }
+    let clamped = clamp_range_f64(score, 0.0, 1.0)
+    let idx = std.f64.round(clamped * 255.0).to_u32().to_u8()
+    .Ok(hotspot_color_for_index(idx))
+}
+
+priv fn round_to_4(value: f64) -> f64 {
+    std.f64.round(value * 10_000.0) / 10_000.0
+}
+
+priv fn ascii_lowercase(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c >= 65u32 && c <= 90u32 {
+            out.push_byte((c + 32u32).to_u8())
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    move out
+}
+
+/// Computes the peak region summary and plain-English description for a scored
+/// hotspot grid, flagging broadly uniform responses honestly.
+pub fn summarize_hotspot_peak(tiles: [HotspotTileScore]) -> Result<HotspotPeakSummary, str> {
+    if tiles.len() == 0u64 {
+        return .Err("At least one scored hotspot tile is required.")
+    }
+    let sum = 0.0
+    for tile in tiles {
+        if !std.f64.is_finite(tile.score) || tile.score < 0.0 || tile.score > 1.0 {
+            return .Err("Hotspot tile score must be finite in [0, 1].")
+        }
+        sum = sum + tile.score
+    }
+    let order: Vec<u64> = Vec.with_capacity(tiles.len())
+    let idx = 0u64
+    while idx < tiles.len() {
+        order.push(idx)
+        idx = idx + 1u64
+    }
+    let i = 1u64
+    while i < order.len() {
+        let key = order[i]
+        let j = i
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            let prev_score = tiles[prev].score
+            let key_score = tiles[key].score
+            let should_swap = if prev_score < key_score {
+                true
+            } else if prev_score > key_score {
+                false
+            } else {
+                prev > key
+            }
+            if should_swap {
+                order[j] = prev
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        order[j] = key
+        i = i + 1u64
+    }
+    let best_idx = order[0u64]
+    let worst_idx = order[order.len() - 1u64]
+    let best_score = tiles[best_idx].score
+    let worst_score = tiles[worst_idx].score
+    let max_score = round_to_4(best_score)
+    let min_score = round_to_4(worst_score)
+    let mean_score = round_to_4(sum / tiles.len().to_f64())
+    let spread = round_to_4(std.f64.max(0.0, best_score - worst_score))
+    let uniform = spread < HOTSPOT_UNIFORM_SPREAD
+
+    if uniform {
+        let description = if max_score < 0.35 {
+            "All image regions scored similarly low across the 3×3 grid"
+        } else if min_score >= 0.78 {
+            "All image regions scored similarly high across the 3×3 grid"
+        } else {
+            "Model response was relatively even across all image regions"
+        }
+        let peak_regions: Vec<str> = Vec.with_capacity(1u64)
+        peak_regions.push(tiles[best_idx].tile.region_label.clone())
+        return .Ok(HotspotPeakSummary {
+            peak_regions
+            description
+            max_score
+            min_score
+            mean_score
+            spread
+            uniform: true
+        })
+    }
+
+    let peak_regions: Vec<str> = Vec.with_capacity(2u64)
+    peak_regions.push(tiles[best_idx].tile.region_label.clone())
+    if order.len() >= 2u64 {
+        let second_idx = order[1u64]
+        let close_threshold = std.f64.max(0.04, spread * 0.18)
+        if best_score - tiles[second_idx].score <= close_threshold
+            && tiles[second_idx].tile.region_label != tiles[best_idx].tile.region_label
+        {
+            peak_regions.push(tiles[second_idx].tile.region_label.clone())
+        }
+    }
+    // Build the interpolated plain-English description.
+    let built = ""
+    if peak_regions.len() == 2u64 {
+        let second_lower = ascii_lowercase(peak_regions[1u64])
+        built.push(peak_regions[0u64])
+        built.push(" & ")
+        built.push(second_lower)
+        built.push(" regions scored highest")
+    } else {
+        built.push(peak_regions[0u64])
+        built.push(" region scored highest")
+    }
+    if max_score < 0.35 {
+        built.push(" (all regions stayed low)")
+    }
+    .Ok(HotspotPeakSummary {
+        peak_regions
+        description: built
+        max_score
+        min_score
+        mean_score
+        spread
+        uniform: false
+    })
+}
+
+/// Renders a smooth bilinearly interpolated RGBA heat overlay from real tile scores,
+/// preserving the source image's aspect ratio up to `max_edge`.
+pub fn render_hotspot_heatmap_rgba(
+    tiles: [HotspotTileScore],
+    rows: u32,
+    cols: u32,
+    image_width: u32,
+    image_height: u32,
+    max_edge: u32,
+) -> Result<image.Image, str> {
+    if rows < 1u32 || cols < 1u32 {
+        return .Err("Invalid hotspot grid dimensions.")
+    }
+    if tiles.len() != rows.to_u64() * cols.to_u64() {
+        return .Err("Hotspot tile count does not match rows x cols.")
+    }
+    if image_width < 1u32 || image_height < 1u32 {
+        return .Err("Invalid source image dimensions.")
+    }
+    let requested_edge = if max_edge == 0u32 { HOTSPOT_HEATMAP_MAX_EDGE } else { max_edge }
+    let clamped_edge = if requested_edge < 16u32 {
+        16u32
+    } else if requested_edge > 1024u32 {
+        1024u32
+    } else {
+        requested_edge
+    }
+    let longest = std.f64.max(image_width.to_f64(), image_height.to_f64())
+    let scale = if longest > clamped_edge.to_f64() {
+        clamped_edge.to_f64() / longest
+    } else {
+        1.0
+    }
+    let out_w_i = std.f64.round(image_width.to_f64() * scale).to_i64()
+    let out_h_i = std.f64.round(image_height.to_f64() * scale).to_i64()
+    let out_w = if out_w_i < 1i64 { 1u32 } else { out_w_i.to_u32() }
+    let out_h = if out_h_i < 1i64 { 1u32 } else { out_h_i.to_u32() }
+
+    let grid_len = rows.to_u64() * cols.to_u64()
+    let grid_scores: Vec<f64> = Vec.with_capacity(grid_len)
+    let g = 0u64
+    while g < grid_len {
+        grid_scores.push(0.0)
+        g = g + 1u64
+    }
+    let min_x = 1.0
+    let max_x = 0.0
+    let min_y = 1.0
+    let max_y = 0.0
+    for tile in tiles {
+        if tile.tile.row >= rows || tile.tile.col >= cols {
+            return .Err("Hotspot tile coordinate is outside the grid.")
+        }
+        if !std.f64.is_finite(tile.score) || tile.score < 0.0 || tile.score > 1.0 {
+            return .Err("Hotspot tile score must be finite in [0, 1].")
+        }
+        let pos = tile.tile.row.to_u64() * cols.to_u64() + tile.tile.col.to_u64()
+        grid_scores[pos] = tile.score
+        if tile.tile.center_x < min_x {
+            min_x = tile.tile.center_x
+        }
+        if tile.tile.center_x > max_x {
+            max_x = tile.tile.center_x
+        }
+        if tile.tile.center_y < min_y {
+            min_y = tile.tile.center_y
+        }
+        if tile.tile.center_y > max_y {
+            max_y = tile.tile.center_y
+        }
+    }
+    let bounds = HotspotCenterBounds { min_x, max_x, min_y, max_y }
+    let pixels: Vec<u8> = Vec.with_capacity(out_w.to_u64() * out_h.to_u64() * 4u64)
+    let py = 0u32
+    while py < out_h {
+        let v = (py.to_f64() + 0.5) / out_h.to_f64()
+        let px = 0u32
+        while px < out_w {
+            let u = (px.to_f64() + 0.5) / out_w.to_f64()
+            let score = sample_bilinear_hotspot_score(
+                grid_scores.view_of(),
+                rows,
+                cols,
+                u,
+                v,
+                .Some(bounds),
+            )?
+            let rgba = score_to_hotspot_rgba(score)?
+            pixels.push(rgba[0u8])
+            pixels.push(rgba[1u8])
+            pixels.push(rgba[2u8])
+            pixels.push(rgba[3u8])
+            px = px + 1u32
+        }
+        py = py + 1u32
+    }
+    .Ok(image.Image { w: out_w, h: out_h, pixels: move pixels })
+}
+
+/// Encodes the rendered RGBA hotspot heatmap as a CSP-safe PNG byte buffer.
+pub fn render_hotspot_heatmap_png(
+    tiles: [HotspotTileScore],
+    rows: u32,
+    cols: u32,
+    image_width: u32,
+    image_height: u32,
+    max_edge: u32,
+) -> Result<Vec<u8>, str> {
+    let img = render_hotspot_heatmap_rgba(
+        tiles,
+        rows,
+        cols,
+        image_width,
+        image_height,
+        max_edge,
+    )?
+    try {
+        let png = image.png_encode(img)?
+        .Ok(move png)
+    } catch {
+        err => {
+            let _ = err
+            .Err("Failed to encode hotspot heatmap PNG.")
+        }
+    }
+}

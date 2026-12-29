@@ -1,0 +1,98 @@
+namespace prov_visual
+
+// Pure-Blood visual AI clue primitives: pinned model specs (`models.blood`),
+// Pillow-parity bicubic preprocessing (`preprocess.blood`), logistic scoring,
+// log-odds ensembles, multi-crop and poster aggregation, hotspot math
+// (`scoring.blood`), and sharded-model SHA-256 assembly here.
+//
+// Every visual score is a learned pattern indicator, never a calibrated
+// probability, never proof of authorship, and never overrides C2PA provenance.
+
+/// Hard ceiling for model bytes accepted by the sharded assembler (all pinned
+/// profiles are far below this; prevents hostile length DoS allocations).
+pub const MAX_MODEL_BYTES: u64 = 536_870_912u64
+
+/// SHA-256 hex digest of exact bytes (lowercase 64 hex chars).
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+/// Verifies exact byte length and SHA-256 of a complete model byte buffer.
+pub fn verify_model_bytes(bytes: [u8], spec: VisualModelSpec) -> bool {
+    if bytes.len() != spec.size_bytes {
+        return false
+    }
+    let digest = sha256_hex(bytes)
+    digest == spec.sha256
+}
+
+/// Concatenates shards in order, requiring the exact expected byte count and
+/// SHA-256 digest before returning the merged bytes. Fails closed on any
+/// mismatch, empty shard list, or unreasonable length.
+pub fn assemble_sharded_model_parts(
+    shards: [Vec<u8>],
+    expected_len: u64,
+    expected_sha256: str,
+) -> Result<Vec<u8>, str> {
+    if expected_sha256.len() != 64u64 {
+        return .Err("Expected SHA-256 must be a 64-character lowercase hex string.")
+    }
+    if expected_len == 0u64 || expected_len > MAX_MODEL_BYTES {
+        return .Err("Expected model length is outside the accepted range.")
+    }
+    if shards.len() == 0u64 {
+        return .Err("At least one model shard is required.")
+    }
+
+    let total = 0u64
+    for part in shards {
+        let n = part.len()
+        if n == 0u64 {
+            return .Err("Model shard must not be empty.")
+        }
+        if n > MAX_MODEL_BYTES || total > MAX_MODEL_BYTES - n {
+            return .Err("Combined model shards exceed the maximum model size.")
+        }
+        total = total + n
+    }
+    if total != expected_len {
+        return .Err("Combined model shard bytes do not match expected length.")
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for part in shards {
+        for b in part.view_of() {
+            out.push(b)
+        }
+    }
+    if out.len() != expected_len {
+        return .Err("Assembled model length does not match expected length.")
+    }
+    let actual_sha = sha256_hex(out.view_of())
+    if actual_sha != expected_sha256 {
+        return .Err("Assembled model SHA-256 does not match the pinned digest.")
+    }
+    .Ok(move out)
+}
+
+/// Assembles the exact declared number of shards for a pinned model spec and
+/// verifies exact total bytes and SHA-256 before ONNX Runtime execution.
+pub fn assemble_sharded_model_verified(
+    shards: [Vec<u8>],
+    spec: VisualModelSpec,
+) -> Result<Vec<u8>, str> {
+    if shards.len() != spec.shard_count.to_u64() {
+        return .Err("Shard count does not match the pinned model specification.")
+    }
+    assemble_sharded_model_parts(shards, spec.size_bytes, spec.sha256)
+}
+
+/// Convenience: strict check that a single complete model file matches `spec`.
+pub fn assemble_single_model_verified(
+    bytes: Vec<u8>,
+    spec: VisualModelSpec,
+) -> Result<Vec<u8>, str> {
+    let parts: Vec<Vec<u8>> = Vec.with_capacity(1u64)
+    parts.push(bytes.clone())
+    assemble_sharded_model_parts(parts.view_of(), spec.size_bytes, spec.sha256)
+}

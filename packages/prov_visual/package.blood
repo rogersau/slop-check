@@ -1,0 +1,13 @@
+/// Pure-Blood visual AI clue preprocessing, scoring, multi-crop aggregation,
+/// poster multi-view aggregation, and 3x3 hotspot math (`caps: []`, zero C FFI,
+/// Wasm-portable). Shares the exact Pillow-parity resampling and honest caveats
+/// of the browser visual detector, while never claiming calibrated probabilities.
+Package {
+    name: "prov_visual"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "prov_types" }
+        Dep { name: "image", source: .Blood }
+    ]
+}
