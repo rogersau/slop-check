@@ -43,6 +43,10 @@ pub const ROUTE_ORT_JSEP_JS: u32 = 67u32
 pub const ROUTE_ORT_JSEP_WASM: u32 = 68u32
 pub const ROUTE_ORT_THREADED_JS: u32 = 69u32
 pub const ROUTE_ORT_THREADED_WASM: u32 = 70u32
+pub const ROUTE_ORT_ASYNCIFY_JS: u32 = 71u32
+pub const ROUTE_ORT_ASYNCIFY_WASM: u32 = 72u32
+pub const ROUTE_ORT_JSPI_JS: u32 = 73u32
+pub const ROUTE_ORT_JSPI_WASM: u32 = 74u32
 
 pub const APP_WASM_BUILD_HINT: str = "Interactive app Wasm is not staged on this server yet. Build it with: blood build prov_wasm --target wasm32-unknown-unknown --emit cdylib --release -o assets/wasm/prov_wasm.wasm (or set PROV_WASM_PATH)."
 
@@ -135,11 +139,15 @@ pub fn register_asset_routes(mut b: http.RouterBuilder) fails { http.RouteConfli
     b.add(http.Method.Get, "/app/ort/ort-wasm-simd-threaded.jsep.wasm", ROUTE_ORT_JSEP_WASM)?
     b.add(http.Method.Get, "/app/ort/ort-wasm-simd-threaded.mjs", ROUTE_ORT_THREADED_JS)?
     b.add(http.Method.Get, "/app/ort/ort-wasm-simd-threaded.wasm", ROUTE_ORT_THREADED_WASM)?
+    b.add(http.Method.Get, "/app/ort/ort-wasm-simd-threaded.asyncify.mjs", ROUTE_ORT_ASYNCIFY_JS)?
+    b.add(http.Method.Get, "/app/ort/ort-wasm-simd-threaded.asyncify.wasm", ROUTE_ORT_ASYNCIFY_WASM)?
+    b.add(http.Method.Get, "/app/ort/ort-wasm-simd-threaded.jspi.mjs", ROUTE_ORT_JSPI_JS)?
+    b.add(http.Method.Get, "/app/ort/ort-wasm-simd-threaded.jspi.wasm", ROUTE_ORT_JSPI_WASM)?
 }
 
 pub fn is_asset_route(route_id: u32) -> bool {
     (route_id >= ROUTE_APP && route_id <= ROUTE_VISUAL_MODEL_JS)
-        || (route_id >= ROUTE_MODEL_VIT_PART0 && route_id <= ROUTE_ORT_THREADED_WASM)
+        || (route_id >= ROUTE_MODEL_VIT_PART0 && route_id <= ROUTE_ORT_JSPI_WASM)
 }
 
 pub fn handle_asset_route(route_id: u32, state: WebState) -> http.Response needs { std.sys.Fs } {
@@ -259,6 +267,18 @@ pub fn handle_asset_route(route_id: u32, state: WebState) -> http.Response needs
     }
     if route_id == ROUTE_ORT_THREADED_WASM {
         return handle_ort_web_asset(state, "ort-wasm-simd-threaded.wasm")
+    }
+    if route_id == ROUTE_ORT_ASYNCIFY_JS {
+        return handle_ort_web_asset(state, "ort-wasm-simd-threaded.asyncify.mjs")
+    }
+    if route_id == ROUTE_ORT_ASYNCIFY_WASM {
+        return handle_ort_web_asset(state, "ort-wasm-simd-threaded.asyncify.wasm")
+    }
+    if route_id == ROUTE_ORT_JSPI_JS {
+        return handle_ort_web_asset(state, "ort-wasm-simd-threaded.jspi.mjs")
+    }
+    if route_id == ROUTE_ORT_JSPI_WASM {
+        return handle_ort_web_asset(state, "ort-wasm-simd-threaded.jspi.wasm")
     }
     asset_error(404u16, "Asset not found.")
 }

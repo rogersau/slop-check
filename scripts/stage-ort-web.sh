@@ -18,6 +18,10 @@ FILES=(
   "ort-wasm-simd-threaded.jsep.wasm"
   "ort-wasm-simd-threaded.mjs"
   "ort-wasm-simd-threaded.wasm"
+  "ort-wasm-simd-threaded.asyncify.mjs"
+  "ort-wasm-simd-threaded.asyncify.wasm"
+  "ort-wasm-simd-threaded.jspi.mjs"
+  "ort-wasm-simd-threaded.jspi.wasm"
 )
 
 echo "Downloading onnxruntime-web ${VERSION} from ${PKG_URL} ..."

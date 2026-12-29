@@ -319,20 +319,53 @@ async function getOrtWebgpu() {
   return ortPromise;
 }
 
+let webgpuAdapterChecked = false;
+let webgpuAdapterAvailable = false;
+
+async function hasWorkingWebGpu() {
+  if (webgpuAdapterChecked) return webgpuAdapterAvailable;
+  webgpuAdapterChecked = true;
+  try {
+    if (typeof navigator !== "undefined" && navigator.gpu && typeof navigator.gpu.requestAdapter === "function") {
+      const adapter = await navigator.gpu.requestAdapter();
+      webgpuAdapterAvailable = Boolean(adapter);
+    }
+  } catch {
+    webgpuAdapterAvailable = false;
+  }
+  return webgpuAdapterAvailable;
+}
+
 async function getOrtWasm() {
   return loadOrtModule("/app/ort/ort.wasm.min.mjs");
 }
 
-async function createSessionWithOrt(ort, modelBytes, signal) {
+async function getPreferredOrt() {
+  if (await hasWorkingWebGpu()) {
+    try {
+      return await getOrtWebgpu();
+    } catch {
+      return getOrtWasm();
+    }
+  }
+  return getOrtWasm();
+}
+
+async function createSessionWithOrt(ort, modelBytes, signal, preferWebGpu = false) {
   if (signal.aborted) throw abortError();
   let session = null;
   let backend = "wasm";
-  try {
-    session = await ort.InferenceSession.create(modelBytes, {
-      executionProviders: ["webgpu"],
-    });
-    backend = "webgpu";
-  } catch {
+  if (preferWebGpu) {
+    try {
+      session = await ort.InferenceSession.create(modelBytes, {
+        executionProviders: ["webgpu"],
+      });
+      backend = "webgpu";
+    } catch {
+      session = null;
+    }
+  }
+  if (!session) {
     session = await ort.InferenceSession.create(modelBytes, {
       executionProviders: ["wasm"],
     });
@@ -345,15 +378,23 @@ async function runOrtModel(model, modelBytes, tensorData, signal, onProgress) {
   let ort = null;
   let usedBackend = "wasm";
   let session = null;
+  const preferWebGpu = await hasWorkingWebGpu();
   try {
-    ort = await getOrtWebgpu();
-    const created = await createSessionWithOrt(ort, modelBytes, signal);
+    ort = preferWebGpu ? await getOrtWebgpu() : await getOrtWasm();
+    const created = await createSessionWithOrt(ort, modelBytes, signal, preferWebGpu);
     session = created.session;
-    usedBackend = created.backend;
-  } catch (webgpuErr) {
+    usedBackend = preferWebGpu ? created.backend : "wasm";
+  } catch (firstErr) {
+    if (!preferWebGpu) {
+      const err = new Error(
+        `ONNX Runtime Web could not start (${firstErr && firstErr.message ? firstErr.message : "module unavailable"}).`,
+      );
+      err.code = "ort_unavailable";
+      throw err;
+    }
     try {
       ort = await getOrtWasm();
-      const created = await createSessionWithOrt(ort, modelBytes, signal);
+      const created = await createSessionWithOrt(ort, modelBytes, signal, false);
       session = created.session;
       usedBackend = created.backend === "webgpu" ? "wasm" : created.backend;
     } catch (wasmErr) {
@@ -1061,12 +1102,7 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress)
   let hotspotLogits = [];
   if (wantHotspots) {
     onProgress({ phase: "inferring", percent: 98, detail: "Mapping 3×3 spatial hotspot grid…" });
-    let ortMod = null;
-    try {
-      ortMod = await getOrtWebgpu();
-    } catch {
-      ortMod = await getOrtWasm();
-    }
+    const ortMod = await getPreferredOrt();
     hotspot = await computeBrowserHotspots(
       ortMod,
       modelBytesList[0],

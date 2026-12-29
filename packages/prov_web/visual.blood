@@ -185,6 +185,18 @@ pub fn resolve_ort_web_asset(raw_name: str) -> Option<(str, str)> {
     if raw_name == "ort-wasm-simd-threaded.wasm" {
         return .Some(("ort-wasm-simd-threaded.wasm", "application/wasm"))
     }
+    if raw_name == "ort-wasm-simd-threaded.asyncify.mjs" {
+        return .Some(("ort-wasm-simd-threaded.asyncify.mjs", "text/javascript; charset=utf-8"))
+    }
+    if raw_name == "ort-wasm-simd-threaded.asyncify.wasm" {
+        return .Some(("ort-wasm-simd-threaded.asyncify.wasm", "application/wasm"))
+    }
+    if raw_name == "ort-wasm-simd-threaded.jspi.mjs" {
+        return .Some(("ort-wasm-simd-threaded.jspi.mjs", "text/javascript; charset=utf-8"))
+    }
+    if raw_name == "ort-wasm-simd-threaded.jspi.wasm" {
+        return .Some(("ort-wasm-simd-threaded.jspi.wasm", "application/wasm"))
+    }
     .None
 }
 
