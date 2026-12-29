@@ -2,7 +2,7 @@
 // Downloads pinned model shards from same-origin `/models/...`, verifies exact
 // byte length + SHA-256 via WebCrypto BEFORE ONNX Runtime sees any bytes, runs
 // ONNX Runtime Web locally (WebGPU then WASM), and falls back to the same-origin
-// native Blood ONNX endpoint when Web ORT is unavailable. ZERO innerHTML.
+// native Blood ONNX endpoint when Web ORT is unavailable. Safe DOM builders only.
 
 import { h, clear, setStatus, formatBytes } from "./dom.js";
 import { icon } from "./icons.js";
@@ -14,6 +14,8 @@ const CROP_SIZE = 384;
 const TENSOR_LEN = 3 * 384 * 384;
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
+const LOCALIZED_PEAK_MIN_SCORE = 0.93;
+const LOCALIZED_PEAK_MIN_DELTA = 0.25;
 
 const MODEL_VIT = {
   id: "slop-check-vit384-v10-fp16",
@@ -140,6 +142,7 @@ function getState(item) {
       hotspotsRunning: false,
       canUseServerFallback: false,
       lastWantHotspots: false,
+      lastScanOpts: null,
       listeners: new Set(),
     };
     states.set(item, st);
@@ -187,14 +190,27 @@ export function cancelVisualScan(item) {
   }
 }
 
-export async function triggerServerVisualScan(ctx, item, mode = "standard", wantHotspots = false) {
+export async function triggerServerVisualScan(
+  ctx,
+  item,
+  mode = "standard",
+  wantHotspots = false,
+  scanOpts = null,
+) {
   const st = getState(item);
   if (!item || !item.bytes || st.status === "running") return st.result;
   if (st.controller) st.controller.abort();
   const controller = new AbortController();
+  const effectiveOpts = scanOpts !== null && scanOpts !== undefined ? scanOpts : st.lastScanOpts;
+  const hasRectified =
+    effectiveOpts &&
+    effectiveOpts.rectifiedBytes instanceof Uint8Array &&
+    effectiveOpts.rectifiedBytes.length > 0;
+  const effectiveMode = hasRectified && mode === "standard" ? "poster" : mode;
   st.controller = controller;
-  st.selectedMode = mode;
+  st.selectedMode = effectiveMode;
   st.lastWantHotspots = Boolean(wantHotspots);
+  st.lastScanOpts = effectiveOpts ? { ...effectiveOpts } : null;
   st.canUseServerFallback = false;
   st.status = "running";
   st.error = null;
@@ -205,7 +221,14 @@ export async function triggerServerVisualScan(ctx, item, mode = "standard", want
   };
   notifyState(item);
   try {
-    const result = await callNativeVisualCheck(item, mode, wantHotspots, controller.signal);
+    const result = await callNativeVisualCheck(
+      ctx,
+      item,
+      effectiveMode,
+      wantHotspots,
+      effectiveOpts,
+      controller.signal,
+    );
     if (controller.signal.aborted) return null;
     st.result = result;
     st.status = "completed";
@@ -230,14 +253,26 @@ export async function triggerServerVisualScan(ctx, item, mode = "standard", want
   }
 }
 
-export async function triggerVisualScan(ctx, item, mode = "standard", wantHotspots = false) {
+export async function triggerVisualScan(
+  ctx,
+  item,
+  mode = "standard",
+  wantHotspots = false,
+  scanOpts = null,
+) {
   const st = getState(item);
   if (!item || !item.bytes || st.status === "running") return st.result;
   if (st.controller) st.controller.abort();
   const controller = new AbortController();
+  const hasRectified =
+    scanOpts &&
+    scanOpts.rectifiedBytes instanceof Uint8Array &&
+    scanOpts.rectifiedBytes.length > 0;
+  const effectiveMode = hasRectified && mode === "standard" ? "poster" : mode;
   st.controller = controller;
-  st.selectedMode = mode;
+  st.selectedMode = effectiveMode;
   st.lastWantHotspots = Boolean(wantHotspots);
+  st.lastScanOpts = scanOpts ? { ...scanOpts } : null;
   st.canUseServerFallback = false;
   st.status = "running";
   st.error = null;
@@ -252,7 +287,15 @@ export async function triggerVisualScan(ctx, item, mode = "standard", wantHotspo
   try {
     let result;
     try {
-      result = await runBrowserScan(ctx, item, mode, wantHotspots, controller.signal, onProgress);
+      result = await runBrowserScan(
+        ctx,
+        item,
+        effectiveMode,
+        wantHotspots,
+        scanOpts,
+        controller.signal,
+        onProgress,
+      );
     } catch (browserErr) {
       if (browserErr && browserErr.name === "AbortError") throw browserErr;
       const health = await fetchHealth();
@@ -981,9 +1024,57 @@ function interpretScore(score, posterMode) {
   };
 }
 
+function normalizeCropRect(rect) {
+  if (!rect || typeof rect !== "object") return null;
+  const x = Math.min(1, Math.max(0, Number(rect.x) || 0));
+  const y = Math.min(1, Math.max(0, Number(rect.y) || 0));
+  const width = Math.min(1 - x, Math.max(0, Number(rect.width) || 0));
+  const height = Math.min(1 - y, Math.max(0, Number(rect.height) || 0));
+  if (width < 0.05 || height < 0.05) return null;
+  if (x <= 0.001 && y <= 0.001 && width >= 0.998 && height >= 0.998) return null;
+  return { x, y, width, height };
+}
+
+function toPixelCropRect(normRect, imgW, imgH) {
+  if (!normRect || imgW < 2 || imgH < 2) return null;
+  let x = Math.round(normRect.x * imgW);
+  let y = Math.round(normRect.y * imgH);
+  let width = Math.round(normRect.width * imgW);
+  let height = Math.round(normRect.height * imgH);
+  x = Math.min(imgW - 2, Math.max(0, x));
+  y = Math.min(imgH - 2, Math.max(0, y));
+  width = Math.min(imgW - x, Math.max(2, width));
+  height = Math.min(imgH - y, Math.max(2, height));
+  return { x, y, width, height };
+}
+
+function medianValue(values) {
+  if (!Array.isArray(values) || values.length === 0) return 0;
+  const sorted = values.slice().sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function planFallbackNativePatches(width, height) {
+  const patchSize = SHORTEST_EDGE;
+  if (width < patchSize + 120 || height < patchSize + 120) return [];
+  const cx = Math.max(0, Math.floor((width - patchSize) / 2));
+  const cy = Math.max(0, Math.floor((height - patchSize) / 2));
+  const qx1 = Math.max(0, Math.floor(width * 0.25 - patchSize / 2));
+  const qy1 = Math.max(0, Math.floor(height * 0.25 - patchSize / 2));
+  const qx2 = Math.max(0, Math.min(width - patchSize, Math.floor(width * 0.75 - patchSize / 2)));
+  const qy2 = Math.max(0, Math.min(height - patchSize, Math.floor(height * 0.75 - patchSize / 2)));
+  return [
+    { kind: "patch", x: cx, y: cy, w: patchSize, h: patchSize },
+    { kind: "patch", x: qx1, y: qy1, w: patchSize, h: patchSize },
+    { kind: "patch", x: qx2, y: qy2, w: patchSize, h: patchSize },
+  ];
+}
+
 function buildResult({
   tier,
   mode,
+  posterMode = false,
   modelSpecs,
   modelEntries,
   score,
@@ -992,12 +1083,16 @@ function buildResult({
   limitations,
   caveats,
   hotspot,
+  croppedRegion = null,
+  descreened = false,
+  multiCrop = null,
 }) {
-  const posterMode = mode === "poster" || mode === "printed-poster";
-  const interpreted = interpretScore(score, posterMode);
+  const isPoster = Boolean(posterMode || mode === "poster" || mode === "printed-poster");
+  const interpreted = interpretScore(score, isPoster);
   return {
     tier,
-    mode,
+    mode: isPoster ? "poster" : mode,
+    scanMode: isPoster ? "printed-poster" : "standard",
     modelLabel:
       tier === "deep"
         ? "Slop Check Deep Scan (ViT-384 v10 + SigLIP2-SRM 384 v7 · 2-Model Ensemble)"
@@ -1023,6 +1118,9 @@ function buildResult({
     limitations,
     caveats,
     hotspot: hotspot || null,
+    croppedRegion: croppedRegion || null,
+    descreened: Boolean(isPoster && descreened),
+    multiCrop: multiCrop || null,
   };
 }
 
@@ -1169,12 +1267,37 @@ async function fetchHealth() {
   }
 }
 
-async function callNativeVisualCheck(item, mode, wantHotspots, signal) {
+async function callNativeVisualCheck(ctx, item, mode, wantHotspots, scanOpts, signal) {
   const form = new FormData();
-  const bytes = item.bytes instanceof Uint8Array ? item.bytes : new Uint8Array(item.bytes);
-  const mime = (item.report && item.report.image_info && item.report.image_info.mime) || "application/octet-stream";
+  const hasRectified =
+    scanOpts &&
+    scanOpts.rectifiedBytes instanceof Uint8Array &&
+    scanOpts.rectifiedBytes.length > 0;
+  const normCrop = !hasRectified && scanOpts && scanOpts.cropRect ? normalizeCropRect(scanOpts.cropRect) : null;
+  let bytes = hasRectified
+    ? scanOpts.rectifiedBytes
+    : item.bytes instanceof Uint8Array
+      ? item.bytes
+      : new Uint8Array(item.bytes);
+  let mime = hasRectified
+    ? "image/png"
+    : (item.report && item.report.image_info && item.report.image_info.mime) || "application/octet-stream";
+  let pixelCrop = null;
+  if (normCrop && ctx && ctx.wasm && typeof ctx.wasm.cropRectPng === "function") {
+    const info = (item.report && item.report.image_info) || {};
+    pixelCrop = toPixelCropRect(normCrop, info.width || 0, info.height || 0);
+    if (pixelCrop) {
+      try {
+        bytes = ctx.wasm.cropRectPng(bytes, pixelCrop.x, pixelCrop.y, pixelCrop.width, pixelCrop.height);
+        mime = "image/png";
+      } catch {
+        pixelCrop = null;
+      }
+    }
+  }
+  const uploadMode = hasRectified ? "poster" : mode;
   form.append("image", new Blob([bytes], { type: mime }), "image");
-  form.append("mode", mode);
+  form.append("mode", uploadMode);
   if (wantHotspots) form.append("hotspots", "1");
   const res = await fetch("/api/visual-check", {
     method: "POST",
@@ -1197,7 +1320,7 @@ async function callNativeVisualCheck(item, mode, wantHotspots, signal) {
     );
   }
   const vc = payload.visual_clue;
-  const posterMode = vc.scan_mode === "printed-poster";
+  const posterMode = vc.scan_mode === "printed-poster" || hasRectified;
   const tier = vc.requested_tier === "deep" ? "deep" : "standard";
   const hotspotRaw = vc.hotspot || null;
   const heatmapDataUrl =
@@ -1230,7 +1353,8 @@ async function callNativeVisualCheck(item, mode, wantHotspots, signal) {
   const bench = vc.benchmark_summary || {};
   return {
     tier,
-    mode: vc.scan_mode || (posterMode ? "poster" : mode),
+    mode: posterMode ? "poster" : vc.scan_mode || mode,
+    scanMode: posterMode ? "printed-poster" : "standard",
     modelLabel: vc.model_label || "",
     revision: vc.revision || "",
     license: vc.license || "CC-BY-NC-4.0",
@@ -1252,12 +1376,32 @@ async function callNativeVisualCheck(item, mode, wantHotspots, signal) {
     limitations: Array.isArray(vc.limitations) ? vc.limitations : LIMITATIONS[posterMode ? "poster" : tier],
     caveats: Array.isArray(vc.caveats) ? vc.caveats : [],
     hotspot,
+    croppedRegion:
+      normCrop && pixelCrop
+        ? {
+            rect: normCrop,
+            pixelRect: pixelCrop,
+            source: (scanOpts && scanOpts.cropSource) || "manual-crop",
+          }
+        : null,
+    descreened: Boolean(posterMode && scanOpts && scanOpts.descreen),
+    multiCrop: null,
   };
 }
 
-async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress) {
+async function runBrowserScan(ctx, item, mode, wantHotspots, scanOpts, signal, onProgress) {
+  const rectifiedBytes =
+    scanOpts &&
+    scanOpts.rectifiedBytes instanceof Uint8Array &&
+    scanOpts.rectifiedBytes.length > 0
+      ? scanOpts.rectifiedBytes
+      : null;
+  const normCrop =
+    !rectifiedBytes && scanOpts && scanOpts.cropRect
+      ? normalizeCropRect(scanOpts.cropRect)
+      : null;
   const tier = mode === "deep" ? "deep" : "standard";
-  const posterMode = mode === "poster";
+  const posterMode = mode === "poster" || mode === "printed-poster" || Boolean(rectifiedBytes);
   const modelSpecs = tier === "deep" ? [MODEL_VIT, MODEL_SIG] : [MODEL_VIT];
   const weights = tier === "deep"
     ? modelSpecs.map((m) => (posterMode ? m.posterWeight : m.weight))
@@ -1279,17 +1423,51 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress)
   }
   if (signal.aborted) throw abortError();
 
-  onProgress({ phase: "initializing", percent: 86, detail: "Decoding image pixels locally…" });
-  const decoded = await decodeImageRgba(item.bytes, item.report?.image_info?.mime);
+  // Never mutate item.bytes — rectifiedBytes is a separate PNG copy when provided.
+  const effectiveBytes = rectifiedBytes || item.bytes;
+  const effectiveMime = rectifiedBytes ? "image/png" : item.report?.image_info?.mime;
+
+  onProgress({
+    phase: "initializing",
+    percent: 86,
+    detail: rectifiedBytes
+      ? "Decoding straightened poster locally…"
+      : normCrop
+        ? "Decoding cropped screenshot region locally…"
+        : "Decoding image pixels locally…",
+  });
+  const decodedFull = await decodeImageRgba(effectiveBytes, effectiveMime);
   if (signal.aborted) throw abortError();
+
+  let pixelCrop = null;
+  let activeDecoded = decodedFull;
+  if (normCrop) {
+    pixelCrop = toPixelCropRect(normCrop, decodedFull.width, decodedFull.height);
+    if (pixelCrop) {
+      const croppedRgba = cropRgba(
+        decodedFull.rgba,
+        decodedFull.width,
+        decodedFull.height,
+        pixelCrop.x,
+        pixelCrop.y,
+        pixelCrop.width,
+        pixelCrop.height,
+      );
+      activeDecoded = {
+        width: pixelCrop.width,
+        height: pixelCrop.height,
+        rgba: croppedRgba,
+      };
+    }
+  }
 
   // Prefer Blood Wasm visual preprocessing export (exact Pillow-parity bicubic 440->384 NCHW)
   // when present; otherwise use the pure-JS fallback.
   const wasmMode = posterMode ? 2 : tier === "deep" ? 1 : 0;
   let wasmPlan = null;
-  if (ctx.wasm && typeof ctx.wasm.visualPlanJson === "function") {
+  if (!pixelCrop && ctx.wasm && typeof ctx.wasm.visualPlanJson === "function") {
     try {
-      wasmPlan = ctx.wasm.visualPlanJson(item.bytes, wasmMode);
+      wasmPlan = ctx.wasm.visualPlanJson(effectiveBytes, wasmMode);
     } catch {
       wasmPlan = null;
     }
@@ -1297,7 +1475,15 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress)
   let tensorData = null;
   if (ctx.wasm && typeof ctx.wasm.visualPreprocessF32 === "function") {
     try {
-      const maybe = ctx.wasm.visualPreprocessF32(item.bytes, 0, 0, 0, 0);
+      const maybe = pixelCrop
+        ? ctx.wasm.visualPreprocessF32(
+            effectiveBytes,
+            pixelCrop.x,
+            pixelCrop.y,
+            pixelCrop.width,
+            pixelCrop.height,
+          )
+        : ctx.wasm.visualPreprocessF32(effectiveBytes, 0, 0, 0, 0);
       if (maybe && maybe.length === TENSOR_LEN) tensorData = maybe;
     } catch {
       tensorData = null;
@@ -1305,7 +1491,7 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress)
   }
   if (!tensorData) {
     onProgress({ phase: "initializing", percent: 88, detail: "Running bicubic 440→384 preprocessing…" });
-    tensorData = preprocessRgbaToNchw(decoded.rgba, decoded.width, decoded.height);
+    tensorData = preprocessRgbaToNchw(activeDecoded.rgba, activeDecoded.width, activeDecoded.height);
   }
   if (signal.aborted) throw abortError();
 
@@ -1314,6 +1500,7 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress)
   let vitGlobalLogit = null;
   let siglipGlobalLogit = null;
   const vitPatchLogits = [];
+  const vitPatchEntries = [];
   let posterCenterLogit = null;
   const posterTileLogits = [];
 
@@ -1334,28 +1521,59 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress)
   }
 
   // Run additional Blood-planned views (multi-crop native 440px patches or poster views)
-  // through Blood Wasm preprocessing + ViT-384 when available.
-  if (wasmPlan && Array.isArray(wasmPlan.views) && ctx.wasm && typeof ctx.wasm.visualPreprocessF32 === "function") {
-    const extraViews = wasmPlan.views.filter((v) => v && v.kind && v.kind !== "whole");
-    for (let vi = 0; vi < extraViews.length; vi += 1) {
-      if (signal.aborted) throw abortError();
-      const view = extraViews[vi];
-      onProgress({
-        phase: "inferring",
-        percent: Math.min(97, 94 + Math.round(((vi + 1) / Math.max(1, extraViews.length)) * 3)),
-        detail: `Scoring ${view.kind.replace(/_/g, " ")} view ${vi + 1}/${extraViews.length}…`,
-      });
-      try {
-        const subTensor = ctx.wasm.visualPreprocessF32(item.bytes, view.x, view.y, view.w, view.h);
-        if (subTensor && subTensor.length === TENSOR_LEN) {
-          const subRun = await runOrtModel(MODEL_VIT, modelBytesList[0], subTensor, signal, () => {});
-          if (view.kind === "patch") vitPatchLogits.push(subRun.rawLogit);
-          else if (view.kind === "poster_center") posterCenterLogit = subRun.rawLogit;
-          else if (view.kind === "poster_tile") posterTileLogits.push(subRun.rawLogit);
-        }
-      } catch {
-        // Ignore single sub-view failure; global view already succeeded.
+  // through Blood Wasm preprocessing + ViT-384 when available (or JS fallback for cropped regions).
+  let extraViews = [];
+  if (wasmPlan && Array.isArray(wasmPlan.views)) {
+    extraViews = wasmPlan.views.filter((v) => v && v.kind && v.kind !== "whole");
+  } else if (!posterMode) {
+    extraViews = planFallbackNativePatches(activeDecoded.width, activeDecoded.height);
+  }
+
+  for (let vi = 0; vi < extraViews.length; vi += 1) {
+    if (signal.aborted) throw abortError();
+    const view = extraViews[vi];
+    onProgress({
+      phase: "inferring",
+      percent: Math.min(97, 94 + Math.round(((vi + 1) / Math.max(1, extraViews.length)) * 3)),
+      detail: `Scoring ${String(view.kind).replace(/_/g, " ")} view ${vi + 1}/${extraViews.length}…`,
+    });
+    try {
+      let subTensor = null;
+      if (ctx.wasm && typeof ctx.wasm.visualPreprocessF32 === "function") {
+        const offX = pixelCrop ? pixelCrop.x + view.x : view.x;
+        const offY = pixelCrop ? pixelCrop.y + view.y : view.y;
+        const maybe = ctx.wasm.visualPreprocessF32(effectiveBytes, offX, offY, view.w, view.h);
+        if (maybe && maybe.length === TENSOR_LEN) subTensor = maybe;
       }
+      if (!subTensor) {
+        const subCrop = cropRgba(
+          activeDecoded.rgba,
+          activeDecoded.width,
+          activeDecoded.height,
+          view.x,
+          view.y,
+          view.w,
+          view.h,
+        );
+        subTensor = preprocessRgbaToNchw(subCrop, view.w, view.h);
+      }
+      if (subTensor && subTensor.length === TENSOR_LEN) {
+        const subRun = await runOrtModel(MODEL_VIT, modelBytesList[0], subTensor, signal, () => {});
+        if (view.kind === "patch") {
+          vitPatchLogits.push(subRun.rawLogit);
+          vitPatchEntries.push({
+            rawLogit: subRun.rawLogit,
+            score: scoreFromLogit(subRun.rawLogit, MODEL_VIT),
+            rect: { x: view.x, y: view.y, width: view.w, height: view.h },
+          });
+        } else if (view.kind === "poster_center") {
+          posterCenterLogit = subRun.rawLogit;
+        } else if (view.kind === "poster_tile") {
+          posterTileLogits.push(subRun.rawLogit);
+        }
+      }
+    } catch {
+      // Ignore single sub-view failure; global view already succeeded.
     }
   }
 
@@ -1368,7 +1586,7 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress)
       ortMod,
       modelBytesList[0],
       MODEL_VIT,
-      decoded,
+      activeDecoded,
       signal,
       onProgress,
       backend,
@@ -1388,8 +1606,8 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress)
     try {
       const scoreReq = {
         mode: wasmMode,
-        width: decoded.width,
-        height: decoded.height,
+        width: activeDecoded.width,
+        height: activeDecoded.height,
         vit_global_logit: vitGlobalLogit,
         vit_patch_logits: vitPatchLogits,
         siglip_global_logit: siglipGlobalLogit,
@@ -1408,11 +1626,41 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress)
       // Keep JS-computed finalScore fallback.
     }
   }
+
+  // Compute multi-crop summary & localized peak clue (non-overriding partial-edit screening clue).
+  let multiCrop = null;
+  if (vitPatchEntries.length > 0) {
+    const globalScore = modelEntries[0].score;
+    const patchScores = vitPatchEntries.map((p) => p.score);
+    let bestPatch = vitPatchEntries[0];
+    for (let i = 1; i < vitPatchEntries.length; i += 1) {
+      if (vitPatchEntries[i].score > bestPatch.score) bestPatch = vitPatchEntries[i];
+    }
+    const nativeMaxScore = bestPatch.score;
+    const nativeMedianScore = medianValue(patchScores);
+    const moderateMin = posterMode ? THRESHOLDS.poster.moderateMin : THRESHOLDS.standard.moderateMin;
+    const localizedPeak =
+      finalScore < moderateMin &&
+      nativeMaxScore >= LOCALIZED_PEAK_MIN_SCORE &&
+      nativeMaxScore - globalScore >= LOCALIZED_PEAK_MIN_DELTA
+        ? { score: nativeMaxScore, rect: bestPatch.rect }
+        : null;
+    multiCrop = {
+      viewCount: 1 + vitPatchEntries.length,
+      patchCount: vitPatchEntries.length,
+      globalScore,
+      nativeMedianScore,
+      nativeMaxScore,
+      ...(localizedPeak ? { localizedPeak } : {}),
+    };
+  }
+
   onProgress({ phase: "inferring", percent: 100, detail: "Visual AI scan complete." });
 
   return buildResult({
     tier,
-    mode,
+    mode: posterMode ? "poster" : mode,
+    posterMode,
     modelSpecs,
     modelEntries,
     score: finalScore,
@@ -1426,6 +1674,16 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress)
       ...(posterMode ? [PRINT_POSTER_ANALOG_HOLE_CAVEAT] : []),
     ],
     hotspot,
+    croppedRegion:
+      normCrop && pixelCrop
+        ? {
+            rect: normCrop,
+            pixelRect: pixelCrop,
+            source: (scanOpts && scanOpts.cropSource) || "manual-crop",
+          }
+        : null,
+    descreened: Boolean(posterMode && scanOpts && scanOpts.descreen),
+    multiCrop,
   });
 }
 
@@ -1492,7 +1750,10 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
       type: "button",
       class: "button-primary",
       id: compact ? "visual-compact-run-btn" : "visual-run-btn",
-      onClick: () => void triggerVisualScan(ctx, item, modeSelect.value, false),
+      onClick: () => {
+        if (typeof options.onRun === "function") options.onRun();
+        else void triggerVisualScan(ctx, item, modeSelect.value, false, st.lastScanOpts);
+      },
     },
     icon("shield"),
     "Run Visual AI Scan",
@@ -1506,7 +1767,8 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
       onClick: () => {
         modeSelect.value = "deep";
         st.selectedMode = "deep";
-        void triggerVisualScan(ctx, item, "deep", false);
+        if (typeof options.onRunDeep === "function") options.onRunDeep();
+        else void triggerVisualScan(ctx, item, "deep", false, st.lastScanOpts);
       },
     },
     "Deep Scan (2 models · +65 MB)",
@@ -1519,7 +1781,7 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
       id: compact ? "visual-compact-hotspot-btn" : "visual-hotspot-btn",
       onClick: () => {
         const mode = modeSelect.value === "deep" ? "standard" : modeSelect.value;
-        void triggerVisualScan(ctx, item, mode, true);
+        void triggerVisualScan(ctx, item, mode, true, st.lastScanOpts);
       },
     },
     "3×3 Hotspot Heatmap",
@@ -1724,6 +1986,7 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
         ? `Measured corpus: ${bench.corpusSize} public images · AI recall ${formatPercent(bench.aiRecall)} · non-AI false positive rate ${formatPercent(bench.nonAiFpr)}${bench.rocAuc !== null && bench.rocAuc !== undefined ? ` · ROC-AUC ${Number(bench.rocAuc).toFixed(3)}` : ""} · evaluated ${bench.evaluatedAt || "unknown"}`
         : "Benchmark summary unavailable.";
 
+    const localizedPeak = result.multiCrop && result.multiCrop.localizedPeak ? result.multiCrop.localizedPeak : null;
     resultHost.append(
       h(
         "div",
@@ -1737,6 +2000,28 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
             h("span", { class: "visual-verdict-badge", dataset: { tone: result.bandKey } }, result.verdictLabel),
             isDeep ? h("span", { class: "visual-mode-badge" }, "Deep Scan (2 models)") : null,
             posterMode ? h("span", { class: "visual-mode-badge" }, "Printed poster scan") : null,
+            posterMode && result.descreened
+              ? h("span", { class: "visual-mode-badge visual-mode-badge-subtle" }, "Halftone de-screened")
+              : null,
+            !posterMode && result.croppedRegion
+              ? h(
+                  "span",
+                  { class: "visual-mode-badge" },
+                  result.croppedRegion.source === "auto-screenshot"
+                    ? "Screenshot auto-cropped"
+                    : "Cropped region scanned",
+                )
+              : null,
+            !compact && result.multiCrop
+              ? h(
+                  "span",
+                  { class: "visual-mode-badge visual-mode-badge-subtle" },
+                  `${result.multiCrop.viewCount} views · 1:1 patches`,
+                )
+              : null,
+            localizedPeak
+              ? h("span", { class: "visual-mode-badge visual-mode-badge-caution" }, "Localized peak")
+              : null,
           ),
           h(
             "span",
@@ -1745,6 +2030,19 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
           ),
         ),
         h("p", { class: "visual-result-summary" }, result.summary),
+        localizedPeak
+          ? h(
+              "p",
+              { class: "visual-localized-note", role: "note" },
+              compact
+                ? "Part of this picture looks much more AI-like than the rest — it could be a collage, pasted cutout, or partial edit. Take a closer look."
+                : [
+                    "Localized AI-like region detected in a native 1:1 patch (index ",
+                    h("code", {}, Number(localizedPeak.score).toFixed(2)),
+                    ") — possible collage, pasted inset, or partial edit. Inspect closely.",
+                  ],
+            )
+          : null,
         h(
           "p",
           { class: "small muted" },
@@ -1862,7 +2160,13 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
               class: "button button-small",
               id: "visual-server-fallback-btn",
               onClick: () =>
-                void triggerServerVisualScan(ctx, item, st.selectedMode || "standard", Boolean(st.lastWantHotspots)),
+                void triggerServerVisualScan(
+                  ctx,
+                  item,
+                  st.selectedMode || "standard",
+                  Boolean(st.lastWantHotspots),
+                  st.lastScanOpts,
+                ),
             },
             "Upload image to server ONNX instead",
           ),

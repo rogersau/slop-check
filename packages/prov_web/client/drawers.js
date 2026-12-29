@@ -8,6 +8,7 @@ import {
   formatBytes,
 } from "./dom.js";
 import { icon } from "./icons.js";
+import { triggerVisualScan } from "./visual-model.js";
 
 const activeDialogs = [];
 
@@ -204,6 +205,27 @@ export function openPosterDrawer(ctx, item) {
   const previewStatus = h("p", { class: "inline-status", id: "poster-preview-status", role: "status" });
   const previewImg = h("img", { id: "poster-preview", class: "drawer-preview-img", alt: "Rectified poster preview", hidden: true });
   const descreenCheckbox = h("input", { type: "checkbox", id: "poster-descreen", onChange: () => schedulePreview() });
+  const scanAiBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "button-primary",
+      id: "poster-scan-ai-btn",
+      disabled: true,
+      onClick: () => {
+        if (!rectifiedBytes) return;
+        const bytesCopy = rectifiedBytes.slice();
+        const descreen = Boolean(descreenCheckbox.checked);
+        close();
+        void triggerVisualScan(ctx, item, "poster", false, {
+          rectifiedBytes: bytesCopy,
+          descreen,
+        });
+      },
+    },
+    icon("shield"),
+    "Scan straightened poster with AI",
+  );
   const downloadBtn = h(
     "button",
     {
@@ -222,7 +244,7 @@ export function openPosterDrawer(ctx, item) {
     "button",
     {
       type: "button",
-      class: "button-primary",
+      class: "button",
       id: "poster-inspect-btn",
       disabled: true,
       onClick: async () => {
@@ -232,7 +254,7 @@ export function openPosterDrawer(ctx, item) {
         await ctx.addBytes(bytesCopy, "Rectified poster", "rectified", { mime: "image/png" });
       },
     },
-    "Inspect Rectified Image",
+    "Open as separate image",
   );
 
   const dialog = openDialog({
@@ -347,6 +369,7 @@ export function openPosterDrawer(ctx, item) {
     if (!validQuad(quad)) {
       previewStatus.textContent = "Selected quad is too small or crosses over — spread the corner handles around the artwork.";
       previewStatus.dataset.tone = "error";
+      scanAiBtn.disabled = true;
       downloadBtn.disabled = true;
       inspectBtn.disabled = true;
       rectifiedBytes = null;
@@ -368,6 +391,7 @@ export function openPosterDrawer(ctx, item) {
       previewUrl = blobUrlFromBytes(png, "image/png");
       previewImg.src = previewUrl;
       previewImg.hidden = false;
+      scanAiBtn.disabled = false;
       downloadBtn.disabled = false;
       inspectBtn.disabled = false;
       previewStatus.textContent = `Rectified PNG ready · ${formatBytes(png.length)} · ${descreenCheckbox.checked ? "FFT de-screen enabled" : "no de-screen"}.`;
@@ -375,6 +399,7 @@ export function openPosterDrawer(ctx, item) {
     } catch (err) {
       if (destroyed) return;
       rectifiedBytes = null;
+      scanAiBtn.disabled = true;
       downloadBtn.disabled = true;
       inspectBtn.disabled = true;
       previewStatus.textContent = err && err.message ? err.message : "Rectification failed for those corners.";
@@ -436,7 +461,7 @@ export function openPosterDrawer(ctx, item) {
       previewImg,
       previewStatus,
     ),
-    h("div", { class: "drawer-actions" }, downloadBtn, inspectBtn),
+    h("div", { class: "drawer-actions" }, scanAiBtn, downloadBtn, inspectBtn),
   );
 
   loadImageElement(item)
@@ -512,6 +537,7 @@ export function openScreenshotDrawer(ctx, item) {
   let destroyed = false;
   let rect = { ...CROP_PRESETS.center };
   let autoRect = null;
+  let activePreset = "center";
   let croppedBytes = null;
   let previewUrl = null;
   let imageCleanup = null;
@@ -528,6 +554,31 @@ export function openScreenshotDrawer(ctx, item) {
   );
   const previewStatus = h("p", { class: "inline-status", id: "crop-preview-status", role: "status" });
   const previewImg = h("img", { id: "crop-preview", class: "drawer-preview-img", alt: "Cropped screenshot preview", hidden: true });
+  const scanAiBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "button-primary",
+      id: "crop-scan-ai-btn",
+      disabled: true,
+      onClick: () => {
+        const cropRect = {
+          x: rect.x,
+          y: rect.y,
+          width: rect.width,
+          height: rect.height,
+        };
+        const cropSource = activePreset === "auto" ? "auto-screenshot" : "manual-crop";
+        close();
+        void triggerVisualScan(ctx, item, "standard", false, {
+          cropRect,
+          cropSource,
+        });
+      },
+    },
+    icon("shield"),
+    "Scan cropped image with AI",
+  );
   const downloadBtn = h(
     "button",
     {
@@ -546,7 +597,7 @@ export function openScreenshotDrawer(ctx, item) {
     "button",
     {
       type: "button",
-      class: "button-primary",
+      class: "button",
       id: "crop-inspect-btn",
       disabled: true,
       onClick: async () => {
@@ -556,7 +607,7 @@ export function openScreenshotDrawer(ctx, item) {
         await ctx.addBytes(copy, "Cropped screenshot", "crop", { mime: "image/png" });
       },
     },
-    "Inspect Cropped Image",
+    "Open as separate image",
   );
 
   const dialog = openDialog({
@@ -663,6 +714,7 @@ export function openScreenshotDrawer(ctx, item) {
     else if (edge === "top") top = clamp(value, 0, bottom - MIN_CROP_SPAN);
     else if (edge === "bottom") bottom = clamp(value, top + MIN_CROP_SPAN, 1);
     rect = normalizeRect({ x: left, y: top, width: right - left, height: bottom - top });
+    activePreset = "custom";
     renderOverlay();
     schedulePreview();
   }
@@ -729,6 +781,7 @@ export function openScreenshotDrawer(ctx, item) {
       previewUrl = blobUrlFromBytes(png, "image/png");
       previewImg.src = previewUrl;
       previewImg.hidden = false;
+      scanAiBtn.disabled = false;
       downloadBtn.disabled = false;
       inspectBtn.disabled = false;
       previewStatus.textContent = `Cropped PNG ready · ${px.w}×${px.h} px at (${px.x}, ${px.y}) · ${formatBytes(png.length)}.`;
@@ -736,6 +789,7 @@ export function openScreenshotDrawer(ctx, item) {
     } catch (err) {
       if (destroyed) return;
       croppedBytes = null;
+      scanAiBtn.disabled = true;
       downloadBtn.disabled = true;
       inspectBtn.disabled = true;
       previewStatus.textContent = err && err.message ? err.message : "Crop failed for this rectangle.";
@@ -746,8 +800,13 @@ export function openScreenshotDrawer(ctx, item) {
   const schedulePreview = debounce(runPreview, 120);
 
   function applyPreset(name) {
-    if (name === "auto" && autoRect) rect = normalizeRect({ ...autoRect });
-    else if (CROP_PRESETS[name]) rect = normalizeRect({ ...CROP_PRESETS[name] });
+    if (name === "auto" && autoRect) {
+      rect = normalizeRect({ ...autoRect });
+      activePreset = "auto";
+    } else if (CROP_PRESETS[name]) {
+      rect = normalizeRect({ ...CROP_PRESETS[name] });
+      activePreset = name;
+    }
     renderOverlay();
     schedulePreview.flush();
   }
@@ -781,7 +840,7 @@ export function openScreenshotDrawer(ctx, item) {
       previewImg,
       previewStatus,
     ),
-    h("div", { class: "drawer-actions" }, downloadBtn, inspectBtn),
+    h("div", { class: "drawer-actions" }, scanAiBtn, downloadBtn, inspectBtn),
   );
 
   loadImageElement(item)
@@ -815,6 +874,7 @@ export function openScreenshotDrawer(ctx, item) {
         height: Number(result.crop_rect.height) || 1,
       };
       rect = normalizeRect({ ...autoRect });
+      activePreset = "auto";
       detectionStatus.textContent = `Screenshot chrome detected (${result.kind || "crop"}) · confidence ${Number(result.confidence || 0).toFixed(2)} · removes ${(Number(result.removed_area_fraction || 0) * 100).toFixed(1)}% area. ${result.summary || ""}`;
       detectionStatus.dataset.tone = "ok";
     } else {

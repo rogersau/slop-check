@@ -1,5 +1,6 @@
 import {
   h,
+  svg,
   clear,
   formatBytes,
   formatNumber,
@@ -35,6 +36,146 @@ const AI_TOOL_RE =
   /midjourney|dall[- ]?e|stable\s*diffusion|comfyui|automatic1111|invokeai|novelai|firefly|imagen|flux|ideogram|leonardo|krea|recraft|sora|runway|bing image|copilot|chatgpt|openai|gemini|grok|aurora/i;
 const EDIT_TOOL_RE =
   /photoshop|lightroom|gimp|affinity|pixelmator|capture\s*one|darktable|snapseed|canva|figma|illustrator|apple photos|preview|procreate|paint|krita|davinci/i;
+
+const FINDINGS_PER_PAGE = 20;
+
+const C2PA_ACTION_LABELS = {
+  "c2pa.created": "Image created",
+  "c2pa.opened": "Existing image opened",
+  "c2pa.edited": "Content edited",
+  "c2pa.cropped": "Image cropped",
+  "c2pa.resized": "Image resized",
+  "c2pa.resized.proportional": "Image resized proportionally",
+  "c2pa.orientation": "Orientation changed",
+  "c2pa.converted": "File format converted",
+  "c2pa.repackaged": "File container changed",
+  "c2pa.transcoded": "Image encoding changed",
+  "c2pa.placed": "Source material added",
+  "c2pa.removed": "Source material removed",
+  "c2pa.deleted": "Content removed",
+  "c2pa.drawing": "Drawing tools used",
+  "c2pa.addedText": "Text added",
+  "c2pa.adjustedColor": "Colour adjusted",
+  "c2pa.color_adjustments": "Colour adjusted",
+  "c2pa.filtered": "Appearance filter applied",
+  "c2pa.enhanced": "Image enhanced",
+  "c2pa.edited.metadata": "File metadata edited",
+  "c2pa.published": "Image published",
+  "c2pa.redacted": "An earlier assertion redacted",
+  "c2pa.watermarked": "Watermark insertion declared",
+  "c2pa.watermarked.bound": "Watermark insertion declared",
+  "c2pa.watermarked.unbound": "Watermark insertion declared",
+};
+
+const CONTAINER_KIND_META = {
+  header: { label: "Header", order: 0 },
+  metadata: { label: "Metadata", order: 1 },
+  credentials: { label: "Credentials / C2PA", order: 2 },
+  image: { label: "Image data", order: 3 },
+  marker: { label: "Markers", order: 4 },
+  trailer: { label: "Trailer", order: 5 },
+  unknown: { label: "Other", order: 6 },
+};
+
+const smartFlowCache = new WeakMap();
+
+function getSmartFlowState(item) {
+  let st = smartFlowCache.get(item);
+  if (!st) {
+    st = {
+      screenshotChecked: false,
+      screenshotCrop: null,
+      posterChecked: false,
+      posterQuad: null,
+    };
+    smartFlowCache.set(item, st);
+  }
+  return st;
+}
+
+function extractCaptureContext(report) {
+  const layers = Array.isArray(report?.signal_fusion?.layers) ? report.signal_fusion.layers : [];
+  const pixelLayer = layers.find((l) => l && l.id === "PixelForensics");
+  const detailRows = Array.isArray(pixelLayer?.detail_rows) ? pixelLayer.detail_rows : [];
+  const mediumRow = detailRows.find((r) => r && r.label === "Capture medium");
+  const clues = Array.isArray(report?.forensic_context?.delivery_clues)
+    ? report.forensic_context.delivery_clues
+    : [];
+
+  let recapture = null;
+  let screenshotHint = false;
+
+  if (mediumRow) {
+    const tech = String(mediumRow.tech || "");
+    const status = String(mediumRow.status || "");
+    if (/recapture/i.test(tech) || /print|screen/i.test(status)) {
+      const isLikelyPrint = /likely print/i.test(status);
+      const surface = /screen/i.test(tech) || /screen/i.test(status)
+        ? /print/i.test(status)
+          ? "ambiguous-print-or-screen"
+          : "likely-screen"
+        : /print/i.test(tech) || /print/i.test(status)
+          ? "likely-print"
+          : "ambiguous-print-or-screen";
+      recapture = {
+        likelihoodTier: isLikelyPrint ? "likely-print-recapture" : "possible-print-or-screen",
+        surfaceClassification: surface,
+        note: mediumRow.note || "",
+      };
+    } else if (/screenshot|letterbox/i.test(tech) || /ui bars|screenshot/i.test(status)) {
+      screenshotHint = true;
+    }
+  }
+
+  if (!recapture) {
+    const pfIndicators = Array.isArray(report?.pixel_forensics?.indicators)
+      ? report.pixel_forensics.indicators
+      : [];
+    const rcInd = pfIndicators.find(
+      (ind) => ind && /recapture|halftone/i.test(String(ind.id || "")) && ind.status === "Elevated",
+    );
+    if (rcInd) {
+      recapture = {
+        likelihoodTier: "possible-print-or-screen",
+        surfaceClassification: "likely-print",
+        note: rcInd.summary || "",
+      };
+    }
+  }
+
+  if (clues.some((c) => c && (c.id === "retina-screenshot" || c.id === "screenshot"))) {
+    screenshotHint = true;
+  }
+
+  return { recapture, screenshotHint, deliveryClues: clues };
+}
+
+function isRemoteEnabled(capabilities) {
+  if (!capabilities || typeof capabilities !== "object") return false;
+  if (capabilities.remote_enabled === true) return true;
+  if (Array.isArray(capabilities.providers) && capabilities.providers.some((p) => p && p.available)) {
+    return true;
+  }
+  return false;
+}
+
+function buildVerdictCardSvg(ctx, item) {
+  const visualResult = getVisualScanState(item).result;
+  if (visualResult && ctx && ctx.wasm && typeof ctx.wasm.verdictCardSvgWithVisual === "function") {
+    try {
+      const visualPayload = {
+        verdict_label: visualResult.verdictLabel || "",
+        band_key: visualResult.bandKey || "",
+        score: Number(visualResult.score) || 0,
+        model_label: visualResult.modelLabel || "",
+      };
+      return ctx.wasm.verdictCardSvgWithVisual(item.bytes, visualPayload);
+    } catch {
+      // Fall back cleanly to standard verdict card SVG.
+    }
+  }
+  return ctx.wasm.verdictCardSvg(item.bytes);
+}
 
 const SIMPLE_LAYER_META = {
   ProvenanceWatermarks: { title: "Digital signature & watermarks", kebab: "provenance-watermarks" },
@@ -178,31 +319,42 @@ function deriveEvidenceMeta(report, visualResult) {
 
   // Reflect completed Layer 4 Visual AI result when no higher-priority C2PA proof exists
   if (visualResult && kind === "NoSignals") {
+    const isPoster = visualResult.mode === "poster" || visualResult.scanMode === "printed-poster";
     if (visualResult.bandKey === "strong_ai_clue") {
-      title = "Visual AI patterns spotted";
-      detail = "No digital labels were found, but our on-device visual scan saw strong AI patterns. Still a clue, not proof.";
-      pillLabel = "Visual AI clue";
+      title = isPoster ? "Visual AI patterns spotted (poster scan)" : "Visual AI patterns spotted";
+      detail = isPoster
+        ? "No digital labels were found, and the straightened printed-poster scan saw strong AI patterns. Accuracy is lower on photographed prints than on original digital files — treat as a screening clue, not proof."
+        : "No digital labels were found, but our on-device visual scan saw strong AI patterns. Still a clue, not proof.";
+      pillLabel = isPoster ? "Visual AI clue · Poster scan" : "Visual AI clue";
       strength = "limited";
       tone = "ai";
-      nextStep = "Treat as a strong visual lead — check the source or run Deep Scan for a second opinion.";
+      nextStep = isPoster
+        ? "Screening clue on photographed print — look for the original digital source if it matters."
+        : "Treat as a strong visual lead — check the source or run Deep Scan for a second opinion.";
     } else if (visualResult.bandKey === "moderate_ai_clue") {
-      title = "Possible visual AI clues";
-      detail = "No digital labels were found; our on-device visual scan saw moderate synthetic patterns. Heuristic clue, not proof.";
-      pillLabel = "Visual AI clue";
+      title = isPoster ? "Possible visual AI clues (poster scan)" : "Possible visual AI clues";
+      detail = isPoster
+        ? "No digital labels were found; the straightened printed-poster scan saw moderate synthetic patterns. Accuracy is lower on photographed prints — heuristic clue, not proof."
+        : "No digital labels were found; our on-device visual scan saw moderate synthetic patterns. Heuristic clue, not proof.";
+      pillLabel = isPoster ? "Visual AI clue · Poster scan" : "Visual AI clue";
       strength = "limited";
       tone = "caution";
-      nextStep = "Check the source and inspect with the 6-point Spot AI Guide below.";
+      nextStep = "Check the source, run Deep Scan for a second opinion, or use the 6-point Spot AI Guide below.";
     } else if (visualResult.bandKey === "inconclusive") {
       title = "No clear answer from the checks we ran";
-      detail = "No digital labels were found, and our visual scan landed in the overlap band where real photos and AI images look similar.";
-      pillLabel = "Inconclusive visual scan";
+      detail = isPoster
+        ? "No digital labels were found, and the straightened poster scan landed in the wide overlap band where photographed real and AI prints look similar."
+        : "No digital labels were found, and our visual scan landed in the overlap band where real photos and AI images look similar.";
+      pillLabel = isPoster ? "Inconclusive · Poster scan" : "Inconclusive visual scan";
       strength = "none";
       tone = "neutral";
-      nextStep = "Use the 6-point Spot AI Guide below or verify where the image came from.";
+      nextStep = "Try Deep Scan (2 models) for a second opinion or use the 6-point Spot AI Guide below.";
     } else {
       title = "No AI labels or strong visual clues found";
-      detail = "Neither the file details nor our on-device visual scan found strong AI clues. Still not proof a human made it.";
-      pillLabel = "No AI clues found";
+      detail = isPoster
+        ? "No digital labels or strong visual AI clues were found in the straightened poster. Accuracy is lower on photographed prints and never proves human authorship."
+        : "Neither the file details nor our on-device visual scan found strong AI clues. Still not proof a human made it.";
+      pillLabel = isPoster ? "No AI clues · Poster scan" : "No AI clues found";
       strength = "none";
       tone = "neutral";
       nextStep = "Treat as unknown, not proof of human authorship. Verify the original source if it matters.";
@@ -490,8 +642,8 @@ function buildPlainSummaryText(report, visualResult) {
 }
 
 async function exportVerdictPng(ctx, item) {
-  const svg = ctx.wasm.verdictCardSvg(item.bytes);
-  const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
+  const svgMarkup = buildVerdictCardSvg(ctx, item);
+  const blob = new Blob([svgMarkup], { type: "image/svg+xml;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   try {
     const img = new Image();
@@ -803,8 +955,83 @@ function renderFingerprintCard(report) {
   );
 }
 
-function renderCameraStory(report) {
+function renderCameraStory(report, options = {}) {
   const cam = report.camera_story || {};
+  const compact = Boolean(options && options.compact);
+  const onOpenPrivacy = options && typeof options.onOpenPrivacy === "function" ? options.onOpenPrivacy : null;
+  if (compact) {
+    if (!cam.has_camera_story) return null;
+    const headingId = `camera-story-compact-${Math.random().toString(36).slice(2, 8)}`;
+    const pills = Array.isArray(cam.pills) ? cam.pills : [];
+    const compactSummary =
+      pills.length > 0
+        ? pills.map((p) => p.value).filter(Boolean).join(" · ")
+        : cam.subtitle || "Camera EXIF details are stored in this file.";
+    const cues = Array.isArray(cam.consistency_cues) ? cam.consistency_cues : [];
+    const cameraIcon = svg(
+      "svg",
+      {
+        viewBox: "0 0 24 24",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.9",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+        "aria-hidden": "true",
+        class: "camera-story-icon",
+      },
+      svg("path", { d: "M4 8.5A2.5 2.5 0 0 1 6.5 6h2.1l1.3-2h4.2l1.3 2h2.1A2.5 2.5 0 0 1 20 8.5v9A2.5 2.5 0 0 1 17.5 20h-11A2.5 2.5 0 0 1 4 17.5v-9Z" }),
+      svg("circle", { cx: "12", cy: "13", r: "3.4" }),
+    );
+    return h(
+      "section",
+      { class: "camera-story-card camera-story-card-compact", "aria-labelledby": headingId },
+      h(
+        "div",
+        { class: "camera-story-compact-main" },
+        h("span", { class: "camera-story-icon-wrap", "aria-hidden": "true" }, cameraIcon),
+        h(
+          "div",
+          { class: "camera-story-compact-copy" },
+          h("span", { class: "camera-story-eyebrow" }, "Editable camera metadata — not proof"),
+          h("h4", { id: headingId, class: "camera-story-compact-title" }, cam.title || "Camera story"),
+          h("p", { class: "camera-story-compact-summary" }, compactSummary),
+          cues.length > 0
+            ? h(
+                "ul",
+                { class: "camera-story-compact-cues", "aria-label": "Metadata consistency notes" },
+                cues.slice(0, 2).map((cue) =>
+                  h(
+                    "li",
+                    {
+                      class: "camera-story-compact-cue",
+                      dataset: { tone: String(cue.tone || "Info").toLowerCase() },
+                    },
+                    cue.message || "",
+                  ),
+                ),
+              )
+            : null,
+        ),
+      ),
+      onOpenPrivacy
+        ? h(
+            "div",
+            { class: "camera-story-compact-actions" },
+            h(
+              "button",
+              {
+                type: "button",
+                class: "camera-story-privacy-btn",
+                onClick: onOpenPrivacy,
+              },
+              icon("lock", "camera-story-btn-icon"),
+              "Privacy & clean copy",
+            ),
+          )
+        : null,
+    );
+  }
   return card(
     cam.title || "Camera story",
     "Editable metadata — not proof",
@@ -819,9 +1046,315 @@ function renderCameraStory(report) {
             ),
           )
         : null,
+      (cam.consistency_cues || []).length > 0
+        ? h(
+            "ul",
+            { class: "camera-story-cues-list" },
+            cam.consistency_cues.map((cue) =>
+              h(
+                "li",
+                { class: "camera-story-cue", dataset: { tone: String(cue.tone || "Info").toLowerCase() } },
+                h("div", { class: "camera-story-cue-body" }, h("p", { class: "camera-story-cue-detail" }, cue.message || "")),
+              ),
+            ),
+          )
+        : null,
       cam.caveat ? h("p", { class: "small muted" }, cam.caveat) : null,
     ],
     badge(cam.has_camera_story ? "Camera clues found" : "No camera tags", cam.has_camera_story ? "caution" : "neutral"),
+  );
+}
+
+function generatorStatusKebab(status) {
+  const map = {
+    AttributedVerified: "attributed-verified",
+    AttributedClue: "attributed-clue",
+    UnknownUnmarked: "unknown-unmarked",
+    None: "none",
+  };
+  return map[status] || "none";
+}
+
+function renderGeneratorAttributionCard(report, options = {}) {
+  const attr = report && report.generator_attribution;
+  if (!attr || !attr.status || attr.status === "None") return null;
+  const compact = Boolean(options && options.compact);
+  const statusKebab = generatorStatusKebab(attr.status);
+  const statusLabels = {
+    "attributed-verified": "Verified attribution",
+    "attributed-clue": "Unverified clue",
+    "unknown-unmarked": "Unknown tool",
+    none: "None",
+  };
+  const statusSymbols = {
+    "attributed-verified": "✓",
+    "attributed-clue": "~",
+    "unknown-unmarked": "?",
+    none: "—",
+  };
+  const headline = attr.primary_generator
+    ? attr.status === "AttributedVerified"
+      ? `Declared by ${attr.primary_generator}`
+      : `Clues point to ${attr.primary_generator}`
+    : attr.status === "UnknownUnmarked"
+      ? "AI tool not identified"
+      : "Generator attribution";
+  const entries = Array.isArray(attr.entries) ? attr.entries : [];
+  const headingId = `gen-attr-${Math.random().toString(36).slice(2, 8)}`;
+
+  return h(
+    "section",
+    {
+      class: `generator-attribution-card${compact ? " generator-attribution-card-compact" : ""}`,
+      dataset: { status: statusKebab },
+      "aria-labelledby": headingId,
+    },
+    h(
+      "div",
+      { class: "generator-attribution-head" },
+      h(
+        "div",
+        { class: "generator-attribution-title-group" },
+        h("span", { class: "generator-attribution-eyebrow" }, "Generator & Tool Attribution"),
+        h("h4", { id: headingId, class: "generator-attribution-heading" }, headline),
+      ),
+      h(
+        "span",
+        { class: "generator-attribution-status-pill", dataset: { status: statusKebab } },
+        h("span", { class: "generator-attribution-symbol", "aria-hidden": "true" }, statusSymbols[statusKebab] || "—"),
+        h("span", {}, statusLabels[statusKebab] || humanEnum(attr.status)),
+      ),
+    ),
+    attr.summary ? h("p", { class: "generator-attribution-summary" }, attr.summary) : null,
+    entries.length > 0
+      ? h(
+          "ul",
+          { class: "generator-attribution-list", role: "list" },
+          entries.map((entry) => {
+            const trust = entry.trust_level === "Verified" ? "verified" : "clue";
+            return h(
+              "li",
+              { class: "generator-attribution-item", dataset: { trust } },
+              h(
+                "div",
+                { class: "generator-attribution-item-top" },
+                h(
+                  "div",
+                  { class: "generator-attribution-tool" },
+                  h("span", { class: "generator-attribution-tool-name" }, entry.tool_name || "Unknown"),
+                  entry.family && entry.family !== entry.tool_name
+                    ? h("span", { class: "generator-attribution-family" }, entry.family)
+                    : null,
+                ),
+                h(
+                  "div",
+                  { class: "generator-attribution-pills" },
+                  h(
+                    "span",
+                    { class: "generator-attribution-trust-pill", dataset: { trust } },
+                    h("span", { "aria-hidden": "true" }, trust === "verified" ? "✓" : "~"),
+                    h("span", {}, trust === "verified" ? "Verified" : "Clue"),
+                  ),
+                  entry.source_field
+                    ? h("span", { class: "generator-attribution-evidence-pill" }, entry.source_field)
+                    : null,
+                ),
+              ),
+              entry.summary ? h("p", { class: "generator-attribution-detail" }, entry.summary) : null,
+            );
+          }),
+        )
+      : null,
+    attr.status === "UnknownUnmarked"
+      ? h(
+          "details",
+          { class: "generator-attribution-explain" },
+          h("summary", {}, "Why can't the visual scan identify the generator brand?"),
+          h(
+            "p",
+            {},
+            "The on-device visual model looks for general AI image patterns across many tools. Once a file loses its signed Content Credentials, open watermark, or embedded generator tags (for example after a screenshot or social-media re-save), visual clues alone cannot reliably separate one brand from another.",
+          ),
+        )
+      : null,
+    h(
+      "p",
+      { class: "generator-attribution-caveat" },
+      "Unsigned metadata tags can be edited or stripped; only trusted signed credentials cryptographically bind a claim to these exact bytes.",
+    ),
+  );
+}
+
+function formatEmptyDiagnosticClue(clue) {
+  if (!clue) return "";
+  const id = String(clue.id || "").toLowerCase();
+  if (id === "retina-screenshot" || id === "screenshot") {
+    return "This looks like a Retina or device screenshot — screenshots create a fresh image file without original camera details or digital history.";
+  }
+  if (id === "stripped-reencode" || /messaging|reencode|social/i.test(id)) {
+    return "No camera or app tags remain inside this file — messaging apps and social media usually re-encode uploads and strip provenance tags.";
+  }
+  if (/screen/i.test(id)) {
+    return "This appears to be a screen capture — capturing a display removes the original file's provenance record.";
+  }
+  return clue.summary || clue.label || "No camera or app tags are inside this file — messaging apps and screenshots usually strip them.";
+}
+
+function renderEmptyDiagnostic(clues) {
+  if (!Array.isArray(clues) || clues.length === 0) return null;
+  const headingId = `empty-diag-${Math.random().toString(36).slice(2, 8)}`;
+  return h(
+    "aside",
+    { class: "empty-diagnostic", "aria-labelledby": headingId, dataset: { detailMode: "simple" } },
+    h("div", { class: "diagnostic-head" }, icon("info"), h("h4", { id: headingId }, "Why is this blank?")),
+    h("p", { class: "diagnostic-lede" }, "Screenshots, screen captures, and messaging apps usually strip image metadata and digital history."),
+    h(
+      "ul",
+      { class: "diagnostic-clues", role: "list" },
+      clues.map((clue) => h("li", {}, formatEmptyDiagnosticClue(clue))),
+    ),
+  );
+}
+
+function renderActionCards(cards, busyCardId = null) {
+  if (!Array.isArray(cards) || cards.length === 0) return null;
+  return h(
+    "section",
+    { class: "action-cards", "aria-label": "Suggested next steps" },
+    h(
+      "ul",
+      { class: "action-cards-list", role: "list" },
+      cards.slice(0, 2).map((itemCard) => {
+        const isBusy = busyCardId === itemCard.id;
+        const btnClass =
+          itemCard.emphasis === "primary"
+            ? "action-card-btn action-card-btn-primary"
+            : itemCard.emphasis === "caution"
+              ? "action-card-btn action-card-btn-caution"
+              : "action-card-btn";
+        const iconName =
+          itemCard.id === "gps-privacy-scrubber"
+            ? "pin"
+            : itemCard.id === "run-deep-scan"
+              ? "eye"
+              : "info";
+        return h(
+          "li",
+          {
+            class: "action-card",
+            dataset: { cardId: itemCard.id, emphasis: itemCard.emphasis || "secondary", kind: "action" },
+          },
+          h(
+            "div",
+            { class: "action-card-body" },
+            h(
+              "div",
+              { class: "action-card-top" },
+              h("span", { class: "action-card-icon-wrap", "aria-hidden": "true" }, icon(iconName, "action-card-icon")),
+              h(
+                "div",
+                { class: "action-card-titles" },
+                h("span", { class: "action-card-title" }, itemCard.title),
+                itemCard.badge
+                  ? h("span", { class: "action-card-badge", dataset: { emphasis: itemCard.emphasis || "secondary" } }, itemCard.badge)
+                  : null,
+              ),
+            ),
+            h("p", { class: "action-card-desc" }, itemCard.description),
+          ),
+          itemCard.ctaLabel && typeof itemCard.onClick === "function"
+            ? h(
+                "div",
+                { class: "action-card-cta-wrap" },
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: btnClass,
+                    disabled: isBusy,
+                    "aria-busy": isBusy ? "true" : undefined,
+                    onClick: itemCard.onClick,
+                  },
+                  isBusy ? "Working…" : itemCard.ctaLabel,
+                ),
+              )
+            : null,
+        );
+      }),
+    ),
+  );
+}
+
+function deriveRecordedHistory(c2pa) {
+  if (!c2pa || !c2pa.manifest_present) return null;
+  const actions = Array.isArray(c2pa.actions) ? c2pa.actions : [];
+  const ingredients = Array.isArray(c2pa.ingredients) ? c2pa.ingredients : [];
+  if (actions.length === 0 && ingredients.length === 0) return null;
+  const trust = c2pa.trust_status;
+  const verification =
+    trust === "Trusted"
+      ? "From a record with a verified signature and trusted signer."
+      : trust === "ValidUntrusted"
+        ? "The record's signature is valid, but its signer is not trusted by the local policy."
+        : trust === "Invalid"
+          ? "This record failed verification. Treat these as unverified declarations."
+          : "This record could not be fully verified. Treat these as unverified declarations.";
+  return {
+    verification,
+    disclosure:
+      "These are declarations in the active record, not a complete or independently verified history. Their order does not establish when they happened.",
+    entries: actions.slice(0, 20).map((action) => ({
+      label: C2PA_ACTION_LABELS[action.action] || action.action || "Other recorded action",
+      description: action.ai_related
+        ? action.scope === "Generation"
+          ? "The source type declares AI-generated media."
+          : "The source type declares AI-assisted editing."
+        : action.scope === "Capture"
+          ? "The source type declares capture by a device. This does not prove the scene is authentic."
+          : "This action alone does not establish whether AI was used.",
+    })),
+    omittedActions: Math.max(0, actions.length - 20),
+    sourceCount: ingredients.length,
+    aiSourceCount: ingredients.filter((ing) => ing && ing.ai_related).length,
+  };
+}
+
+function renderRecordedHistory(report) {
+  const history = deriveRecordedHistory(report && report.c2pa_report);
+  if (!history) return null;
+  return h(
+    "details",
+    { class: "recorded-history" },
+    h("summary", {}, "Recorded image history"),
+    h("p", { class: "history-verification" }, history.verification),
+    h("p", {}, history.disclosure),
+    history.entries.length > 0
+      ? h(
+          "ul",
+          { class: "history-actions" },
+          history.entries.map((entry) =>
+            h("li", {}, h("strong", {}, entry.label), h("p", {}, entry.description)),
+          ),
+        )
+      : null,
+    history.omittedActions > 0
+      ? h(
+          "p",
+          {},
+          `Showing the first 20 declarations. ${history.omittedActions} additional actions are omitted from this history summary.`,
+        )
+      : null,
+    history.sourceCount > 0
+      ? h(
+          "p",
+          {},
+          `${history.sourceCount} source ${history.sourceCount === 1 ? "item is" : "items are"} listed in this record.${
+            history.aiSourceCount > 0
+              ? ` ${history.aiSourceCount} explicitly ${history.aiSourceCount === 1 ? "declares" : "declare"} AI-related material.`
+              : " Their presence does not establish AI involvement."
+          } Source files are not downloaded.`,
+        )
+      : null,
   );
 }
 
@@ -862,45 +1395,134 @@ function renderImageJourney(report) {
 }
 
 function renderFindings(report) {
-  const checks = report.checks || [];
+  const checks = Array.isArray(report.checks) ? report.checks : [];
+  const flatFindings = [];
+  for (const chk of checks) {
+    const list = Array.isArray(chk.findings) ? chk.findings : [];
+    for (const f of list) {
+      flatFindings.push({ checkerId: chk.checker_id || "checker", checkerStatus: chk.status || "", finding: f });
+    }
+  }
+  const total = flatFindings.length;
+  const pageCount = Math.max(1, Math.ceil(total / FINDINGS_PER_PAGE));
+  let currentPage = 0;
+
+  const headingEl = h(
+    "h4",
+    { id: "evidence-findings-heading", class: "findings-subhead", tabindex: "-1" },
+    `Findings (${total})`,
+  );
+  const listHost = h("div", { class: "findings-page-host" });
+  const navHost = h("div", { class: "findings-nav-host" });
+
+  function renderPage(focusHeading = false) {
+    clear(listHost);
+    clear(navHost);
+    const start = currentPage * FINDINGS_PER_PAGE;
+    const slice = flatFindings.slice(start, start + FINDINGS_PER_PAGE);
+    if (slice.length === 0) {
+      listHost.appendChild(h("p", { class: "small muted" }, "No findings from local checkers."));
+    } else {
+      listHost.appendChild(
+        h(
+          "ul",
+          { class: "finding-list" },
+          slice.map(({ checkerId, finding: f }) =>
+            h(
+              "li",
+              { class: "finding-item", dataset: { detection: String(f.detection || "").toLowerCase() } },
+              h(
+                "div",
+                { class: "finding-head" },
+                h("strong", {}, humanEnum(f.kind || "finding")),
+                h("span", { class: "small muted" }, checkerId),
+                f.technique ? h("code", {}, f.technique) : null,
+                badge(
+                  humanEnum(f.detection || ""),
+                  f.detection === "Detected" ? (f.ai_related ? "ai" : "caution") : "neutral",
+                ),
+              ),
+              f.summary ? h("p", { class: "small" }, f.summary) : null,
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (pageCount > 1) {
+      const from = start + 1;
+      const to = Math.min(start + FINDINGS_PER_PAGE, total);
+      navHost.appendChild(
+        h(
+          "nav",
+          { class: "evidence-pagination", "aria-label": "Evidence pages" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: "button button-small",
+              disabled: currentPage === 0,
+              onClick: () => {
+                if (currentPage > 0) {
+                  currentPage -= 1;
+                  renderPage(true);
+                }
+              },
+            },
+            "Previous findings",
+          ),
+          h(
+            "span",
+            { id: "evidence-page-status", role: "status", "aria-live": "polite" },
+            `Showing ${from}–${to} of ${total} findings`,
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "button button-small",
+              disabled: currentPage + 1 >= pageCount,
+              onClick: () => {
+                if (currentPage + 1 < pageCount) {
+                  currentPage += 1;
+                  renderPage(true);
+                }
+              },
+            },
+            "Next findings",
+          ),
+        ),
+      );
+    }
+
+    if (focusHeading) {
+      headingEl.focus();
+    }
+  }
+
+  renderPage(false);
+
+  const checkerCoverage =
+    checks.length > 0
+      ? h(
+          "ul",
+          { class: "checker-coverage-pills", role: "list", "aria-label": "Checker statuses" },
+          checks.map((chk) =>
+            h(
+              "li",
+              { class: "checker-coverage-pill" },
+              h("span", {}, chk.checker_id || "checker"),
+              badge(humanEnum(chk.status || ""), chk.status === "Completed" ? "ok" : "warn"),
+            ),
+          ),
+        )
+      : null;
+
   return card(
     "Evidence & coverage",
     "All local checker outcomes",
-    checks.length === 0
-      ? [h("p", { class: "small muted" }, "No check results were returned.")]
-      : checks.map((chk) =>
-          h(
-            "section",
-            { class: "check-block" },
-            h(
-              "div",
-              { class: "check-block-head" },
-              h("h4", {}, chk.checker_id || "checker"),
-              badge(humanEnum(chk.status || ""), chk.status === "Completed" ? "ok" : "warn"),
-            ),
-            (chk.findings || []).length > 0
-              ? h(
-                  "ul",
-                  { class: "finding-list" },
-                  chk.findings.map((f) =>
-                    h(
-                      "li",
-                      { class: "finding-item", dataset: { detection: String(f.detection || "").toLowerCase() } },
-                      h(
-                        "div",
-                        { class: "finding-head" },
-                        h("strong", {}, humanEnum(f.kind || "finding")),
-                        f.technique ? h("code", {}, f.technique) : null,
-                        badge(humanEnum(f.detection || ""), f.detection === "Detected" ? (f.ai_related ? "ai" : "caution") : "neutral"),
-                      ),
-                      f.summary ? h("p", { class: "small" }, f.summary) : null,
-                    ),
-                  ),
-                )
-              : h("p", { class: "small muted" }, "No findings from this checker."),
-          ),
-        ),
-    badge(`${checks.length} checkers`, "neutral"),
+    [checkerCoverage, headingEl, listHost, navHost],
+    badge(`${checks.length} checkers · ${total} findings`, "neutral"),
   );
 }
 
@@ -1019,6 +1641,146 @@ function renderMetadataCard(item) {
   );
 }
 
+function normalizeSegmentKind(kind) {
+  const k = String(kind || "unknown").toLowerCase();
+  return CONTAINER_KIND_META[k] ? k : "unknown";
+}
+
+function buildContainerProportionalBar(cs, onSelectKind) {
+  const segments = Array.isArray(cs?.segments) ? cs.segments : [];
+  if (segments.length === 0) return null;
+
+  const totals = new Map();
+  let sumBytes = 0;
+  for (const seg of segments) {
+    const k = normalizeSegmentKind(seg.kind);
+    const len = Math.max(0, Number(seg.length) || 0);
+    totals.set(k, (totals.get(k) || 0) + len);
+    sumBytes += len;
+  }
+  const trailing = Math.max(0, Number(cs.trailing_bytes) || 0);
+  if (trailing > 0 && !totals.has("trailer")) {
+    totals.set("trailer", trailing);
+    sumBytes += trailing;
+  }
+  const denom = Math.max(1, sumBytes, Number(cs.total_bytes) || 0);
+
+  const orderedKinds = Array.from(totals.entries())
+    .filter(([, bytes]) => bytes > 0)
+    .sort((a, b) => (CONTAINER_KIND_META[a[0]]?.order ?? 9) - (CONTAINER_KIND_META[b[0]]?.order ?? 9));
+
+  if (orderedKinds.length === 0) return null;
+
+  // Compute proportional widths in SVG 0..1000 coordinate space (min 14 units so small headers/C2PA stay visible).
+  const VIEW_W = 1000;
+  const MIN_W = 14;
+  const rawWidths = orderedKinds.map(([, bytes]) => Math.max(MIN_W, (bytes / denom) * VIEW_W));
+  const rawSum = rawWidths.reduce((a, b) => a + b, 0);
+  const scale = rawSum > 0 ? VIEW_W / rawSum : 1;
+
+  let cursor = 0;
+  const rects = orderedKinds.map(([kind, bytes], idx) => {
+    const isLast = idx === orderedKinds.length - 1;
+    const w = isLast ? Math.max(1, VIEW_W - cursor) : Math.max(1, Math.round(rawWidths[idx] * scale));
+    const pct = ((bytes / denom) * 100).toFixed(1);
+    const meta = CONTAINER_KIND_META[kind] || CONTAINER_KIND_META.unknown;
+    const rectEl = svg(
+      "rect",
+      {
+        x: String(cursor),
+        y: "0",
+        width: String(w),
+        height: "28",
+        class: "container-bar-seg",
+        "data-kind": kind,
+        tabindex: "0",
+        role: "button",
+        "aria-label": `${meta.label}: ${formatBytes(bytes)} (${pct}%)`,
+        onClick: () => onSelectKind(kind),
+      },
+      svg("title", {}, `${meta.label}: ${formatBytes(bytes)} (${pct}%)`),
+    );
+    rectEl.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        onSelectKind(kind);
+      }
+    });
+    cursor += w;
+    return rectEl;
+  });
+
+  const barSvg = svg(
+    "svg",
+    {
+      class: "container-bar-svg",
+      viewBox: `0 0 ${VIEW_W} 28`,
+      preserveAspectRatio: "none",
+      role: "img",
+      "aria-label": `Proportional file byte layout: ${orderedKinds
+        .map(([k, b]) => `${(CONTAINER_KIND_META[k] || CONTAINER_KIND_META.unknown).label} ${((b / denom) * 100).toFixed(1)}%`)
+        .join(", ")}`,
+    },
+    ...rects,
+  );
+
+  const legendButtons = new Map();
+  const allBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "container-legend-btn",
+      dataset: { kind: "all" },
+      "aria-pressed": "true",
+      onClick: () => onSelectKind("all"),
+    },
+    h("span", { class: "container-legend-name" }, "All"),
+    h("span", { class: "container-legend-val mono" }, formatBytes(denom)),
+  );
+  legendButtons.set("all", allBtn);
+
+  const legendItems = orderedKinds.map(([kind, bytes]) => {
+    const meta = CONTAINER_KIND_META[kind] || CONTAINER_KIND_META.unknown;
+    const pct = ((bytes / denom) * 100).toFixed(1);
+    const btn = h(
+      "button",
+      {
+        type: "button",
+        class: "container-legend-btn",
+        dataset: { kind },
+        "aria-pressed": "false",
+        onClick: () => onSelectKind(kind),
+      },
+      h("span", { class: "container-swatch", dataset: { kind }, "aria-hidden": "true" }),
+      h("span", { class: "container-legend-name" }, meta.label),
+      h("span", { class: "container-legend-val mono" }, `${formatBytes(bytes)} · ${pct}%`),
+    );
+    legendButtons.set(kind, btn);
+    return h("li", {}, btn);
+  });
+
+  const wrap = h(
+    "div",
+    { class: "container-bar-wrap" },
+    barSvg,
+    h("ul", { class: "container-bar-legend", role: "list", "aria-label": "Filter segments by category" }, h("li", {}, allBtn), ...legendItems),
+  );
+
+  return {
+    el: wrap,
+    setActiveKind(activeKind) {
+      for (const [k, btn] of legendButtons) {
+        btn.setAttribute("aria-pressed", k === activeKind ? "true" : "false");
+      }
+      for (const r of rects) {
+        const rk = r.getAttribute("data-kind");
+        if (activeKind === "all" || rk === activeKind) r.removeAttribute("data-dimmed");
+        else r.setAttribute("data-dimmed", "true");
+      }
+    },
+  };
+}
+
 function renderContainerAndExportsCard(ctx, item) {
   const report = item.report;
   const cs = report.container_structure;
@@ -1044,26 +1806,95 @@ function renderContainerAndExportsCard(ctx, item) {
       label,
     );
 
+  const segments = Array.isArray(cs?.segments) ? cs.segments : [];
+  let activeKind = "all";
+  let showAllSegments = false;
+  const segmentHost = h("div", { class: "container-segment-host" });
+  let barHandle = null;
+
+  function renderSegmentList() {
+    clear(segmentHost);
+    if (!cs) {
+      segmentHost.appendChild(h("p", { class: "small muted" }, "Container structure not reported."));
+      return;
+    }
+    const filtered =
+      activeKind === "all"
+        ? segments
+        : segments.filter((seg) => normalizeSegmentKind(seg.kind) === activeKind);
+    const limit = showAllSegments ? filtered.length : Math.min(filtered.length, 60);
+    if (filtered.length === 0) {
+      segmentHost.appendChild(h("p", { class: "small muted" }, "No segments in this category."));
+      return;
+    }
+    segmentHost.appendChild(
+      h(
+        "ol",
+        { class: "container-tree", "aria-label": "Container segment tree" },
+        filtered.slice(0, limit).map((seg, idx) =>
+          h(
+            "li",
+            { class: "container-node", dataset: { kind: normalizeSegmentKind(seg.kind) } },
+            h("span", { class: "container-offset mono" }, `0x${Number(seg.offset || 0).toString(16).toUpperCase().padStart(6, "0")}`),
+            h("span", { class: "container-tag mono" }, seg.tag || `#${idx}`),
+            h("span", { class: "container-label" }, seg.label || ""),
+            h("span", { class: "container-length mono" }, `${formatNumber(seg.length || 0)} B`),
+          ),
+        ),
+      ),
+    );
+    if (filtered.length > limit) {
+      segmentHost.appendChild(
+        h(
+          "button",
+          {
+            type: "button",
+            class: "button button-small container-more-btn",
+            onClick: () => {
+              showAllSegments = true;
+              renderSegmentList();
+            },
+          },
+          `Show all ${filtered.length} segments`,
+        ),
+      );
+    }
+  }
+
+  if (cs && segments.length > 0) {
+    barHandle = buildContainerProportionalBar(cs, (kind) => {
+      activeKind = activeKind === kind && kind !== "all" ? "all" : kind;
+      if (barHandle) barHandle.setActiveKind(activeKind);
+      renderSegmentList();
+    });
+  }
+  renderSegmentList();
+
+  const trailingCallout =
+    cs && Number(cs.trailing_bytes || 0) > 0
+      ? h(
+          "div",
+          { class: "container-trailing-callout", role: "note", "aria-label": "Trailing bytes warning" },
+          h(
+            "div",
+            { class: "container-trailing-head" },
+            icon("alert", "container-trailing-icon"),
+            h(
+              "p",
+              { class: "container-trailing-title" },
+              `${formatNumber(cs.trailing_bytes)} trailing ${Number(cs.trailing_bytes) === 1 ? "byte" : "bytes"} found after end-of-image marker — unusual appended data (clue, not proof).`,
+            ),
+          ),
+        )
+      : null;
+
   return card(
     "Container structure & raw exports",
     "Original byte layout & sanitised Blood Wasm downloads",
     [
-      cs
-        ? h(
-            "ol",
-            { class: "container-tree", "aria-label": "Container segment tree" },
-            (cs.segments || []).slice(0, 40).map((seg, idx) =>
-              h(
-                "li",
-                { class: "container-node", dataset: { kind: String(seg.kind || "Unknown").toLowerCase() } },
-                h("span", { class: "container-offset mono" }, `0x${Number(seg.offset || 0).toString(16).toUpperCase().padStart(6, "0")}`),
-                h("span", { class: "container-tag mono" }, seg.tag || `#${idx}`),
-                h("span", { class: "container-label" }, seg.label || ""),
-                h("span", { class: "container-length mono" }, `${formatNumber(seg.length || 0)} B`),
-              ),
-            ),
-          )
-        : h("p", { class: "small muted" }, "Container structure not reported."),
+      barHandle ? barHandle.el : null,
+      trailingCallout,
+      segmentHost,
       h(
         "div",
         { class: "export-button-grid" },
@@ -1077,8 +1908,8 @@ function renderContainerAndExportsCard(ctx, item) {
           setStatus(statusEl, "Downloaded Markdown report.", "ok");
         }),
         mkBtn("export-svg-btn", "Download Verdict Card SVG", () => {
-          const svg = ctx.wasm.verdictCardSvg(item.bytes);
-          downloadText(svg, "slop-check-card.svg", "image/svg+xml;charset=utf-8");
+          const svgOut = buildVerdictCardSvg(ctx, item);
+          downloadText(svgOut, "slop-check-card.svg", "image/svg+xml;charset=utf-8");
           setStatus(statusEl, "Downloaded Verdict Card SVG.", "ok");
         }),
         mkBtn("export-html-btn", "Download Printable HTML", () => {
@@ -1089,7 +1920,101 @@ function renderContainerAndExportsCard(ctx, item) {
       ),
       statusEl,
     ],
-    badge(cs ? `${cs.segments?.length || 0} segments` : "Exports", "neutral"),
+    badge(cs ? `${segments.length} segments` : "Exports", "neutral"),
+  );
+}
+
+function renderCheckingSkeleton(item) {
+  const skeletonLayers = [
+    "Digital signature & watermarks",
+    "File info & software tags",
+    "Pixel check",
+    "Visual AI scan",
+  ];
+  return h(
+    "article",
+    { class: "result result-checking", id: "result-region", dataset: { outcome: "checking" } },
+    h(
+      "div",
+      { class: "sunny-reply pf-res-grid" },
+      h(
+        "div",
+        { class: "sunny-friend pf-res-left" },
+        h(
+          "figure",
+          { class: "result-photo-card pf-specimen" },
+          h("span", { class: "pf-tape", "aria-hidden": "true" }),
+          item.previewUrl
+            ? h("img", { src: item.previewUrl, alt: "Preview of image being checked", class: "pf-skeleton-img" })
+            : h("div", { class: "pf-skeleton-photo", "aria-hidden": "true" }),
+          h(
+            "figcaption",
+            { class: "result-photo-meta" },
+            h("span", {}, sourceKindLabel(item.sourceKind)),
+            item.bytes ? [h("span", { "aria-hidden": "true" }, "·"), h("span", {}, formatBytes(item.bytes.length))] : null,
+          ),
+        ),
+        h(
+          "p",
+          { class: "pf-orig-note" },
+          h("b", {}, "Original bytes, untouched."),
+          " Every check reads the exact file you gave us. Nothing leaves your device.",
+        ),
+      ),
+      h(
+        "div",
+        { class: "sunny-speech pf-label-sheet pf-label-skeleton headline", role: "status", "aria-live": "polite" },
+        h(
+          "div",
+          { class: "pf-lbl-head" },
+          h("h2", { class: "pf-lbl-h" }, "Image Facts"),
+          h("span", { class: "pf-skeleton-pill" }, "Checking…"),
+        ),
+        h(
+          "div",
+          { class: "pf-lbl-serving" },
+          h("b", {}, "Serving"),
+          " ",
+          h("span", { class: "source-label" }, sourceKindLabel(item.sourceKind)),
+          " · Reading local bytes…",
+        ),
+        h("div", { class: "pf-rule-xl", "aria-hidden": "true" }),
+        h(
+          "div",
+          { class: "pf-answer pf-skeleton-answer" },
+          h(
+            "div",
+            { class: "speech-meta pf-answer-k" },
+            h("span", { class: "spinner", "aria-hidden": "true" }),
+            h("span", { class: "pf-answer-kicker" }, "Inspecting locally"),
+          ),
+          h("h3", {}, "Checking this image on your device…"),
+          h(
+            "p",
+            { class: "speech-answer" },
+            "Reading signatures, container metadata, watermarks, and pixel patterns in WebAssembly. No bytes are uploaded.",
+          ),
+        ),
+        h("div", { class: "pf-rule-m", "aria-hidden": "true" }),
+        h(
+          "ul",
+          { class: "signal-simple-list pf-facts-list", role: "list" },
+          skeletonLayers.map((title) =>
+            h(
+              "li",
+              { class: "signal-simple-row pf-fact-row pf-skeleton-row" },
+              h(
+                "div",
+                { class: "pf-fact-main" },
+                h("span", { class: "pf-row-name" }, title),
+                h("span", { class: "pf-skeleton-bar", "aria-hidden": "true" }),
+              ),
+              h("div", { class: "pf-fact-val" }, h("span", { class: "pf-skeleton-bar pf-skeleton-bar-sm", "aria-hidden": "true" })),
+            ),
+          ),
+        ),
+      ),
+    ),
   );
 }
 
@@ -1099,26 +2024,88 @@ export function renderResultView(container, ctx, item) {
   clear(container);
   const report = item.report;
   if (!report) {
-    container.appendChild(
-      h(
-        "section",
-        { class: "card" },
-        h("h2", { class: "section-title" }, item.status === "error" ? "Image could not be inspected" : "Inspecting image locally…"),
-        h("p", { class: "section-sub" }, item.error || "Running pure-Blood Wasm checks in your browser. No bytes leave this device."),
-      ),
-    );
+    if (item.status === "error") {
+      container.appendChild(
+        h(
+          "section",
+          { class: "card", role: "alert" },
+          h("h2", { class: "section-title" }, "Image could not be inspected"),
+          h("p", { class: "section-sub" }, item.error || "This file could not be read locally."),
+        ),
+      );
+    } else {
+      container.appendChild(renderCheckingSkeleton(item));
+    }
     return { destroy() {} };
   }
 
   const info = report.image_info || {};
   const fc = report.forensic_context || {};
   const hasGpsTag = Boolean(fc.has_gps || (report.metadata_summary && report.metadata_summary.has_gps));
+  const captureCtx = extractCaptureContext(report);
+  const smartState = getSmartFlowState(item);
   let activeTab = TABS.some((t) => t.id === item.uiTab) ? item.uiTab : "overview";
   let labelDensity = item.labelDensity === "full" ? "full" : "plain";
   let forensicsHandle = null;
   let compactVisualHandle = null;
   let techVisualHandle = null;
   let destroyed = false;
+
+  function canAutoStraightenPoster() {
+    return Boolean(
+      captureCtx.recapture &&
+        captureCtx.recapture.likelihoodTier === "likely-print-recapture" &&
+        smartState.posterQuad &&
+        smartState.posterQuad.detected &&
+        Array.isArray(smartState.posterQuad.tl),
+    );
+  }
+
+  function showRecaptureBanner() {
+    return Boolean(captureCtx.recapture);
+  }
+
+  function showScreenshotBanner() {
+    return Boolean(
+      !showRecaptureBanner() &&
+        smartState.screenshotCrop &&
+        smartState.screenshotCrop.detected &&
+        smartState.screenshotCrop.crop_rect,
+    );
+  }
+
+  function runSmartVisualScan(tier = "standard") {
+    if (canAutoStraightenPoster() && ctx.wasm && typeof ctx.wasm.rectifyPosterPng === "function") {
+      try {
+        const pq = smartState.posterQuad;
+        const coords = { tl: pq.tl, tr: pq.tr, br: pq.br, bl: pq.bl };
+        const png = ctx.wasm.rectifyPosterPng(item.bytes, coords, 1);
+        void triggerVisualScan(ctx, item, tier === "deep" ? "deep" : "poster", false, {
+          rectifiedBytes: png,
+          descreen: true,
+        });
+        return;
+      } catch {
+        openPosterDrawer(ctx, item);
+        return;
+      }
+    }
+    if (showScreenshotBanner()) {
+      const cr = smartState.screenshotCrop.crop_rect;
+      void triggerVisualScan(ctx, item, tier, false, {
+        cropRect: {
+          x: Number(cr.x) || 0,
+          y: Number(cr.y) || 0,
+          width: Number(cr.width) || 1,
+          height: Number(cr.height) || 1,
+        },
+        cropSource: "auto-screenshot",
+      });
+      return;
+    }
+    const existingOpts = getVisualScanState(item).lastScanOpts;
+    void triggerVisualScan(ctx, item, tier, false, tier === "deep" ? existingOpts : null);
+  }
 
   function destroyLabHandles() {
     if (forensicsHandle) {
@@ -1146,9 +2133,104 @@ export function renderResultView(container, ctx, item) {
 
   // Dynamic hosts inside the Nutrition Label so visual scan & density toggle update cleanly without rebuilding the whole page
   const labelSheet = h("div", { class: "sunny-speech pf-label-sheet headline" });
+  const bannerHost = h("div", { class: "capture-banner-host" });
   const copyStatusEl = h("p", { class: "copy-status", id: "result-copy-status", role: "status", "aria-live": "polite", hidden: true });
+  const copyFallbackHost = h("div", { class: "copy-fallback-host", hidden: true });
   const tabPanelHost = h("div", { class: "workbench-panel-host", id: "workbench-panel" });
   const tabButtons = new Map();
+
+  function renderCaptureBanner() {
+    clear(bannerHost);
+    if (showRecaptureBanner()) {
+      const rc = captureCtx.recapture;
+      const autoReady = canAutoStraightenPoster();
+      const chipText =
+        rc.likelihoodTier === "likely-print-recapture"
+          ? "Printed poster detected"
+          : rc.surfaceClassification === "likely-screen"
+            ? "Screen photo detected"
+            : "Photo of a print or screen";
+      const copyTextBanner = autoReady
+        ? "We spotted a printed poster and found its corners. Straightening the edges and smoothing printer dots gives a clearer visual check on your device — original bytes stay untouched."
+        : rc.note ||
+          "Printing or photographing a screen strips original digital labels. Straighten the artwork corners before running a visual scan.";
+      bannerHost.appendChild(
+        h(
+          "aside",
+          {
+            class: "recapture-banner",
+            "aria-label": "Printed poster or screen capture notice",
+            dataset: {
+              recaptureTier: rc.likelihoodTier,
+              surface: rc.surfaceClassification,
+            },
+          },
+          h(
+            "div",
+            { class: "recapture-banner-body" },
+            h("span", { class: "recapture-banner-chip" }, chipText),
+            h("p", { class: "recapture-banner-copy" }, copyTextBanner),
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: autoReady ? "button button-small recapture-banner-btn" : "button-primary recapture-banner-btn",
+              id: "recapture-banner-btn",
+              onClick: () => openPosterDrawer(ctx, item),
+            },
+            autoReady ? "Adjust corners" : "Straighten poster & scan artwork",
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (showScreenshotBanner()) {
+      const sc = smartState.screenshotCrop;
+      const trimmedPct = Math.round((Number(sc.removed_area_fraction) || 0) * 100);
+      const chipText =
+        sc.kind === "letterbox"
+          ? trimmedPct > 0
+            ? `Letterbox screenshot · ${trimmedPct}% borders`
+            : "Letterbox screenshot"
+          : trimmedPct > 0
+            ? `Phone screenshot · ${trimmedPct}% UI bars`
+            : "Phone screenshot detected";
+      const copyTextBanner =
+        sc.summary ||
+        "App bars, status bars, or borders can distract visual checks. Auto-crop trims them on a temporary copy without modifying your original bytes.";
+      bannerHost.appendChild(
+        h(
+          "aside",
+          {
+            class: "screenshot-banner",
+            "aria-label": "Phone screenshot auto-crop notice",
+            dataset: {
+              layoutKind: sc.kind || "screenshot",
+              chromeTheme: sc.chrome_theme || "unknown",
+            },
+          },
+          h(
+            "div",
+            { class: "screenshot-banner-body" },
+            h("span", { class: "screenshot-banner-chip" }, chipText),
+            h("p", { class: "screenshot-banner-copy" }, copyTextBanner),
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "button button-small screenshot-banner-btn",
+              id: "screenshot-banner-btn",
+              onClick: () => openScreenshotDrawer(ctx, item),
+            },
+            "Adjust crop",
+          ),
+        ),
+      );
+    }
+  }
 
   function scrollToEl(el) {
     if (!el) return;
@@ -1204,13 +2286,22 @@ export function renderResultView(container, ctx, item) {
           : icon("info", "verdict-pill-icon");
 
     // 4-Layer Nutrition Table rows
+    const autoPosterReady = canAutoStraightenPoster();
+    const autoShotReady = showScreenshotBanner();
+    const showTopSmartCta =
+      !vState.result &&
+      vState.status !== "running" &&
+      report.signal_fusion?.tier !== "VerifiedAi" &&
+      (autoPosterReady || autoShotReady);
+
     const layers = Array.isArray(report.signal_fusion?.layers) ? report.signal_fusion.layers : [];
     const layerItems = layers.map((layer) => {
       const lMeta = SIMPLE_LAYER_META[layer.id] || { title: layer.title || humanEnum(layer.id), kebab: String(layer.id).toLowerCase() };
       const stKebab = effectiveLayerStatus(layer, vState, report);
       const strength = deriveNutritionStrength(layer.id, stKebab);
       const summary = simpleSummaryForLayer(layer, vState, report);
-      const showInlineRun = layer.id === "VisualModel" && stKebab === "not-run" && vState.status !== "running";
+      const showInlineRun =
+        layer.id === "VisualModel" && stKebab === "not-run" && vState.status !== "running" && !showTopSmartCta;
 
       let subAction = null;
       if (layer.id === "PixelForensics" && stKebab !== "not-run") {
@@ -1290,7 +2381,7 @@ export function renderResultView(container, ctx, item) {
                   type: "button",
                   class: "pf-run-btn sunny-ai-cta-btn",
                   id: "inline-visual-run-btn",
-                  onClick: () => void triggerVisualScan(ctx, item, "standard", false),
+                  onClick: () => runSmartVisualScan("standard"),
                 },
                 "Run Visual AI Scan",
               )
@@ -1431,6 +2522,34 @@ export function renderResultView(container, ctx, item) {
     const showCompactVisual =
       vState.result !== null || vState.status === "error" || vState.status === "running";
 
+    const smartCtaBlock = showTopSmartCta
+      ? h(
+          "div",
+          { class: "sunny-ai-cta pf-inline-cta" },
+          h(
+            "div",
+            { class: "sunny-ai-cta-main" },
+            h(
+              "p",
+              { class: "sunny-ai-cta-copy" },
+              autoPosterReady
+                ? "Printed poster found — straightens and de-screens the artwork on a temporary copy before scanning on your device."
+                : "Phone screenshot found — crops out app bars on a temporary copy before scanning on your device.",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "button-primary sunny-ai-cta-btn",
+                id: "inline-visual-run-btn",
+                onClick: () => runSmartVisualScan("standard"),
+              },
+              autoPosterReady ? "Auto-straighten & scan poster" : "Auto-crop & scan with AI",
+            ),
+          ),
+        )
+      : null;
+
     labelSheet.append(
       h(
         "div",
@@ -1478,6 +2597,7 @@ export function renderResultView(container, ctx, item) {
         h("p", { class: "evidence-next" }, meta.nextStep),
       ),
       renderForensicLedger(report),
+      smartCtaBlock,
       h("div", { class: "pf-rule-xl", "aria-hidden": "true" }),
       h(
         "section",
@@ -1507,14 +2627,72 @@ export function renderResultView(container, ctx, item) {
     );
 
     if (showCompactVisual) {
-      compactVisualHandle = mountVisualModelPanel(afterListHost, ctx, item, { compact: true });
+      compactVisualHandle = mountVisualModelPanel(afterListHost, ctx, item, {
+        compact: true,
+        onRun: () => runSmartVisualScan("standard"),
+        onRunDeep: () => runSmartVisualScan("deep"),
+      });
     }
   }
 
   function renderOverviewTabPanel() {
     clear(tabPanelHost);
     const panel = h("div", { class: "workbench-panel" });
+    const vState = getVisualScanState(item);
+    const vResult = vState.result;
+    const visualFlaggedAi = Boolean(
+      vResult && (vResult.bandKey === "strong_ai_clue" || vResult.bandKey === "moderate_ai_clue"),
+    );
+
+    const genCard = renderGeneratorAttributionCard(report, { compact: true });
+    if (genCard) panel.append(genCard);
+
+    const camCard = renderCameraStory(report, { compact: true, onOpenPrivacy: () => selectTab("privacy") });
+    if (camCard) panel.append(camCard);
+
+    if (report.headline?.kind === "NoSignals" && !visualFlaggedAi && captureCtx.deliveryClues.length > 0) {
+      const diag = renderEmptyDiagnostic(captureCtx.deliveryClues);
+      if (diag) panel.append(diag);
+    }
+
+    const followUpCards = [];
+    if (
+      vResult &&
+      vResult.tier !== "deep" &&
+      (vResult.bandKey === "inconclusive" || vResult.bandKey === "moderate_ai_clue")
+    ) {
+      followUpCards.push({
+        id: "run-deep-scan",
+        emphasis: vResult.bandKey === "inconclusive" ? "primary" : "secondary",
+        badge: "Second opinion",
+        title: "Run Deep Scan (2 models) for a second opinion",
+        description:
+          "Combines ViT-384 and SigLIP2-SRM locally on your device to double-check borderline pictures. Stays completely private.",
+        ctaLabel: "Run Deep Scan (2 models)",
+        onClick: () => runSmartVisualScan("deep"),
+      });
+    }
     if (hasGpsTag) {
+      followUpCards.push({
+        id: "gps-privacy-scrubber",
+        emphasis: "caution",
+        badge: "Privacy alert",
+        title: "Strip GPS metadata before sharing",
+        description:
+          "Hidden location tags are stored inside this file (kept hidden here). Save a clean copy with metadata removed.",
+        ctaLabel: "Strip GPS metadata",
+        onClick: () => selectTab("privacy"),
+      });
+    }
+
+    if (followUpCards.length > 0) {
+      panel.append(
+        renderActionCards(
+          followUpCards.slice(0, 2),
+          vState.status === "running" ? "run-deep-scan" : null,
+        ),
+      );
+    } else if (hasGpsTag) {
       panel.append(
         h(
           "div",
@@ -1534,6 +2712,37 @@ export function renderResultView(container, ctx, item) {
         ),
       );
     }
+
+    if (isRemoteEnabled(ctx.capabilities)) {
+      panel.append(
+        h(
+          "section",
+          { class: "remote-check remote-prompt-card", "aria-label": "Optional remote checks" },
+          h(
+            "div",
+            { class: "remote-prompt-copy" },
+            h("h4", {}, "Optional external provider checks available"),
+            h(
+              "p",
+              {},
+              "Nothing is uploaded automatically. Review provider disclosures and explicit per-scan opt-in in Privacy & Clean.",
+            ),
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "button button-small",
+              id: "overview-remote-prompt-btn",
+              onClick: () => selectTab("privacy"),
+            },
+            icon("lock"),
+            "Open Privacy & Clean",
+          ),
+        ),
+      );
+    }
+
     panel.append(
       h(
         "div",
@@ -1569,38 +2778,47 @@ export function renderResultView(container, ctx, item) {
     clear(tabPanelHost);
     const spotterHost = h("div", { class: "spotter-host" });
     renderSpotterChecklist(spotterHost, item.id, { defaultOpen: true });
+    const vResult = getVisualScanState(item).result;
+    const visualFlaggedAi = Boolean(
+      vResult && (vResult.bandKey === "strong_ai_clue" || vResult.bandKey === "moderate_ai_clue"),
+    );
+    const emptyDiag =
+      report.headline?.kind === "NoSignals" && !visualFlaggedAi && captureCtx.deliveryClues.length > 0
+        ? renderEmptyDiagnostic(captureCtx.deliveryClues)
+        : null;
     const panel = h(
       "div",
       { class: "workbench-panel" },
-      h(
-        "section",
-        { class: "guide-context-card", "aria-labelledby": "guide-why-heading" },
-        h("h4", { id: "guide-why-heading" }, "Why digital tags are often missing"),
+      emptyDiag ||
         h(
-          "ul",
-          { class: "guide-context-list" },
+          "section",
+          { class: "guide-context-card", "aria-labelledby": "guide-why-heading" },
+          h("h4", { id: "guide-why-heading" }, "Why digital tags are often missing"),
           h(
-            "li",
-            {},
-            h("strong", {}, "Social media & messaging apps"),
-            " (WhatsApp, Messenger, Instagram, Facebook, X) usually strip camera details and AI tags automatically.",
-          ),
-          h(
-            "li",
-            {},
-            h("strong", {}, "Screenshots & photos of screens"),
-            " create a brand-new image file with none of the original history attached.",
-          ),
-          h(
-            "li",
-            {},
-            h("strong", {}, "Tip:"),
-            " When tags are missing, run the free ",
-            h("strong", {}, "Visual AI scan"),
-            " above and use the visual checklist below together.",
+            "ul",
+            { class: "guide-context-list" },
+            h(
+              "li",
+              {},
+              h("strong", {}, "Social media & messaging apps"),
+              " (WhatsApp, Messenger, Instagram, Facebook, X) usually strip camera details and AI tags automatically.",
+            ),
+            h(
+              "li",
+              {},
+              h("strong", {}, "Screenshots & photos of screens"),
+              " create a brand-new image file with none of the original history attached.",
+            ),
+            h(
+              "li",
+              {},
+              h("strong", {}, "Tip:"),
+              " When tags are missing, run the free ",
+              h("strong", {}, "Visual AI scan"),
+              " above and use the visual checklist below together.",
+            ),
           ),
         ),
-      ),
       spotterHost,
     );
     tabPanelHost.appendChild(panel);
@@ -1680,13 +2898,23 @@ export function renderResultView(container, ctx, item) {
     );
 
     forensicsHandle = mountForensics(pixelsAnchor, item, ctx);
-    techVisualHandle = mountVisualModelPanel(visualAnchor, ctx, item, { compact: false });
+    techVisualHandle = mountVisualModelPanel(visualAnchor, ctx, item, {
+      compact: false,
+      onRun: () => runSmartVisualScan("standard"),
+      onRunDeep: () => runSmartVisualScan("deep"),
+    });
     signalsAnchor.append(renderSignalFusionCard(report.signal_fusion || {}, vState));
+    const fullGenCard = renderGeneratorAttributionCard(report, { compact: false });
+    const recordedHistoryBlock = renderRecordedHistory(report);
     evidenceAnchor.append(
-      renderC2paCard(report),
-      renderCredentialChecks(report),
-      renderImageJourney(report),
-      renderFindings(report),
+      ...[
+        fullGenCard,
+        renderC2paCard(report),
+        renderCredentialChecks(report),
+        recordedHistoryBlock,
+        renderImageJourney(report),
+        renderFindings(report),
+      ].filter(Boolean),
     );
     fingerprintAnchor.append(renderFingerprintCard(report));
     metadataAnchor.append(renderCameraStory(report), renderMetadataCard(item));
@@ -1744,6 +2972,9 @@ export function renderResultView(container, ctx, item) {
       lastVisualPct = pct;
       if (statusOrResultChanged) {
         renderNutritionLabel();
+        if (activeTab === "overview") {
+          renderOverviewTabPanel();
+        }
       } else {
         const runningSpan = labelSheet.querySelector(".signal-layer-running");
         if (runningSpan && st.progress) {
@@ -1755,8 +2986,45 @@ export function renderResultView(container, ctx, item) {
 
   // Action bar handlers
   function showCopyStatus(msg) {
+    copyFallbackHost.hidden = true;
+    clear(copyFallbackHost);
     copyStatusEl.hidden = false;
     copyStatusEl.textContent = msg;
+  }
+
+  function showManualCopyFallback(text) {
+    copyStatusEl.hidden = true;
+    clear(copyFallbackHost);
+    const textarea = h("textarea", {
+      id: "manual-summary",
+      readonly: true,
+      rows: "8",
+      onFocus: (event) => event.target.select(),
+    });
+    textarea.value = String(text || "");
+    copyFallbackHost.appendChild(
+      h(
+        "div",
+        { class: "copy-fallback" },
+        h("label", { for: "manual-summary" }, "Copy your result summary"),
+        h("p", {}, "Clipboard unavailable. Select and copy below."),
+        textarea,
+        h(
+          "button",
+          {
+            type: "button",
+            class: "button button-small",
+            onClick: () => {
+              copyFallbackHost.hidden = true;
+              clear(copyFallbackHost);
+            },
+          },
+          "Close summary",
+        ),
+      ),
+    );
+    copyFallbackHost.hidden = false;
+    textarea.focus();
   }
 
   const actionsBar = h(
@@ -1785,11 +3053,13 @@ export function renderResultView(container, ctx, item) {
           onClick: async () => {
             const text = buildChatSummaryText(report, getVisualScanState(item).result);
             const ok = await copyText(text);
-            showCopyStatus(
-              ok
-                ? "Plain-English chat summary copied (excludes image, filename, GPS & fingerprint)."
-                : "Clipboard unavailable; use Save readable report instead.",
-            );
+            if (ok) {
+              showCopyStatus(
+                "Plain-English chat summary copied (excludes image, filename, GPS & fingerprint).",
+              );
+            } else {
+              showManualCopyFallback(text);
+            }
           },
         },
         icon("copy"),
@@ -1826,7 +3096,11 @@ export function renderResultView(container, ctx, item) {
           onClick: async () => {
             const text = buildPlainSummaryText(report, getVisualScanState(item).result);
             const ok = await copyText(text);
-            showCopyStatus(ok ? "Summary copied (excludes image and fingerprint)." : "Clipboard unavailable.");
+            if (ok) {
+              showCopyStatus("Summary copied (excludes image and fingerprint).");
+            } else {
+              showManualCopyFallback(text);
+            }
           },
         },
         "Copy summary",
@@ -1939,15 +3213,59 @@ export function renderResultView(container, ctx, item) {
       dataset: { scanId: item.id, outcome: "done", detailMode: activeTab === "technical" ? "technical" : "simple" },
     },
     h("div", { class: "sunny-reply pf-res-grid" }, specimenCol, labelSheet),
+    bannerHost,
     sampleNotice,
     actionsBar,
     copyStatusEl,
+    copyFallbackHost,
     h("div", { class: "sunny-details-stack" }, tabList, tabPanelHost),
   );
 
   container.appendChild(article);
   renderNutritionLabel();
+  renderCaptureBanner();
   selectTab(activeTab);
+
+  // Run lightweight smart capture detectors asynchronously (cached per item; never mutates item.bytes).
+  if (captureCtx.recapture && !smartState.posterChecked && ctx.wasm && typeof ctx.wasm.detectPosterQuadJson === "function") {
+    smartState.posterChecked = true;
+    (async () => {
+      try {
+        const weights = typeof ctx.wasm.loadPosterWeights === "function" ? await ctx.wasm.loadPosterWeights() : new Uint8Array(0);
+        if (destroyed) return;
+        const pq = ctx.wasm.detectPosterQuadJson(item.bytes, weights);
+        if (destroyed) return;
+        smartState.posterQuad = pq && pq.detected ? pq : null;
+        if (smartState.posterQuad) {
+          renderNutritionLabel();
+          renderCaptureBanner();
+        }
+      } catch {
+        // Ignore detector failure; manual poster tool remains available.
+      }
+    })();
+  } else if (
+    !captureCtx.recapture &&
+    !smartState.screenshotChecked &&
+    ctx.wasm &&
+    typeof ctx.wasm.detectScreenshotCropJson === "function"
+  ) {
+    smartState.screenshotChecked = true;
+    setTimeout(() => {
+      if (destroyed) return;
+      try {
+        const sc = ctx.wasm.detectScreenshotCropJson(item.bytes);
+        if (destroyed) return;
+        smartState.screenshotCrop = sc && sc.detected && sc.crop_rect ? sc : null;
+        if (smartState.screenshotCrop) {
+          renderNutritionLabel();
+          renderCaptureBanner();
+        }
+      } catch {
+        // Ignore detector failure; manual crop tool remains available.
+      }
+    }, 0);
+  }
 
   return {
     destroy() {
