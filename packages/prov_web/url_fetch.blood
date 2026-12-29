@@ -48,12 +48,20 @@ priv fn url_fetch_error(
     }
 }
 
-priv fn url_fetch_timeout() -> http.ClientTimeout {
+priv fn url_fetch_timeout_for_hop(hop: u32) -> http.ClientTimeout {
+    // Bounded cumulative budget across initial fetch + up to 4 redirect hops (9s + 2.5s + 1.5s + 1s + 1s = 15s total).
+    let hop_ms = match hop {
+        0u32 => 9_000u64
+        1u32 => 2_500u64
+        2u32 => 1_500u64
+        3u32 => 1_000u64
+        _other => 1_000u64
+    }
     http.ClientTimeout {
-        connect_ms: 10_000u64
-        headers_ms: URL_FETCH_TIMEOUT_MS
-        total_ms: URL_FETCH_TIMEOUT_MS
-        idle_ms: URL_FETCH_TIMEOUT_MS
+        connect_ms: std.num.min<u64>(hop_ms, 8_000u64)
+        headers_ms: hop_ms
+        total_ms: hop_ms
+        idle_ms: hop_ms
     }
 }
 
@@ -156,7 +164,7 @@ pub fn fetch_public_image_url(
                 )?
                 .with_header("Accept-Encoding", "identity")?
                 .with_header("User-Agent", "SlopCheck/0.1 (provenance-facts)")?
-                .with_timeout(url_fetch_timeout())
+                .with_timeout(url_fetch_timeout_for_hop(hops))
                 .with_max_response_bytes(max_bytes)
             .Ok(move r)
         } catch {

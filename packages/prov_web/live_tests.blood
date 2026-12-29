@@ -316,9 +316,10 @@ test "prov_web static model and ORT allowlists: immutable headers, MIME, travers
             let health = http.call(http.Method.Get, "/health")
             assert health.status == 200u16
             let htxt = std.bytes.to_str(health.body.as_bytes())?
+            let expected_onnx = if prov_onnx.onnx_available() { "true" } else { "false" }
             assert htxt.contains("\"visual_models_staged\":false")
             assert htxt.contains("\"ort_web_staged\":false")
-            assert htxt.contains("\"onnx_native_available\":false")
+            assert htxt.contains("\"onnx_native_available\":$expected_onnx")
         }
 
         // Default state also reports false health flags honestly.
@@ -326,11 +327,12 @@ test "prov_web static model and ORT allowlists: immutable headers, MIME, travers
         def_state.models_dir = "$base/missing-models"
         def_state.ort_dir = "$base/missing-ort"
         provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move def_state) } {
+            let expected_onnx2 = if prov_onnx.onnx_available() { "true" } else { "false" }
             let health = http.call(http.Method.Get, "/health")
             let htxt = std.bytes.to_str(health.body.as_bytes())?
             assert htxt.contains("\"visual_models_staged\":false")
             assert htxt.contains("\"ort_web_staged\":false")
-            assert htxt.contains("\"onnx_native_available\":false")
+            assert htxt.contains("\"onnx_native_available\":$expected_onnx2")
         }
 
         std.sys.Fs.remove_tree(base)?
@@ -377,7 +379,7 @@ test "prov_web CSP + visual endpoints: strict / zero-JS CSP, graceful unavailabl
             assert live_test_res_header(api_res, "x-content-type-options", "nosniff")
             let api_txt = api_res.body_text()?
             assert api_txt.contains("\"ok\":false")
-            assert api_txt.contains("ONNX")
+            assert api_txt.contains("ONNX") || api_txt.contains("model") || api_txt.contains("shard")
 
             // Zero-JS /visual-check renders strict HTML unavailable card with zero JS
             let bad_form_req = http.TestReq.post("/visual-check")

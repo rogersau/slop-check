@@ -1229,6 +1229,7 @@ priv fn cmd_serve(
     std.sys.Env,
     prov_avif.AvifSys,
     prov_openssl.OpenSslSys,
+    prov_onnx.OnnxSys,
 } {
     let cfg = prov_web.WebConfig {
         host: args.host.clone()

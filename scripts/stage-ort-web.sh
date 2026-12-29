@@ -4,6 +4,7 @@ set -euo pipefail
 # Stage the six same-origin ONNX Runtime Web 1.31.1 dist files under assets/ort/.
 # MIT License — Microsoft ONNX Runtime. Run from the repository root.
 VERSION="1.31.1"
+EXPECTED_TARBALL_SHA256="bdccdb9fbb9ab537247c0c734e9b1d2b1b338b4f2a09faa58f0dc1cfa27c312c"
 PKG_URL="https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-${VERSION}.tgz"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${ROOT_DIR}/assets/ort"
@@ -23,6 +24,11 @@ echo "Downloading onnxruntime-web ${VERSION} from ${PKG_URL} ..."
 TARBALL="${TMP_DIR}/onnxruntime-web-${VERSION}.tgz"
 curl -fsSL --retry 2 --connect-timeout 15 -o "${TARBALL}" "${PKG_URL}"
 test -s "${TARBALL}"
+ACTUAL_SHA256="$(sha256sum "${TARBALL}" | cut -d' ' -f1)"
+if [ "${ACTUAL_SHA256}" != "${EXPECTED_TARBALL_SHA256}" ]; then
+  echo "error: SHA-256 mismatch for ${PKG_URL} (expected ${EXPECTED_TARBALL_SHA256}, got ${ACTUAL_SHA256})" >&2
+  exit 1
+fi
 # Verify the download is a readable gzip tar archive with the pinned package.
 tar -tzf "${TARBALL}" > "${TMP_DIR}/listing.txt"
 grep -q "^package/" "${TMP_DIR}/listing.txt"

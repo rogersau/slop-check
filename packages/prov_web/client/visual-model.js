@@ -981,12 +981,21 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress)
   const decoded = await decodeImageRgba(item.bytes, item.report?.image_info?.mime);
   if (signal.aborted) throw abortError();
 
-  // Prefer Blood Wasm visual preprocessing export when present; otherwise use
-  // the pure-JS bicubic ImageNet NCHW fallback.
+  // Prefer Blood Wasm visual preprocessing export (exact Pillow-parity bicubic 440->384 NCHW)
+  // when present; otherwise use the pure-JS fallback.
+  const wasmMode = posterMode ? 2 : tier === "deep" ? 1 : 0;
+  let wasmPlan = null;
+  if (ctx.wasm && typeof ctx.wasm.visualPlanJson === "function") {
+    try {
+      wasmPlan = ctx.wasm.visualPlanJson(item.bytes, wasmMode);
+    } catch {
+      wasmPlan = null;
+    }
+  }
   let tensorData = null;
   if (ctx.wasm && typeof ctx.wasm.visualPreprocessF32 === "function") {
     try {
-      const maybe = ctx.wasm.visualPreprocessF32(item.bytes);
+      const maybe = ctx.wasm.visualPreprocessF32(item.bytes, 0, 0, 0, 0);
       if (maybe && maybe.length === TENSOR_LEN) tensorData = maybe;
     } catch {
       tensorData = null;
@@ -1000,41 +1009,56 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress)
 
   const modelEntries = [];
   let backend = "wasm";
+  let vitGlobalLogit = null;
+  let siglipGlobalLogit = null;
+  const vitPatchLogits = [];
+  let posterCenterLogit = null;
+  const posterTileLogits = [];
+
   for (let i = 0; i < modelSpecs.length; i += 1) {
     const spec = modelSpecs[i];
     const run = await runOrtModel(spec, modelBytesList[i], tensorData, signal, (p) => {
       onProgress({
         phase: p.phase,
-        percent: Math.min(98, 88 + Math.round(((i + 0.5) / modelSpecs.length) * 10)),
+        percent: Math.min(94, 88 + Math.round(((i + 0.5) / modelSpecs.length) * 6)),
         detail: p.detail,
       });
     });
     backend = run.backend;
-    // Prefer Blood Wasm visual scoring export when present; fall back to JS.
-    let score = null;
-    if (ctx.wasm && typeof ctx.wasm.visualScoreJson === "function") {
-      try {
-        const scored = ctx.wasm.visualScoreJson({
-          raw_logit: run.rawLogit,
-          model_id: spec.id,
-          slope: spec.slope,
-          intercept: spec.intercept,
-        });
-        if (scored && Number.isFinite(Number(scored.score))) score = Number(scored.score);
-      } catch {
-        score = null;
-      }
-    }
-    if (score === null) score = scoreFromLogit(run.rawLogit, spec);
+    if (i === 0) vitGlobalLogit = run.rawLogit;
+    else siglipGlobalLogit = run.rawLogit;
+    const score = scoreFromLogit(run.rawLogit, spec);
     modelEntries.push({ weight: weights[i], score, rawLogit: run.rawLogit, backend });
   }
 
-  const finalScore =
-    tier === "deep"
-      ? combineLogOdds(modelEntries.map((e) => ({ score: e.score, weight: e.weight })))
-      : modelEntries[0].score;
+  // Run additional Blood-planned views (multi-crop native 440px patches or poster views)
+  // through Blood Wasm preprocessing + ViT-384 when available.
+  if (wasmPlan && Array.isArray(wasmPlan.views) && ctx.wasm && typeof ctx.wasm.visualPreprocessF32 === "function") {
+    const extraViews = wasmPlan.views.filter((v) => v && v.kind && v.kind !== "whole");
+    for (let vi = 0; vi < extraViews.length; vi += 1) {
+      if (signal.aborted) throw abortError();
+      const view = extraViews[vi];
+      onProgress({
+        phase: "inferring",
+        percent: Math.min(97, 94 + Math.round(((vi + 1) / Math.max(1, extraViews.length)) * 3)),
+        detail: `Scoring ${view.kind.replace(/_/g, " ")} view ${vi + 1}/${extraViews.length}…`,
+      });
+      try {
+        const subTensor = ctx.wasm.visualPreprocessF32(item.bytes, view.x, view.y, view.w, view.h);
+        if (subTensor && subTensor.length === TENSOR_LEN) {
+          const subRun = await runOrtModel(MODEL_VIT, modelBytesList[0], subTensor, signal, () => {});
+          if (view.kind === "patch") vitPatchLogits.push(subRun.rawLogit);
+          else if (view.kind === "poster_center") posterCenterLogit = subRun.rawLogit;
+          else if (view.kind === "poster_tile") posterTileLogits.push(subRun.rawLogit);
+        }
+      } catch {
+        // Ignore single sub-view failure; global view already succeeded.
+      }
+    }
+  }
 
   let hotspot = null;
+  let hotspotLogits = [];
   if (wantHotspots) {
     onProgress({ phase: "inferring", percent: 98, detail: "Mapping 3×3 spatial hotspot grid…" });
     let ortMod = null;
@@ -1052,6 +1076,40 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, signal, onProgress)
       onProgress,
       backend,
     );
+    if (hotspot && Array.isArray(hotspot.tiles) && hotspot.tiles.length === 9) {
+      hotspotLogits = hotspot.tiles.map((t) => t.rawLogit).filter((v) => Number.isFinite(v));
+    }
+  }
+
+  // Score via Blood Wasm `prov_wasm_visual_score_json` using the exact VisualScoreInputJson
+  // schema (falling back to JS only if an older Wasm binary without visual exports is loaded).
+  let finalScore =
+    tier === "deep"
+      ? combineLogOdds(modelEntries.map((e) => ({ score: e.score, weight: e.weight })))
+      : modelEntries[0].score;
+  if (ctx.wasm && typeof ctx.wasm.visualScoreJson === "function" && Number.isFinite(vitGlobalLogit)) {
+    try {
+      const scoreReq = {
+        mode: wasmMode,
+        width: decoded.width,
+        height: decoded.height,
+        vit_global_logit: vitGlobalLogit,
+        vit_patch_logits: vitPatchLogits,
+        siglip_global_logit: siglipGlobalLogit,
+        poster_center_logit: posterCenterLogit,
+        poster_tile_logits: posterTileLogits,
+        hotspot_logits: hotspotLogits.length === 9 ? hotspotLogits : [],
+      };
+      const scored = ctx.wasm.visualScoreJson(scoreReq);
+      if (scored && Number.isFinite(Number(scored.score))) {
+        finalScore = Number(scored.score);
+        if (scored.hotspot_png_data_url && hotspot) {
+          hotspot.heatmapDataUrl = scored.hotspot_png_data_url;
+        }
+      }
+    } catch {
+      // Keep JS-computed finalScore fallback.
+    }
   }
   onProgress({ phase: "inferring", percent: 100, detail: "Visual AI scan complete." });
 
@@ -1481,6 +1539,20 @@ export function mountVisualModelPanel(container, ctx, item) {
       errorBox.hidden = false;
       clear(errorBox);
       errorBox.append(h("p", {}, st.error));
+      if (st.canUseServerFallback) {
+        errorBox.append(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "button button-small",
+              id: "visual-server-fallback-btn",
+              onClick: () => void startServerScan(st.selectedMode || "standard", Boolean(st.lastWantHotspots)),
+            },
+            "Upload image to server ONNX instead",
+          ),
+        );
+      }
       setStatus(statusNote, "", "neutral");
       statusNote.hidden = true;
     } else {
@@ -1495,12 +1567,52 @@ export function mountVisualModelPanel(container, ctx, item) {
     }
   }
 
+  async function startServerScan(mode, wantHotspots) {
+    if (!item.bytes || st.status === "running") return;
+    if (st.controller) st.controller.abort();
+    const controller = new AbortController();
+    st.controller = controller;
+    st.selectedMode = mode;
+    st.lastWantHotspots = wantHotspots;
+    st.canUseServerFallback = false;
+    st.status = "running";
+    st.error = null;
+    st.progress = { phase: "inferring", percent: 50, detail: "Running server native ONNX Runtime (opt-in upload)…" };
+    updateControls();
+    updateProgressUI();
+    try {
+      const result = await callNativeVisualCheck(item, mode, wantHotspots, controller.signal);
+      if (controller.signal.aborted || !mounted) return;
+      st.result = result;
+      st.status = "completed";
+      st.progress = null;
+      st.error = null;
+      if (wantHotspots && result.hotspot && result.hotspot.heatmapDataUrl) {
+        st.hotspotResult = result.hotspot;
+      }
+      st.controller = null;
+      updateControls();
+      updateProgressUI();
+      renderResult();
+    } catch (err) {
+      if (!mounted) return;
+      st.controller = null;
+      st.status = err && err.name === "AbortError" ? "cancelled" : "error";
+      st.progress = null;
+      st.error = err && err.name === "AbortError" ? null : (err && err.message) || "Server Visual AI scan failed.";
+      updateControls();
+      updateProgressUI();
+    }
+  }
+
   async function startScan(mode, wantHotspots) {
     if (!item.bytes || st.status === "running") return;
     if (st.controller) st.controller.abort();
     const controller = new AbortController();
     st.controller = controller;
     st.selectedMode = mode;
+    st.lastWantHotspots = wantHotspots;
+    st.canUseServerFallback = false;
     st.status = "running";
     st.error = null;
     st.progress = { phase: "initializing", percent: 0, detail: "Preparing Visual AI scan…" };
@@ -1519,21 +1631,21 @@ export function mountVisualModelPanel(container, ctx, item) {
         result = await runBrowserScan(ctx, item, mode, wantHotspots, controller.signal, onProgress);
       } catch (browserErr) {
         if (browserErr && browserErr.name === "AbortError") throw browserErr;
-        onProgress({
-          phase: "initializing",
-          percent: 50,
-          detail: "Browser ONNX Web unavailable — checking same-origin server ONNX Runtime…",
-        });
         const health = await fetchHealth();
-        if (!health || !health.onnx_native_available) {
-          const reason = browserErr && browserErr.message ? browserErr.message : "ONNX Runtime Web failed.";
+        const reason = browserErr && browserErr.message ? browserErr.message : "ONNX Runtime Web failed.";
+        if (health && health.onnx_native_available) {
+          st.canUseServerFallback = true;
           const err = new Error(
-            `${reason} Same-origin server native ONNX Runtime is also unavailable. Stage /app/ort/ with scripts/stage-ort-web.sh, stage verified model shards under public/models/, or install libonnxruntime.so on the server (PROV_ONNX_LIB).`,
+            `${reason} Browser ONNX failed; your image was NOT uploaded automatically. Click below to explicitly run it on this server's native ONNX Runtime instead.`,
           );
-          err.code = "visual_unavailable";
+          err.code = "visual_browser_failed";
           throw err;
         }
-        result = await callNativeVisualCheck(item, mode, wantHotspots, controller.signal);
+        const err = new Error(
+          `${reason} Same-origin server native ONNX Runtime is also unavailable. Stage /app/ort/ with scripts/stage-ort-web.sh, stage verified model shards under public/models/, or install libonnxruntime.so on the server (PROV_ONNX_LIB).`,
+        );
+        err.code = "visual_unavailable";
+        throw err;
       }
       if (controller.signal.aborted) throw abortError();
       if (!mounted) return;
