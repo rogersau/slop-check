@@ -196,12 +196,13 @@ priv fn test_p521_leaf_cert_der() -> Vec<u8> {
     )
 }
 
-test "crypto service: default PureBloodCrypto metadata and ES512 fail-closed" {
+test "crypto service: default PureBloodCrypto metadata and native ES512 rejection of invalid sigs" {
     provide { C2paCrypto = PureBloodCrypto } {
-        assert !C2paCrypto.supports_es512()
+        assert C2paCrypto.supports_es512()
         assert !C2paCrypto.is_audited_backend()
-        assert C2paCrypto.backend_name() == "blood-pure-tls"
+        assert C2paCrypto.backend_name() == "blood-pure-tls+p521"
 
+        // Dummy off-curve point + zero signature must fail closed as .Invalid (never .Valid).
         let spki = test_p521_spki_der()
         let sig132 = std.bytes.Bytes.zeroed(132u64)
         let out = C2paCrypto.verify_cose_signature(
@@ -210,25 +211,21 @@ test "crypto service: default PureBloodCrypto metadata and ES512 fail-closed" {
             b"message",
             sig132.view_of()
         )
-        assert out is .Unsupported(_)
+        assert out == .Invalid
         let xout = C2paCrypto.verify_x509_signature(
             .Es512,
             spki.view_of(),
             b"tbs",
             sig132.view_of()
         )
-        assert xout is .Unsupported(_)
+        assert xout == .Invalid
     }
 
     let leaf = test_p521_leaf_cert_der()
     let sig132 = std.bytes.Bytes.zeroed(132u64)
     let cose = test_build_cose_with_raw_sig(b"claim", [leaf], -36i64, sig132.view_of())
     let vres = verify_cose_and_chain_at(cose, b"claim", b"", DEFAULT_EVAL_EPOCH_SECS)
-    assert vres.sig_outcome == .UnsupportedAlgorithm
-    assert vres.unsupported_detail is .Some(_)
-    if vres.unsupported_detail is .Some(detail) {
-        assert std.text.contains(detail, "ES512") || std.text.contains(detail, "P-521")
-    }
+    assert vres.sig_outcome == .InvalidSignature
 }
 
 test "crypto service: mock audited provider invoked for COSE, X.509 and TSA, updates caveat" {
@@ -387,10 +384,10 @@ test "crypto service: X.509 ecdsa-with-SHA512 / P-521 routing is gated by suppor
     let cose = test_build_ed25519_cose(b"claim", [leaf_cert], leaf_seed, .None, .None, false)
     let root_pem = test_pem_from_ders([root_cert])
 
-    // Pure wrapper (supports_es512 false) reports unsupported anchor/curve.
+    // Pure wrapper now supports ES512 natively, so dummy zero signature fails closed as ValidUntrusted/Invalid (not Unsupported).
     let v_pure = verify_cose_and_chain_at(cose, b"claim", root_pem, DEFAULT_EVAL_EPOCH_SECS)
     assert v_pure.sig_outcome == .Valid
-    assert v_pure.chain_outcome == .UnsupportedAnchorOrCurve
+    assert v_pure.chain_outcome == .ValidUntrusted
 
     // Mock supports_es512 false: X.509 ES512 verification is never invoked.
     provide { MockCryptoLayer(MOCK_AUDITED_PURE) } {

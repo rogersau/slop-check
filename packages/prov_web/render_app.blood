@@ -50,10 +50,7 @@ pub fn render_app_page() -> html.Html {
     </main>
     <footer class="page-footer">
       <span class="privacy-line" id="footer-privacy-line">Checked locally · never uploaded</span>
-      <span class="pf-footer-right">
-        <a class="pf-zerojs-link" href="/zero-js">Zero-JS</a>
-        <a class="colophon" href="https://maybalco.com">A Maybal Co. tool</a>
-      </span>
+      <a class="colophon" href="https://maybalco.com">A Maybal Co. tool</a>
     </footer>
   </div>
 </body>

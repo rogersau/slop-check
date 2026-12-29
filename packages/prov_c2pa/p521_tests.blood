@@ -1,0 +1,153 @@
+namespace prov_c2pa
+
+// Pure-Blood NIST P-521 (secp521r1) ECDSA-SHA512 unit & real-world E2E verification tests.
+
+priv fn test_flip_byte(src: [u8], offset: u64, mask: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    let cur = src[offset]
+    out.set(offset, cur ^ mask)
+    out.into_vec()
+}
+
+test "p521 field and scalar arithmetic identities" {
+    // Field: (p - 1)^2 === 1 (mod p), (p - 1) + 1 === 0 (mod p)
+    let pm1 = fe_sub(P521_ZERO, P521_ONE)
+    assert limbs9_eq(fe_add(pm1, P521_ONE), P521_ZERO)
+    assert limbs9_eq(fe_sqr(pm1), P521_ONE)
+
+    // Field inversion: gx * gx^-1 === 1 (mod p) and gy * gy^-1 === 1 (mod p)
+    let gx_inv = fe_inv(P521_GX)
+    assert limbs9_eq(fe_mul(P521_GX, gx_inv), P521_ONE)
+    let gy_inv = fe_inv(P521_GY)
+    assert limbs9_eq(fe_mul(P521_GY, gy_inv), P521_ONE)
+    assert limbs9_eq(fe_mul(P521_B, fe_inv(P521_B)), P521_ONE)
+
+    // Scalar Montgomery multiplication & inversion mod n
+    let (nm1, _) = limbs9_sub_raw(P521_N, P521_ONE)
+    assert limbs9_eq(sc_mul(nm1, nm1), P521_ONE)
+    assert limbs9_eq(sc_mul(nm1, sc_inv(nm1)), P521_ONE)
+    let s_sample: [u64; 9] = [
+        0x123456789abcdef1u64, 0xfedcba9876543210u64, 0x0f1e2d3c4b5a6978u64,
+        0x89abcdef01234567u64, 0x55aa55aa55aa55aau64, 0xaa55aa55aa55aa55u64,
+        0x0102030405060708u64, 0x8070605040302010u64, 0x0000000000000105u64
+    ]
+    assert limbs9_eq(sc_mul(s_sample, sc_inv(s_sample)), P521_ONE)
+}
+
+test "p521 curve group laws and strict point validation" {
+    let g = p521_jac_gen()
+    let g2 = p521_double(g)
+    let g3_a = p521_add(g2, g)
+    let g3_b = p521_add(g, g2)
+    assert !g3_a.inf && !g3_b.inf
+
+    // Convert both to affine x and check equality
+    let x_a = fe_mul(g3_a.x, fe_sqr(fe_inv(g3_a.z)))
+    let x_b = fe_mul(g3_b.x, fe_sqr(fe_inv(g3_b.z)))
+    assert limbs9_eq(x_a, x_b)
+
+    // G + (-G) == infinity
+    let neg_g = P521Jac { x: P521_GX, y: fe_sub(P521_ZERO, P521_GY), z: P521_ONE, inf: false }
+    let sum_zero = p521_add(g, neg_g)
+    assert sum_zero.inf
+
+    // Invalid encodings rejected: short, compressed 0x02, all-zero off-curve, x == p
+    assert !p521_point_valid(b"")
+    let comp = std.bytes.Bytes.zeroed(67u64)
+    comp.set(0u64, 0x02u8)
+    assert !p521_point_valid(comp.view_of())
+
+    let zero_pt = std.bytes.Bytes.zeroed(133u64)
+    zero_pt.set(0u64, 0x04u8)
+    assert !p521_point_valid(zero_pt.view_of())
+
+    let xp_pt = std.bytes.Bytes.zeroed(133u64)
+    xp_pt.set(0u64, 0x04u8)
+    xp_pt.set(1u64, 0x01u8)
+    for i in 2u64..67u64 { xp_pt.set(i, 0xffu8) }
+    assert !p521_point_valid(xp_pt.view_of())
+}
+
+test "p521 pure Blood verifies real production vivo P-521 Root CA self-signature" {
+    provide { std.sys.SystemFs } {
+        let prod_pem = read_fixture_bytes("assets/trust/c2pa-trust-list.pem")?
+        let anchors = parse_pem_certificates(prod_pem)
+        let found_p521 = false
+        for cert in anchors {
+            if cert.parsed.pub_key is .P521 { point: _ } {
+                found_p521 = true
+                // Self-signed root CA signature must verify cleanly in pure Blood
+                provide { C2paCrypto = PureBloodCrypto } {
+                    let (ok, unsup) = verify_cert_issued_by(cert, cert)
+                    assert ok
+                    assert !unsup
+                }
+                // Flipping 1 byte inside TBS must fail closed
+                let bad_tbs = test_flip_byte(cert.der, cert.parsed.tbs_span.off.to_u64() + 10u64, 0x01u8)
+                let spki = span_slice(cert.der, cert.parsed.spki_der_span)
+                let tbs_bad_slice = span_slice(bad_tbs, cert.parsed.tbs_span)
+                let sig_slice = span_slice(cert.der, cert.parsed.sig_span)
+                provide { C2paCrypto = PureBloodCrypto } {
+                    assert C2paCrypto.verify_x509_signature(.Es512, spki, tbs_bad_slice, sig_slice) == .Invalid
+                }
+                // Appending trailing garbage byte to DER signature must fail closed
+                let trail = std.bytes.Bytes.with_capacity(sig_slice.len() + 1u64)
+                trail.push_bytes(sig_slice)
+                trail.push_byte(0x00u8)
+                let tbs_ok = span_slice(cert.der, cert.parsed.tbs_span)
+                provide { C2paCrypto = PureBloodCrypto } {
+                    assert C2paCrypto.verify_x509_signature(.Es512, spki, tbs_ok, trail.view_of()) == .Invalid
+                }
+            }
+        }
+        assert found_p521
+    }
+}
+
+test "p521 pure Blood E2E verifies real OpenSSL-signed ES512 C2PA JPEG (trusted, untrusted, tampered)" {
+    provide { std.sys.SystemFs } {
+        let fixture = read_fixture_bytes("packages/prov_openssl/fixtures/p521-es512-c2pa.jpg")?
+        let root_pem = read_fixture_bytes("packages/prov_openssl/fixtures/p521-root.pem")?
+        let prod_pem = read_fixture_bytes("assets/trust/c2pa-trust-list.pem")?
+        let eval_epoch: i64 = 1_800_000_000i64
+
+        // 1. Real P-521/ES512 C2PA JPEG verifies Trusted 100% in pure Blood (zero OpenSSL!)
+        let rep = analyze_c2pa_at_time(fixture, root_pem, eval_epoch)
+        assert rep.manifest_present
+        assert rep.trust_status == .Trusted
+        assert contains_str(rep.validation_codes.success, "claimSignature.validated")
+        assert contains_str(rep.validation_codes.success, "signingCredential.trusted")
+        assert contains_str(rep.validation_codes.success, "assertion.dataHash.match")
+        assert contains_str(rep.validation_codes.success, "assertion.hashedURI.match")
+        assert rep.validation_codes.failure.is_empty()
+        if rep.signature is .Some(sig) {
+            assert (sig.alg ?? "") == "Es512"
+        } else {
+            assert false
+        }
+
+        // 2. Under production trust list -> ValidUntrusted (valid signature != trusted signer)
+        let rep_untrusted = analyze_c2pa_at_time(fixture, prod_pem, eval_epoch)
+        assert rep_untrusted.manifest_present
+        assert rep_untrusted.trust_status == .ValidUntrusted
+        assert contains_str(rep_untrusted.validation_codes.success, "claimSignature.validated")
+        assert contains_str(rep_untrusted.validation_codes.failure, "signingCredential.untrusted")
+
+        // 3. Flip 1 bit inside the 132-byte COSE P-521 signature -> Invalid (claimSignature.mismatch)
+        let bad_sig = test_flip_byte(fixture, 1277u64, 0x01u8)
+        let rep_bad_sig = analyze_c2pa_at_time(bad_sig, root_pem, eval_epoch)
+        assert rep_bad_sig.manifest_present
+        assert rep_bad_sig.trust_status == .Invalid
+        assert !contains_str(rep_bad_sig.validation_codes.success, "claimSignature.validated")
+        assert contains_str(rep_bad_sig.validation_codes.failure, "claimSignature.mismatch")
+
+        // 4. Flip 1 bit inside the JPEG payload -> Invalid (assertion.dataHash.mismatch)
+        let bad_payload = test_flip_byte(fixture, 2099u64, 0x01u8)
+        let rep_bad_payload = analyze_c2pa_at_time(bad_payload, root_pem, eval_epoch)
+        assert rep_bad_payload.manifest_present
+        assert rep_bad_payload.trust_status == .Invalid
+        assert contains_str(rep_bad_payload.validation_codes.success, "claimSignature.validated")
+        assert contains_str(rep_bad_payload.validation_codes.failure, "assertion.dataHash.mismatch")
+    }
+}

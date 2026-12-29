@@ -6,7 +6,7 @@ namespace prov_c2pa
 //   2. Valid cryptographic signature & asset hash != trusted signer identity.
 //   3. Absent C2PA manifest != proof of human authorship.
 
-const PURE_BLOOD_CRYPTO_CAVEAT: str = "Cryptographic verification uses Blood's pre-alpha pure-Blood TLS/crypto primitives (unaudited; ECDSA P-521/ES512 is not supported)."
+const PURE_BLOOD_CRYPTO_CAVEAT: str = "Cryptographic verification uses pure-Blood cryptography (ES256/ES384/ES512, PS256/PS384/PS512, RS256/RS384/RS512, Ed25519; pre-alpha unaudited). A valid signature only shows the record hasn't changed and doesn't establish trusted signer identity or prove who created it."
 const OFFLINE_NO_NET_CAVEAT: str = "This check runs on your device and doesn't download anything from the internet, including online records or certificate updates."
 const SIG_NOT_IDENTITY_CAVEAT: str = "A valid signature shows the record hasn't changed. It doesn't prove who created it."
 const NO_MANIFEST_CAVEAT_1: str = "No signed record was found in this image. That doesn't prove it wasn't edited or that it's human-made."

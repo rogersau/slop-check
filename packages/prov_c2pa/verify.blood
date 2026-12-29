@@ -133,7 +133,7 @@ priv struct CoseVerifyResult {
 @derive(Copy)
 priv enum CertPubKeyKind {
     Supported { key: tls.PublicKey }
-    UnsupportedP521
+    P521 { point: std.bytes.Span }
     UnsupportedOther
 }
 
@@ -683,7 +683,10 @@ priv fn parse_spki(
             return .UnsupportedOther
         }
         if std.bytes.eq(curve_oid, OID_CURVE_P521) {
-            return .UnsupportedP521
+            if bits.bytes.len == 133u32 {
+                return .P521 { point: bits.bytes }
+            }
+            return .UnsupportedOther
         }
         return .UnsupportedOther
     }
@@ -859,7 +862,7 @@ priv fn verify_cert_issued_by(child: OwnedCert, issuer: OwnedCert) -> (bool, boo
     }
     match issuer.parsed.pub_key {
         .Supported { key: _ } => {}
-        .UnsupportedP521 => {
+        .P521 { point: _ } => {
             if !C2paCrypto.supports_es512() {
                 return (false, true)
             }
@@ -1215,7 +1218,7 @@ priv fn verify_cose_sig(
     }
     match leaf.parsed.pub_key {
         .Supported { key: _ } => {}
-        .UnsupportedP521 => {
+        .P521 { point: _ } => {
             if !(cose_alg == .Es512 && C2paCrypto.supports_es512()) {
                 return (.UnsupportedAlgorithm, .Some("Leaf certificate uses ECDSA P-521, which is not supported by the configured cryptographic backend."))
             }
@@ -2084,7 +2087,7 @@ priv fn verify_rfc3161_token_inner(
         }
         match tsa_cert.parsed.pub_key {
             .Supported { key: _ } => {}
-            .UnsupportedP521 => {
+            .P521 { point: _ } => {
                 if !(cms_sig_alg == .Es512 && C2paCrypto.supports_es512()) {
                     saw_unsupported_alg = true
                     continue

@@ -23,6 +23,7 @@ namespace prov_wasm
 //
 // Exact exported signatures (Wasm JS side):
 //   prov_wasm_abi_version() -> i32
+//   prov_wasm_set_clock_epoch(epoch_secs: i32) -> void
 //   prov_wasm_alloc(len: i32) -> i32 ptr
 //   prov_wasm_probe_bytes(data_ptr: i32, data_len: i32) -> i32 bitmask
 //   prov_wasm_inspect_json(img_ptr, img_len, pem_ptr, pem_len, flags, out_len_ptr) -> i32 ptr
@@ -75,6 +76,8 @@ pub shareable extern service WasmBufSys {
     priv fn free_buf(ptr: std.ffi.MutPtr<u8>, len: std.ffi.CSize) = "pw_buf_free"
     priv fn err_set(msg: [u8]) = "pw_err_set"
     priv fn err_get(mut out: [u8]) -> u32 = "pw_err_get"
+    priv fn clock_set(epoch_secs: u32) = "pw_clock_set"
+    priv fn clock_get() -> u32 = "pw_clock_get"
 }
 
 priv fn set_last_error(msg: str) needs { WasmBufSys } {
@@ -281,6 +284,15 @@ pub fn inspect_to_report(
     trust_pem_bytes: [u8],
     flags: u32,
 ) -> Result<prov_types.FullAnalysisReport, str> {
+    inspect_to_report_at(img_bytes, trust_pem_bytes, flags, 0u32)
+}
+
+pub fn inspect_to_report_at(
+    img_bytes: [u8],
+    trust_pem_bytes: [u8],
+    flags: u32,
+    eval_epoch_secs: u32,
+) -> Result<prov_types.FullAnalysisReport, str> {
     let image_info = match prov_formats.validate_image_bytes(img_bytes) {
         .Ok(info) => info
         .Err(ve) => return .Err(ve.message)
@@ -306,12 +318,22 @@ pub fn inspect_to_report(
         .None
     } else {
         let snap = trust_snapshot_from_pem(trust_pem_bytes)
-        let (c2pa_rep, c2pa_chk) = prov_c2pa.check_c2pa_with_snapshot(
-            "wasm-local",
-            img_bytes,
-            trust_pem_bytes,
-            snap,
-        )
+        let (c2pa_rep, c2pa_chk) = if eval_epoch_secs > 0u32 {
+            prov_c2pa.check_c2pa_with_snapshot_at_time(
+                "wasm-local",
+                img_bytes,
+                trust_pem_bytes,
+                snap,
+                eval_epoch_secs.to_i64(),
+            )
+        } else {
+            prov_c2pa.check_c2pa_with_snapshot(
+                "wasm-local",
+                img_bytes,
+                trust_pem_bytes,
+                snap,
+            )
+        }
         checks.push(move c2pa_chk)
         checks.push(move meta_check)
         .Some(move c2pa_rep)
@@ -403,7 +425,16 @@ pub fn inspect_to_json(
     trust_pem_bytes: [u8],
     flags: u32,
 ) -> Result<str, str> {
-    let report = inspect_to_report(img_bytes, trust_pem_bytes, flags)?
+    inspect_to_json_at(img_bytes, trust_pem_bytes, flags, 0u32)
+}
+
+pub fn inspect_to_json_at(
+    img_bytes: [u8],
+    trust_pem_bytes: [u8],
+    flags: u32,
+    eval_epoch_secs: u32,
+) -> Result<str, str> {
+    let report = inspect_to_report_at(img_bytes, trust_pem_bytes, flags, eval_epoch_secs)?
     .Ok(prov_domain.export_json(report))
 }
 
@@ -413,7 +444,16 @@ pub fn inspect_to_markdown(
     trust_pem_bytes: [u8],
     flags: u32,
 ) -> Result<str, str> {
-    let report = inspect_to_report(img_bytes, trust_pem_bytes, flags)?
+    inspect_to_markdown_at(img_bytes, trust_pem_bytes, flags, 0u32)
+}
+
+pub fn inspect_to_markdown_at(
+    img_bytes: [u8],
+    trust_pem_bytes: [u8],
+    flags: u32,
+    eval_epoch_secs: u32,
+) -> Result<str, str> {
+    let report = inspect_to_report_at(img_bytes, trust_pem_bytes, flags, eval_epoch_secs)?
     .Ok(prov_domain.export_markdown(report))
 }
 
@@ -433,7 +473,16 @@ pub fn inspect_to_printable_html(
     trust_pem_bytes: [u8],
     flags: u32,
 ) -> Result<str, str> {
-    let report = inspect_to_report(img_bytes, trust_pem_bytes, flags)?
+    inspect_to_printable_html_at(img_bytes, trust_pem_bytes, flags, 0u32)
+}
+
+pub fn inspect_to_printable_html_at(
+    img_bytes: [u8],
+    trust_pem_bytes: [u8],
+    flags: u32,
+    eval_epoch_secs: u32,
+) -> Result<str, str> {
+    let report = inspect_to_report_at(img_bytes, trust_pem_bytes, flags, eval_epoch_secs)?
     .Ok(prov_domain.export_printable_html(report))
 }
 
@@ -442,7 +491,15 @@ pub fn inspect_to_verdict_card_svg(
     img_bytes: [u8],
     trust_pem_bytes: [u8],
 ) -> Result<str, str> {
-    let report = inspect_to_report(img_bytes, trust_pem_bytes, PROV_WASM_FLAG_NONE)?
+    inspect_to_verdict_card_svg_at(img_bytes, trust_pem_bytes, 0u32)
+}
+
+pub fn inspect_to_verdict_card_svg_at(
+    img_bytes: [u8],
+    trust_pem_bytes: [u8],
+    eval_epoch_secs: u32,
+) -> Result<str, str> {
+    let report = inspect_to_report_at(img_bytes, trust_pem_bytes, PROV_WASM_FLAG_NONE, eval_epoch_secs)?
     .Ok(prov_domain.render_verdict_card_svg(report))
 }
 
@@ -952,8 +1009,18 @@ pub fn compare_to_json(
     trust_pem_bytes: [u8],
     gain: u32,
 ) -> Result<str, str> {
-    let report_a = inspect_to_report(img_a, trust_pem_bytes, PROV_WASM_FLAG_NONE)?
-    let report_b = inspect_to_report(img_b, trust_pem_bytes, PROV_WASM_FLAG_NONE)?
+    compare_to_json_at(img_a, img_b, trust_pem_bytes, gain, 0u32)
+}
+
+pub fn compare_to_json_at(
+    img_a: [u8],
+    img_b: [u8],
+    trust_pem_bytes: [u8],
+    gain: u32,
+    eval_epoch_secs: u32,
+) -> Result<str, str> {
+    let report_a = inspect_to_report_at(img_a, trust_pem_bytes, PROV_WASM_FLAG_NONE, eval_epoch_secs)?
+    let report_b = inspect_to_report_at(img_b, trust_pem_bytes, PROV_WASM_FLAG_NONE, eval_epoch_secs)?
     let eff_gain = if gain == 1u32 || gain == 5u32 || gain == 15u32 { gain } else { 5u32 }
     let threshold = 1u8
 
@@ -1437,10 +1504,19 @@ pub struct QuickInspectJson {
 /// negative caveat. Runs metadata + C2PA only (skips pixel/watermark forensics) and
 /// never includes raw GPS, prompts, filenames, or personal metadata.
 pub fn quick_inspect_to_json(img_bytes: [u8], trust_pem_bytes: [u8]) -> Result<str, str> {
-    let report = inspect_to_report(
+    quick_inspect_to_json_at(img_bytes, trust_pem_bytes, 0u32)
+}
+
+pub fn quick_inspect_to_json_at(
+    img_bytes: [u8],
+    trust_pem_bytes: [u8],
+    eval_epoch_secs: u32,
+) -> Result<str, str> {
+    let report = inspect_to_report_at(
         img_bytes,
         trust_pem_bytes,
         PROV_WASM_FLAG_SKIP_FORENSICS,
+        eval_epoch_secs,
     )?
 
     let fmt_str = match report.image_info {
@@ -2639,6 +2715,13 @@ pub fn prov_wasm_abi_version() -> u32 {
     PROV_WASM_ABI_VERSION
 }
 
+@export("prov_wasm_set_clock_epoch")
+pub fn prov_wasm_set_clock_epoch(epoch_secs: u32) {
+    provide { WasmBufSys } {
+        WasmBufSys.clock_set(epoch_secs)
+    }
+}
+
 @export("prov_wasm_alloc")
 pub fn prov_wasm_alloc(len: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> {
     provide { WasmBufSys } {
@@ -2659,7 +2742,8 @@ pub fn prov_wasm_inspect_json(
     mut out_len: u32,
 ) -> Option<std.ffi.Ptr<u8>> {
     provide { WasmBufSys } {
-        export_result_str(inspect_to_json(img, pem, flags), mut out_len)
+        let ep = WasmBufSys.clock_get()
+        export_result_str(inspect_to_json_at(img, pem, flags, ep), mut out_len)
     }
 }
 
@@ -2716,7 +2800,8 @@ pub fn prov_wasm_compare_json(
     mut out_len: u32,
 ) -> Option<std.ffi.Ptr<u8>> {
     provide { WasmBufSys } {
-        export_result_str(compare_to_json(img_a, img_b, pem, gain), mut out_len)
+        let ep = WasmBufSys.clock_get()
+        export_result_str(compare_to_json_at(img_a, img_b, pem, gain, ep), mut out_len)
     }
 }
 
@@ -2787,7 +2872,8 @@ pub fn prov_wasm_export_markdown(
     mut out_len: u32,
 ) -> Option<std.ffi.Ptr<u8>> {
     provide { WasmBufSys } {
-        export_result_str(inspect_to_markdown(img, pem, flags), mut out_len)
+        let ep = WasmBufSys.clock_get()
+        export_result_str(inspect_to_markdown_at(img, pem, flags, ep), mut out_len)
     }
 }
 
@@ -2799,7 +2885,8 @@ pub fn prov_wasm_export_printable_html(
     mut out_len: u32,
 ) -> Option<std.ffi.Ptr<u8>> {
     provide { WasmBufSys } {
-        export_result_str(inspect_to_printable_html(img, pem, flags), mut out_len)
+        let ep = WasmBufSys.clock_get()
+        export_result_str(inspect_to_printable_html_at(img, pem, flags, ep), mut out_len)
     }
 }
 
@@ -2830,7 +2917,8 @@ pub fn prov_wasm_quick_inspect_json(
     mut out_len: u32,
 ) -> Option<std.ffi.Ptr<u8>> {
     provide { WasmBufSys } {
-        export_result_str(quick_inspect_to_json(img, pem), mut out_len)
+        let ep = WasmBufSys.clock_get()
+        export_result_str(quick_inspect_to_json_at(img, pem, ep), mut out_len)
     }
 }
 
@@ -2841,7 +2929,8 @@ pub fn prov_wasm_verdict_card_svg(
     mut out_len: u32,
 ) -> Option<std.ffi.Ptr<u8>> {
     provide { WasmBufSys } {
-        export_result_str(inspect_to_verdict_card_svg(img, pem), mut out_len)
+        let ep = WasmBufSys.clock_get()
+        export_result_str(inspect_to_verdict_card_svg_at(img, pem, ep), mut out_len)
     }
 }
 

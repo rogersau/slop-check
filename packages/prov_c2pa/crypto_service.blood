@@ -91,7 +91,7 @@ priv fn c2pa_alg_supported_key(alg: C2paSigAlg, pub_key: CertPubKeyKind) -> Opti
                 }
             }
         }
-        .UnsupportedP521 => .None
+        .P521 { point: _ } => .None
         .UnsupportedOther => .None
     }
 }
@@ -127,16 +127,36 @@ priv fn verify_with_tls(
     signature: [u8],
     cose_raw_ecdsa: bool
 ) -> C2paSigVerifyOutcome {
-    if alg == .Es512 {
-        return .Unsupported("ECDSA P-521 / ES512 is not supported by pure-Blood pkg/tls.")
-    }
     let .Some(pub_key_kind) = parse_spki_der(pubkey_spki_der) else {
         return .Invalid
     }
+    if alg == .Es512 {
+        match pub_key_kind {
+            .P521 { point } => {
+                let pt = span_slice(pubkey_spki_der, point)
+                let ok = if cose_raw_ecdsa {
+                    if signature.len() == 132u64 {
+                        p521_verify_cose_es512(pt, message, signature)
+                    } else if !signature.is_empty() && signature[0] == DER_TAG_SEQ {
+                        p521_verify_x509_der(pt, message, signature)
+                    } else {
+                        false
+                    }
+                } else {
+                    p521_verify_x509_der(pt, message, signature)
+                }
+                return if ok { .Valid } else { .Invalid }
+            }
+            .Supported { key: _ } => return .Invalid
+            .UnsupportedOther => {
+                return .Unsupported("Public key algorithm is not supported by pure-Blood crypto.")
+            }
+        }
+    }
     let .Some(key) = c2pa_alg_supported_key(alg, pub_key_kind) else {
         match pub_key_kind {
-            .UnsupportedP521 => {
-                return .Unsupported("ECDSA P-521 public key is not supported by pure-Blood pkg/tls.")
+            .P521 { point: _ } => {
+                return .Invalid
             }
             .UnsupportedOther => {
                 return .Unsupported("Public key algorithm is not supported by pure-Blood pkg/tls.")
@@ -207,8 +227,8 @@ priv fn pure_verify_x509_signature(
     verify_with_tls(alg, issuer_spki_der, tbs_der, signature_der, false)
 }
 
-/// Built-in pure-Blood `C2paCrypto` provider backed by `pkg/tls` and `std.crypto`.
-/// This remains the pre-alpha unaudited backend and does not support ES512 / P-521.
+/// Built-in pure-Blood `C2paCrypto` provider backed by `pkg/tls`, `std.crypto`,
+/// and pure-Blood NIST P-521 (`p521.blood`), covering all 10 C2PA algorithms including ES512.
 pub layer PureBloodCrypto: C2paCrypto {
     fn verify_cose_signature(
         alg: C2paSigAlg,
@@ -228,7 +248,7 @@ pub layer PureBloodCrypto: C2paCrypto {
         pure_verify_x509_signature(alg, issuer_spki_der, tbs_der, signature_der)
     }
 
-    fn supports_es512() -> bool { false }
+    fn supports_es512() -> bool { true }
     fn is_audited_backend() -> bool { false }
-    fn backend_name() -> str { "blood-pure-tls" }
+    fn backend_name() -> str { "blood-pure-tls+p521" }
 }

@@ -367,6 +367,9 @@ function readLastError(rt) {
 }
 
 function callBytesExport(rt, { inputBytes, pemBytes = null, flags = null, exportName }) {
+  if (typeof rt.exports.prov_wasm_set_clock_epoch === "function") {
+    rt.exports.prov_wasm_set_clock_epoch(Math.floor(Date.now() / 1000) >>> 0);
+  }
   let inputAlloc = null;
   let pemAlloc = null;
   let outLenAlloc = null;

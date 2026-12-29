@@ -98,6 +98,9 @@ export class ProvWasm {
   }
 
   _callRaw(exportName, inputArrays, extraArgs = []) {
+    if (typeof this.exports.prov_wasm_set_clock_epoch === "function") {
+      this.exports.prov_wasm_set_clock_epoch(Math.floor(Date.now() / 1000) >>> 0);
+    }
     const allocs = [];
     let outSlot = 0;
     let resPtr = 0;

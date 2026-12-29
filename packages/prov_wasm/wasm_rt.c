@@ -61,6 +61,15 @@ static void pw_raw_free(void *ptr, pw_usize size) {
 
 static pw_u8 g_err_buf[PW_ERR_CAP];
 static pw_u32 g_err_len = 0;
+static pw_u32 g_clock_epoch = 0;
+
+void pw_clock_set(pw_u32 epoch_secs) {
+    g_clock_epoch = epoch_secs;
+}
+
+pw_u32 pw_clock_get(void) {
+    return g_clock_epoch;
+}
 
 pw_u8 *pw_buf_alloc(pw_usize len) {
     if (len == 0 || len > 0x7FFFFFFFU) {

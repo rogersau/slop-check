@@ -10,6 +10,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "prov_wasm_abi_version",
+            "prov_wasm_set_clock_epoch",
             "prov_wasm_alloc",
             "prov_wasm_probe_bytes",
             "prov_wasm_inspect_json",
@@ -41,6 +42,8 @@ Package {
             "pw_buf_free",
             "pw_err_set",
             "pw_err_get",
+            "pw_clock_set",
+            "pw_clock_get",
             "pw_wasi_argc",
             "pw_wasi_arg",
             "pw_wasi_read_file_size",

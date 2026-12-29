@@ -753,18 +753,19 @@ test "OpenSslC2paCrypto: real ES512 (P-521, COSE -36) C2PA JUMBF JPEG verifies t
         assert contains_str(rep_bad_payload.validation_codes.success, "claimSignature.validated")
         assert contains_str(rep_bad_payload.validation_codes.failure, "assertion.dataHash.mismatch")
 
-        // 5. Default PureBloodCrypto backend fails closed cleanly as unsupported ES512 (never Valid/Trusted).
+        // 5. PureBloodCrypto now ALSO verifies P-521/ES512 natively (matching OpenSSL 3 bit-for-bit).
         let rep_pure = prov_c2pa.analyze_c2pa_at_time(
             fixture.view_of(),
             root_pem.view_of(),
             P521_EVAL_EPOCH_SECS,
         )
         assert rep_pure.manifest_present
-        assert rep_pure.trust_status == .Incomplete
-        assert !contains_str(rep_pure.validation_codes.success, "claimSignature.validated")
-        assert !contains_str(rep_pure.validation_codes.success, "signingCredential.trusted")
-        assert contains_str(rep_pure.validation_codes.informational, "claimSignature.algorithm.unknown")
-        assert any_str_contains(rep_pure.limitations, "ES512") || any_str_contains(rep_pure.limitations, "P-521")
+        assert rep_pure.trust_status == .Trusted
+        assert contains_str(rep_pure.validation_codes.success, "claimSignature.validated")
+        assert contains_str(rep_pure.validation_codes.success, "signingCredential.trusted")
+        assert contains_str(rep_pure.validation_codes.success, "assertion.dataHash.match")
+        assert rep_pure.validation_codes.failure.is_empty()
+        assert any_str_contains(rep_pure.limitations, "pure-Blood cryptography")
     }
 }
 

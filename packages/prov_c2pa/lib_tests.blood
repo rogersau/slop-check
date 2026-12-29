@@ -538,7 +538,7 @@ test "ES512 / P-521 reports honest unsupported algorithm without faking verifica
         collect_x5chain(pdoc, x5_node, prot_raw, mut certs)
         assert !certs.is_empty()
 
-        // Encode protected header { 1: -36 (ES512), 33: [leaf_cert] }
+        // Encode protected header { 1: -36 (ES512), 33: [leaf_cert] } (non-P-521 leaf + zero sig fails closed)
         let penc = cbor.Encoder.new()
         penc.map(2)
         penc.u64(1u64)
@@ -560,8 +560,28 @@ test "ES512 / P-521 reports honest unsupported algorithm without faking verifica
         let fake_cose = senc.finish()
 
         let vres = verify_cose_and_chain(fake_cose, b"dummy-claim", b"")
-        assert vres.sig_outcome == .UnsupportedAlgorithm
-        assert vres.unsupported_detail is .Some(_)
+        assert vres.sig_outcome == .InvalidSignature
+
+        // Truly unrecognized COSE algorithm (-999) still reports honest UnsupportedAlgorithm
+        let upenc = cbor.Encoder.new()
+        upenc.map(2)
+        upenc.u64(1u64)
+        upenc.i64(-999)
+        upenc.u64(33u64)
+        upenc.array(1)
+        upenc.bytes(certs[0])
+        let unk_prot = upenc.finish()
+        let usenc = cbor.Encoder.new()
+        usenc.tag(18u64)
+        usenc.array(4)
+        usenc.bytes(unk_prot)
+        usenc.map(0)
+        usenc.null()
+        usenc.bytes(dummy_sig.view_of())
+        let unk_cose = usenc.finish()
+        let ures = verify_cose_and_chain(unk_cose, b"dummy-claim", b"")
+        assert ures.sig_outcome == .UnsupportedAlgorithm
+        assert ures.unsupported_detail is .Some(_)
     }
 }
 

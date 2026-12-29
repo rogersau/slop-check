@@ -1,0 +1,555 @@
+namespace prov_c2pa
+
+// Pure-Blood NIST P-521 (secp521r1) ECDSA-SHA512 (ES512) signature verification.
+//
+// Implements FIPS 186-5 §6.4.2 and SEC 1 §2.3.3/§2.3.4 in pure Blood (`caps: []` math,
+// zero C FFI, zero `std.Unsafe`) so both native pure-Blood callers and freestanding
+// `wasm32-unknown-unknown` (`prov_wasm`) verify COSE_Sign1 ES512 (`alg = -36`),
+// X.509 `ecdsa-with-SHA512`, and RFC 3161 TSA CMS P-521 signatures offline.
+//
+// Field prime: p = 2^521 - 1 (Mersenne prime).
+// Curve equation: y^2 = x^3 - 3x + b (mod p), cofactor h = 1.
+// Verification operates exclusively on public inputs (public key, message, signature).
+
+// 9 little-endian 64-bit limbs (bits 0..575; active range 0..520).
+priv const P521_P: [u64; 9] = [
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x00000000000001ffu64
+]
+
+priv const P521_N: [u64; 9] = [
+    0xbb6fb71e91386409u64, 0x3bb5c9b8899c47aeu64, 0x7fcc0148f709a5d0u64,
+    0x51868783bf2f966bu64, 0xfffffffffffffffau64, 0xffffffffffffffffu64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x00000000000001ffu64
+]
+
+priv const P521_N_MINUS_2: [u64; 9] = [
+    0xbb6fb71e91386407u64, 0x3bb5c9b8899c47aeu64, 0x7fcc0148f709a5d0u64,
+    0x51868783bf2f966bu64, 0xfffffffffffffffau64, 0xffffffffffffffffu64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x00000000000001ffu64
+]
+
+priv const P521_B: [u64; 9] = [
+    0xef451fd46b503f00u64, 0x3573df883d2c34f1u64, 0x1652c0bd3bb1bf07u64,
+    0x56193951ec7e937bu64, 0xb8b489918ef109e1u64, 0xa2da725b99b315f3u64,
+    0x929a21a0b68540eeu64, 0x953eb9618e1c9a1fu64, 0x0000000000000051u64
+]
+
+priv const P521_GX: [u64; 9] = [
+    0xf97e7e31c2e5bd66u64, 0x3348b3c1856a429bu64, 0xfe1dc127a2ffa8deu64,
+    0xa14b5e77efe75928u64, 0xf828af606b4d3dbau64, 0x9c648139053fb521u64,
+    0x9e3ecb662395b442u64, 0x858e06b70404e9cdu64, 0x00000000000000c6u64
+]
+
+priv const P521_GY: [u64; 9] = [
+    0x88be94769fd16650u64, 0x353c7086a272c240u64, 0xc550b9013fad0761u64,
+    0x97ee72995ef42640u64, 0x17afbd17273e662cu64, 0x98f54449579b4468u64,
+    0x5c8a5fb42c7d1bd9u64, 0x39296a789a3bc004u64, 0x0000000000000118u64
+]
+
+// Montgomery constants for scalar modulus n with R = 2^(64 * 9) = 2^576.
+priv const P521_N0INV: u64 = 0x1d2f5ccd79a995c7u64
+
+priv const P521_N_ONE: [u64; 9] = [
+    0xfb80000000000000u64, 0x28a2482470b763cdu64, 0x17e2251b23bb31dcu64,
+    0xca4019ff5b847b2du64, 0x02d73cbc3e206834u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64
+]
+
+priv const P521_N_RR: [u64; 9] = [
+    0x137cd04dcf15dd04u64, 0xf707badce5547ea3u64, 0x12a78d38794573ffu64,
+    0xd3721ef557f75e06u64, 0xdd6e23d82e49c7dbu64, 0xcff3d142b7756e3eu64,
+    0x5bcc6d61a8e567bcu64, 0x2d8e03d1492d0d45u64, 0x000000000000003du64
+]
+
+priv const P521_ONE: [u64; 9] = [1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+priv const P521_ZERO: [u64; 9] = [0u64; 9]
+
+// ---------------------------------------------------------------------------
+// 9-limb unsigned integer helpers
+// ---------------------------------------------------------------------------
+
+priv fn limbs9_is_zero(a: [u64; 9]) -> bool {
+    let acc: u64 = 0u64
+    for i in 0u64..9u64 {
+        acc = acc | a[i]
+    }
+    acc == 0u64
+}
+
+priv fn limbs9_eq(a: [u64; 9], b: [u64; 9]) -> bool {
+    let diff: u64 = 0u64
+    for i in 0u64..9u64 {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0u64
+}
+
+priv fn limbs9_gte(a: [u64; 9], b: [u64; 9]) -> bool {
+    let borrow = false
+    for i in 0u64..9u64 {
+        let (_, bw) = std.u64.borrowing_sub(a[i], b[i], borrow)
+        borrow = bw
+    }
+    !borrow
+}
+
+priv fn limbs9_sub_raw(a: [u64; 9], b: [u64; 9]) -> ([u64; 9], bool) {
+    let out: [u64; 9] = [0u64; 9]
+    let borrow = false
+    for i in 0u64..9u64 {
+        let (d, bw) = std.u64.borrowing_sub(a[i], b[i], borrow)
+        out[i] = d
+        borrow = bw
+    }
+    (out, borrow)
+}
+
+priv fn limbs9_add_raw(a: [u64; 9], b: [u64; 9]) -> ([u64; 9], bool) {
+    let out: [u64; 9] = [0u64; 9]
+    let carry = false
+    for i in 0u64..9u64 {
+        let (s, cy) = std.u64.carrying_add(a[i], b[i], carry)
+        out[i] = s
+        carry = cy
+    }
+    (out, carry)
+}
+
+/// Decodes up to 66 big-endian bytes into 9 little-endian 64-bit limbs.
+priv fn limbs9_from_be(src: [u8]) -> Option<[u64; 9]> {
+    if src.len() > 66u64 {
+        return .None
+    }
+    let out: [u64; 9] = [0u64; 9]
+    let n = src.len()
+    for i in 0u64..n {
+        let b = src[n - 1u64 - i].to_u64()
+        let limb_idx = i / 8u64
+        let bit_shift = (i % 8u64) * 8u64
+        out[limb_idx] = out[limb_idx] | (b << bit_shift)
+    }
+    .Some(out)
+}
+
+priv fn limbs9_bit(a: [u64; 9], bit_idx: u64) -> bool {
+    let limb_idx = bit_idx / 64u64
+    let shift = bit_idx % 64u64
+    ((a[limb_idx] >> shift) & 1u64) != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Prime field F_p arithmetic (p = 2^521 - 1)
+// ---------------------------------------------------------------------------
+
+/// Folds any excess bits above bit 520 back into limb 0 and reduces p -> 0.
+/// Assumes `a[8] <= 0x3ff` (value < 2^522).
+priv fn fe_normalize(a: [u64; 9]) -> [u64; 9] {
+    let hi = a[8] >> 9u64
+    let out = a
+    out[8] = out[8] & 0x1ffu64
+    if hi != 0u64 {
+        let (s0, c) = std.u64.carrying_add(out[0], hi, false)
+        out[0] = s0
+        for i in 1u64..9u64 {
+            let (si, ci) = std.u64.carrying_add(out[i], 0u64, c)
+            out[i] = si
+            c = ci
+        }
+        // In case folding carried bit 9 of out[8] again (only when a == 2^522 - 1):
+        let hi2 = out[8] >> 9u64
+        if hi2 != 0u64 {
+            out[8] = out[8] & 0x1ffu64
+            let (t0, c2) = std.u64.carrying_add(out[0], hi2, false)
+            out[0] = t0
+            for i in 1u64..9u64 {
+                let (ti, ci2) = std.u64.carrying_add(out[i], 0u64, c2)
+                out[i] = ti
+                c2 = ci2
+            }
+        }
+    }
+    if limbs9_gte(out, P521_P) {
+        let (subbed, _) = limbs9_sub_raw(out, P521_P)
+        return subbed
+    }
+    out
+}
+
+priv fn fe_add(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let (sum, _) = limbs9_add_raw(a, b)
+    fe_normalize(sum)
+}
+
+priv fn fe_sub(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let (diff, borrow) = limbs9_sub_raw(a, b)
+    if borrow {
+        let (fixed, _) = limbs9_add_raw(diff, P521_P)
+        return fixed
+    }
+    diff
+}
+
+priv fn fe_dbl(a: [u64; 9]) -> [u64; 9] {
+    fe_add(a, a)
+}
+
+priv fn fe_mul(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let prod: [u64; 18] = [0u64; 18]
+    for i in 0u64..9u64 {
+        let ai = a[i]
+        if ai == 0u64 {
+            continue
+        }
+        let carry: u64 = 0u64
+        for j in 0u64..9u64 {
+            let w: std.u64.Wide = ai.mul_wide(b[j])
+            let (s1, c1) = std.u64.carrying_add(prod[i + j], w.lo, false)
+            let (s2, c2) = std.u64.carrying_add(s1, carry, false)
+            prod[i + j] = s2
+            let (h1, _) = std.u64.carrying_add(w.hi, 0u64, c1)
+            let (h2, _) = std.u64.carrying_add(h1, 0u64, c2)
+            carry = h2
+        }
+        let idx = i + 9u64
+        let (sn, cn) = std.u64.carrying_add(prod[idx], carry, false)
+        prod[idx] = sn
+        let k = idx + 1u64
+        let cprop = cn
+        while cprop && k < 18u64 {
+            let (sk, ck) = std.u64.carrying_add(prod[k], 0u64, cprop)
+            prod[k] = sk
+            cprop = ck
+            k += 1u64
+        }
+    }
+
+    // Mersenne reduction modulo p = 2^521 - 1:
+    // prod = L + H * 2^521 === L + H (mod p), where 521 = 8 * 64 + 9.
+    let lo: [u64; 9] = [
+        prod[0], prod[1], prod[2], prod[3],
+        prod[4], prod[5], prod[6], prod[7],
+        prod[8] & 0x1ffu64
+    ]
+    let hi: [u64; 9] = [
+        (prod[8] >> 9u64) | (prod[9] << 55u64),
+        (prod[9] >> 9u64) | (prod[10] << 55u64),
+        (prod[10] >> 9u64) | (prod[11] << 55u64),
+        (prod[11] >> 9u64) | (prod[12] << 55u64),
+        (prod[12] >> 9u64) | (prod[13] << 55u64),
+        (prod[13] >> 9u64) | (prod[14] << 55u64),
+        (prod[14] >> 9u64) | (prod[15] << 55u64),
+        (prod[15] >> 9u64) | (prod[16] << 55u64),
+        (prod[16] >> 9u64) | (prod[17] << 55u64)
+    ]
+    let (sum, _) = limbs9_add_raw(lo, hi)
+    fe_normalize(sum)
+}
+
+priv fn fe_sqr(a: [u64; 9]) -> [u64; 9] {
+    fe_mul(a, a)
+}
+
+priv fn fe_sqr_n(a: [u64; 9], count: u64) -> [u64; 9] {
+    let cur = a
+    for _ in 0u64..count {
+        cur = fe_sqr(cur)
+    }
+    cur
+}
+
+/// Fermat modular inverse a^(p - 2) mod p for p = 2^521 - 1.
+/// Uses exact addition chain for p - 2 = 2^521 - 3 = 4 * (2^519 - 1) + 1.
+priv fn fe_inv(a: [u64; 9]) -> [u64; 9] {
+    let x1 = a
+    let x2 = fe_mul(fe_sqr(x1), x1)
+    let x4 = fe_mul(fe_sqr_n(x2, 2u64), x2)
+    let x8 = fe_mul(fe_sqr_n(x4, 4u64), x4)
+    let x16 = fe_mul(fe_sqr_n(x8, 8u64), x8)
+    let x32 = fe_mul(fe_sqr_n(x16, 16u64), x16)
+    let x64 = fe_mul(fe_sqr_n(x32, 32u64), x32)
+    let x128 = fe_mul(fe_sqr_n(x64, 64u64), x64)
+    let x256 = fe_mul(fe_sqr_n(x128, 128u64), x128)
+    let x512 = fe_mul(fe_sqr_n(x256, 256u64), x256)
+    let x516 = fe_mul(fe_sqr_n(x512, 4u64), x4)
+    let x518 = fe_mul(fe_sqr_n(x516, 2u64), x2)
+    let x519 = fe_mul(fe_sqr(x518), x1)
+    fe_mul(fe_sqr_n(x519, 2u64), x1)
+}
+
+// ---------------------------------------------------------------------------
+// Scalar field F_n arithmetic (Montgomery CIOS with R = 2^576)
+// ---------------------------------------------------------------------------
+
+priv fn sc_mont_mul(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let t: [u64; 11] = [0u64; 11]
+    for i in 0u64..9u64 {
+        let bi = b[i]
+        let carry: u64 = 0u64
+        for j in 0u64..9u64 {
+            let w: std.u64.Wide = a[j].mul_wide(bi)
+            let (s1, c1) = std.u64.carrying_add(t[j], w.lo, false)
+            let (s2, c2) = std.u64.carrying_add(s1, carry, false)
+            t[j] = s2
+            let (h1, _) = std.u64.carrying_add(w.hi, 0u64, c1)
+            let (h2, _) = std.u64.carrying_add(h1, 0u64, c2)
+            carry = h2
+        }
+        let (t9, c9) = std.u64.carrying_add(t[9], carry, false)
+        t[9] = t9
+        let (t10, _) = std.u64.carrying_add(t[10], 0u64, c9)
+        t[10] = t10
+
+        let q = t[0].wrapping_mul(P521_N0INV)
+        let rcarry: u64 = 0u64
+        for j in 0u64..9u64 {
+            let w: std.u64.Wide = P521_N[j].mul_wide(q)
+            let (s1, c1) = std.u64.carrying_add(t[j], w.lo, false)
+            let (s2, c2) = std.u64.carrying_add(s1, rcarry, false)
+            t[j] = s2
+            let (h1, _) = std.u64.carrying_add(w.hi, 0u64, c1)
+            let (h2, _) = std.u64.carrying_add(h1, 0u64, c2)
+            rcarry = h2
+        }
+        let (u9, cu9) = std.u64.carrying_add(t[9], rcarry, false)
+        t[9] = u9
+        let (u10, _) = std.u64.carrying_add(t[10], 0u64, cu9)
+        t[10] = u10
+
+        for j in 0u64..10u64 {
+            t[j] = t[j + 1u64]
+        }
+        t[10] = 0u64
+    }
+
+    let out: [u64; 9] = [t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8]]
+    if t[9] != 0u64 || limbs9_gte(out, P521_N) {
+        let (subbed, _) = limbs9_sub_raw(out, P521_N)
+        return subbed
+    }
+    out
+}
+
+priv fn sc_mul(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let am = sc_mont_mul(a, P521_N_RR)
+    sc_mont_mul(am, b)
+}
+
+/// Fermat modular inverse s^(n - 2) mod n for 1 <= s < n.
+priv fn sc_inv(s: [u64; 9]) -> [u64; 9] {
+    let base = sc_mont_mul(s, P521_N_RR)
+    let acc = P521_N_ONE
+    let idx: u64 = 521u64
+    while idx > 0u64 {
+        idx -= 1u64
+        acc = sc_mont_mul(acc, acc)
+        if limbs9_bit(P521_N_MINUS_2, idx) {
+            acc = sc_mont_mul(acc, base)
+        }
+    }
+    sc_mont_mul(acc, P521_ONE)
+}
+
+// ---------------------------------------------------------------------------
+// Elliptic curve group operations in Jacobian projective coordinates (a = -3)
+// ---------------------------------------------------------------------------
+
+priv struct P521Jac {
+    priv x: [u64; 9]
+    priv y: [u64; 9]
+    priv z: [u64; 9]
+    priv inf: bool
+}
+
+priv fn p521_jac_copy(p: P521Jac) -> P521Jac {
+    P521Jac { x: p.x, y: p.y, z: p.z, inf: p.inf }
+}
+
+priv fn p521_jac_inf() -> P521Jac {
+    P521Jac { x: P521_ZERO, y: P521_ONE, z: P521_ZERO, inf: true }
+}
+
+priv fn p521_jac_gen() -> P521Jac {
+    P521Jac { x: P521_GX, y: P521_GY, z: P521_ONE, inf: false }
+}
+
+/// Validates and decodes a 133-byte SEC 1 uncompressed P-521 public point (0x04 || X || Y).
+pub fn p521_point_valid(point: [u8]) -> bool {
+    p521_point_decode(point).is_some()
+}
+
+priv fn p521_point_decode(point: [u8]) -> Option<P521Jac> {
+    if point.len() != 133u64 || point[0] != 0x04u8 {
+        return .None
+    }
+    let .Some(x) = limbs9_from_be(point[1..67]) else { return .None }
+    let .Some(y) = limbs9_from_be(point[67..133]) else { return .None }
+    if limbs9_gte(x, P521_P) || limbs9_gte(y, P521_P) {
+        return .None
+    }
+    // Verify curve membership: y^2 === x^3 - 3x + b (mod p)
+    let lhs = fe_sqr(y)
+    let x2 = fe_sqr(x)
+    let x3 = fe_mul(x2, x)
+    let three_x = fe_add(fe_dbl(x), x)
+    let rhs = fe_add(fe_sub(x3, three_x), P521_B)
+    if !limbs9_eq(lhs, rhs) {
+        return .None
+    }
+    .Some(P521Jac { x, y, z: P521_ONE, inf: false })
+}
+
+/// Jacobian point doubling for curves with a = -3 (`dbl-2001-b`).
+priv fn p521_double(pt: P521Jac) -> P521Jac {
+    if pt.inf || limbs9_is_zero(pt.y) {
+        return p521_jac_inf()
+    }
+    let delta = fe_sqr(pt.z)
+    let gamma = fe_sqr(pt.y)
+    let beta = fe_mul(pt.x, gamma)
+    let t1 = fe_sub(pt.x, delta)
+    let t2 = fe_add(pt.x, delta)
+    let prod = fe_mul(t1, t2)
+    let alpha = fe_add(fe_dbl(prod), prod)
+    let beta2 = fe_dbl(beta)
+    let beta4 = fe_dbl(beta2)
+    let beta8 = fe_dbl(beta4)
+    let x3 = fe_sub(fe_sqr(alpha), beta8)
+    let yz = fe_add(pt.y, pt.z)
+    let z3 = fe_sub(fe_sub(fe_sqr(yz), gamma), delta)
+    let g2 = fe_sqr(gamma)
+    let g2_8 = fe_dbl(fe_dbl(fe_dbl(g2)))
+    let y3 = fe_sub(fe_mul(alpha, fe_sub(beta4, x3)), g2_8)
+    P521Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+/// General Jacobian point addition (`add-2007-bl`) handling infinity, P == Q, and P == -Q.
+priv fn p521_add(p1: P521Jac, p2: P521Jac) -> P521Jac {
+    if p1.inf {
+        return p521_jac_copy(p2)
+    }
+    if p2.inf {
+        return p521_jac_copy(p1)
+    }
+    let z1z1 = fe_sqr(p1.z)
+    let z2z2 = fe_sqr(p2.z)
+    let u1 = fe_mul(p1.x, z2z2)
+    let u2 = fe_mul(p2.x, z1z1)
+    let s1 = fe_mul(fe_mul(p1.y, p2.z), z2z2)
+    let s2 = fe_mul(fe_mul(p2.y, p1.z), z1z1)
+    if limbs9_eq(u1, u2) {
+        if limbs9_eq(s1, s2) {
+            return p521_double(p1)
+        }
+        return p521_jac_inf()
+    }
+    let h = fe_sub(u2, u1)
+    let i_val = fe_sqr(fe_dbl(h))
+    let j = fe_mul(h, i_val)
+    let r = fe_dbl(fe_sub(s2, s1))
+    let v = fe_mul(u1, i_val)
+    let x3 = fe_sub(fe_sub(fe_sqr(r), j), fe_dbl(v))
+    let y3 = fe_sub(fe_mul(r, fe_sub(v, x3)), fe_dbl(fe_mul(s1, j)))
+    let z12 = fe_add(p1.z, p2.z)
+    let z3 = fe_mul(fe_sub(fe_sub(fe_sqr(z12), z1z1), z2z2), h)
+    P521Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+/// Shamir's trick: computes u1 * G + u2 * Q.
+priv fn p521_mul_add(u1: [u64; 9], u2: [u64; 9], q: P521Jac) -> P521Jac {
+    let g = p521_jac_gen()
+    let gq = p521_add(g, q)
+    let acc = p521_jac_inf()
+    let bit: u64 = 521u64
+    while bit > 0u64 {
+        bit -= 1u64
+        acc = p521_double(acc)
+        let b1 = limbs9_bit(u1, bit)
+        let b2 = limbs9_bit(u2, bit)
+        if b1 && b2 {
+            acc = p521_add(acc, gq)
+        } else if b1 {
+            acc = p521_add(acc, g)
+        } else if b2 {
+            acc = p521_add(acc, q)
+        }
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// ECDSA-SHA512 (ES512) signature verification entrypoints
+// ---------------------------------------------------------------------------
+
+priv fn p521_verify_raw_rs(pubkey_133: [u8], digest_64: [u8], r_be: [u8], s_be: [u8]) -> bool {
+    if digest_64.len() != 64u64 {
+        return false
+    }
+    let .Some(q) = p521_point_decode(pubkey_133) else { return false }
+    let .Some(r) = limbs9_from_be(r_be) else { return false }
+    let .Some(s) = limbs9_from_be(s_be) else { return false }
+    if limbs9_is_zero(r) || limbs9_gte(r, P521_N) {
+        return false
+    }
+    if limbs9_is_zero(s) || limbs9_gte(s, P521_N) {
+        return false
+    }
+    // FIPS 186-5 §6.4.2 step 3: SHA-512 produces 512 bits < 521 bits, so e = int(digest) < n directly.
+    let .Some(e) = limbs9_from_be(digest_64) else { return false }
+    let w = sc_inv(s)
+    let u1 = sc_mul(e, w)
+    let u2 = sc_mul(r, w)
+    let pt = p521_mul_add(u1, u2, q)
+    if pt.inf || limbs9_is_zero(pt.z) {
+        return false
+    }
+    let z_inv = fe_inv(pt.z)
+    let z_inv2 = fe_sqr(z_inv)
+    let x_aff = fe_mul(pt.x, z_inv2)
+    // Reduce x_aff modulo n (since 0 <= x_aff < p < 2n, at most one subtraction of n).
+    let x_mod_n = if limbs9_gte(x_aff, P521_N) {
+        let (subbed, _) = limbs9_sub_raw(x_aff, P521_N)
+        subbed
+    } else {
+        x_aff
+    }
+    limbs9_eq(x_mod_n, r)
+}
+
+/// Verifies a COSE_Sign1 ES512 signature (`alg = -36`): exact 132-byte IEEE P1363 `(r || s)`.
+pub fn p521_verify_cose_es512(pubkey_133: [u8], message: [u8], sig_p1363: [u8]) -> bool {
+    if sig_p1363.len() != 132u64 {
+        return false
+    }
+    let digest = std.crypto.sha512(message)
+    p521_verify_raw_rs(pubkey_133, digest, sig_p1363[0..66], sig_p1363[66..132])
+}
+
+/// Verifies an X.509 / CMS `ecdsa-with-SHA512` signature over P-521: strict ASN.1 DER
+/// `Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }` with no trailing bytes.
+pub fn p521_verify_x509_der(pubkey_133: [u8], tbs_der: [u8], sig_der: [u8]) -> bool {
+    if sig_der.is_empty() || sig_der.len() > 144u64 {
+        return false
+    }
+    let rs_opt: Option<(std.bytes.Span, std.bytes.Span)> = try {
+        let top = tls.DerReader.new(sig_der)
+        let seq = top.expect(sig_der, DER_TAG_SEQ)?
+        top.finish()?
+        let inner = top.enter(seq)?
+        let r_span = tls.der_uint(sig_der, inner.expect(sig_der, DER_TAG_INT)?)?
+        let s_span = tls.der_uint(sig_der, inner.expect(sig_der, DER_TAG_INT)?)?
+        inner.finish()?
+        .Some((r_span, s_span))
+    } catch {
+        tls.BadDer { at: _ } => .None
+    }
+    let .Some((r_span, s_span)) = rs_opt else { return false }
+    let r_bytes = span_slice(sig_der, r_span)
+    let s_bytes = span_slice(sig_der, s_span)
+    if r_bytes.len() > 66u64 || s_bytes.len() > 66u64 {
+        return false
+    }
+    let digest = std.crypto.sha512(tbs_der)
+    p521_verify_raw_rs(pubkey_133, digest, r_bytes, s_bytes)
+}
