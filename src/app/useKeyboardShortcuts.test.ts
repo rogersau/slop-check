@@ -140,14 +140,14 @@ describe("KeyboardShortcutsDialog SSR markup", () => {
 });
 
 describe("Wave 2B-1 landing, URL, sample & dialog SSR contracts", () => {
-  it("renders DropZone with Provenance Facts blank label and E2E selectors", () => {
+  it("renders DropZone with Image Facts blank label and E2E selectors", () => {
     const html = renderToStaticMarkup(
       createElement(DropZone, { onFiles: vi.fn(), onNotice: vi.fn() }),
     );
     expect(html).toContain('data-testid="drop-zone"');
     expect(html).toContain('id="image-input"');
     expect(html).toContain("Choose image");
-    expect(html).toContain("Provenance Facts");
+    expect(html).toContain("Image Facts");
     expect(html).toContain("Was AI involved?");
     expect(html).toContain(
       "Drop a photo, screenshot or poster on this label and we&#x27;ll fill it in — in plain words.",

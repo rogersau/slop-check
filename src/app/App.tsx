@@ -1294,7 +1294,7 @@ export default function App() {
               Slop
               <br />
               Check
-              <small>Provenance facts</small>
+              <small>Image facts</small>
             </span>
           </button>
           {offline ? (

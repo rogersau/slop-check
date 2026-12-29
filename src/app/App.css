@@ -499,7 +499,7 @@ button:disabled {
 
 /* Page-wide drag overlay */
 body.image-drop-active::after {
-  content: "DROP IMAGE ANYWHERE TO FILL IN PROVENANCE FACTS";
+  content: "DROP IMAGE ANYWHERE TO FILL IN IMAGE FACTS";
   position: fixed;
   inset: 14px;
   z-index: 50;

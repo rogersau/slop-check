@@ -176,7 +176,7 @@ export function DropZone({ onFiles, onNotice, compact = false }: DropZoneProps) 
       ) : (
         <div className="pf-blank-body">
           <h1 id="hero-title" className="pf-lbl-h">
-            Provenance Facts
+            Image Facts
           </h1>
           <div className="pf-lbl-serving">
             <b>Serving size</b> 1 image (yours) · stays on this device

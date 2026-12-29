@@ -1231,7 +1231,7 @@ export function ResultView({
 
   const inlineFullBlock =
     labelDensity === "full" && fullLabelRows.length > 0 ? (
-      <div className="pf-full-block" aria-label="Full provenance label details">
+      <div className="pf-full-block" aria-label="Full image facts details">
         {fullLabelRows.map((row) => (
           <div key={row.label} className="pf-fact-row pf-full-row">
             <div className="pf-fact-main">
@@ -1250,7 +1250,7 @@ export function ResultView({
       data-outcome={state.status}
       data-detail-mode={detailMode}
     >
-      {/* Provenance Facts: Taped Specimen (left) + Filled Nutrition Label (right) */}
+      {/* Image Facts: Taped Specimen (left) + Filled Nutrition Label (right) */}
       <div className="sunny-reply pf-res-grid">
         <div className="sunny-friend pf-res-left">
           <figure className="result-photo-card pf-specimen">
@@ -1319,7 +1319,7 @@ export function ResultView({
               </span>
             ) : null}
             <div className="pf-lbl-head">
-              <h2 className="pf-lbl-h">Provenance Facts</h2>
+              <h2 className="pf-lbl-h">Image Facts</h2>
               <div className="pf-density" role="group" aria-label="Label detail">
                 <button
                   type="button"
