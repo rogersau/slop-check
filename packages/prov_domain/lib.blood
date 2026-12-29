@@ -152,9 +152,73 @@ priv fn contains_phrase_tokens(haystack_lower: str, tokens: Vec<str>) -> bool {
     }
 }
 
-/// Checks if `haystack_lower` contains `prefix_lower` at a word boundary followed by
-/// an optional separator and a version digit or one of the allowed suffix words.
-priv fn contains_prefixed_variant(haystack_lower: str, prefix_lower: str, suffixes: Vec<str>, allow_version: bool) -> bool {
+priv fn is_sep_except_dot(b: u8) -> bool {
+    b == 32u8 || b == 45u8 || b == 95u8 || b == 9u8
+}
+
+/// Checks whether `s[pos..]` starts with a bounded 1–2 digit version `[1-9]\d?(?:\.\d+)*`
+/// (with optional leading `v` if `allow_v`), ending on a non-word boundary (rejects `2024`, `3d`, `1st`).
+/// Returns the end index if matched.
+priv fn match_bounded_version_at(
+    s: str,
+    pos: u64,
+    allow_v: bool,
+    require_dot: bool,
+) -> Option<u64> {
+    let n = s.len()
+    let cur = pos
+    if cur >= n {
+        return .None
+    }
+    if allow_v && s.byte(cur) == 118u8 {
+        cur = cur + 1u64
+        if cur >= n {
+            return .None
+        }
+    }
+    // First digit must be '1'..'9'
+    let d1 = s.byte(cur)
+    if d1 < 49u8 || d1 > 57u8 {
+        return .None
+    }
+    cur = cur + 1u64
+    // Optional second digit '0'..'9'
+    if cur < n && std.text.is_ascii_digit(s.byte(cur)) {
+        cur = cur + 1u64
+    }
+    // Reject 3+ digit integers (e.g. years like 2024, 2025)
+    if cur < n && std.text.is_ascii_digit(s.byte(cur)) {
+        return .None
+    }
+    // Optional `.digits` segments
+    let saw_dot = false
+    while cur + 1u64 < n && s.byte(cur) == 46u8 && std.text.is_ascii_digit(s.byte(cur + 1u64)) {
+        saw_dot = true
+        cur = cur + 1u64
+        while cur < n && std.text.is_ascii_digit(s.byte(cur)) {
+            cur = cur + 1u64
+        }
+    }
+    if require_dot && !saw_dot {
+        return .None
+    }
+    // Must end on a word boundary (rejects `3d`, `1st`, `2x`)
+    if cur < n && is_word_byte(s.byte(cur)) {
+        return .None
+    }
+    .Some(cur)
+}
+
+/// Matches `prefix` at a word boundary, followed by optional/required separators, then either
+/// a suffix word (ending on a word boundary) or a bounded version number (`[1-9]\d?(?:\.\d+)*`).
+priv fn contains_prefixed_variant_ex(
+    haystack_lower: str,
+    prefix_lower: str,
+    suffixes: Vec<str>,
+    allow_version: bool,
+    allow_v_prefix: bool,
+    require_sep: bool,
+) -> bool {
     let plen = prefix_lower.len()
     let hlen = haystack_lower.len()
     if plen == 0u64 || plen > hlen {
@@ -184,21 +248,223 @@ priv fn contains_prefixed_variant(haystack_lower: str, prefix_lower: str, suffix
             while cur < hlen && is_separator_byte(haystack_lower.byte(cur)) {
                 cur = cur + 1u64
             }
-            if cur > sep_start && cur < hlen {
-                // Check numeric version (e.g., "1", "1.5", "v2", "v3.1")
-                if allow_version {
-                    let vpos = cur
-                    if haystack_lower.byte(vpos) == 118u8 && vpos + 1u64 < hlen && std.text.is_ascii_digit(haystack_lower.byte(vpos + 1u64)) {
-                        vpos = vpos + 1u64
-                    }
-                    if std.text.is_ascii_digit(haystack_lower.byte(vpos)) && haystack_lower.byte(vpos) != 48u8 {
-                        break true
-                    }
+            let sep_ok = if require_sep { cur > sep_start } else { true }
+            if sep_ok && cur < hlen {
+                if allow_version && match_bounded_version_at(haystack_lower, cur, allow_v_prefix, false).is_some() {
+                    break true
                 }
                 for suf in suffixes {
                     if std.text.matches_at(haystack_lower, cur, suf) {
                         let end_pos = cur + suf.len()
                         if end_pos >= hlen || !is_word_byte(haystack_lower.byte(end_pos)) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        continue(idx + 1u64)
+    }
+}
+
+priv fn contains_prefixed_variant(
+    haystack_lower: str,
+    prefix_lower: str,
+    suffixes: Vec<str>,
+    allow_version: bool,
+) -> bool {
+    contains_prefixed_variant_ex(haystack_lower, prefix_lower, suffixes, allow_version, false, true)
+}
+
+/// Exact matcher for Google Gemini (`parity_spec.md` §3):
+/// `gemini[\s._-]+(?:ai|pro|flash|ultra|nano|image|imagen|exp|live|advanced|[1-9]\d?\.\d+|[1-9]\d?[\s._-]+(?:pro|flash|ultra|nano|image|exp|live|thinking))`
+priv fn matches_gemini_variant(haystack_lower: str) -> bool {
+    let prefix = "gemini"
+    let plen = prefix.len()
+    let hlen = haystack_lower.len()
+    if plen >= hlen {
+        return false
+    }
+    let direct_suffixes: Vec<str> = [
+        "ai", "pro", "flash", "ultra", "nano", "image", "imagen", "exp", "live", "advanced"
+    ]
+    let post_ver_suffixes: Vec<str> = [
+        "pro", "flash", "ultra", "nano", "image", "exp", "live", "thinking"
+    ]
+    loop (search_from: u64 = 0u64) {
+        if search_from + plen >= hlen {
+            break false
+        }
+        let found_opt: Option<u64> = try {
+            let idx = haystack_lower.find_from(prefix, search_from)?
+            Option.Some(idx)
+        } catch {
+            NotFound => Option.None
+        }
+        let .Some(idx) = found_opt else {
+            break false
+        }
+        let left_ok = if idx == 0u64 {
+            true
+        } else {
+            !is_word_byte(haystack_lower.byte(idx - 1u64))
+        }
+        if left_ok {
+            let cur = idx + plen
+            let sep_start = cur
+            while cur < hlen && is_separator_byte(haystack_lower.byte(cur)) {
+                cur = cur + 1u64
+            }
+            if cur > sep_start && cur < hlen {
+                for suf in direct_suffixes {
+                    if std.text.matches_at(haystack_lower, cur, suf) {
+                        let end_pos = cur + suf.len()
+                        if end_pos >= hlen || !is_word_byte(haystack_lower.byte(end_pos)) {
+                            return true
+                        }
+                    }
+                }
+                // Version with decimal dot (e.g. `Gemini 1.5`, `Gemini 2.0`)
+                if match_bounded_version_at(haystack_lower, cur, false, true).is_some() {
+                    break true
+                }
+                // Integer version followed by separator + Gemini tier word (e.g. `Gemini 2 Pro`, `Gemini 3 Flash`)
+                if match_bounded_version_at(haystack_lower, cur, false, false) is .Some(after_ver) {
+                    let s2 = after_ver
+                    while s2 < hlen && is_separator_byte(haystack_lower.byte(s2)) {
+                        s2 = s2 + 1u64
+                    }
+                    if s2 > after_ver && s2 < hlen {
+                        for psuf in post_ver_suffixes {
+                            if std.text.matches_at(haystack_lower, s2, psuf) {
+                                let end_pos = s2 + psuf.len()
+                                if end_pos >= hlen || !is_word_byte(haystack_lower.byte(end_pos)) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        continue(idx + 1u64)
+    }
+}
+
+/// Exact matcher for Runway (`parity_spec.md` §3): `runway[\s._-]*(?:ml|ai|gen[-_\s]*\d+)`
+priv fn matches_runway_variant(haystack_lower: str) -> bool {
+    let prefix = "runway"
+    let plen = prefix.len()
+    let hlen = haystack_lower.len()
+    if plen >= hlen {
+        return false
+    }
+    loop (search_from: u64 = 0u64) {
+        if search_from + plen >= hlen {
+            break false
+        }
+        let found_opt: Option<u64> = try {
+            let idx = haystack_lower.find_from(prefix, search_from)?
+            Option.Some(idx)
+        } catch {
+            NotFound => Option.None
+        }
+        let .Some(idx) = found_opt else {
+            break false
+        }
+        let left_ok = if idx == 0u64 {
+            true
+        } else {
+            !is_word_byte(haystack_lower.byte(idx - 1u64))
+        }
+        if left_ok {
+            let cur = idx + plen
+            while cur < hlen && is_separator_byte(haystack_lower.byte(cur)) {
+                cur = cur + 1u64
+            }
+            if cur < hlen {
+                if std.text.matches_at(haystack_lower, cur, "ml") {
+                    let e = cur + 2u64
+                    if e >= hlen || !is_word_byte(haystack_lower.byte(e)) {
+                        break true
+                    }
+                }
+                if std.text.matches_at(haystack_lower, cur, "ai") {
+                    let e = cur + 2u64
+                    if e >= hlen || !is_word_byte(haystack_lower.byte(e)) {
+                        break true
+                    }
+                }
+                if std.text.matches_at(haystack_lower, cur, "gen") {
+                    let g = cur + 3u64
+                    while g < hlen && is_sep_except_dot(haystack_lower.byte(g)) {
+                        g = g + 1u64
+                    }
+                    if g < hlen && std.text.is_ascii_digit(haystack_lower.byte(g)) {
+                        while g < hlen && std.text.is_ascii_digit(haystack_lower.byte(g)) {
+                            g = g + 1u64
+                        }
+                        if g >= hlen || !is_word_byte(haystack_lower.byte(g)) {
+                            break true
+                        }
+                    }
+                }
+            }
+        }
+        continue(idx + 1u64)
+    }
+}
+
+/// Exact matcher for Flux (`parity_spec.md` §3):
+/// `flux(?:[._-][1-9]\d?(?:\.\d+)*|[\s_-]+(?:[1-9]\d?(?:\.\d+)*|dev|schnell|pro|kontext|ultra|fill|canny|depth|redux|ai))`
+priv fn matches_flux_variant(haystack_lower: str) -> bool {
+    let prefix = "flux"
+    let plen = prefix.len()
+    let hlen = haystack_lower.len()
+    if plen >= hlen {
+        return false
+    }
+    let suffixes: Vec<str> = [
+        "dev", "schnell", "pro", "kontext", "ultra", "fill", "canny", "depth", "redux", "ai"
+    ]
+    loop (search_from: u64 = 0u64) {
+        if search_from + plen >= hlen {
+            break false
+        }
+        let found_opt: Option<u64> = try {
+            let idx = haystack_lower.find_from(prefix, search_from)?
+            Option.Some(idx)
+        } catch {
+            NotFound => Option.None
+        }
+        let .Some(idx) = found_opt else {
+            break false
+        }
+        let left_ok = if idx == 0u64 {
+            true
+        } else {
+            !is_word_byte(haystack_lower.byte(idx - 1u64))
+        }
+        if left_ok {
+            let cur = idx + plen
+            let first_sep = haystack_lower.byte(cur)
+            if first_sep == 46u8 || first_sep == 95u8 || first_sep == 45u8 {
+                if match_bounded_version_at(haystack_lower, cur + 1u64, false, false).is_some() {
+                    break true
+                }
+            }
+            let sep_start = cur
+            while cur < hlen && is_sep_except_dot(haystack_lower.byte(cur)) {
+                cur = cur + 1u64
+            }
+            if cur > sep_start && cur < hlen {
+                if match_bounded_version_at(haystack_lower, cur, false, false).is_some() {
+                    break true
+                }
+                for suf in suffixes {
+                    if std.text.matches_at(haystack_lower, cur, suf) {
+                        let e = cur + suf.len()
+                        if e >= hlen || !is_word_byte(haystack_lower.byte(e)) {
                             return true
                         }
                     }
@@ -396,26 +662,62 @@ priv fn is_ai_redacted_field(field: str) -> bool {
         || lower == "description:midjourney-job"
 }
 
-/// Returns true for sensitive metadata fields that must always be redacted in default exports.
+/// Normalizes a metadata key/label to lowercase ASCII alphanumeric characters (stripping spaces, `-`, `_`, `.`).
+priv fn normalize_key_alnum(raw: str) -> str {
+    let b = std.text.Builder.new()
+    for i in 0u64..raw.len() {
+        let ch = std.text.ascii_lower(raw.byte(i))
+        if std.text.is_ascii_alnum(ch) {
+            b.push_byte(ch)
+        }
+    }
+    b.finish()
+}
+
+/// Returns true for GPS location metadata keys (including spaced/prefixed forms).
+priv fn is_gps_key(field: str) -> bool {
+    let norm = normalize_key_alnum(field)
+    norm.contains("gps")
+}
+
+/// Returns true for personal/author/device-serial PII metadata keys.
+priv fn is_pii_key(field: str) -> bool {
+    let tail_norm = normalize_key_alnum(last_colon_tail(field))
+    tail_norm == "artist"
+        || tail_norm == "author"
+        || tail_norm == "xpauthor"
+        || tail_norm == "copyright"
+        || tail_norm == "ownername"
+        || tail_norm == "cameraownername"
+        || tail_norm == "serialnumber"
+        || tail_norm == "bodyserialnumber"
+        || tail_norm == "lensserialnumber"
+        || tail_norm == "cameraserialnumber"
+        || tail_norm == "internalserialnumber"
+}
+
+/// Returns true for AI prompt, workflow, comment, or description metadata keys.
+priv fn is_prompt_or_note_key(field: str) -> bool {
+    if is_ai_redacted_field(field) {
+        return true
+    }
+    let full_norm = normalize_key_alnum(field)
+    if full_norm.contains("prompt") || full_norm.contains("workflow") {
+        return true
+    }
+    let tail_norm = normalize_key_alnum(last_colon_tail(field))
+    tail_norm == "comment"
+        || tail_norm == "xpcomment"
+        || tail_norm == "usercomment"
+        || tail_norm == "description"
+        || tail_norm == "imagedescription"
+        || tail_norm == "parameters"
+}
+
+/// Returns true for any sensitive metadata key (GPS, PII, or prompt/note) that must
+/// always be redacted in default sanitised outputs.
 priv fn is_sensitive_redacted_key(field: str) -> bool {
-    let lower = ascii_lower(field.trim())
-    if is_ai_redacted_field(lower) {
-        return true
-    }
-    if lower.contains("gps") || lower.contains("prompt") || lower.contains("workflow") {
-        return true
-    }
-    let tail = last_colon_tail(lower)
-    tail == "comment"
-        || tail == "description"
-        || tail == "usercomment"
-        || tail == "parameters"
-        || tail == "artist"
-        || tail == "copyright"
-        || tail == "ownername"
-        || tail == "cameraownername"
-        || tail == "bodyserialnumber"
-        || tail == "lensserialnumber"
+    is_gps_key(field) || is_pii_key(field) || is_prompt_or_note_key(field)
 }
 
 /// Returns true when a software/tool string names a known generative AI tool (Rule #6).
@@ -424,7 +726,7 @@ priv fn matches_ai_generator_software(raw: str) -> bool {
     if lower.is_empty() {
         return false
     }
-    // Single-word unambiguous AI tool names
+    // Single-word unambiguous AI tool names (including zero-separator Rule #6 forms)
     if contains_word(lower, "midjourney")
         || contains_word(lower, "sdxl")
         || contains_word(lower, "comfyui")
@@ -444,6 +746,9 @@ priv fn matches_ai_generator_software(raw: str) -> bool {
         || contains_word(lower, "dalle")
         || contains_word(lower, "dalle2")
         || contains_word(lower, "dalle3")
+        || contains_word(lower, "gptimage")
+        || contains_word(lower, "playgroundai")
+        || contains_word(lower, "qwenimage")
     {
         return true
     }
@@ -473,18 +778,18 @@ priv fn matches_ai_generator_software(raw: str) -> bool {
     {
         return true
     }
-    // Prefixed tool+variant/version patterns (never false-matching plain words like "flux" or "gemini")
-    if contains_prefixed_variant(lower, "firefly", ["image", "ai", "gen", "generative", "model"], true)
-        || contains_prefixed_variant(lower, "imagen", ["fast", "ultra"], true)
-        || contains_prefixed_variant(lower, "gemini", ["ai", "pro", "flash", "ultra", "nano", "image", "imagen", "exp", "live", "advanced", "thinking"], true)
-        || contains_prefixed_variant(lower, "grok", ["ai", "imagine", "image", "aurora"], true)
+    // Prefixed tool+variant/version patterns (bounded versions reject years/3D/1st)
+    if contains_prefixed_variant_ex(lower, "firefly", ["image", "ai", "gen", "generative", "model"], true, true, true)
+        || contains_prefixed_variant_ex(lower, "imagen", ["fast", "ultra"], true, false, false)
+        || matches_gemini_variant(lower)
+        || contains_prefixed_variant_ex(lower, "grok", ["ai", "imagine", "image", "aurora"], true, false, true)
         || contains_prefixed_variant(lower, "leonardo", ["ai", "phoenix", "diffusion", "kino", "vision"], false)
-        || contains_prefixed_variant(lower, "flux", ["dev", "schnell", "pro", "kontext", "ultra", "fill", "canny", "depth", "redux", "ai"], true)
+        || matches_flux_variant(lower)
         || contains_prefixed_variant(lower, "krea", ["ai", "realtime", "image", "video", "flux"], false)
         || contains_prefixed_variant(lower, "bria", ["ai", "fibo", "image", "diffusion"], false)
         || contains_prefixed_variant(lower, "luma", ["ai", "labs", "photon", "ray"], false)
-        || contains_prefixed_variant(lower, "runway", ["ml", "ai", "gen"], false)
-        || contains_prefixed_variant(lower, "sora", ["ai", "video", "image"], true)
+        || matches_runway_variant(lower)
+        || contains_prefixed_variant_ex(lower, "sora", ["ai", "video", "image"], true, false, true)
     {
         return true
     }

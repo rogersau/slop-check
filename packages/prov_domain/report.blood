@@ -152,27 +152,70 @@ priv fn sanitise_container_structure(cs: prov_types.ContainerStructure) -> prov_
             }
         })
     }
-    let strs: Vec<prov_types.PrintableStringItem> = []
-    let str_lim = if cs.printable_strings.len() < 64u64 { cs.printable_strings.len() } else { 64u64 }
-    for i in 0u64..str_lim {
-        let ps = cs.printable_strings[i]
-        strs.push(prov_types.PrintableStringItem {
-            offset: ps.offset
-            text: sanitize_text(ps.text, 120u64)
-            encoding: ps.encoding.clone()
-        })
-    }
+    // Always omit raw `printable_strings` from default sanitised reports (may hold raw prompts/GPS/URLs).
     prov_types.ContainerStructure {
         format: cs.format
         total_bytes: cs.total_bytes
         segments: move segs
         total_segment_count: cs.total_segment_count
-        truncated: cs.truncated || cs.segments.len() > 200u64 || cs.printable_strings.len() > 64u64
+        truncated: cs.truncated || cs.segments.len() > 200u64 || !cs.printable_strings.is_empty()
         has_c2pa_marker: cs.has_c2pa_marker
         trailing_bytes: cs.trailing_bytes
         trailing_offset: cs.trailing_offset
-        printable_strings: move strs
+        printable_strings: []
         limitations: cs.limitations.clone()
+    }
+}
+
+/// Sanitises C2PA report fields for default exports: strips raw ingredient `title` filenames
+/// and bounds text lengths while preserving cryptographic status, codes, actions, and counts.
+priv fn sanitise_c2pa_report(c2pa: prov_types.C2paReport) -> prov_types.C2paReport {
+    let safe_ingredients: Vec<prov_types.C2paIngredient> = []
+    for ing in c2pa.ingredients {
+        safe_ingredients.push(prov_types.C2paIngredient {
+            title: .None
+            relationship: match ing.relationship {
+                .Some(r) => .Some(sanitize_text(r, 64u64))
+                .None => .None
+            }
+            digital_source_type: match ing.digital_source_type {
+                .Some(d) => .Some(sanitize_text(d, 160u64))
+                .None => .None
+            }
+            ai_related: ing.ai_related
+        })
+    }
+    let safe_gens: Vec<str> = []
+    for g in c2pa.claim_generators {
+        safe_gens.push(sanitize_text(g, 120u64))
+    }
+    let safe_assertions: Vec<prov_types.C2paAssertion> = []
+    let a_lim = if c2pa.assertions.len() < 128u64 { c2pa.assertions.len() } else { 128u64 }
+    for i in 0u64..a_lim {
+        let a = c2pa.assertions[i]
+        safe_assertions.push(prov_types.C2paAssertion {
+            label: sanitize_text(a.label, 120u64)
+            kind: sanitize_text(a.kind, 64u64)
+            summary: sanitize_text(a.summary, 200u64)
+        })
+    }
+    prov_types.C2paReport {
+        manifest_present: c2pa.manifest_present
+        remote_manifest_referenced: c2pa.remote_manifest_referenced
+        active_label: match c2pa.active_label {
+            .Some(l) => .Some(sanitize_text(l, 128u64))
+            .None => .None
+        }
+        trust_status: c2pa.trust_status
+        validation_codes: c2pa.validation_codes.clone()
+        signature: c2pa.signature.clone()
+        claim_generators: move safe_gens
+        assertions: move safe_assertions
+        actions: c2pa.actions.clone()
+        ingredients: move safe_ingredients
+        findings: c2pa.findings.clone()
+        trust_snapshot: c2pa.trust_snapshot.clone()
+        limitations: c2pa.limitations.clone()
     }
 }
 
@@ -268,26 +311,171 @@ priv fn enforce_report_byte_cap(move report: prov_types.FullAnalysisReport) -> p
     if std.json.encode(cur).len() <= prov_types.MAX_TECH_DETAILS_BYTES {
         return cur
     }
-    // Step 4: trim bulky C2PA assertion summaries if still above 256 KiB
+    // Step 4: trim bulky C2PA assertion/action/ingredient/finding details if still above 256 KiB
     if cur.c2pa_report is .Some(c2pa) {
-        let lims = c2pa.limitations.clone()
-        lims.push("Raw C2PA assertion list trimmed to stay within the 256 KiB technical details limit.")
         let trimmed_c2pa = prov_types.C2paReport {
             manifest_present: c2pa.manifest_present
             remote_manifest_referenced: c2pa.remote_manifest_referenced
             active_label: c2pa.active_label.clone()
             trust_status: c2pa.trust_status
-            validation_codes: c2pa.validation_codes.clone()
+            validation_codes: prov_types.C2paValidationCodes {}
             signature: c2pa.signature.clone()
-            claim_generators: c2pa.claim_generators.clone()
+            claim_generators: []
             assertions: []
-            actions: c2pa.actions.clone()
-            ingredients: c2pa.ingredients.clone()
-            findings: c2pa.findings.clone()
+            actions: []
+            ingredients: []
+            findings: []
             trust_snapshot: c2pa.trust_snapshot.clone()
-            limitations: move lims
+            limitations: ["C2PA detailed arrays trimmed to stay within the 256 KiB technical details limit."]
         }
         cur.c2pa_report = .Some(move trimmed_c2pa)
+    }
+    if std.json.encode(cur).len() <= prov_types.MAX_TECH_DETAILS_BYTES {
+        return cur
+    }
+    // Step 5: trim forensics, watermark, and metadata finding arrays
+    if cur.pixel_forensics is .Some(pf) {
+        let trimmed_pf = prov_types.PixelForensicsReport {
+            analyzed: pf.analyzed
+            width: pf.width
+            height: pf.height
+            ela: pf.ela
+            noise: pf.noise
+            fft: pf.fft
+            cfa: pf.cfa
+            indicators: []
+            limitations: ["Pixel indicator details trimmed to stay within the 256 KiB limit."]
+        }
+        cur.pixel_forensics = .Some(move trimmed_pf)
+    }
+    if cur.watermark_report is .Some(wm) {
+        let trimmed_wm = prov_types.WatermarkReport {
+            checked: wm.checked.clone()
+            hits: []
+            findings: []
+            limitations: ["Watermark details trimmed to stay within the 256 KiB limit."]
+        }
+        cur.watermark_report = .Some(move trimmed_wm)
+    }
+    if cur.metadata_summary is .Some(md) {
+        let trimmed_md = prov_types.MetadataSummary {
+            entries: []
+            rule_matches: []
+            findings: []
+            redacted_prompt_count: md.redacted_prompt_count
+            has_gps: md.has_gps
+            has_personal_info: md.has_personal_info
+            truncated: true
+            total_bytes_read: md.total_bytes_read
+            limitations: ["Metadata details trimmed to stay within the 256 KiB technical details limit."]
+        }
+        cur.metadata_summary = .Some(move trimmed_md)
+    }
+    if std.json.encode(cur).len() <= prov_types.MAX_TECH_DETAILS_BYTES {
+        return cur
+    }
+    // Step 6: trim layer details, journey steps, stories, and check findings/limitations
+    let compact_layers: Vec<prov_types.FusionLayerSummary> = []
+    for l in cur.signal_fusion.layers {
+        compact_layers.push(prov_types.FusionLayerSummary {
+            id: l.id
+            title: sanitize_text(l.title, 80u64)
+            status: l.status
+            badge: sanitize_text(l.badge, 64u64)
+            summary: sanitize_text(l.summary, 200u64)
+            details: []
+            detail_rows: []
+            caveat: sanitize_text(l.caveat, 200u64)
+        })
+    }
+    cur.signal_fusion = prov_types.SignalFusion {
+        tier: cur.signal_fusion.tier
+        title: sanitize_text(cur.signal_fusion.title, 120u64)
+        subtitle: sanitize_text(cur.signal_fusion.subtitle, 240u64)
+        strength_label: sanitize_text(cur.signal_fusion.strength_label, 64u64)
+        reasons: ["Technical arrays trimmed to stay within the 256 KiB technical details limit."]
+        caveat: cur.signal_fusion.caveat.clone()
+        layers: move compact_layers
+    }
+    cur.image_journey = prov_types.ImageJourney {
+        has_any_steps: cur.image_journey.has_any_steps
+        steps: []
+        summary: "Image journey steps trimmed to stay within the 256 KiB technical details limit."
+    }
+    cur.credential_checks = prov_types.CredentialChecksSummary {
+        present: cur.credential_checks.present
+        checks: []
+        summary: sanitize_text(cur.credential_checks.summary, 240u64)
+    }
+    cur.camera_story = prov_types.CameraStory {
+        has_camera_story: cur.camera_story.has_camera_story
+        kind: sanitize_text(cur.camera_story.kind, 32u64)
+        title: sanitize_text(cur.camera_story.title, 120u64)
+        subtitle: sanitize_text(cur.camera_story.subtitle, 240u64)
+        pills: []
+        consistency_cues: []
+        caveat: CAMERA_STORY_CAVEAT
+    }
+    cur.generator_attribution = prov_types.GeneratorAttribution {
+        status: cur.generator_attribution.status
+        primary_generator: match cur.generator_attribution.primary_generator {
+            .Some(g) => .Some(sanitize_text(g, 80u64))
+            .None => .None
+        }
+        primary_family: match cur.generator_attribution.primary_family {
+            .Some(f) => .Some(sanitize_text(f, 80u64))
+            .None => .None
+        }
+        confidence: sanitize_text(cur.generator_attribution.confidence, 32u64)
+        entries: []
+        summary: sanitize_text(cur.generator_attribution.summary, 240u64)
+    }
+    let compact_checks: Vec<prov_types.CheckResult> = []
+    let chk_lim = if cur.checks.len() < 32u64 { cur.checks.len() } else { 32u64 }
+    for i in 0u64..chk_lim {
+        let chk = cur.checks[i]
+        compact_checks.push(prov_types.CheckResult {
+            scan_id: sanitize_text(chk.scan_id, 64u64)
+            checker_id: sanitize_text(chk.checker_id, 64u64)
+            location: chk.location
+            status: chk.status
+            findings: []
+            reason_code: match chk.reason_code {
+                .Some(r) => .Some(sanitize_text(r, 64u64))
+                .None => .None
+            }
+            duration_ms: chk.duration_ms
+            limitations: ["Detailed check findings trimmed to stay within the 256 KiB technical details limit."]
+        })
+    }
+    cur.checks = move compact_checks
+    if std.json.encode(cur).len() <= prov_types.MAX_TECH_DETAILS_BYTES {
+        return cur
+    }
+    // Step 7: hard final guarantee — drop bulky optional structures while keeping core verdict & caveat
+    cur.checks = []
+    cur.metadata_summary = .None
+    cur.forensic_context = .None
+    cur.container_structure = .None
+    cur.jpeg_fingerprint = .None
+    cur.c2pa_report = .None
+    cur.exif_thumbnail = .None
+    cur.watermark_report = .None
+    cur.pixel_forensics = .None
+    cur.privacy_summary = prov_types.PrivacySummary {
+        risk_level: cur.privacy_summary.risk_level
+        title: sanitize_text(cur.privacy_summary.title, 120u64)
+        summary: sanitize_text(cur.privacy_summary.summary, 240u64)
+        items: []
+        scrub_recommended: cur.privacy_summary.scrub_recommended
+    }
+    cur.headline = prov_types.Headline {
+        kind: cur.headline.kind
+        tone: cur.headline.tone
+        title: sanitize_text(cur.headline.title, 120u64)
+        detail: sanitize_text(cur.headline.detail, 240u64)
+        caveat: prov_types.NEGATIVE_CAVEAT
+        coverage: prov_types.CoverageSummary {}
     }
     cur
 }
@@ -309,6 +497,10 @@ pub fn assemble_report(input: AssembleReportInput) -> prov_types.FullAnalysisRep
     }
     let clean_watermarks: Option<prov_types.WatermarkReport> = match input.watermark_report {
         .Some(wm) => .Some(sanitise_watermark_report(wm))
+        .None => .None
+    }
+    let clean_c2pa: Option<prov_types.C2paReport> = match input.c2pa_report {
+        .Some(c2pa) => .Some(sanitise_c2pa_report(c2pa))
         .None => .None
     }
 
@@ -432,7 +624,7 @@ pub fn assemble_report(input: AssembleReportInput) -> prov_types.FullAnalysisRep
         forensic_context: move clean_forensics
         container_structure: move clean_container
         jpeg_fingerprint: input.jpeg_fingerprint.clone()
-        c2pa_report: input.c2pa_report.clone()
+        c2pa_report: move clean_c2pa
         exif_thumbnail: input.exif_thumbnail.clone()
         watermark_report: move clean_watermarks
         perceptual_hashes: input.perceptual_hashes.clone()
@@ -459,6 +651,14 @@ pub fn export_json(report: prov_types.FullAnalysisReport) -> str {
         .Some(fc) => .Some(sanitise_forensic_context(fc))
         .None => .None
     }
+    let safe_cs: Option<prov_types.ContainerStructure> = match report.container_structure {
+        .Some(cs) => .Some(sanitise_container_structure(cs))
+        .None => .None
+    }
+    let safe_c2pa: Option<prov_types.C2paReport> = match report.c2pa_report {
+        .Some(c2pa) => .Some(sanitise_c2pa_report(c2pa))
+        .None => .None
+    }
     let safe_wm: Option<prov_types.WatermarkReport> = match report.watermark_report {
         .Some(wm) => .Some(sanitise_watermark_report(wm))
         .None => .None
@@ -482,9 +682,9 @@ pub fn export_json(report: prov_types.FullAnalysisReport) -> str {
         privacy_summary: report.privacy_summary.clone()
         metadata_summary: move safe_md
         forensic_context: move safe_fc
-        container_structure: report.container_structure.clone()
+        container_structure: move safe_cs
         jpeg_fingerprint: report.jpeg_fingerprint.clone()
-        c2pa_report: report.c2pa_report.clone()
+        c2pa_report: move safe_c2pa
         exif_thumbnail: report.exif_thumbnail.clone()
         watermark_report: move safe_wm
         perceptual_hashes: report.perceptual_hashes.clone()
@@ -1216,11 +1416,8 @@ pub fn export_batch_csv(items: Vec<prov_types.BatchItemSummary>) -> str {
     let lines: Vec<str> = [std.text.join(header_cells, ",")]
 
     for item in items {
-        let specimen = if item.label.trim().is_empty() {
-            "Image ${item.item_index}"
-        } else {
-            strip_line_breaks(item.label)
-        }
+        // Always anonymize specimen labels per BATCH_PRIVACY_NOTICE so filenames never leak.
+        let specimen = "Image ${item.item_index}"
         let sha = if is_hex_sha256(item.sha256) {
             ascii_lower(item.sha256.trim())
         } else {

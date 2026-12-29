@@ -324,20 +324,21 @@ test "CSV escaping enforces RFC 4180 quoting and neutralizes spreadsheet formula
     let items: Vec<prov_types.BatchItemSummary> = [
         prov_types.BatchItemSummary {
             item_index: 1u32
-            label: "=HYPERLINK(\"http://x\",\"click\")"
+            label: "private_family_photo.jpg"
             sha256: "3883ded45e3230e120d4b0c1f94fc724271ca876b841ed03344f9feed819ed52"
             format: .Some("png")
             width: .Some(64u32)
             height: .Some(64u32)
             bytes: 12420u64
             headline_kind: .NoSignals
-            headline_title: "No background information found"
+            headline_title: "=HYPERLINK(\"http://x\",\"click\")"
             fusion_tier: .NoSignals
             privacy_risk: .Clear
+            error: .Some("+1+1")
         }
         prov_types.BatchItemSummary {
             item_index: 2u32
-            label: "Image 2"
+            label: "another_secret_name.jpeg"
             sha256: "112981a2caf6af99094f3965b0dcf5e5f5d03620af072e965768f5bd1acc94e9"
             format: .Some("jpeg")
             width: .Some(1080u32)
@@ -350,7 +351,14 @@ test "CSV escaping enforces RFC 4180 quoting and neutralizes spreadsheet formula
         }
     ]
     let csv = export_batch_csv(items)
+    // Filenames in item.label MUST be anonymized to "Image N" in CSV as well as JSON
+    assert !csv.contains("private_family_photo")
+    assert !csv.contains("another_secret_name")
+    assert csv.contains("Image 1,1,")
+    assert csv.contains("Image 2,2,")
+    // Formula injection in headline_title & error MUST be neutralized
     assert csv.contains("\"'=HYPERLINK(\"\"http://x\"\",\"\"click\"\")\"")
+    assert csv.contains("'+1+1")
     assert csv.contains("no-signals")
     assert csv.contains("ai-provenance")
     assert csv.contains(prov_types.NEGATIVE_CAVEAT)
@@ -360,7 +368,7 @@ test "CSV escaping enforces RFC 4180 quoting and neutralizes spreadsheet formula
     assert !doc.is_empty()
     assert batch_json.contains("\"Image 1\"")
     assert batch_json.contains("\"Image 2\"")
-    assert !batch_json.contains("HYPERLINK")
+    assert !batch_json.contains("private_family_photo")
     assert batch_json.contains(prov_types.NEGATIVE_CAVEAT)
 }
 
@@ -701,5 +709,196 @@ test "enforce_report_byte_cap trims genuinely >256 KiB reports and cap_technical
     let doc = std.json.Doc.parse(exported)?
     assert !doc.is_empty()
     assert big_report.headline.kind == .Credentials
-    assert exported.contains("trimmed to stay within the 256 KiB")
+    if big_report.c2pa_report is .Some(c2pa) {
+        assert c2pa.assertions.len() == 128u64
+    } else {
+        assert false
+    }
+
+    // Adversarial >350 KiB checks[].findings payload MUST be trimmed to <= 256 KiB valid JSON
+    let huge_findings: Vec<prov_types.Finding> = []
+    let big_summary = std.text.repeat("W", 1_000u64)
+    for i in 0u64..360u64 {
+        huge_findings.push(prov_types.Finding {
+            kind: .Metadata
+            technique: "png-text"
+            detection: .Detected
+            validation: .NotApplicable
+            scope: .Edit
+            ai_related: false
+            field_path: .Some("png-text:CustomTag$i")
+            summary: big_summary.clone()
+        })
+    }
+    let giant_checks_report = assemble_report(AssembleReportInput {
+        scan_id: "adversarial-350k"
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "adversarial-350k"
+                checker_id: "local-metadata"
+                location: .Local
+                status: .Completed
+                findings: move huge_findings
+            }
+        ]
+    })
+    let adv_json = export_json(giant_checks_report)
+    assert adv_json.len() <= prov_types.MAX_TECH_DETAILS_BYTES
+    let adv_doc = std.json.Doc.parse(adv_json)?
+    assert !adv_doc.is_empty()
+    assert adv_json.contains("trimmed to stay within the 256 KiB")
+    assert adv_json.contains(prov_types.NEGATIVE_CAVEAT)
+
+    // Extreme adversarial Step 7 test: >400 KiB directly inside headline.detail + 100 checks
+    let giant_raw = prov_types.FullAnalysisReport {
+        headline: prov_types.Headline {
+            kind: .NoSignals
+            tone: .Neutral
+            title: "No background information found"
+            detail: std.text.repeat("D", 320_000u64)
+            caveat: prov_types.NEGATIVE_CAVEAT
+        }
+        signal_fusion: fuse_detection_signals(FusionInput {})
+    }
+    let step7_json = export_json(giant_raw)
+    assert step7_json.len() <= prov_types.MAX_TECH_DETAILS_BYTES
+    let step7_doc = std.json.Doc.parse(step7_json)?
+    assert !step7_doc.is_empty()
+    assert step7_json.contains(prov_types.NEGATIVE_CAVEAT)
+}
+
+test "privacy redaction strips ingredient titles, container printable_strings, spaced PII keys, and does not miscount GPS/PII as prompts" {
+    let report = assemble_report(AssembleReportInput {
+        scan_id: "priv-hardening"
+        c2pa_report: .Some(prov_types.C2paReport {
+            manifest_present: true
+            active_label: .Some("urn:uuid:priv-1")
+            trust_status: .Trusted
+            ingredients: [
+                prov_types.C2paIngredient {
+                    title: .Some("PRIVATE_CLIENT_SHOOT_0042.CR3")
+                    relationship: .Some("parentOf")
+                    ai_related: false
+                }
+            ]
+        })
+        container_structure: .Some(prov_types.ContainerStructure {
+            format: .Jpeg
+            total_bytes: 50_000u64
+            printable_strings: [
+                prov_types.PrintableStringItem {
+                    offset: 128u64
+                    text: "SECRET_RAW_CONTAINER_PROMPT_URL_123"
+                }
+            ]
+        })
+        metadata_summary: .Some(prov_types.MetadataSummary {
+            entries: [
+                prov_types.MetadataEntry {
+                    source: .JpegExif
+                    key: "GPSLatitude"
+                    value: "-33.868611"
+                    field_path: "jpeg-exif:GPSLatitude"
+                    redacted: false
+                }
+                prov_types.MetadataEntry {
+                    source: .JpegExif
+                    key: "Artist"
+                    value: "Jane Private Photographer"
+                    field_path: "jpeg-exif:Artist"
+                    redacted: false
+                }
+                prov_types.MetadataEntry {
+                    source: .JpegExif
+                    key: "CameraSerialNumber"
+                    value: "SN-99887766"
+                    field_path: "jpeg-exif:CameraSerialNumber"
+                    redacted: false
+                }
+            ]
+            has_gps: true
+            has_personal_info: true
+        })
+        forensic_context: .Some(prov_types.ForensicContext {
+            has_gps: true
+            has_pii: true
+            safe_inventory: [
+                prov_types.SafeMetadataEntry {
+                    id: "exif-user-comment"
+                    category: .Camera
+                    label: "User Comment"
+                    value: "SECRET_SPACED_USER_COMMENT"
+                    source: "jpeg-exif"
+                }
+                prov_types.SafeMetadataEntry {
+                    id: "exif-serial"
+                    category: .Camera
+                    label: "Body Serial Number"
+                    value: "SECRET_BODY_SERIAL"
+                    source: "jpeg-exif"
+                }
+                prov_types.SafeMetadataEntry {
+                    id: "exif-owner"
+                    category: .Camera
+                    label: "Owner Name"
+                    value: "SECRET_OWNER_NAME"
+                    source: "jpeg-exif"
+                }
+                prov_types.SafeMetadataEntry {
+                    id: "exif-desc"
+                    category: .Camera
+                    label: "Image Description"
+                    value: "SECRET_IMG_DESC"
+                    source: "jpeg-exif"
+                }
+            ]
+        })
+    })
+
+    // 1. GPS + PII redacted entries MUST NOT be miscounted as hidden AI prompts!
+    assert report.privacy_summary.risk_level == .High
+    let loc_present = false
+    let prompts_present = false
+    let personal_present = false
+    for item in report.privacy_summary.items {
+        if item.id == "location" { loc_present = item.present }
+        if item.id == "prompts" { prompts_present = item.present }
+        if item.id == "personal" { personal_present = item.present }
+    }
+    assert loc_present
+    assert personal_present
+    assert !prompts_present
+
+    // 2. Default JSON export contains ZERO ingredient filenames, printable_strings, GPS, or spaced PII values!
+    let json = export_json(report)
+    assert !json.contains("PRIVATE_CLIENT_SHOOT_0042")
+    assert !json.contains("SECRET_RAW_CONTAINER_PROMPT_URL_123")
+    assert !json.contains("-33.868611")
+    assert !json.contains("Jane Private Photographer")
+    assert !json.contains("SN-99887766")
+    assert !json.contains("SECRET_SPACED_USER_COMMENT")
+    assert !json.contains("SECRET_BODY_SERIAL")
+    assert !json.contains("SECRET_OWNER_NAME")
+    assert !json.contains("SECRET_IMG_DESC")
+
+    // 3. Even if a raw un-assembled report is passed directly to export_json, it STILL strips ingredient titles & printable_strings
+    let raw_report = prov_types.FullAnalysisReport {
+        headline: default_no_signals_headline()
+        signal_fusion: fuse_detection_signals(FusionInput {})
+        c2pa_report: .Some(prov_types.C2paReport {
+            manifest_present: true
+            ingredients: [
+                prov_types.C2paIngredient { title: .Some("DIRECT_EXPORT_SECRET_FILE.PSD") }
+            ]
+        })
+        container_structure: .Some(prov_types.ContainerStructure {
+            format: .Png
+            printable_strings: [
+                prov_types.PrintableStringItem { offset: 0u64, text: "DIRECT_PRINTABLE_SECRET" }
+            ]
+        })
+    }
+    let direct_json = export_json(raw_report)
+    assert !direct_json.contains("DIRECT_EXPORT_SECRET_FILE")
+    assert !direct_json.contains("DIRECT_PRINTABLE_SECRET")
 }

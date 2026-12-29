@@ -461,10 +461,13 @@ priv fn match_curated_tool(raw: str, in_c2pa_with_ai: bool) -> Option<ToolMatch>
     {
         return .Some(ToolMatch { tool_name: "OpenAI DALL-E", family: "OpenAI" })
     }
-    if contains_word(low, "chatgpt") || contains_phrase_tokens(low, ["gpt", "image"]) {
+    if contains_word(low, "chatgpt")
+        || contains_word(low, "gptimage")
+        || contains_phrase_tokens(low, ["gpt", "image"])
+    {
         return .Some(ToolMatch { tool_name: "OpenAI ChatGPT / GPT Image", family: "OpenAI" })
     }
-    if contains_prefixed_variant(low, "sora", ["ai", "video", "image"], true) {
+    if contains_prefixed_variant_ex(low, "sora", ["ai", "video", "image"], true, false, true) {
         return .Some(ToolMatch { tool_name: "OpenAI Sora", family: "OpenAI" })
     }
     if contains_word(low, "openai") {
@@ -473,7 +476,7 @@ priv fn match_curated_tool(raw: str, in_c2pa_with_ai: bool) -> Option<ToolMatch>
 
     // Adobe Firefly (never plain Photoshop without AI context)
     if contains_phrase_tokens(low, ["adobe", "firefly"])
-        || contains_prefixed_variant(low, "firefly", ["image", "ai", "gen", "generative", "model"], true)
+        || contains_prefixed_variant_ex(low, "firefly", ["image", "ai", "gen", "generative", "model"], true, true, true)
         || (in_c2pa_with_ai && contains_word(low, "firefly"))
     {
         return .Some(ToolMatch { tool_name: "Adobe Firefly", family: "Adobe" })
@@ -481,13 +484,13 @@ priv fn match_curated_tool(raw: str, in_c2pa_with_ai: bool) -> Option<ToolMatch>
 
     // Google Imagen / Gemini (never plain Google Pixel without AI context)
     if contains_phrase_tokens(low, ["google", "imagen"])
-        || contains_prefixed_variant(low, "imagen", ["fast", "ultra"], true)
+        || contains_prefixed_variant_ex(low, "imagen", ["fast", "ultra"], true, false, false)
     {
         return .Some(ToolMatch { tool_name: "Google Imagen", family: "Google" })
     }
     if contains_phrase_tokens(low, ["google", "gemini"])
         || contains_phrase_tokens(low, ["nano", "banana"])
-        || contains_prefixed_variant(low, "gemini", ["ai", "pro", "flash", "ultra", "nano", "image", "imagen", "exp", "live", "advanced", "thinking"], true)
+        || matches_gemini_variant(low)
     {
         return .Some(ToolMatch { tool_name: "Google Gemini / Imagen", family: "Google" })
     }
@@ -535,7 +538,7 @@ priv fn match_curated_tool(raw: str, in_c2pa_with_ai: bool) -> Option<ToolMatch>
 
     // Black Forest Labs / Flux
     if contains_phrase_tokens(low, ["black", "forest", "labs"])
-        || contains_prefixed_variant(low, "flux", ["dev", "schnell", "pro", "kontext", "ultra", "fill", "canny", "depth", "redux", "ai"], true)
+        || matches_flux_variant(low)
     {
         return .Some(ToolMatch { tool_name: "Black Forest Labs Flux", family: "Black Forest Labs" })
     }
@@ -567,7 +570,7 @@ priv fn match_curated_tool(raw: str, in_c2pa_with_ai: bool) -> Option<ToolMatch>
 
     // xAI / Grok
     if contains_phrase_tokens(low, ["xai", "grok"])
-        || contains_prefixed_variant(low, "grok", ["ai", "imagine", "image", "aurora"], true)
+        || contains_prefixed_variant_ex(low, "grok", ["ai", "imagine", "image", "aurora"], true, false, true)
     {
         return .Some(ToolMatch { tool_name: "xAI Grok", family: "xAI" })
     }
@@ -590,7 +593,7 @@ priv fn match_curated_tool(raw: str, in_c2pa_with_ai: bool) -> Option<ToolMatch>
     if contains_prefixed_variant(low, "leonardo", ["ai", "phoenix", "diffusion", "kino", "vision"], false) {
         return .Some(ToolMatch { tool_name: "Leonardo AI", family: "Other AI Tool" })
     }
-    if contains_phrase_tokens(low, ["playground", "ai"]) {
+    if contains_word(low, "playgroundai") || contains_phrase_tokens(low, ["playground", "ai"]) {
         return .Some(ToolMatch { tool_name: "Playground AI", family: "Other AI Tool" })
     }
     if contains_prefixed_variant(low, "krea", ["ai", "realtime", "image", "video", "flux"], false) {
@@ -604,13 +607,13 @@ priv fn match_curated_tool(raw: str, in_c2pa_with_ai: bool) -> Option<ToolMatch>
     {
         return .Some(ToolMatch { tool_name: "Luma AI", family: "Other AI Tool" })
     }
-    if contains_prefixed_variant(low, "runway", ["ml", "ai", "gen"], false) {
+    if matches_runway_variant(low) {
         return .Some(ToolMatch { tool_name: "Runway", family: "Other AI Tool" })
     }
     if contains_word(low, "seedream") {
         return .Some(ToolMatch { tool_name: "Seedream", family: "Other AI Tool" })
     }
-    if contains_phrase_tokens(low, ["qwen", "image"]) {
+    if contains_word(low, "qwenimage") || contains_phrase_tokens(low, ["qwen", "image"]) {
         return .Some(ToolMatch { tool_name: "Qwen Image", family: "Other AI Tool" })
     }
 

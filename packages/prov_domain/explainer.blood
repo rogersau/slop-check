@@ -90,14 +90,25 @@ pub fn derive_privacy_summary(input: PrivacySummaryInput) -> prov_types.PrivacyS
         }
         for entry in md.entries {
             let low_key = ascii_lower(entry.key.trim())
-            if low_key == "datetime" || low_key == "datetimeoriginal" || low_key == "datetimedigitized" {
+            let is_ts_key = low_key == "datetime"
+                || low_key == "datetimeoriginal"
+                || low_key == "datetimedigitized"
+            if is_ts_key {
                 has_timestamps = true
+            }
+            if is_gps_key(entry.key) {
+                has_location = true
+                continue
+            }
+            if is_pii_key(entry.key) {
+                has_personal = true
+                continue
             }
             let tail = ascii_lower(last_colon_tail(entry.key))
             if !entry.redacted && !entry.value.is_empty() && (tail == "software" || tail == "creatortool" || tail == "generator") {
                 push_unique_ci(mut software_names, entry.value)
             }
-            if (entry.redacted || is_ai_redacted_field(entry.key)) && low_key != "datetime" {
+            if (entry.redacted || is_prompt_or_note_key(entry.key)) && !is_ts_key {
                 let dedup_key = "${metadata_source_str(entry.source)}:$low_key"
                 push_unique_str(mut prompt_keys, dedup_key)
             }

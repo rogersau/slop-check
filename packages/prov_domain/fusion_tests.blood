@@ -513,4 +513,39 @@ test "fusion edge cases: camera+trusted AI edit, stealth PNG, Google Verify AI, 
     assert screen_recap.tier == .NoSignals
     assert screen_recap.layers[2].status == .Inconclusive
     assert screen_recap.layers[2].badge == "Print context"
+
+    // 5. Local watermark/pixel checks (`location: .Local`) must NEVER be mislabeled as "Remote"
+    let local_extra = fuse_detection_signals(FusionInput {
+        checks: [
+            prov_types.CheckResult {
+                scan_id: "s1"
+                checker_id: "local-metadata"
+                location: .Local
+                status: .Completed
+                findings: []
+            }
+            prov_types.CheckResult {
+                scan_id: "s1"
+                checker_id: "local-watermarks"
+                location: .Local
+                status: .Skipped
+                findings: []
+            }
+            prov_types.CheckResult {
+                scan_id: "s1"
+                checker_id: "local-pixel-forensics"
+                location: .Local
+                status: .Unavailable
+                reason_code: .Some("above_16mp_cap")
+                findings: []
+            }
+        ]
+    })
+    for row in local_extra.layers[0].detail_rows {
+        assert row.tech != .Some("Remote")
+        assert !row.note.contains("opt-in")
+    }
+    for det in local_extra.layers[0].details {
+        assert !det.contains("opt-in")
+    }
 }

@@ -371,7 +371,7 @@ priv fn extract_signals(input: FusionInput) -> ExtractedSignals {
             s.metadata_status = .Some(check.status)
             s.metadata_reason = check.reason_code.clone()
         }
-        if !is_c2pa_check && !is_meta_check {
+        if check.location == .Provider {
             s.remote_checks.push(check.clone())
         }
 
