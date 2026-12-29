@@ -1,23 +1,656 @@
 namespace prov_cli
 
-pub fn banner() -> str {
-    "image-provenance (${prov_types.APP_VERSION})\n"
+// Main CLI entrypoint and command runners for `image-provenance` (zero-JS Blood edition).
+
+pub const DEFAULT_TRUST_PEM_PATH: str = "assets/trust/c2pa-trust-list.pem"
+
+priv fn utc_now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
-    let args = std.os.args()
-    let line = if args.len() > 0u64 {
-        "image-provenance (${prov_types.APP_VERSION}): target=${args[0]}\n"
-    } else {
-        banner()
-    }
+priv fn write_stdout(text: str) -> Result<(), str> needs { std.sys.Stdio } {
     try {
-        std.sys.Stdio.write_out(line)?
-        0u8
+        std.sys.Stdio.write_out(text)?
+        .Ok(())
     } catch {
-        e => {
-            std.sys.Stdio.eprintln("prov_cli: $e")
+        std.sys.IoError { kind, path } => .Err("stdout write error ($kind) on $path")
+    }
+}
+
+priv fn load_file_bytes(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    try {
+        let data = std.sys.Fs.read(path)?
+        .Ok(move data)
+    } catch {
+        std.sys.IoError { kind, path: err_path } => .Err("failed to read '$err_path' ($kind)")
+    }
+}
+
+/// Loads the C2PA PEM trust list (fail-closed: never silently runs with an empty trust list).
+pub fn load_trust_pem(path_opt: Option<str>) -> Result<(Vec<u8>, str), str> needs { std.sys.Fs } {
+    let target = match path_opt {
+        .Some(p) => p.clone()
+        .None => DEFAULT_TRUST_PEM_PATH
+    }
+    let bytes = try {
+        std.sys.Fs.read(target)?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            return .Err("failed to read C2PA trust list '$err_path' ($kind); pass --trust-pem <path>")
+        }
+    }
+    if prov_c2pa.parse_pem_certificate_count(bytes.view_of()) == 0u32 {
+        return .Err("trust PEM '$target' contains 0 valid X.509 certificates")
+    }
+    .Ok((move bytes, move target))
+}
+
+/// Formats a `CompareReport` + optional `PixelDiffReport` for human-readable terminal display.
+pub fn format_compare_text(
+    cmp: prov_types.CompareReport,
+    pixel_diff: Option<prov_forensics.PixelDiffReport>,
+) -> str {
+    let lines: Vec<str> = [
+        "Image Provenance Comparison (${prov_types.APP_VERSION})"
+        "Left SHA-256:  ${cmp.left_sha256}"
+        "Right SHA-256: ${cmp.right_sha256}"
+        "Identical bytes: ${if cmp.identical_bytes { "yes" } else { "no" }}"
+    ]
+
+    if cmp.similarity_band is .Some(band) {
+        let ph = match cmp.phash_distance {
+            .Some(d) => "$d"
+            .None => "n/a"
+        }
+        let dh = match cmp.dhash_distance {
+            .Some(d) => "$d"
+            .None => "n/a"
+        }
+        lines.push("Visual similarity: $band (pHash Hamming: $ph, dHash Hamming: $dh)")
+    }
+
+    if pixel_diff is .Some(pd) {
+        lines.push("Pixel diff: ${pd.summary}")
+    }
+
+    lines.push("")
+    lines.push("Summary: ${cmp.summary}")
+    lines.push("")
+
+    let current_group = ""
+    for row in cmp.rows {
+        if row.group != current_group {
+            current_group = row.group.clone()
+            lines.push("[${row.group}]")
+        }
+        let tag = match row.diff {
+            .Kept => "kept"
+            .Stripped => "stripped"
+            .Changed => "changed"
+            .Added => "added"
+            .Absent => "absent"
+        }
+        lines.push("  - ${row.label} [$tag]: ${row.left_value} -> ${row.right_value}")
+    }
+
+    lines.push("")
+    lines.push(prov_types.NEGATIVE_CAVEAT.clone())
+    "${std.text.join(lines, "\n")}\n"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UrlCheckOutput {
+    pub ok: bool
+    pub offline_only: bool = true
+    pub normalized_url: Option<str> = .None
+    pub host: Option<str> = .None
+    pub path: Option<str> = .None
+    pub error_code: Option<prov_formats.UrlValidationErrorCode> = .None
+    pub error_message: Option<str> = .None
+    pub social_guidance: Option<prov_formats.SocialUrlGuidance> = .None
+    pub note: str = "Offline validation only — no network request was made."
+}
+
+/// Evaluates an image URL strictly offline (validation + social download guidance, zero network).
+pub fn evaluate_url_offline(raw_url: str) -> UrlCheckOutput {
+    match prov_formats.validate_image_url(raw_url) {
+        .Ok(v) => UrlCheckOutput {
+            ok: true
+            normalized_url: .Some(v.normalized)
+            host: .Some(v.host)
+            path: .Some(v.path)
+            social_guidance: v.guidance
+        }
+        .Err(err) => {
+            let guidance = prov_formats.get_social_url_guidance(raw_url)
+            UrlCheckOutput {
+                ok: false
+                error_code: .Some(err.code)
+                error_message: .Some(err.message)
+                social_guidance: move guidance
+            }
+        }
+    }
+}
+
+pub fn format_url_text(out: UrlCheckOutput) -> str {
+    let lines: Vec<str> = []
+    if out.ok {
+        lines.push("URL status: valid HTTPS image URL candidate")
+        if out.normalized_url is .Some(u) {
+            lines.push("Normalized: $u")
+        }
+        if out.host is .Some(h) {
+            lines.push("Host: $h")
+        }
+    } else {
+        lines.push("URL status: rejected")
+        if out.error_message is .Some(msg) {
+            lines.push("Reason: $msg")
+        }
+    }
+    if out.social_guidance is .Some(g) {
+        lines.push("")
+        lines.push("Platform guidance (${g.platform_name}):")
+        lines.push("  ${g.message}")
+        lines.push("  Tip: ${g.tip}")
+    }
+    lines.push("")
+    lines.push(out.note.clone())
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Formats the scrub summary printed to stdout after writing the verified clean output file.
+pub fn format_scrub_text(
+    mode: ScrubMode,
+    output_path: str,
+    res: prov_types.ScrubResult,
+    verified: bool,
+) -> str {
+    let mode_s = match mode {
+        .Lossless => "lossless"
+        .Reencode => "reencode"
+    }
+    let fmt_s = match res.format {
+        .Some(f) => std.text.ascii_upper_str(prov_types.ImageFormat.as_str(f))
+        .None => "UNKNOWN"
+    }
+    let delta_i64 = res.scrubbed_bytes.to_i64() - res.original_bytes.to_i64()
+    let delta_s = if delta_i64 > 0i64 { "+$delta_i64 B" } else { "$delta_i64 B" }
+
+    let lines: Vec<str> = [
+        "Scrubbed image written to: $output_path"
+        "Mode: $mode_s | Format: $fmt_s"
+        "Bytes: ${res.original_bytes} B -> ${res.scrubbed_bytes} B (delta: $delta_s)"
+        "Color profile retained: ${if res.retained_icc { "yes" } else { "no" }}"
+        "Post-scrub verification: ${if verified && res.verified_clean { "verified clean" } else { "WARNING: residual metadata detected" }}"
+        "SHA-256 before: ${res.sha256_before}"
+        "SHA-256 after:  ${res.sha256_after}"
+    ]
+
+    if !res.removed_blocks.is_empty() {
+        lines.push("Removed metadata blocks (${res.removed_blocks.len()}):")
+        for b in res.removed_blocks {
+            lines.push("  - ${b.name}: ${b.bytes_removed} B")
+        }
+    }
+
+    if !res.notes.is_empty() {
+        lines.push("Notes:")
+        for n in res.notes {
+            lines.push("  - $n")
+        }
+    }
+
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Renders `inspect` CLI stdout text/markdown/JSON cleanly.
+/// Guarantees raw GPS/prompts NEVER appear in `--json` or default output.
+pub fn render_inspect_output(
+    res: PipelineResult,
+    format: InspectFormat,
+    reveal_sensitive: bool,
+) -> str {
+    match format {
+        .Json => "${prov_domain.export_json(res.report)}\n"
+        .Markdown => {
+            let base = "${prov_domain.export_markdown(res.report)}\n"
+            if reveal_sensitive {
+                if res.sensitive is .Some(sens) {
+                    "$base${format_sensitive_block(sens)}"
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
+        }
+        .Text => {
+            let base = "${prov_domain.export_text(res.report)}\n"
+            if reveal_sensitive {
+                if res.sensitive is .Some(sens) {
+                    "$base${format_sensitive_block(sens)}"
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
+        }
+    }
+}
+
+priv fn cmd_inspect(
+    args: InspectArgs,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let img_bytes = match load_file_bytes(args.file) {
+        .Ok(b) => b
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    let (trust_pem, trust_label) = match load_trust_pem(args.trust_pem) {
+        .Ok(pair) => pair
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+
+    let snap = trust_snapshot_from_pem(trust_pem.view_of(), trust_label)
+    let want_sensitive = args.reveal_sensitive && args.format != .Json
+    if args.reveal_sensitive && args.format == .Json {
+        std.sys.Stdio.eprintln("note: --json output is always sanitised and omits raw GPS/prompts; use --text or --md with --reveal-sensitive for opt-in local reveal.")
+    }
+
+    let opts = if args.deep { full_with_deep_forensics_options() } else { full_with_c2pa_options() }
+    opts.scan_id = "cli-inspect"
+    opts.scanned_at_utc = utc_now_rfc3339()
+    opts.input_method = "file"
+    opts.reveal_sensitive = want_sensitive
+    opts.trust_snapshot = .Some(move snap)
+
+    let res = match analyze_image_bytes(img_bytes.view_of(), trust_pem.view_of(), opts) {
+        .Ok(r) => r
+        .Err(ve) => {
+            std.sys.Stdio.eprintln("error: ${ve.message}")
+            if ve.tip is .Some(tip) {
+                std.sys.Stdio.eprintln("tip: $tip")
+            }
+            return 2u8
+        }
+    }
+
+    let rendered = render_inspect_output(res, args.format, want_sensitive)
+
+    match write_stdout(rendered) {
+        .Ok(()) => 0u8
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
             1u8
         }
     }
+}
+
+priv fn cmd_batch(
+    args: BatchArgs,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (trust_pem, trust_label) = match load_trust_pem(args.trust_pem) {
+        .Ok(pair) => pair
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    let snap = trust_snapshot_from_pem(trust_pem.view_of(), trust_label)
+    let now_utc = utc_now_rfc3339()
+
+    let items: Vec<prov_types.BatchItemSummary> = Vec.with_capacity(args.files.len())
+    let idx = 1u32
+    for file_path in args.files {
+        let img_bytes = match load_file_bytes(file_path) {
+            .Ok(b) => b
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            }
+        }
+        let opts = PipelineOptions {
+            mode: if args.deep { .FullWithDeepForensics } else { .FullWithC2pa }
+            scan_id: "cli-batch-$idx"
+            scanned_at_utc: now_utc.clone()
+            input_method: "file"
+            include_perceptual_hashes: args.deep
+            reveal_sensitive: false
+            trust_snapshot: .Some(snap.clone())
+        }
+        let report = match analyze_image_bytes(img_bytes.view_of(), trust_pem.view_of(), opts) {
+            .Ok(r) => r.report
+            .Err(ve) => {
+                let sha = prov_formats.sha256_hex(img_bytes.view_of())
+                build_error_report("cli-batch-$idx", now_utc, sha, ve)
+            }
+        }
+        items.push(prov_domain.summarize_batch_item(idx, report))
+        idx = idx + 1u32
+    }
+
+    let rendered = match args.format {
+        .Csv => prov_domain.export_batch_csv(items)
+        .Json => prov_domain.export_batch_json(items)
+    }
+
+    match write_stdout(rendered) {
+        .Ok(()) => 0u8
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_compare(
+    args: CompareArgs,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let bytes_a = match load_file_bytes(args.file_a) {
+        .Ok(b) => b
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    let bytes_b = match load_file_bytes(args.file_b) {
+        .Ok(b) => b
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    let (trust_pem, trust_label) = match load_trust_pem(args.trust_pem) {
+        .Ok(pair) => pair
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+
+    let snap = trust_snapshot_from_pem(trust_pem.view_of(), trust_label)
+    let now_utc = utc_now_rfc3339()
+
+    let opts_a = PipelineOptions {
+        mode: if args.deep { .FullWithDeepForensics } else { .FullWithC2pa }
+        scan_id: "cli-compare-a"
+        scanned_at_utc: now_utc.clone()
+        input_method: "file"
+        include_perceptual_hashes: true
+        reveal_sensitive: false
+        trust_snapshot: .Some(snap.clone())
+    }
+    let opts_b = PipelineOptions {
+        mode: if args.deep { .FullWithDeepForensics } else { .FullWithC2pa }
+        scan_id: "cli-compare-b"
+        scanned_at_utc: move now_utc
+        input_method: "file"
+        include_perceptual_hashes: true
+        reveal_sensitive: false
+        trust_snapshot: .Some(move snap)
+    }
+
+    let res_a = match analyze_image_bytes(bytes_a.view_of(), trust_pem.view_of(), opts_a) {
+        .Ok(r) => r
+        .Err(ve) => {
+            std.sys.Stdio.eprintln("error on '${args.file_a}': ${ve.message}")
+            return 2u8
+        }
+    }
+    let res_b = match analyze_image_bytes(bytes_b.view_of(), trust_pem.view_of(), opts_b) {
+        .Ok(r) => r
+        .Err(ve) => {
+            std.sys.Stdio.eprintln("error on '${args.file_b}': ${ve.message}")
+            return 2u8
+        }
+    }
+
+    let pixel_diff_opt = prov_forensics.diff_images(bytes_a.view_of(), bytes_b.view_of())
+    let pd_input: Option<prov_domain.PixelDiffInput> = match pixel_diff_opt {
+        .Some(pd) => .Some(prov_domain.PixelDiffInput {
+            mean_abs_diff: pd.mean_delta
+            max_abs_diff: pd.max_delta.to_f64()
+            changed_pixel_ratio: pd.changed_pixels_pct / 100.0
+        })
+        .None => .None
+    }
+
+    let cmp = prov_domain.compare_reports(res_a.report, res_b.report, pd_input)
+    let rendered = if args.json {
+        "${std.json.encode_pretty(cmp)}\n"
+    } else {
+        format_compare_text(cmp, pixel_diff_opt)
+    }
+
+    match write_stdout(rendered) {
+        .Ok(()) => 0u8
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_scrub(
+    args: ScrubArgs,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let input_bytes = match load_file_bytes(args.input) {
+        .Ok(b) => b
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+
+    let info = match prov_formats.validate_image_bytes(input_bytes.view_of()) {
+        .Ok(i) => i
+        .Err(ve) => {
+            std.sys.Stdio.eprintln("error: ${ve.message}")
+            if ve.tip is .Some(tip) {
+                std.sys.Stdio.eprintln("tip: $tip")
+            }
+            return 2u8
+        }
+    }
+
+    let out = match args.mode {
+        .Lossless => prov_forensics.scrub_lossless_with(input_bytes.view_of(), args.keep_color_profile)
+        .Reencode => {
+            let target = match args.format {
+                .Some(f) => f
+                .None => if info.format == .Jpeg { prov_types.ImageFormat.Jpeg } else { prov_types.ImageFormat.Png }
+            }
+            prov_forensics.scrub_reencode(input_bytes.view_of(), target, args.quality)
+        }
+    }
+
+    if !out.result.ok {
+        let msg = out.result.error ?? "could not scrub image metadata"
+        std.sys.Stdio.eprintln("error: $msg")
+        return 1u8
+    }
+
+    let keep_icc_for_verify = args.mode == .Lossless && args.keep_color_profile
+    let verified = prov_forensics.verify_scrubbed_bytes(out.bytes.view_of(), keep_icc_for_verify)
+    if !verified || !out.result.verified_clean {
+        std.sys.Stdio.eprintln("error: post-scrub verification failed; refusing to claim clean output.")
+        return 1u8
+    }
+
+    try {
+        std.sys.Fs.write(args.output, out.bytes)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("error: failed to write '$path' ($kind)")
+            return 1u8
+        }
+    }
+
+    let summary = format_scrub_text(args.mode, args.output, out.result, verified)
+    match write_stdout(summary) {
+        .Ok(()) => 0u8
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_url(args: UrlArgs) -> u8 needs { std.sys.Stdio } {
+    let out = evaluate_url_offline(args.raw_url)
+    let rendered = if args.json {
+        "${std.json.encode_pretty(out)}\n"
+    } else {
+        format_url_text(out)
+    }
+    match write_stdout(rendered) {
+        .Ok(()) => if out.ok { 0u8 } else { 1u8 }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_bench(
+    args: BenchArgs,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let target_files = if args.files.is_empty() {
+        default_corpus_paths()
+    } else {
+        args.files.clone()
+    }
+
+    let (trust_pem, trust_label): (Vec<u8>, str) = if args.mode == .Parity && args.trust_pem.is_none() {
+        ([], "unused-in-parity")
+    } else {
+        match load_trust_pem(args.trust_pem) {
+            .Ok(pair) => pair
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            }
+        }
+    }
+
+    let report = match run_benchmark(
+        target_files.view_of(),
+        trust_pem.view_of(),
+        trust_label,
+        args.mode,
+        args.runs,
+    ) {
+        .Ok(r) => r
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+
+    let rendered = if args.json {
+        "${std.json.encode_pretty(report)}\n"
+    } else {
+        format_bench_text(report)
+    }
+
+    match write_stdout(rendered) {
+        .Ok(()) => 0u8
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_serve(
+    args: ServeArgs,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Env,
+} {
+    let cfg = prov_web.WebConfig {
+        host: args.host.clone()
+        port: args.port
+        trust_pem_path: args.trust_pem.clone()
+        examples_dir: args.examples_dir.clone()
+    }
+    match prov_web.serve_web(cfg) {
+        .Ok(()) => 0u8
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1u8
+        }
+    }
+}
+
+/// Dispatches parsed CLI arguments; callable directly from tests without spawning a subprocess.
+pub fn run_cli(
+    args: [str],
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Env,
+} {
+    let parsed = match parse_cli_args(args) {
+        .Ok(c) => c
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            std.sys.Stdio.eprintln("Run with --help for usage.")
+            return 2u8
+        }
+    }
+
+    match parsed {
+        .Help => match write_stdout(usage_text()) {
+            .Ok(()) => 0u8
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                1u8
+            }
+        }
+        .Version => match write_stdout(version_text()) {
+            .Ok(()) => 0u8
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                1u8
+            }
+        }
+        .Inspect(a) => cmd_inspect(a)
+        .Batch(a) => cmd_batch(a)
+        .Compare(a) => cmd_compare(a)
+        .Scrub(a) => cmd_scrub(a)
+        .Url(a) => cmd_url(a)
+        .Bench(a) => cmd_bench(a)
+        .Serve(a) => cmd_serve(a)
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.sys.Env,
+} {
+    let args = std.os.args()
+    run_cli(args.view_of())
 }

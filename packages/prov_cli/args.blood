@@ -1,0 +1,606 @@
+namespace prov_cli
+
+// Pure CLI argument parser (`caps: []`) for `image-provenance`.
+
+@derive(Copy, Eq, Show)
+pub enum InspectFormat {
+    Text
+    Json
+    Markdown
+}
+
+@derive(Copy, Eq, Show)
+pub enum BatchFormat {
+    Csv
+    Json
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScrubMode {
+    Lossless
+    Reencode
+}
+
+@derive(Copy, Eq, Show)
+pub enum BenchMode {
+    Parity
+    C2pa
+    Deep
+}
+
+pub fn bench_mode_str(mode: BenchMode) -> str {
+    pipeline_mode_str(bench_mode_to_pipeline(mode))
+}
+
+pub fn bench_mode_to_pipeline(mode: BenchMode) -> PipelineMode {
+    match mode {
+        .Parity => .FastLocalNoC2pa
+        .C2pa => .FullWithC2pa
+        .Deep => .FullWithDeepForensics
+    }
+}
+
+@derive(Eq, Show)
+pub struct InspectArgs {
+    pub file: str
+    pub format: InspectFormat = .Text
+    pub deep: bool = false
+    pub reveal_sensitive: bool = false
+    pub trust_pem: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct BatchArgs {
+    pub files: Vec<str> = []
+    pub format: BatchFormat = .Csv
+    pub deep: bool = false
+    pub trust_pem: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct CompareArgs {
+    pub file_a: str
+    pub file_b: str
+    pub json: bool = false
+    pub deep: bool = false
+    pub trust_pem: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ScrubArgs {
+    pub input: str
+    pub output: str
+    pub mode: ScrubMode = .Lossless
+    pub keep_color_profile: bool = false
+    pub format: Option<prov_types.ImageFormat> = .None
+    pub quality: u32 = 92u32
+}
+
+@derive(Eq, Show)
+pub struct UrlArgs {
+    pub raw_url: str
+    pub json: bool = false
+}
+
+@derive(Eq, Show)
+pub struct BenchArgs {
+    pub runs: u32 = 5u32
+    pub mode: BenchMode = .Parity
+    pub trust_pem: Option<str> = .None
+    pub json: bool = false
+    pub files: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct ServeArgs {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8080u16
+    pub trust_pem: str = "assets/trust/c2pa-trust-list.pem"
+    pub examples_dir: str = "public/examples"
+}
+
+@derive(Eq, Show)
+pub enum CliCommand {
+    Help
+    Version
+    Inspect(InspectArgs)
+    Batch(BatchArgs)
+    Compare(CompareArgs)
+    Scrub(ScrubArgs)
+    Url(UrlArgs)
+    Bench(BenchArgs)
+    Serve(ServeArgs)
+}
+
+pub fn version_text() -> str {
+    "image-provenance ${prov_types.APP_VERSION}\n"
+}
+
+pub fn usage_text() -> str {
+    """
+image-provenance (${prov_types.APP_VERSION}) — local-first, zero-JS image provenance inspector
+
+Usage:
+  image-provenance inspect <file> [--json | --md | --text] [--deep] [--reveal-sensitive] [--trust-pem <path>]
+  image-provenance batch <file1> [file2 ...] [--csv | --json] [--deep] [--trust-pem <path>]
+  image-provenance compare <fileA> <fileB> [--json] [--deep] [--trust-pem <path>]
+  image-provenance scrub <input> <output> [--mode lossless|reencode] [--keep-color-profile] [--format png|jpeg] [--quality <50-100>]
+  image-provenance url <url> [--json]
+  image-provenance bench [--runs N] [--mode parity|c2pa|deep] [--trust-pem <path>] [--json] [files...]
+  image-provenance serve [--host 127.0.0.1] [--port 8080] [--trust-pem <path>] [--examples-dir <path>]
+  image-provenance --help | -h
+  image-provenance --version | -V
+
+Notes:
+  - Exact received bytes are preserved unmodified; local checks make zero network requests.
+  - Default output and --json strictly redact GPS coordinates, prompts, and personal metadata.
+  - Use --reveal-sensitive with --text or --md for explicit opt-in local-only reveal.
+"""
+}
+
+/// Splits `--flag=value` into `(flag, Some(value))` or `(arg, None)`.
+priv fn split_flag_eq(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") {
+        return (arg.clone(), .None)
+    }
+    let eq_opt: Option<u64> = try {
+        let idx = std.text.find(arg, "=")?
+        .Some(idx)
+    } catch {
+        std.NotFound => .None
+    }
+    match eq_opt {
+        .Some(idx) => {
+            let name = arg[0u64..idx].clone()
+            let val = arg[idx + 1u64..arg.len()].clone()
+            (move name, .Some(move val))
+        }
+        .None => (arg.clone(), .None)
+    }
+}
+
+priv fn take_flag_value(
+    args: [str],
+    flag: str,
+    inline_val: Option<str>,
+    mut idx: u64,
+) -> Result<str, str> {
+    if inline_val is .Some(v) {
+        return .Ok(v.clone())
+    }
+    if idx + 1u64 >= args.len() {
+        return .Err("missing value for $flag")
+    }
+    idx = idx + 1u64
+    .Ok(args[idx].clone())
+}
+
+priv fn parse_u64_strict(raw: str, label: str) -> Result<u64, str> {
+    try {
+        let n = std.num.parse_u64(raw.trim())?
+        .Ok(n)
+    } catch {
+        std.Malformed { .. } => .Err("invalid $label '$raw' (expected positive integer)")
+        std.Overflow { .. } => .Err("$label '$raw' is out of range")
+    }
+}
+
+priv fn parse_inspect_args(args: [str]) -> Result<CliCommand, str> {
+    let file_opt: Option<str> = .None
+    let format = InspectFormat.Text
+    let deep = false
+    let reveal_sensitive = false
+    let trust_pem: Option<str> = .None
+    let after_dd = false
+
+    let i = 1u64
+    while i < args.len() {
+        let raw = args[i]
+        if !after_dd && raw == "--" {
+            after_dd = true
+            i = i + 1u64
+            continue
+        }
+        if !after_dd && raw.starts_with("-") {
+            let (flag, inline_val) = split_flag_eq(raw)
+            if flag == "--help" || flag == "-h" {
+                return .Ok(.Help)
+            } else if flag == "--json" {
+                if inline_val.is_some() { return .Err("$flag does not take a value") }
+                format = .Json
+            } else if flag == "--md" || flag == "--markdown" {
+                if inline_val.is_some() { return .Err("$flag does not take a value") }
+                format = .Markdown
+            } else if flag == "--text" {
+                if inline_val.is_some() { return .Err("$flag does not take a value") }
+                format = .Text
+            } else if flag == "--deep" {
+                if inline_val.is_some() { return .Err("$flag does not take a value") }
+                deep = true
+            } else if flag == "--reveal-sensitive" {
+                if inline_val.is_some() { return .Err("$flag does not take a value") }
+                reveal_sensitive = true
+            } else if flag == "--trust-pem" {
+                let v = take_flag_value(args, flag, inline_val, mut i)?
+                if v.trim().is_empty() { return .Err("--trust-pem requires a non-empty path") }
+                trust_pem = .Some(move v)
+            } else {
+                return .Err("unknown inspect option '$raw'")
+            }
+        } else {
+            if file_opt.is_some() {
+                return .Err("unexpected extra argument '$raw' (inspect takes exactly one <file>; use 'batch' for multiple files)")
+            }
+            file_opt = .Some(raw.clone())
+        }
+        i = i + 1u64
+    }
+
+    let .Some(file) = file_opt else {
+        return .Err("inspect requires <file>")
+    }
+    .Ok(.Inspect(InspectArgs {
+        file: move file
+        format
+        deep
+        reveal_sensitive
+        trust_pem: move trust_pem
+    }))
+}
+
+priv fn parse_batch_args(args: [str]) -> Result<CliCommand, str> {
+    let files: Vec<str> = []
+    let format = BatchFormat.Csv
+    let deep = false
+    let trust_pem: Option<str> = .None
+    let after_dd = false
+
+    let i = 1u64
+    while i < args.len() {
+        let raw = args[i]
+        if !after_dd && raw == "--" {
+            after_dd = true
+            i = i + 1u64
+            continue
+        }
+        if !after_dd && raw.starts_with("-") {
+            let (flag, inline_val) = split_flag_eq(raw)
+            if flag == "--help" || flag == "-h" {
+                return .Ok(.Help)
+            } else if flag == "--csv" {
+                if inline_val.is_some() { return .Err("$flag does not take a value") }
+                format = .Csv
+            } else if flag == "--json" {
+                if inline_val.is_some() { return .Err("$flag does not take a value") }
+                format = .Json
+            } else if flag == "--deep" {
+                if inline_val.is_some() { return .Err("$flag does not take a value") }
+                deep = true
+            } else if flag == "--trust-pem" {
+                let v = take_flag_value(args, flag, inline_val, mut i)?
+                if v.trim().is_empty() { return .Err("--trust-pem requires a non-empty path") }
+                trust_pem = .Some(move v)
+            } else {
+                return .Err("unknown batch option '$raw'")
+            }
+        } else {
+            files.push(raw.clone())
+        }
+        i = i + 1u64
+    }
+
+    if files.is_empty() {
+        return .Err("batch requires at least one image <file>")
+    }
+    .Ok(.Batch(BatchArgs {
+        files: move files
+        format
+        deep
+        trust_pem: move trust_pem
+    }))
+}
+
+priv fn parse_compare_args(args: [str]) -> Result<CliCommand, str> {
+    let pos: Vec<str> = []
+    let json = false
+    let deep = false
+    let trust_pem: Option<str> = .None
+    let after_dd = false
+
+    let i = 1u64
+    while i < args.len() {
+        let raw = args[i]
+        if !after_dd && raw == "--" {
+            after_dd = true
+            i = i + 1u64
+            continue
+        }
+        if !after_dd && raw.starts_with("-") {
+            let (flag, inline_val) = split_flag_eq(raw)
+            if flag == "--help" || flag == "-h" {
+                return .Ok(.Help)
+            } else if flag == "--json" {
+                if inline_val.is_some() { return .Err("$flag does not take a value") }
+                json = true
+            } else if flag == "--deep" {
+                if inline_val.is_some() { return .Err("$flag does not take a value") }
+                deep = true
+            } else if flag == "--trust-pem" {
+                let v = take_flag_value(args, flag, inline_val, mut i)?
+                if v.trim().is_empty() { return .Err("--trust-pem requires a non-empty path") }
+                trust_pem = .Some(move v)
+            } else {
+                return .Err("unknown compare option '$raw'")
+            }
+        } else {
+            pos.push(raw.clone())
+        }
+        i = i + 1u64
+    }
+
+    if pos.len() != 2u64 {
+        return .Err("compare requires exactly two files: <fileA> <fileB>")
+    }
+    .Ok(.Compare(CompareArgs {
+        file_a: pos[0u64].clone()
+        file_b: pos[1u64].clone()
+        json
+        deep
+        trust_pem: move trust_pem
+    }))
+}
+
+priv fn parse_scrub_args(args: [str]) -> Result<CliCommand, str> {
+    let pos: Vec<str> = []
+    let mode = ScrubMode.Lossless
+    let keep_color_profile = false
+    let format: Option<prov_types.ImageFormat> = .None
+    let quality = 92u32
+    let after_dd = false
+
+    let i = 1u64
+    while i < args.len() {
+        let raw = args[i]
+        if !after_dd && raw == "--" {
+            after_dd = true
+            i = i + 1u64
+            continue
+        }
+        if !after_dd && raw.starts_with("-") {
+            let (flag, inline_val) = split_flag_eq(raw)
+            if flag == "--help" || flag == "-h" {
+                return .Ok(.Help)
+            } else if flag == "--mode" {
+                let v = std.text.ascii_lower_str(take_flag_value(args, flag, inline_val, mut i)?)
+                if v == "lossless" {
+                    mode = .Lossless
+                } else if v == "reencode" {
+                    mode = .Reencode
+                } else {
+                    return .Err("unsupported --mode '$v' (expected 'lossless' or 'reencode')")
+                }
+            } else if flag == "--keep-color-profile" {
+                if inline_val.is_some() { return .Err("$flag does not take a value") }
+                keep_color_profile = true
+            } else if flag == "--format" {
+                let v = std.text.ascii_lower_str(take_flag_value(args, flag, inline_val, mut i)?)
+                if v == "png" {
+                    format = .Some(.Png)
+                } else if v == "jpeg" || v == "jpg" {
+                    format = .Some(.Jpeg)
+                } else {
+                    return .Err("unsupported --format '$v' (expected 'png' or 'jpeg')")
+                }
+            } else if flag == "--quality" {
+                let v = take_flag_value(args, flag, inline_val, mut i)?
+                let q = parse_u64_strict(v, "--quality")?
+                if q < 50u64 || q > 100u64 {
+                    return .Err("--quality must be between 50 and 100")
+                }
+                quality = q.to_u32()
+            } else {
+                return .Err("unknown scrub option '$raw'")
+            }
+        } else {
+            pos.push(raw.clone())
+        }
+        i = i + 1u64
+    }
+
+    if pos.len() != 2u64 {
+        return .Err("scrub requires <input> <output>")
+    }
+    if mode == .Lossless && format.is_some() {
+        return .Err("--format is only supported with --mode reencode")
+    }
+    .Ok(.Scrub(ScrubArgs {
+        input: pos[0u64].clone()
+        output: pos[1u64].clone()
+        mode
+        keep_color_profile
+        format
+        quality
+    }))
+}
+
+priv fn parse_url_args(args: [str]) -> Result<CliCommand, str> {
+    let url_opt: Option<str> = .None
+    let json = false
+    let after_dd = false
+
+    let i = 1u64
+    while i < args.len() {
+        let raw = args[i]
+        if !after_dd && raw == "--" {
+            after_dd = true
+            i = i + 1u64
+            continue
+        }
+        if !after_dd && raw.starts_with("-") {
+            let (flag, inline_val) = split_flag_eq(raw)
+            if flag == "--help" || flag == "-h" {
+                return .Ok(.Help)
+            } else if flag == "--json" {
+                if inline_val.is_some() { return .Err("$flag does not take a value") }
+                json = true
+            } else {
+                return .Err("unknown url option '$raw'")
+            }
+        } else {
+            if url_opt.is_some() {
+                return .Err("unexpected extra argument '$raw' (url takes exactly one <url>)")
+            }
+            url_opt = .Some(raw.clone())
+        }
+        i = i + 1u64
+    }
+
+    let .Some(raw_url) = url_opt else {
+        return .Err("url requires <url>")
+    }
+    .Ok(.Url(UrlArgs { raw_url: move raw_url, json }))
+}
+
+priv fn parse_bench_args(args: [str]) -> Result<CliCommand, str> {
+    let runs = 5u32
+    let mode = BenchMode.Parity
+    let trust_pem: Option<str> = .None
+    let json = false
+    let files: Vec<str> = []
+    let after_dd = false
+
+    let i = 1u64
+    while i < args.len() {
+        let raw = args[i]
+        if !after_dd && raw == "--" {
+            after_dd = true
+            i = i + 1u64
+            continue
+        }
+        if !after_dd && raw.starts_with("-") {
+            let (flag, inline_val) = split_flag_eq(raw)
+            if flag == "--help" || flag == "-h" {
+                return .Ok(.Help)
+            } else if flag == "--runs" {
+                let v = take_flag_value(args, flag, inline_val, mut i)?
+                let n = parse_u64_strict(v, "--runs")?
+                if n < 1u64 || n > 1000u64 {
+                    return .Err("--runs must be between 1 and 1000")
+                }
+                runs = n.to_u32()
+            } else if flag == "--mode" {
+                let v = std.text.ascii_lower_str(take_flag_value(args, flag, inline_val, mut i)?)
+                if v == "parity" {
+                    mode = .Parity
+                } else if v == "c2pa" {
+                    mode = .C2pa
+                } else if v == "deep" {
+                    mode = .Deep
+                } else {
+                    return .Err("unsupported --mode '$v' (expected 'parity', 'c2pa', or 'deep')")
+                }
+            } else if flag == "--trust-pem" {
+                let v = take_flag_value(args, flag, inline_val, mut i)?
+                if v.trim().is_empty() { return .Err("--trust-pem requires a non-empty path") }
+                trust_pem = .Some(move v)
+            } else if flag == "--json" {
+                if inline_val.is_some() { return .Err("$flag does not take a value") }
+                json = true
+            } else {
+                return .Err("unknown bench option '$raw'")
+            }
+        } else {
+            files.push(raw.clone())
+        }
+        i = i + 1u64
+    }
+
+    .Ok(.Bench(BenchArgs {
+        runs
+        mode
+        trust_pem: move trust_pem
+        json
+        files: move files
+    }))
+}
+
+priv fn parse_serve_args(args: [str]) -> Result<CliCommand, str> {
+    let host = "127.0.0.1"
+    let port = 8080u16
+    let trust_pem = "assets/trust/c2pa-trust-list.pem"
+    let examples_dir = "public/examples"
+
+    let i = 1u64
+    while i < args.len() {
+        let raw = args[i]
+        let (flag, inline_val) = split_flag_eq(raw)
+        if flag == "--help" || flag == "-h" {
+            return .Ok(.Help)
+        } else if flag == "--host" {
+            let v = take_flag_value(args, flag, inline_val, mut i)?
+            if v.trim().is_empty() { return .Err("--host requires a non-empty address") }
+            host = move v
+        } else if flag == "--port" {
+            let v = take_flag_value(args, flag, inline_val, mut i)?
+            let p = parse_u64_strict(v, "--port")?
+            if p < 1u64 || p > 65535u64 {
+                return .Err("--port must be between 1 and 65535")
+            }
+            port = p.to_u16()
+        } else if flag == "--trust-pem" {
+            let v = take_flag_value(args, flag, inline_val, mut i)?
+            if v.trim().is_empty() { return .Err("--trust-pem requires a non-empty path") }
+            trust_pem = move v
+        } else if flag == "--examples-dir" {
+            let v = take_flag_value(args, flag, inline_val, mut i)?
+            if v.trim().is_empty() { return .Err("--examples-dir requires a non-empty path") }
+            examples_dir = move v
+        } else {
+            return .Err("unknown serve option '$raw'")
+        }
+        i = i + 1u64
+    }
+
+    .Ok(.Serve(ServeArgs {
+        host: move host
+        port
+        trust_pem: move trust_pem
+        examples_dir: move examples_dir
+    }))
+}
+
+/// Parses CLI arguments (excluding argv[0], matching `std.os.args()`).
+pub fn parse_cli_args(args: [str]) -> Result<CliCommand, str> {
+    if args.is_empty() {
+        return .Ok(.Help)
+    }
+    let cmd = args[0u64]
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return .Ok(.Help)
+    }
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        return .Ok(.Version)
+    }
+    if cmd == "inspect" {
+        return parse_inspect_args(args)
+    }
+    if cmd == "batch" {
+        return parse_batch_args(args)
+    }
+    if cmd == "compare" {
+        return parse_compare_args(args)
+    }
+    if cmd == "scrub" {
+        return parse_scrub_args(args)
+    }
+    if cmd == "url" {
+        return parse_url_args(args)
+    }
+    if cmd == "bench" {
+        return parse_bench_args(args)
+    }
+    if cmd == "serve" {
+        return parse_serve_args(args)
+    }
+    .Err("unknown command '$cmd' (run with --help for usage)")
+}

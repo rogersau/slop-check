@@ -1,30 +1,841 @@
 namespace prov_web
 
-test "prov_web smoke: zero-js html page and fail-closed capabilities" {
-    provide { PlaceholderApp } {
-        let r = http.call(http.Method.Get, "/")
-        assert r.status == 200u16
-        let body = std.bytes.to_str(r.body.as_bytes())?
-        assert body.contains("Image Provenance")
-        assert !body.contains("<script")
-        let caps_res = http.call(http.Method.Get, "/api/capabilities")
-        assert caps_res.status == 200u16
-        let caps_body = std.bytes.to_str(caps_res.body.as_bytes())?
-        assert caps_body.contains("disabled_by_default")
+// Deterministic test clock so rate-limiter and UTC timestamp tests are 100% reproducible.
+priv layer FixedTestClock(now_ns: u64): std.sys.Clock {
+    fn now() -> u64 { now_ns }
+    fn wall() -> std.time.Timestamp {
+        // 2026-12-29T12:00:00Z in nanoseconds since epoch
+        std.time.Timestamp { ns: 1_798_545_600_000_000_000i64 }
     }
-    let lim = ratelimit.AtomicLimiter.new(ratelimit.Config {
-        rate: ratelimit.Rate.per_second(5u64)
-        burst: 5u64
-    })
-    assert lim.allow(0u64)
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
 }
 
-test "prov_web smoke: WebConfig defaults and bind addr parser" {
+priv fn make_test_state() -> WebState needs { std.sys.Fs } {
+    match load_web_state(WebConfig {}) {
+        .Ok(st) => move st
+        .Err(_) => {
+            assert false
+            WebState {}
+        }
+    }
+}
+
+priv fn make_proxy_test_state() -> WebState needs { std.sys.Fs } {
+    let st = make_test_state()
+    st.trust_proxy_headers = true
+    st
+}
+
+priv fn test_http_cfg() -> http.Config {
+    http.Config { max_body: prov_types.MAX_MULTIPART_BODY_BYTES }
+}
+
+/// Scans HTML tags (`<...>`) to ensure zero `<script` tags, zero `javascript:` URLs,
+/// and zero `on*=` inline event handler attributes anywhere in rendered HTML markup.
+priv fn assert_zero_js_html(html_body: str) {
+    let low = std.text.ascii_lower_str(html_body)
+    assert !low.contains("<script")
+    assert !low.contains("javascript:")
+
+    // Inspect every real HTML tag `<...>` (ignoring escaped `&lt;...&gt;` text content).
+    let n = low.len()
+    let i = 0u64
+    while i < n {
+        if low.byte(i) == 0x3Cu8 {
+            let end = i + 1u64
+            while end < n && low.byte(end) != 0x3Eu8 {
+                end = end + 1u64
+            }
+            let tag = low[i..end]
+            // Inside a real HTML tag, no whitespace-delimited `on<alpha>=` attribute may exist.
+            let tlen = tag.len()
+            let j = 1u64
+            while j + 3u64 < tlen {
+                let prev = tag.byte(j - 1u64)
+                let is_ws = prev == 0x20u8 || prev == 0x09u8 || prev == 0x0Au8 || prev == 0x0Du8 || prev == 0x2Fu8
+                if is_ws && tag.byte(j) == 0x6Fu8 && tag.byte(j + 1u64) == 0x6Eu8 {
+                    let k = j + 2u64
+                    while k < tlen && tag.byte(k) >= 0x61u8 && tag.byte(k) <= 0x7Au8 {
+                        k = k + 1u64
+                    }
+                    if k > j + 2u64 && k < tlen && tag.byte(k) == 0x3Du8 {
+                        assert false
+                    }
+                }
+                j = j + 1u64
+            }
+            i = end + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn assert_resp_security_headers(res: http.Response, expected_csp: str) {
+    assert res.header("Content-Security-Policy") == .Some(expected_csp.clone())
+    assert res.header("Cache-Control") == .Some("no-store")
+    assert res.header("X-Content-Type-Options") == .Some("nosniff")
+    assert res.header("Referrer-Policy") == .Some("no-referrer")
+    assert res.header("Cross-Origin-Resource-Policy") == .Some("same-origin")
+    assert res.header("X-Frame-Options") == .Some("DENY")
+}
+
+priv fn assert_test_res_security_headers(res: http.TestRes, expected_csp: str) {
+    let csp = match res.header("content-security-policy") {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+    assert csp == expected_csp
+    assert res.header("cache-control") is .Some(v) && v == "no-store"
+    assert res.header("x-content-type-options") is .Some(v) && v == "nosniff"
+    assert res.header("referrer-policy") is .Some(v) && v == "no-referrer"
+    assert res.header("cross-origin-resource-policy") is .Some(v) && v == "same-origin"
+    assert res.header("x-frame-options") is .Some(v) && v == "DENY"
+}
+
+priv fn build_multipart_single_file(
+    boundary: str,
+    field_name: str,
+    filename: str,
+    content_type: str,
+    file_bytes: [u8],
+    extra_fields: [(str, str)],
+) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(file_bytes.len() + 512u64)
+    buf.push_str("--")
+    buf.push_str(boundary)
+    buf.push_str("\r\nContent-Disposition: form-data; name=\"")
+    buf.push_str(field_name)
+    buf.push_str("\"; filename=\"")
+    buf.push_str(filename)
+    buf.push_str("\"\r\nContent-Type: ")
+    buf.push_str(content_type)
+    buf.push_str("\r\n\r\n")
+    buf.push_bytes(file_bytes)
+    buf.push_str("\r\n")
+    for (k, v) in extra_fields {
+        buf.push_str("--")
+        buf.push_str(boundary)
+        buf.push_str("\r\nContent-Disposition: form-data; name=\"")
+        buf.push_str(k)
+        buf.push_str("\"\r\n\r\n")
+        buf.push_str(v)
+        buf.push_str("\r\n")
+    }
+    buf.push_str("--")
+    buf.push_str(boundary)
+    buf.push_str("--\r\n")
+    buf.into_vec()
+}
+
+priv fn build_multipart_two_files(
+    boundary: str,
+    bytes_a: [u8],
+    bytes_b: [u8],
+) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(bytes_a.len() + bytes_b.len() + 512u64)
+    buf.push_str("--")
+    buf.push_str(boundary)
+    buf.push_str("\r\nContent-Disposition: form-data; name=\"image_a\"; filename=\"a.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n")
+    buf.push_bytes(bytes_a)
+    buf.push_str("\r\n--")
+    buf.push_str(boundary)
+    buf.push_str("\r\nContent-Disposition: form-data; name=\"image_b\"; filename=\"b.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n")
+    buf.push_bytes(bytes_b)
+    buf.push_str("\r\n--")
+    buf.push_str(boundary)
+    buf.push_str("--\r\n")
+    buf.into_vec()
+}
+
+test "prov_web contract: WebConfig defaults, bind addr parser, router compile, capabilities" {
     let cfg = WebConfig {}
     assert cfg.port == 8080u16
+    assert cfg.host == "127.0.0.1"
     assert cfg.max_body_bytes == prov_types.MAX_MULTIPART_BODY_BYTES
     assert parse_bind_addr("localhost") == .Ok(http.LOOPBACK)
     assert parse_bind_addr("127.0.0.1") == .Ok(http.LOOPBACK)
     assert parse_bind_addr("0.0.0.0") == .Ok(http.ANY_ADDR)
     assert parse_bind_addr("not-an-ip").is_err()
+
+    let _router = build_router()?
+    let caps = default_capabilities()
+    assert caps.providers.len() == 5u64
+    for p in caps.providers {
+        assert !p.available
+        assert p.reason_code.is_some()
+    }
+}
+
+test "prov_web multipart: exact binary byte preservation and hard resource bounds" {
+    let raw_bin: Vec<u8> = [0x00u8, 0xFFu8, 0xD8u8, 0x0Du8, 0x0Au8, 0x2Du8, 0x2Du8, 0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x00u8]
+    let boundary = "----BloodTestBoundary7890"
+    let body = build_multipart_single_file(
+        boundary,
+        "image",
+        "evil\"><script>alert(1)</script>.bin",
+        "application/octet-stream",
+        raw_bin.view_of(),
+        [("deep_forensics", "1"), ("reveal_sensitive", "on")],
+    )
+    let form = match parse_multipart("multipart/form-data; boundary=\"$boundary\"", body.view_of()) {
+        .Ok(f) => move f
+        .Err(e) => {
+            let _ = e
+            assert false
+            MultipartForm {}
+        }
+    }
+    assert form.parts.len() == 3u64
+    let .Some(file_part) = form.find_part("image") else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(file_part.data.view_of(), raw_bin.view_of())
+    assert form.checkbox_enabled("deep_forensics")
+    assert form.checkbox_enabled("reveal_sensitive")
+    assert !form.checkbox_enabled("keep_icc")
+
+    // RFC 2046 §5.1.1: binary payload containing `\r\n--<boundary>NOT_END` or `-x` must NOT truncate!
+    let trick_buf = std.bytes.Bytes.new()
+    trick_buf.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8])
+    trick_buf.push_str("\r\n--")
+    trick_buf.push_str(boundary)
+    trick_buf.push_str("NOT_END\r\n--")
+    trick_buf.push_str(boundary)
+    trick_buf.push_str("-also-not-close")
+    trick_buf.push_bytes([0x00u8, 0xFFu8])
+    let trick_vec = trick_buf.into_vec()
+    let mp_trick = build_multipart_single_file(boundary, "image", "trick.bin", "application/octet-stream", trick_vec.view_of(), [])
+    let trick_form = match parse_multipart("multipart/form-data; boundary=$boundary", mp_trick.view_of()) {
+        .Ok(f) => move f
+        .Err(_) => {
+            assert false
+            MultipartForm {}
+        }
+    }
+    let .Some(trick_part) = trick_form.find_part("image") else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(trick_part.data.view_of(), trick_vec.view_of())
+
+    // Exceeds body cap
+    let too_big = parse_multipart("multipart/form-data; boundary=$boundary", body.view_of(), 16u64)
+    assert too_big is .Err(MultipartError { code: .BodyTooLarge, .. })
+
+    // Exceeds max 8 parts
+    let nine_buf = std.bytes.Bytes.new()
+    for idx in 0u64..9u64 {
+        nine_buf.push_str("--b9\r\nContent-Disposition: form-data; name=\"f$idx\"\r\n\r\nv\r\n")
+    }
+    nine_buf.push_str("--b9--\r\n")
+    let too_many = parse_multipart("multipart/form-data; boundary=b9", nine_buf.view_of())
+    assert too_many is .Err(MultipartError { code: .TooManyParts, .. })
+
+    // Exceeds 16 KiB header cap
+    let huge_hdr = std.bytes.Bytes.with_capacity(20_000u64)
+    huge_hdr.push_str("--bh\r\nContent-Disposition: form-data; name=\"a\"\r\nX-Pad: ")
+    for _ in 0u64..17_000u64 {
+        huge_hdr.push_byte(0x41u8)
+    }
+    huge_hdr.push_str("\r\n\r\nval\r\n--bh--\r\n")
+    let hdr_err = parse_multipart("multipart/form-data; boundary=bh", huge_hdr.view_of())
+    assert hdr_err is .Err(MultipartError { code: .HeadersTooLarge, .. })
+}
+
+test "prov_web GET / and /health and /styles.css: zero-JS HTML and strict CSP headers" {
+    provide { std.sys.SystemFs, FixedTestClock(1_000_000u64) } {
+        let state = make_test_state()
+        provide { ProvWebApp(move state) } {
+            let res = http.call(http.Method.Get, "/")
+            assert res.status == 200u16
+            assert_resp_security_headers(res, HTML_CSP)
+            let body = std.bytes.to_str(res.body.as_bytes())?
+            assert_zero_js_html(body)
+            assert body.contains("Image Provenance")
+            assert body.contains("action=\"/inspect\"")
+            assert body.contains("/sample?name=signed-photo.jpg")
+            assert body.contains("/sample?name=ai-metadata.webp")
+            assert body.contains("/sample?name=unmarked-ai.webp")
+            assert body.contains("/sample?name=unmarked-photo.png")
+            assert body.contains("action=\"/url-check\"")
+            assert body.contains("action=\"/compare\"")
+            assert body.contains("action=\"/scrub\"")
+            assert body.contains(prov_types.NEGATIVE_CAVEAT)
+
+            let health = http.call(http.Method.Get, "/health")
+            assert health.status == 200u16
+            assert_resp_security_headers(health, API_CSP)
+            let hbody = std.bytes.to_str(health.body.as_bytes())?
+            assert hbody.contains("\"ok\":true")
+            assert hbody.contains("\"zero_js\":true")
+            assert hbody.contains("\"remote_enabled\":false")
+
+            let css = http.call(http.Method.Get, "/styles.css")
+            assert css.status == 200u16
+            assert_resp_security_headers(css, API_CSP)
+
+            let nf = http.call(http.Method.Get, "/nonexistent-route")
+            assert nf.status == 404u16
+            assert_resp_security_headers(nf, HTML_CSP)
+
+            let bad_m = http.call(http.Method.Delete, "/")
+            assert bad_m.status == 405u16
+            assert_resp_security_headers(bad_m, HTML_CSP)
+            assert bad_m.header("Allow").is_some()
+        }
+    }
+}
+
+test "prov_web GET /sample: all 4 allowed samples succeed and path traversal is rejected" {
+    provide { std.sys.SystemFs, FixedTestClock(2_000_000u64) } {
+        let state = make_test_state()
+        provide { ProvWebApp(move state) } {
+            let allowed: [str; 4] = [
+                "signed-photo.jpg"
+                "ai-metadata.webp"
+                "unmarked-ai.webp"
+                "unmarked-photo.png"
+            ]
+            for sample_name in allowed {
+                let res = http.call(http.Method.Get, "/sample?name=$sample_name")
+                assert res.status == 200u16
+                assert_resp_security_headers(res, HTML_CSP)
+                let body = std.bytes.to_str(res.body.as_bytes())?
+                assert_zero_js_html(body)
+                assert body.contains(prov_types.NEGATIVE_CAVEAT)
+                assert body.contains("data:image/")
+                assert body.contains("4-Layer Signal Fusion")
+            }
+
+            // Specific semantic checks on signed-photo.jpg (C2PA) and ai-metadata.webp (unsigned AI clue)
+            let signed_res = http.call(http.Method.Get, "/sample?name=signed-photo.jpg")
+            let signed_body = std.bytes.to_str(signed_res.body.as_bytes())?
+            assert signed_body.contains("Recorded History")
+            assert signed_body.contains("Manifest found")
+
+            let ai_res = http.call(http.Method.Get, "/sample?name=ai-metadata.webp")
+            let ai_body = std.bytes.to_str(ai_res.body.as_bytes())?
+            assert ai_body.contains("Stable Diffusion")
+
+            // Path traversal & unlisted sample rejection
+            let bad_names: [str; 4] = [
+                "../AGENTS.md"
+                "%2e%2e%2fAGENTS.md"
+                "../../etc/passwd"
+                "README.md"
+            ]
+            for bad in bad_names {
+                let res = http.call(http.Method.Get, "/sample?name=$bad")
+                assert res.status == 400u16 || res.status == 404u16
+                assert_resp_security_headers(res, HTML_CSP)
+                let body = std.bytes.to_str(res.body.as_bytes())?
+                assert_zero_js_html(body)
+                assert !body.contains("AGENTS.md")
+            }
+        }
+    }
+}
+
+test "prov_web POST /inspect: XSS escaping and default vs opt-in GPS/prompt redaction" {
+    provide { std.sys.SystemFs, FixedTestClock(3_000_000u64) } {
+        let state = make_test_state()
+        let params_bytes = std.sys.Fs.read("tests/fixtures/images/metadata-params.png")?
+        let xss_sw_bytes = std.sys.Fs.read("tests/fixtures/images/metadata-unsigned-software.png")?
+        let gps_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+        let large_bytes = std.sys.Fs.read("tests/fixtures/images/large-dimensions.png")?
+
+        provide { ProvWebApp(move state) } {
+            let bnd = "TestInspectBoundary42"
+
+            // 1. metadata-params.png default: prompt & <script> payload redacted completely
+            let mp_default = build_multipart_single_file(bnd, "image", "<script>x()</script>.png", "image/png", params_bytes.view_of(), [])
+            let req1 = http.TestReq.post("/inspect")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_default.view_of())
+            let res1 = http.call_req(req1, test_http_cfg())
+            assert res1.status == 200u16
+            assert_test_res_security_headers(res1, HTML_CSP)
+            let html1 = res1.body_text()?
+            assert_zero_js_html(html1)
+            assert !html1.contains("__pwned")
+            assert !html1.contains("window.__pwned")
+
+            // 2. metadata-params.png opt-in reveal_sensitive=1: revealed & HTML-escaped, STILL omitted from Technical Details JSON
+            let mp_reveal = build_multipart_single_file(bnd, "image", "params.png", "image/png", params_bytes.view_of(), [("reveal_sensitive", "1")])
+            let req2 = http.TestReq.post("/inspect")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_reveal.view_of())
+            let res2 = http.call_req(req2, test_http_cfg())
+            assert res2.status == 200u16
+            assert_test_res_security_headers(res2, HTML_CSP)
+            let html2 = res2.body_text()?
+            assert_zero_js_html(html2)
+            assert html2.contains("Local-Only Sensitive Details")
+            assert html2.contains("&lt;script&gt;window.__pwned=1&lt;/script&gt;")
+            let tech_idx = html2.find("<h4>Technical Details JSON</h4>")?
+            let exports_tail = html2[tech_idx..html2.len()]
+            assert !exports_tail.contains("__pwned")
+
+            // 3. metadata-unsigned-software.png: hostile <img onerror=...> escaped in text, zero real JS handlers
+            let mp_sw = build_multipart_single_file(bnd, "image", "sw.png", "image/png", xss_sw_bytes.view_of(), [])
+            let req3 = http.TestReq.post("/inspect")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_sw.view_of())
+            let res3 = http.call_req(req3, test_http_cfg())
+            assert res3.status == 200u16
+            assert_test_res_security_headers(res3, HTML_CSP)
+            let html3 = res3.body_text()?
+            assert_zero_js_html(html3)
+            assert !html3.contains("<img src=x")
+            assert html3.contains("&lt;img src=x onerror=window.__pwned=1&gt;")
+
+            // 4. jpeg-camera-leica-gps.jpg default: GPS redacted (no 151. / -33. coordinates)
+            let mp_gps_def = build_multipart_single_file(bnd, "image", "leica.jpg", "image/jpeg", gps_bytes.view_of(), [])
+            let req4 = http.TestReq.post("/inspect")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_gps_def.view_of())
+            let res4 = http.call_req(req4, test_http_cfg())
+            assert res4.status == 200u16
+            let html4 = res4.body_text()?
+            assert_zero_js_html(html4)
+            assert html4.contains("GPS location found")
+            assert !html4.contains("151.")
+            assert !html4.contains("-33.")
+
+            // 5. jpeg-camera-leica-gps.jpg opt-in reveal_sensitive=1: GPS shown in local box, omitted in exports
+            let mp_gps_rev = build_multipart_single_file(bnd, "image", "leica.jpg", "image/jpeg", gps_bytes.view_of(), [("reveal_sensitive", "1")])
+            let req5 = http.TestReq.post("/inspect")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_gps_rev.view_of())
+            let res5 = http.call_req(req5, test_http_cfg())
+            assert res5.status == 200u16
+            let html5 = res5.body_text()?
+            assert_zero_js_html(html5)
+            assert html5.contains("Local-Only Sensitive Details")
+            assert html5.contains("151.")
+            let tech_idx5 = html5.find("<h4>Technical Details JSON</h4>")?
+            let exports_tail5 = html5[tech_idx5..html5.len()]
+            assert !exports_tail5.contains("151.")
+
+            // 6. large-dimensions.png (6000x3000 = 18 MP > 16 MP): preview skipped, byte checks still succeed
+            let mp_large = build_multipart_single_file(bnd, "image", "large.png", "image/png", large_bytes.view_of(), [])
+            let req6 = http.TestReq.post("/inspect")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_large.view_of())
+            let res6 = http.call_req(req6, test_http_cfg())
+            assert res6.status == 200u16
+            let html6 = res6.body_text()?
+            assert_zero_js_html(html6)
+            assert !html6.contains("<img src=\"data:")
+            assert html6.contains("Visual preview skipped")
+            assert html6.contains("6000 × 3000")
+
+            // 7. deep_forensics=1 runs pixel forensics (ELA, noise, FFT, CFA)
+            let photo_bytes = std.sys.Fs.read("public/examples/unmarked-photo.png")?
+            let mp_deep = build_multipart_single_file(bnd, "image", "photo.png", "image/png", photo_bytes.view_of(), [("deep_forensics", "1")])
+            let req7 = http.TestReq.post("/inspect")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_deep.view_of())
+            let res7 = http.call_req(req7, test_http_cfg())
+            assert res7.status == 200u16
+            let html7 = res7.body_text()?
+            assert_zero_js_html(html7)
+            assert html7.contains("Deep forensics included")
+            assert html7.contains("Compression check (ELA)")
+        }
+    }
+}
+
+test "prov_web POST /scrub: strips GPS losslessly from JPEG and honestly refuses AVIF" {
+    provide { std.sys.SystemFs, FixedTestClock(4_000_000u64) } {
+        let state = make_test_state()
+        let gps_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+        let avif_bytes = std.sys.Fs.read("tests/fixtures/images/avif-exif-midjourney.avif")?
+
+        provide { ProvWebApp(move state) } {
+            let bnd = "ScrubBoundary99"
+
+            // 1. Scrub Leica GPS JPEG -> returns clean JPEG attachment with zero GPS
+            let mp_jpg = build_multipart_single_file(bnd, "image", "leica.jpg", "image/jpeg", gps_bytes.view_of(), [])
+            let req1 = http.TestReq.post("/scrub")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_jpg.view_of())
+            let res1 = http.call_req(req1, test_http_cfg())
+            assert res1.status == 200u16
+            assert_test_res_security_headers(res1, API_CSP)
+            assert res1.content_type() is .Some(ct) && ct == "image/jpeg"
+            assert res1.header("content-disposition") is .Some(cd) && cd.contains("attachment") && cd.contains("scrubbed.jpg")
+            assert res1.header("x-scrub-verified-clean") is .Some(vc) && vc == "true"
+            assert prov_forensics.verify_scrubbed_bytes(res1.body.view_of(), false)
+            let sensitive_after = prov_forensics.inspect_sensitive_local(res1.body.view_of())
+            assert sensitive_after.gps.is_none()
+            let meta_after = prov_formats.parse_metadata(res1.body.view_of())
+            assert !meta_after.has_gps
+
+            // 2. Scrub AVIF -> honest 422 HTML rejection explaining AVIF cannot be stripped losslessly
+            let mp_avif = build_multipart_single_file(bnd, "image", "mj.avif", "image/avif", avif_bytes.view_of(), [])
+            let req2 = http.TestReq.post("/scrub")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_avif.view_of())
+            let res2 = http.call_req(req2, test_http_cfg())
+            assert res2.status == 422u16
+            assert_test_res_security_headers(res2, HTML_CSP)
+            let html2 = res2.body_text()?
+            assert_zero_js_html(html2)
+            assert html2.contains("AVIF")
+
+            // 3. Scrub invalid / unsupported SVG -> rejected by validate_image_bytes before scrubber
+            let svg_bytes = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")
+            let mp_svg = build_multipart_single_file(bnd, "image", "x.svg", "image/svg+xml", svg_bytes.view_of(), [])
+            let req3 = http.TestReq.post("/scrub")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(mp_svg.view_of())
+            let res3 = http.call_req(req3, test_http_cfg())
+            assert res3.status == 415u16 || res3.status == 422u16
+            assert_test_res_security_headers(res3, HTML_CSP)
+            assert_zero_js_html(res3.body_text()?)
+        }
+    }
+}
+
+test "prov_web POST /compare: side-by-side comparison of two fixtures" {
+    provide { std.sys.SystemFs, FixedTestClock(5_000_000u64) } {
+        let state = make_test_state()
+        let img_a = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+        let scrubbed_b = prov_forensics.scrub_lossless(img_a.view_of())
+        assert scrubbed_b.result.ok
+
+        provide { ProvWebApp(move state) } {
+            let bnd = "CompareBoundary77"
+            let body = build_multipart_two_files(bnd, img_a.view_of(), scrubbed_b.bytes.view_of())
+            let req = http.TestReq.post("/compare")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd")
+                .body_bytes(body.view_of())
+            let res = http.call_req(req, test_http_cfg())
+            assert res.status == 200u16
+            assert_test_res_security_headers(res, HTML_CSP)
+            let html_out = res.body_text()?
+            assert_zero_js_html(html_out)
+            assert html_out.contains("Side-by-Side Comparison")
+            assert html_out.contains("Stripped")
+            assert html_out.contains(prov_types.NEGATIVE_CAVEAT)
+            // Never leaks raw GPS coordinates in compare output
+            assert !html_out.contains("151.")
+        }
+    }
+}
+
+test "prov_web POST /url-check: blocks loopback/private IP and guides social links" {
+    provide { std.sys.SystemFs, FixedTestClock(6_000_000u64) } {
+        let state = make_test_state()
+        provide { ProvWebApp(move state) } {
+            let res_ip = http.call(
+                http.Method.Post,
+                "/url-check",
+                "Content-Type: application/x-www-form-urlencoded",
+                "url=https%3A%2F%2F127.0.0.1%2Fa.jpg",
+            )
+            assert res_ip.status == 200u16
+            assert_resp_security_headers(res_ip, HTML_CSP)
+            let html_ip = std.bytes.to_str(res_ip.body.as_bytes())?
+            assert_zero_js_html(html_ip)
+            assert html_ip.contains("Link Blocked")
+            assert html_ip.contains("IpLiteralNotAllowed")
+
+            let res_social = http.call(
+                http.Method.Post,
+                "/url-check",
+                "Content-Type: application/x-www-form-urlencoded",
+                "url=https%3A%2F%2Fx.com%2Fuser%2Fstatus%2F123",
+            )
+            assert res_social.status == 200u16
+            assert_resp_security_headers(res_social, HTML_CSP)
+            let html_social = std.bytes.to_str(res_social.body.as_bytes())?
+            assert_zero_js_html(html_social)
+            assert html_social.contains("Download Guide")
+            assert html_social.contains("X")
+
+            let res_pub = http.call(
+                http.Method.Post,
+                "/url-check",
+                "Content-Type: application/x-www-form-urlencoded",
+                "url=https%3A%2F%2Fexample.com%2Fphoto.jpg",
+            )
+            assert res_pub.status == 200u16
+            assert_resp_security_headers(res_pub, HTML_CSP)
+            let html_pub = std.bytes.to_str(res_pub.body.as_bytes())?
+            assert_zero_js_html(html_pub)
+            assert html_pub.contains("Offline Mode")
+            assert html_pub.contains("example.com")
+
+            let res_xss = http.call(
+                http.Method.Post,
+                "/url-check",
+                "Content-Type: application/x-www-form-urlencoded",
+                "url=https%3A%2F%2Fexample.com%2F%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+            )
+            assert res_xss.status == 200u16
+            assert_resp_security_headers(res_xss, HTML_CSP)
+            let html_xss = std.bytes.to_str(res_xss.body.as_bytes())?
+            assert_zero_js_html(html_xss)
+        }
+    }
+}
+
+test "prov_web API: /api/capabilities fail-closed and /api/check origin, rate-limit, refusal, local NDJSON" {
+    provide { std.sys.SystemFs, FixedTestClock(10_000_000_000u64) } {
+        let gps_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
+        let params_bytes = std.sys.Fs.read("tests/fixtures/images/metadata-params.png")?
+
+        // Part A: Proxy-trusted mode (independent per-IP buckets via CF-Connecting-IP / X-Forwarded-For)
+        let proxy_state = make_proxy_test_state()
+        provide { ProvWebApp(move proxy_state) } {
+            // 1. GET /api/capabilities -> all 5 remote providers disabled fail-closed
+            let cap_res = http.call(http.Method.Get, "/api/capabilities")
+            assert cap_res.status == 200u16
+            assert_resp_security_headers(cap_res, API_CSP)
+            let cap_body = std.bytes.to_str(cap_res.body.as_bytes())?
+            let parsed_caps = std.json.decode<ApiCapabilitiesPayload>(cap_body)?
+            assert !parsed_caps.remote_enabled
+            assert parsed_caps.local_checkers.len() == 2u64
+            assert parsed_caps.providers.len() == 5u64
+            assert parsed_caps.consent.policy_version == CONSENT_POLICY_VERSION
+            assert !parsed_caps.turnstile.enabled
+            assert parsed_caps.turnstile.site_key.is_none()
+            for slot in parsed_caps.providers {
+                assert !slot.available
+                assert slot.reason_code.is_some()
+            }
+
+            // 2. Origin & Sec-Fetch-Site enforcement (403 before rate-limit / body)
+            let req_xsite = http.TestReq.post("/api/check")
+                .header("Sec-Fetch-Site", "cross-site")
+                .header("CF-Connecting-IP", "198.51.100.1")
+                .body_bytes(gps_bytes.view_of())
+            let res_xsite = http.call_req(req_xsite, test_http_cfg())
+            assert res_xsite.status == 403u16
+            assert_test_res_security_headers(res_xsite, API_CSP)
+            assert res_xsite.body_text()?.contains("forbidden_origin")
+
+            let req_bad_orig = http.TestReq.post("/api/check")
+                .host("localhost:8080")
+                .header("Origin", "https://evil.example")
+                .header("CF-Connecting-IP", "198.51.100.1")
+                .body_bytes(gps_bytes.view_of())
+            let res_bad_orig = http.call_req(req_bad_orig, test_http_cfg())
+            assert res_bad_orig.status == 403u16
+            assert res_bad_orig.body_text()?.contains("forbidden_origin")
+
+            // 3. Fail-closed remote check refusal (503 remote_checks_disabled)
+            let req_remote = http.TestReq.post("/api/check")
+                .host("localhost:8080")
+                .header("Origin", "http://localhost:8080")
+                .header("Sec-Fetch-Site", "same-origin")
+                .header("CF-Connecting-IP", "198.51.100.2")
+                .body_bytes(gps_bytes.view_of())
+            let res_remote = http.call_req(req_remote, test_http_cfg())
+            assert res_remote.status == 503u16
+            assert_test_res_security_headers(res_remote, API_CSP)
+            assert res_remote.body_text()?.contains("remote_checks_disabled")
+
+            // 3b. Even with X-Check-Mode: local or ?mode=local, requesting providers via header,
+            // query param, or multipart form field refuses fail-closed (503)
+            let req_prov = http.TestReq.post("/api/check")
+                .header("X-Check-Mode", "local")
+                .header("X-Providers", "openai-provenance")
+                .header("CF-Connecting-IP", "198.51.100.3")
+                .body_bytes(gps_bytes.view_of())
+            let res_prov = http.call_req(req_prov, test_http_cfg())
+            assert res_prov.status == 503u16
+            assert res_prov.body_text()?.contains("remote_checks_disabled")
+
+            let req_qprov = http.TestReq.post("/api/check?mode=local&providers=openai-provenance")
+                .header("CF-Connecting-IP", "198.51.100.4")
+                .body_bytes(gps_bytes.view_of())
+            let res_qprov = http.call_req(req_qprov, test_http_cfg())
+            assert res_qprov.status == 503u16
+            assert res_qprov.body_text()?.contains("remote_checks_disabled")
+
+            let bnd_mp = "ApiProvidersBoundary"
+            let mp_provs = build_multipart_single_file(bnd_mp, "image", "a.jpg", "image/jpeg", gps_bytes.view_of(), [("providers", "google-watermark-check")])
+            let req_mp_prov = http.TestReq.post("/api/check?mode=local")
+                .header("Content-Type", "multipart/form-data; boundary=$bnd_mp")
+                .header("CF-Connecting-IP", "198.51.100.5")
+                .body_bytes(mp_provs.view_of())
+            let res_mp_prov = http.call_req(req_mp_prov, test_http_cfg())
+            assert res_mp_prov.status == 503u16
+            assert res_mp_prov.body_text()?.contains("remote_checks_disabled")
+
+            // 3c. Invalid X-Scan-Id rejected (400) and magic-byte spoof rejected (415/422)
+            let req_bad_sid = http.TestReq.post("/api/check")
+                .header("X-Check-Mode", "local")
+                .header("X-Scan-Id", "../bad/id!")
+                .header("CF-Connecting-IP", "198.51.100.6")
+                .body_bytes(gps_bytes.view_of())
+            let res_bad_sid = http.call_req(req_bad_sid, test_http_cfg())
+            assert res_bad_sid.status == 400u16
+            assert res_bad_sid.body_text()?.contains("invalid_scan_id")
+
+            let req_spoof = http.TestReq.post("/api/check?mode=local")
+                .header("Content-Type", "image/jpeg")
+                .header("CF-Connecting-IP", "198.51.100.7")
+                .body_text("<svg onload=alert(1)></svg>")
+            let res_spoof = http.call_req(req_spoof, test_http_cfg())
+            assert res_spoof.status == 415u16 || res_spoof.status == 422u16
+            assert res_spoof.body_text()?.contains("invalid_image")
+
+            // 4. Local NDJSON mode via X-Check-Mode: local on GPS JPEG (zero GPS leak, <= 256 KiB per line)
+            let req_local1 = http.TestReq.post("/api/check")
+                .host("localhost:8080")
+                .header("Origin", "http://localhost:8080")
+                .header("Sec-Fetch-Site", "same-origin")
+                .header("X-Check-Mode", "local")
+                .header("X-Scan-Id", "scan-local-1")
+                .header("CF-Connecting-IP", "198.51.100.8")
+                .header("Content-Type", "image/jpeg")
+                .body_bytes(gps_bytes.view_of())
+            let res_local1 = http.call_req(req_local1, test_http_cfg())
+            assert res_local1.status == 200u16
+            assert_test_res_security_headers(res_local1, API_CSP)
+            assert res_local1.content_type() is .Some(ct) && ct.starts_with("application/x-ndjson")
+            let ndjson1 = res_local1.body_text()?
+            assert !ndjson1.contains("151.")
+            assert !ndjson1.contains("-33.")
+            let lines1 = ndjson1.trim().lines()
+            assert lines1.len() >= 3u64
+            assert lines1[0u64].contains("\"type\":\"started\"")
+            assert lines1[1u64].contains("\"type\":\"check_result\"")
+            assert lines1[lines1.len() - 1u64].contains("\"type\":\"complete\"")
+            for ln in lines1 {
+                assert ln.len() <= MAX_NDJSON_LINE_BYTES
+            }
+
+            // 5. Local NDJSON mode via ?mode=local on metadata-params.png (zero prompt / script leak)
+            let req_local2 = http.TestReq.post("/api/check?mode=local")
+                .header("CF-Connecting-IP", "198.51.100.9")
+                .header("Content-Type", "image/png")
+                .body_bytes(params_bytes.view_of())
+            let res_local2 = http.call_req(req_local2, test_http_cfg())
+            assert res_local2.status == 200u16
+            let ndjson2 = res_local2.body_text()?
+            assert !ndjson2.contains("__pwned")
+            assert !ndjson2.contains("<script")
+
+            // 6. Rate limiter enforcement in proxy mode: 5 req / 60s per proxy IP; 6th returns 429
+            for _ in 0u64..5u64 {
+                let r = http.TestReq.post("/api/check")
+                    .header("X-Forwarded-For", "203.0.113.10, 10.0.0.1")
+                    .body_bytes(gps_bytes.view_of())
+                let ans = http.call_req(r, test_http_cfg())
+                assert ans.status == 503u16
+            }
+            let r6 = http.TestReq.post("/api/check")
+                .header("X-Forwarded-For", "203.0.113.10, 10.0.0.1")
+                .body_bytes(gps_bytes.view_of())
+            let ans6 = http.call_req(r6, test_http_cfg())
+            assert ans6.status == 429u16
+            assert_test_res_security_headers(ans6, API_CSP)
+            assert ans6.has_header("retry-after")
+            assert ans6.body_text()?.contains("rate_limited")
+
+            // Independent proxy IP is not blocked by 203.0.113.10
+            let r_other = http.TestReq.post("/api/check")
+                .header("X-Forwarded-For", "203.0.113.11")
+                .body_bytes(gps_bytes.view_of())
+            let ans_other = http.call_req(r_other, test_http_cfg())
+            assert ans_other.status == 503u16
+        }
+
+        // Part B: Default mode (`trust_proxy_headers == false`) — rotating X-Client-Key and
+        // X-Forwarded-For MUST NOT bypass the 5/60s rate limit!
+        let default_state = make_test_state()
+        assert !default_state.trust_proxy_headers
+        provide { ProvWebApp(move default_state) } {
+            for idx in 0u64..5u64 {
+                let r = http.TestReq.post("/api/check")
+                    .header("X-Client-Key", "spoofed-key-$idx")
+                    .header("X-Forwarded-For", "192.0.2.$idx")
+                    .header("CF-Connecting-IP", "198.51.100.$idx")
+                    .body_bytes(gps_bytes.view_of())
+                let ans = http.call_req(r, test_http_cfg())
+                assert ans.status == 503u16
+            }
+            let r_bypass = http.TestReq.post("/api/check")
+                .header("X-Client-Key", "spoofed-key-999")
+                .header("X-Forwarded-For", "192.0.2.250")
+                .header("CF-Connecting-IP", "198.51.100.250")
+                .body_bytes(gps_bytes.view_of())
+            let ans_bypass = http.call_req(r_bypass, test_http_cfg())
+            assert ans_bypass.status == 429u16
+            assert_test_res_security_headers(ans_bypass, API_CSP)
+            assert ans_bypass.body_text()?.contains("rate_limited")
+        }
+    }
+}
+
+test "prov_web security: fail-closed trust store loading and HTML POST cross-site Origin/Sec-Fetch-Site guards" {
+    provide { std.sys.SystemFs, FixedTestClock(20_000_000_000u64) } {
+        // 1. Missing PEM file fails closed
+        let missing_res = load_web_state(WebConfig { trust_pem_path: "assets/trust/does-not-exist.pem" })
+        assert missing_res.is_err()
+
+        // 2. Non-PEM / 0-cert file fails closed
+        let zero_cert_res = load_web_state(WebConfig { trust_pem_path: "README.md" })
+        assert zero_cert_res.is_err()
+
+        // 3. Bundled prod PEM gets canonical snapshot source/date/sha/30 certs
+        let prod_st = match load_web_state(WebConfig {}) {
+            .Ok(s) => move s
+            .Err(_) => {
+                assert false
+                WebState {}
+            }
+        }
+        assert prod_st.trust_snapshot.source == prov_types.TRUST_SNAPSHOT_SOURCE
+        assert prod_st.trust_snapshot.retrieved_at == prov_types.TRUST_SNAPSHOT_DATE
+        assert prod_st.trust_snapshot.sha256 == prov_types.TRUST_SNAPSHOT_SHA256
+        assert prod_st.trust_snapshot.certificate_count == prov_types.TRUST_SNAPSHOT_CERT_COUNT
+
+        // 4. Custom PEM bundle reports honest custom source/date (never fakes production snapshot)
+        let custom_path = "tests/fixtures/trust/test-roots.pem"
+        let custom_st = match load_web_state(WebConfig { trust_pem_path: custom_path.clone() }) {
+            .Ok(s) => move s
+            .Err(_) => {
+                assert false
+                WebState {}
+            }
+        }
+        assert custom_st.trust_snapshot.source == custom_path
+        assert custom_st.trust_snapshot.retrieved_at == "custom"
+        assert custom_st.trust_snapshot.sha256 != prov_types.TRUST_SNAPSHOT_SHA256
+        assert custom_st.trust_snapshot.certificate_count > 0u32
+
+        // 5. Cross-site Sec-Fetch-Site and mismatched Origin blocked (403) on ALL HTML POST routes
+        provide { ProvWebApp(move prod_st) } {
+            let routes: [str; 4] = ["/inspect", "/compare", "/scrub", "/url-check"]
+            for path in routes {
+                let req_sfs = http.TestReq.post(path)
+                    .header("Sec-Fetch-Site", "cross-site")
+                    .body_text("url=https%3A%2F%2Fexample.com%2Fa.jpg")
+                let res_sfs = http.call_req(req_sfs, test_http_cfg())
+                assert res_sfs.status == 403u16
+                assert_test_res_security_headers(res_sfs, HTML_CSP)
+                let body_sfs = res_sfs.body_text()?
+                assert_zero_js_html(body_sfs)
+                assert body_sfs.contains("Cross-site request blocked")
+
+                let req_orig = http.TestReq.post(path)
+                    .host("127.0.0.1:8080")
+                    .header("Origin", "https://attacker.example")
+                    .body_text("url=https%3A%2F%2Fexample.com%2Fa.jpg")
+                let res_orig = http.call_req(req_orig, test_http_cfg())
+                assert res_orig.status == 403u16
+                assert_test_res_security_headers(res_orig, HTML_CSP)
+                assert_zero_js_html(res_orig.body_text()?)
+            }
+        }
+    }
 }

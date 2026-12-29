@@ -1,0 +1,304 @@
+namespace prov_cli
+
+// High-resolution monotonic benchmark harness using `std.sys.Clock.now()` (nanoseconds).
+// Supports 3 modes:
+// - `parity`: exact apples-to-apples local non-WASM/non-pixel pipeline matching incumbent Node (#10)
+// - `c2pa`: full native Blood pipeline WITH real pure-Blood C2PA cryptographic verification
+// - `deep`: full native Blood pipeline WITH C2PA + pHash/dHash + watermarks + ELA/SRM/FFT/CFA
+
+@derive(std.Json, Show)
+pub struct BenchImageSummary {
+    pub path: str
+    pub bytes: u64
+    pub format: str
+    pub width: u32
+    pub height: u32
+    pub headline_kind: str
+    pub fusion_tier: str
+    pub c2pa_trust_status: Option<str> = .None
+    pub cold_ms: f64 = 0.0
+    pub warm_median_ms: f64 = 0.0
+}
+
+@derive(std.Json, Show)
+pub struct BenchReport {
+    pub schema_version: u32 = prov_types.SCHEMA_VERSION
+    pub app_version: str = prov_types.APP_VERSION
+    pub mode: str
+    pub runs: u32
+    pub image_count: u64
+    pub total_input_bytes: u64
+    pub cold_total_ms: f64
+    pub warm_runs_total_ms: Vec<f64> = []
+    pub warm_median_total_ms: f64
+    pub warm_median_avg_per_image_ms: f64
+    pub images: Vec<BenchImageSummary> = []
+}
+
+priv struct LoadedBenchFile {
+    path: str
+    bytes: Vec<u8>
+}
+
+/// Returns the canonical 32-image checked-in benchmark corpus in exact `golden_oracle.json` order
+/// (28 `tests/fixtures/images/*` + 4 `public/examples/*`, 904,023 B total).
+pub fn default_corpus_paths() -> Vec<str> {
+    [
+        "tests/fixtures/images/no-manifest.png"
+        "tests/fixtures/images/ai-claim-test-root.png"
+        "tests/fixtures/images/capture-claim-test-root.png"
+        "tests/fixtures/images/corrupted-asset.png"
+        "tests/fixtures/images/contradictory-claim-test-root.png"
+        "tests/fixtures/images/remote-manifest.png"
+        "tests/fixtures/images/metadata-ai-tool.png"
+        "tests/fixtures/images/metadata-edit-tool.png"
+        "tests/fixtures/images/metadata-params.png"
+        "tests/fixtures/images/metadata-workflow.png"
+        "tests/fixtures/images/metadata-unsigned-software.png"
+        "tests/fixtures/images/large-dimensions.png"
+        "tests/fixtures/images/jpeg-exif-a1111.jpg"
+        "tests/fixtures/images/jpeg-exif-comfyui-unicode.jpg"
+        "tests/fixtures/images/jpeg-iptc-ai.jpg"
+        "tests/fixtures/images/jpeg-iptc-capture.jpg"
+        "tests/fixtures/images/webp-exif-flux.webp"
+        "tests/fixtures/images/webp-xmp-iptc-ai-edit.webp"
+        "tests/fixtures/images/avif-exif-midjourney.avif"
+        "tests/fixtures/images/avif-xmp-iptc-ai.avif"
+        "tests/fixtures/images/png-invokeai-metadata.png"
+        "tests/fixtures/images/png-sui-params.png"
+        "tests/fixtures/images/jpeg-camera-leica-gps.jpg"
+        "tests/fixtures/images/jpeg-edit-photoshop-lightroom.jpg"
+        "tests/fixtures/images/png-retina-screenshot.png"
+        "tests/fixtures/images/jpeg-stripped-1080.jpg"
+        "tests/fixtures/images/jpeg-iptc-ai-credit.jpg"
+        "tests/fixtures/images/jpeg-iptc-ai-credit-edit.jpg"
+        "public/examples/signed-photo.jpg"
+        "public/examples/ai-metadata.webp"
+        "public/examples/unmarked-ai.webp"
+        "public/examples/unmarked-photo.png"
+    ]
+}
+
+/// Converts nanoseconds to milliseconds rounded to 3 decimal places.
+pub fn round_ms_3(ns: u64) -> f64 {
+    let ms = ns.to_f64() / 1_000_000.0
+    std.f64.round(ms * 1000.0) / 1000.0
+}
+
+/// Rounds an arbitrary `f64` millisecond value to 3 decimal places.
+pub fn round_f64_3(val: f64) -> f64 {
+    if val != val {
+        return 0.0
+    }
+    std.f64.round(val * 1000.0) / 1000.0
+}
+
+/// Computes the exact median of a non-empty slice of `f64` values (insertion-sorted copy).
+pub fn median_f64(values: [f64]) -> f64 {
+    let n = values.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let sorted: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        sorted.push(values[i])
+    }
+    let i = 1u64
+    while i < n {
+        let key = sorted[i]
+        let j = i
+        while j > 0u64 && sorted[j - 1u64] > key {
+            sorted[j] = sorted[j - 1u64]
+            j = j - 1u64
+        }
+        sorted[j] = key
+        i = i + 1u64
+    }
+    let mid = n / 2u64
+    if n % 2u64 == 1u64 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1u64] + sorted[mid]) / 2.0
+    }
+}
+
+priv fn c2pa_trust_code_str(t: prov_types.C2paTrustStatus) -> str {
+    match t {
+        .Trusted => "trusted"
+        .ValidUntrusted => "valid-untrusted"
+        .Invalid => "invalid"
+        .NotPresent => "not-present"
+        .Incomplete => "incomplete"
+    }
+}
+
+/// Runs the benchmark over `file_paths` using pre-loaded in-memory image buffers and monotonic `Clock`.
+pub fn run_benchmark(
+    file_paths: [str],
+    trust_pem_bytes: [u8],
+    trust_source_label: str,
+    mode: BenchMode,
+    runs: u32,
+) -> Result<BenchReport, str> needs { std.sys.Fs, std.sys.Clock } {
+    if file_paths.is_empty() {
+        return .Err("benchmark requires at least one image file")
+    }
+    if runs == 0u32 {
+        return .Err("benchmark --runs must be >= 1")
+    }
+
+    let loaded: Vec<LoadedBenchFile> = Vec.with_capacity(file_paths.len())
+    let total_bytes = 0u64
+    for p in file_paths {
+        let data = try {
+            std.sys.Fs.read(p)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                return .Err("failed to read '$path' ($kind)")
+            }
+        }
+        total_bytes = total_bytes + data.len()
+        loaded.push(LoadedBenchFile { path: p.clone(), bytes: move data })
+    }
+
+    let count = loaded.len()
+    let trust_snap: Option<prov_types.C2paTrustSnapshot> = if mode == .Parity {
+        .None
+    } else {
+        .Some(trust_snapshot_from_pem(trust_pem_bytes, trust_source_label))
+    }
+
+    let opts = match mode {
+        .Parity => fast_local_no_c2pa_options()
+        .C2pa => full_with_c2pa_options()
+        .Deep => full_with_deep_forensics_options()
+    }
+    opts.scan_id = "bench"
+    opts.scanned_at_utc = ""
+    opts.input_method = "file"
+    opts.reveal_sensitive = false
+    opts.bench_include_sensitive = mode == .Parity
+    opts.trust_snapshot = move trust_snap
+
+    // 1. Cold pass (timed both per-image and total)
+    let summaries: Vec<BenchImageSummary> = Vec.with_capacity(count)
+    let per_image_warm_ms: Vec<Vec<f64>> = Vec.with_capacity(count)
+    for _idx in 0u64..count {
+        per_image_warm_ms.push(Vec.with_capacity(runs.to_u64()))
+    }
+
+    let cold_t0 = std.sys.Clock.now()
+    for i in 0u64..count {
+        let item = loaded[i]
+        let t0 = std.sys.Clock.now()
+        let res = match analyze_image_bytes(item.bytes.view_of(), trust_pem_bytes, opts) {
+            .Ok(r) => r
+            .Err(ve) => return .Err("validation failed on '${item.path}': ${ve.message}")
+        }
+        let t1 = std.sys.Clock.now()
+        let img_cold_ms = round_ms_3(if t1 >= t0 { t1 - t0 } else { 0u64 })
+
+        let fmt_s = match res.report.image_info {
+            .Some(info) => prov_types.ImageFormat.as_str(info.format)
+            .None => "unknown"
+        }
+        let w = match res.report.image_info {
+            .Some(info) => info.width
+            .None => 0u32
+        }
+        let h = match res.report.image_info {
+            .Some(info) => info.height
+            .None => 0u32
+        }
+        let c2pa_trust: Option<str> = match res.report.c2pa_report {
+            .Some(c) => .Some(c2pa_trust_code_str(c.trust_status))
+            .None => .None
+        }
+
+        summaries.push(BenchImageSummary {
+            path: item.path.clone()
+            bytes: item.bytes.len()
+            format: move fmt_s
+            width: w
+            height: h
+            headline_kind: prov_domain.headline_kind_str(res.report.headline.kind)
+            fusion_tier: prov_domain.fusion_tier_str(res.report.signal_fusion.tier)
+            c2pa_trust_status: move c2pa_trust
+            cold_ms: img_cold_ms
+            warm_median_ms: 0.0
+        })
+    }
+    let cold_t1 = std.sys.Clock.now()
+    let cold_total_ms = round_ms_3(if cold_t1 >= cold_t0 { cold_t1 - cold_t0 } else { 0u64 })
+
+    // 2. N warm passes
+    let warm_runs_total_ms: Vec<f64> = Vec.with_capacity(runs.to_u64())
+    for _r in 0u32..runs {
+        let run_t0 = std.sys.Clock.now()
+        for i in 0u64..count {
+            let item = loaded[i]
+            let t0 = std.sys.Clock.now()
+            let _res = match analyze_image_bytes(item.bytes.view_of(), trust_pem_bytes, opts) {
+                .Ok(r) => r
+                .Err(ve) => return .Err("validation failed on '${item.path}': ${ve.message}")
+            }
+            let t1 = std.sys.Clock.now()
+            let dt_ms = round_ms_3(if t1 >= t0 { t1 - t0 } else { 0u64 })
+            per_image_warm_ms[i].push(dt_ms)
+        }
+        let run_t1 = std.sys.Clock.now()
+        let run_total_ms = round_ms_3(if run_t1 >= run_t0 { run_t1 - run_t0 } else { 0u64 })
+        warm_runs_total_ms.push(run_total_ms)
+    }
+
+    for i in 0u64..count {
+        summaries[i].warm_median_ms = round_f64_3(median_f64(per_image_warm_ms[i].view_of()))
+    }
+
+    let warm_median_total_ms = round_f64_3(median_f64(warm_runs_total_ms.view_of()))
+    let warm_median_avg = if count > 0u64 {
+        round_f64_3(warm_median_total_ms / count.to_f64())
+    } else {
+        0.0
+    }
+
+    .Ok(BenchReport {
+        mode: bench_mode_str(mode)
+        runs
+        image_count: count
+        total_input_bytes: total_bytes
+        cold_total_ms
+        warm_runs_total_ms: move warm_runs_total_ms
+        warm_median_total_ms
+        warm_median_avg_per_image_ms: warm_median_avg
+        images: move summaries
+    })
+}
+
+/// Formats a `BenchReport` as a clean human-readable terminal table.
+pub fn format_bench_text(report: BenchReport) -> str {
+    let lines: Vec<str> = [
+        "Image Provenance Benchmark (${report.app_version})"
+        "Mode: ${report.mode} | Images: ${report.image_count} | Total input: ${report.total_input_bytes} B | Warm runs: ${report.runs}"
+        "Cold total: ${std.text.fmt_f64_fixed(report.cold_total_ms, 3u64)} ms"
+        "Warm median total: ${std.text.fmt_f64_fixed(report.warm_median_total_ms, 3u64)} ms (${std.text.fmt_f64_fixed(report.warm_median_avg_per_image_ms, 3u64)} ms/image)"
+    ]
+
+    let run_strs: Vec<str> = []
+    for v in report.warm_runs_total_ms {
+        run_strs.push("${std.text.fmt_f64_fixed(v, 3u64)} ms")
+    }
+    lines.push("Warm runs: [${std.text.join(run_strs, ", ")}]")
+    lines.push("")
+
+    for im in report.images {
+        let c2pa_col = match im.c2pa_trust_status {
+            .Some(ts) => " | c2pa=$ts"
+            .None => ""
+        }
+        let wms = std.text.fmt_f64_fixed(im.warm_median_ms, 3u64)
+        lines.push("  ${wms} ms | ${im.format} ${im.width}x${im.height} (${im.bytes} B) | ${im.headline_kind} / ${im.fusion_tier}${c2pa_col} | ${im.path}")
+    }
+
+    "${std.text.join(lines, "\n")}\n"
+}

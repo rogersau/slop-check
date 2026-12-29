@@ -1,0 +1,1508 @@
+namespace prov_web
+
+// Pure Blood HTML5 + CSS3 single-page UI renderer built exclusively on `pkg/html` (`html.strict`).
+// ZERO JAVASCRIPT: no script elements, inline event handler attributes, or script URLs.
+// All untrusted metadata, filenames, URLs, and prompts are strictly context-escaped.
+
+priv fn fallback_template_error(err: html.Error) -> html.Html {
+    let msg = html.escape_text("Render error: $err")
+    html.Html.raw_trusted("<p class=\"muted\">$msg</p>")
+}
+
+priv fn fmt_bytes(n: u64) -> str {
+    if n >= 1_048_576u64 {
+        let mb = n.to_f64() / 1_048_576.0
+        "${std.text.fmt_f64_fixed(mb, 2u64)} MiB ($n bytes)"
+    } else if n >= 1_024u64 {
+        let kb = n.to_f64() / 1_024.0
+        "${std.text.fmt_f64_fixed(kb, 1u64)} KiB ($n bytes)"
+    } else {
+        "$n bytes"
+    }
+}
+
+priv fn verdict_tone_class(tone: prov_types.VerdictTone) -> str {
+    match tone {
+        .Ai => "tone-ai"
+        .Verified => "tone-verified"
+        .Caution => "tone-caution"
+        .Neutral => "tone-neutral"
+        .Conflict => "tone-conflict"
+    }
+}
+
+priv fn privacy_badge_class(risk: prov_types.PrivacyRiskLevel) -> str {
+    match risk {
+        .High => "badge badge-ai"
+        .Medium => "badge badge-caution"
+        .Low => "badge badge-neutral"
+        .Clear => "badge badge-verified"
+    }
+}
+
+priv fn privacy_risk_label(risk: prov_types.PrivacyRiskLevel) -> str {
+    match risk {
+        .High => "High risk"
+        .Medium => "Medium risk"
+        .Low => "Low risk"
+        .Clear => "Clear"
+    }
+}
+
+priv fn fusion_status_badge_class(st: prov_types.FusionLayerStatus) -> str {
+    match st {
+        .AiVerified | .AiClue => "badge badge-ai"
+        .AuthenticSignal => "badge badge-verified"
+        .Anomaly | .Inconclusive | .Error => "badge badge-caution"
+        .Clean | .NotRun => "badge badge-neutral"
+    }
+}
+
+priv fn cred_status_badge(st: prov_types.CredentialCheckStatus) -> (str, str) {
+    match st {
+        .Passed => ("Passed", "badge badge-verified")
+        .Failed => ("Failed", "badge badge-ai")
+        .NotEstablished => ("Not established", "badge badge-caution")
+    }
+}
+
+priv fn journey_tone_badge(tone: prov_types.JourneyStepTone) -> str {
+    match tone {
+        .Verified => "badge badge-verified"
+        .Ai => "badge badge-ai"
+        .Caution | .Warn => "badge badge-caution"
+        .Neutral => "badge badge-neutral"
+    }
+}
+
+priv fn journey_badge_label(b: prov_types.JourneyVerificationBadge) -> str {
+    match b {
+        .VerifiedTrusted => "Verified · Trusted"
+        .VerifiedUntrusted => "Signed · Untrusted signer"
+        .VerificationFailed => "Verification failed"
+        .VerificationIncomplete => "Incomplete"
+        .UnverifiedClue => "Unverified clue"
+    }
+}
+
+priv fn compare_diff_badge(d: prov_types.CompareDiff) -> (str, str) {
+    match d {
+        .Kept => ("Kept", "badge badge-verified")
+        .Stripped => ("Stripped", "badge badge-ai")
+        .Changed => ("Changed", "badge badge-caution")
+        .Added => ("Added", "badge badge-conflict")
+        .Absent => ("Absent", "badge badge-neutral")
+    }
+}
+
+priv fn run_status_label(st: prov_types.RunStatus) -> str {
+    match st {
+        .Queued => "queued"
+        .Running => "running"
+        .Completed => "completed"
+        .Skipped => "skipped"
+        .Unavailable => "unavailable"
+        .Error => "error"
+        .Cancelled => "cancelled"
+    }
+}
+
+priv fn detection_label(d: prov_types.Detection) -> str {
+    match d {
+        .Detected => "detected"
+        .NotDetected => "not_detected"
+        .Inconclusive => "inconclusive"
+    }
+}
+
+priv fn validation_label(v: prov_types.CredentialValidation) -> str {
+    match v {
+        .Trusted => "trusted"
+        .ValidUntrusted => "valid_untrusted"
+        .Invalid => "invalid"
+        .NotPresent => "not_present"
+        .Incomplete => "incomplete"
+        .NotApplicable => "not_applicable"
+    }
+}
+
+priv fn scope_label(s: prov_types.FindingScope) -> str {
+    match s {
+        .Generation => "generation"
+        .Edit => "edit"
+        .Ingredient => "ingredient"
+        .Capture => "capture"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn evidence_kind_label(k: prov_types.EvidenceKind) -> str {
+    match k {
+        .C2pa => "c2pa"
+        .Watermark => "watermark"
+        .Metadata => "metadata"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn segment_kind_label(k: prov_types.ContainerSegmentKind) -> str {
+    match k {
+        .Header => "header"
+        .Marker => "marker"
+        .Metadata => "metadata"
+        .Credentials => "credentials"
+        .Image => "image"
+        .Trailer => "trailer"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn jpeg_subsampling_label(s: prov_types.JpegSubsampling) -> str {
+    match s {
+        .S444 => "4:4:4"
+        .S422 => "4:2:2"
+        .S420 => "4:2:0"
+        .Grayscale => "Grayscale"
+        .Unknown => "Unknown"
+    }
+}
+
+priv fn jpeg_encoder_label(e: prov_types.JpegEncoderHint) -> str {
+    match e {
+        .SoftwareLibjpegPillow => "Standard software tables (libjpeg/Pillow)"
+        .HardwareCameraCustom => "Custom / camera quantization tables"
+        .RecompressedLowQuality => "Recompressed low-quality tables"
+        .Unknown => "Unknown"
+    }
+}
+
+priv fn exif_thumb_verdict_label(v: prov_types.ExifThumbnailVerdict) -> str {
+    match v {
+        .Matches => "Matches main image"
+        .MinorDiff => "Minor difference"
+        .Mismatch => "Mismatch with main image"
+        .NotPresent => "Not present"
+        .Unavailable => "Unavailable"
+    }
+}
+
+priv fn pixel_status_badge(s: prov_types.PixelSignalStatus) -> (str, str) {
+    match s {
+        .Elevated => ("Elevated", "badge badge-caution")
+        .Typical => ("Typical", "badge badge-neutral")
+        .Inconclusive => ("Inconclusive", "badge badge-neutral")
+    }
+}
+
+priv fn render_panel(title: str, badge: str, open_by_default: bool, body: html.Html) -> html.Html {
+    if open_by_default {
+        try {
+            html.strict"""
+                <details class="panel" open>
+                  <summary><span>$title</span><span class="muted small">$badge</span></summary>
+                  <div class="panel-body">$body</div>
+                </details>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    } else {
+        try {
+            html.strict"""
+                <details class="panel">
+                  <summary><span>$title</span><span class="muted small">$badge</span></summary>
+                  <div class="panel-body">$body</div>
+                </details>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+}
+
+priv fn render_coverage_disclosure() -> html.Html {
+    let caps = default_capabilities()
+    let rows: Vec<html.Html> = []
+    for p in caps.providers {
+        let reason = p.reason_code ?? "disabled_by_default"
+        let tech = std.text.join(p.techniques, ", ")
+        let row = try {
+            html.strict"""
+                <tr>
+                  <td><strong>${p.label}</strong></td>
+                  <td><span class="badge badge-neutral">Disabled</span></td>
+                  <td class="mono">$reason</td>
+                  <td>$tech</td>
+                  <td>${p.disclosure}</td>
+                </tr>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        rows.push(move row)
+    }
+    let rows_html = html.Html.concat(rows.view_of())
+    let review_date = caps.documentation_reviewed_at
+    try {
+        html.strict"""
+            <p class="muted">Local C2PA Content Credentials verification (offline trust list dated ${prov_types.TRUST_SNAPSHOT_DATE}, ${prov_types.TRUST_SNAPSHOT_CERT_COUNT} certificates), container &amp; metadata inspection, local watermark checks, perceptual hashes, EXIF thumbnail comparison, JPEG DQT fingerprinting, and optional deep pixel forensics run locally with zero external network egress.</p>
+            <p class="muted small">Remote providers (reviewed $review_date) are fail-closed by default and never contacted:</p>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Provider</th><th>Status</th><th>Reason Code</th><th>Techniques</th><th>Notes</th></tr></thead>
+                <tbody>$rows_html</tbody>
+              </table>
+            </div>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+}
+
+priv fn render_page_shell(title: str, content: html.Html) -> html.Html {
+    let css = stylesheet_html_css()
+    let version = prov_types.APP_VERSION
+    let caveat = prov_types.NEGATIVE_CAVEAT
+    let cov_html = render_coverage_disclosure()
+    let full_title = "$title · Image Provenance"
+    try {
+        html.strict"""
+            <!DOCTYPE html>
+            <html lang="en">
+            <head>
+              <meta charset="utf-8">
+              <meta name="viewport" content="width=device-width, initial-scale=1">
+              <title>$full_title</title>
+              <style>$css</style>
+            </head>
+            <body>
+              <div class="container">
+                <header class="topbar">
+                  <div class="brand">
+                    <h1 class="brand-title"><a href="/">Image Provenance</a></h1>
+                    <div class="brand-sub">Content Credentials &amp; metadata checker · Zero JavaScript · Local-only</div>
+                  </div>
+                  <nav class="nav-links" aria-label="Primary">
+                    <a class="chip-link" href="/">New check</a>
+                    <a class="chip-link" href="#coverage-info">Coverage</a>
+                    <a class="chip-link" href="#privacy-info">Privacy</a>
+                  </nav>
+                </header>
+                <main>$content</main>
+                <footer class="footer-meta">
+                  <details id="coverage-info" class="panel">
+                    <summary><span>Coverage &amp; Remote Providers</span><span class="muted small">Local active · 5 remote fail-closed</span></summary>
+                    <div class="panel-body">$cov_html</div>
+                  </details>
+                  <details id="privacy-info" class="panel">
+                    <summary><span>Privacy &amp; Safety Guarantees</span><span class="muted small">Zero egress · No storage · Zero JS</span></summary>
+                    <div class="panel-body">
+                      <ul>
+                        <li>Exact uploaded bytes are inspected in memory and never persisted to disk, databases, or caches.</li>
+                        <li>Local checks issue zero outbound network requests — embedded C2PA remote manifest URLs, certificate AIA/OCSP endpoints, and metadata links are never fetched.</li>
+                        <li>Default results and JSON/Markdown exports redact hidden AI prompts/workflows, omit raw GPS coordinates, and omit uploaded filenames and source URLs.</li>
+                        <li>No JavaScript, cookies, analytics, third-party fonts, or user accounts.</li>
+                      </ul>
+                    </div>
+                  </details>
+                  <p><strong>Important:</strong> $caveat</p>
+                  <p class="small">Image Provenance ($version) · Trust list snapshot ${prov_types.TRUST_SNAPSHOT_DATE}</p>
+                </footer>
+              </div>
+            </body>
+            </html>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+}
+
+/// Renders the one-page inspection workbench (`GET /`).
+pub fn render_home_page() -> html.Html {
+    let body = try {
+        html.strict"""
+            <section class="card drop-card" aria-labelledby="upload-heading">
+              <h2 id="upload-heading">Choose an image to inspect</h2>
+              <p class="muted">Local checks run without JavaScript or external provider uploads. Supported still formats: JPEG, PNG, WebP, and AVIF (max 10 MiB, 40 MP, 16,384 px per side).</p>
+              <form method="post" action="/inspect" enctype="multipart/form-data" class="form-stack">
+                <div class="field">
+                  <label for="image-file">Image file</label>
+                  <input id="image-file" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif" required>
+                </div>
+                <label class="check-label">
+                  <input type="checkbox" name="deep_forensics" value="1">
+                  <span>Run deep pixel forensics (ELA, SRM noise, 2D FFT, Bayer CFA — slower on large photos)</span>
+                </label>
+                <label class="check-label">
+                  <input type="checkbox" name="reveal_sensitive" value="1">
+                  <span>Reveal sensitive local details (GPS coordinates &amp; full prompts — local screen only, never included in exports)</span>
+                </label>
+                <div>
+                  <button type="submit" class="btn">Inspect image</button>
+                </div>
+              </form>
+              <div style="margin-top: 1rem;">
+                <div class="small muted">Or try a bundled public sample (no upload needed):</div>
+                <div class="sample-row">
+                  <a class="chip-link" href="/sample?name=signed-photo.jpg">Signed photo (C2PA)</a>
+                  <a class="chip-link" href="/sample?name=ai-metadata.webp">AI metadata (WebP)</a>
+                  <a class="chip-link" href="/sample?name=unmarked-ai.webp">Unmarked AI (WebP)</a>
+                  <a class="chip-link" href="/sample?name=unmarked-photo.png">Unmarked photo (PNG)</a>
+                </div>
+              </div>
+            </section>
+
+            <section class="card" aria-labelledby="url-heading">
+              <h2 id="url-heading">Or validate a direct image link (offline)</h2>
+              <p class="muted">Checks HTTPS safety and gives social-platform download instructions without fetching external URLs from the server.</p>
+              <form method="post" action="/url-check" class="form-row">
+                <div class="field">
+                  <label for="url-input">Direct image or post URL</label>
+                  <input id="url-input" type="url" name="url" placeholder="https://example.com/photo.jpg" required>
+                </div>
+                <div style="align-self: flex-end;">
+                  <button type="submit" class="btn-secondary">Check link</button>
+                </div>
+              </form>
+            </section>
+
+            <details class="panel">
+              <summary><span>Side-by-Side Image Compare</span><span class="muted small">Compare metadata, C2PA, hashes &amp; pixel delta</span></summary>
+              <div class="panel-body">
+                <p class="muted">Upload two versions of an image (for example original vs. messaging/social re-saved copy) to inspect what was kept, changed, or stripped.</p>
+                <form method="post" action="/compare" enctype="multipart/form-data" class="form-stack">
+                  <div class="form-row">
+                    <div class="field">
+                      <label for="compare-a">Image A (Reference)</label>
+                      <input id="compare-a" type="file" name="image_a" accept="image/jpeg,image/png,image/webp,image/avif" required>
+                    </div>
+                    <div class="field">
+                      <label for="compare-b">Image B (Copy)</label>
+                      <input id="compare-b" type="file" name="image_b" accept="image/jpeg,image/png,image/webp,image/avif" required>
+                    </div>
+                  </div>
+                  <div>
+                    <button type="submit" class="btn-secondary">Compare images</button>
+                  </div>
+                </form>
+              </div>
+            </details>
+
+            <details class="panel">
+              <summary><span>Lossless Privacy Scrubber</span><span class="muted small">Strip EXIF, GPS, XMP, IPTC, PNG text &amp; C2PA without re-encoding</span></summary>
+              <div class="panel-body">
+                <p class="muted">Byte-level metadata removal for JPEG, PNG, and WebP without touching pixel quality. AVIF cannot be stripped losslessly here and will return an honest explanation. Note: scrubbing also removes signed Content Credentials (C2PA).</p>
+                <form method="post" action="/scrub" enctype="multipart/form-data" class="form-stack">
+                  <div class="field">
+                    <label for="scrub-file">Image to scrub</label>
+                    <input id="scrub-file" type="file" name="image" accept="image/jpeg,image/png,image/webp,image/avif" required>
+                  </div>
+                  <label class="check-label">
+                    <input type="checkbox" name="keep_icc" value="1">
+                    <span>Keep ICC colour profile</span>
+                  </label>
+                  <div>
+                    <button type="submit" class="btn-secondary">Download scrubbed copy</button>
+                  </div>
+                </form>
+              </div>
+            </details>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    render_page_shell("Inspect", body)
+}
+
+priv fn render_fusion_layers(fusion: prov_types.SignalFusion) -> html.Html {
+    let cards: Vec<html.Html> = []
+    for layer in fusion.layers {
+        let badge_cls = fusion_status_badge_class(layer.status)
+        let detail_items: Vec<html.Html> = []
+        for row in layer.detail_rows {
+            let item = try {
+                html.strict"""
+                    <li><strong>${row.label}:</strong> ${row.status} — ${row.note}</li>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+            detail_items.push(move item)
+        }
+        let details_ul = if detail_items.is_empty() {
+            html.Html.empty()
+        } else {
+            let inner = html.Html.concat(detail_items.view_of())
+            try {
+                html.strict"""
+                    <ul class="small muted" style="padding-left: 1.1rem; margin: 0.4rem 0 0;">$inner</ul>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+        }
+        let card = try {
+            html.strict"""
+                <div class="layer-card">
+                  <h4>${layer.title}</h4>
+                  <div><span class="$badge_cls">${layer.badge}</span></div>
+                  <p class="small" style="margin: 0.45rem 0 0;">${layer.summary}</p>
+                  $details_ul
+                </div>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        cards.push(move card)
+    }
+    let cards_html = html.Html.concat(cards.view_of())
+    try {
+        html.strict"""
+            <div style="margin-top: 0.85rem;">
+              <div class="small muted"><strong>4-Layer Signal Fusion:</strong> ${fusion.title} (${fusion.strength_label}) — ${fusion.subtitle}</div>
+              <div class="layer-grid">$cards_html</div>
+            </div>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+}
+
+priv fn render_c2pa_section(report: prov_types.FullAnalysisReport, history_opt: Option<prov_domain.RecordedHistory>) -> html.Html {
+    let parts: Vec<html.Html> = []
+
+    // Verification checklist (Parsing vs Asset Binding vs Signature Integrity vs Signer Trust)
+    let check_rows: Vec<html.Html> = []
+    for chk in report.credential_checks.checks {
+        let (lbl, cls) = cred_status_badge(chk.status)
+        let r = try {
+            html.strict"""
+                <tr>
+                  <td><strong>${chk.label}</strong></td>
+                  <td><span class="$cls">$lbl</span></td>
+                  <td>${chk.detail}</td>
+                </tr>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        check_rows.push(move r)
+    }
+    let checks_block = if check_rows.is_empty() {
+        try {
+            html.strict"""
+                <p class="muted">${report.credential_checks.summary}</p>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    } else {
+        let r_html = html.Html.concat(check_rows.view_of())
+        try {
+            html.strict"""
+                <p>${report.credential_checks.summary}</p>
+                <div class="table-wrap">
+                  <table>
+                    <thead><tr><th>Verification Step</th><th>State</th><th>Detail</th></tr></thead>
+                    <tbody>$r_html</tbody>
+                  </table>
+                </div>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+    parts.push(move checks_block)
+
+    if report.c2pa_report is .Some(c2pa) {
+        let status_txt = match c2pa.trust_status {
+            .Trusted => "Trusted (signature & asset binding valid; signer chains to local trust list)"
+            .ValidUntrusted => "Valid signature, untrusted signer (not on bundled local trust list)"
+            .Invalid => "Invalid (signature or asset hash verification failed)"
+            .Incomplete => "Incomplete (could not complete offline verification)"
+            .NotPresent => "No embedded manifest present"
+        }
+        let issuer_txt = match c2pa.signature {
+            .Some(sig) => sig.issuer ?? (sig.common_name ?? "Not stated")
+            .None => "—"
+        }
+        let sig_time = match c2pa.signature {
+            .Some(sig) => sig.time ?? "Not stated"
+            .None => "—"
+        }
+        let sig_alg = match c2pa.signature {
+            .Some(sig) => sig.alg ?? "—"
+            .None => "—"
+        }
+        let gens = if c2pa.claim_generators.is_empty() {
+            "—"
+        } else {
+            std.text.join(c2pa.claim_generators, "; ")
+        }
+        let snap = c2pa.trust_snapshot
+        let lim_items: Vec<html.Html> = []
+        for lim in c2pa.limitations {
+            let li = try { html.strict"<li>$lim</li>"? } catch { err => fallback_template_error(err) }
+            lim_items.push(move li)
+        }
+        let lim_html = if lim_items.is_empty() {
+            html.Html.empty()
+        } else {
+            let inner = html.Html.concat(lim_items.view_of())
+            try { html.strict"<ul class=\"small muted\">$inner</ul>"? } catch { err => fallback_template_error(err) }
+        }
+        let meta_dl = try {
+            html.strict"""
+                <dl class="kv-list">
+                  <dt>Trust status</dt><dd>$status_txt</dd>
+                  <dt>Signer / Issuer</dt><dd>$issuer_txt</dd>
+                  <dt>Claim generators</dt><dd>$gens</dd>
+                  <dt>Signature time</dt><dd>$sig_time</dd>
+                  <dt>Signature alg</dt><dd>$sig_alg</dd>
+                  <dt>Trust snapshot</dt><dd>${snap.retrieved_at} (${snap.certificate_count} certs, SHA-256 <span class="mono">${snap.sha256}</span>)</dd>
+                </dl>
+                $lim_html
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        parts.push(move meta_dl)
+    }
+
+    if history_opt is .Some(hist) {
+        let act_rows: Vec<html.Html> = []
+        for e in hist.entries {
+            let sc = scope_label(e.scope)
+            let ai_txt = if e.ai_related { "Yes" } else { "No" }
+            let row = try {
+                html.strict"""
+                    <tr>
+                      <td><strong>${e.label}</strong> <span class="mono small">(${e.action})</span></td>
+                      <td>$sc</td>
+                      <td>$ai_txt</td>
+                      <td>${e.description}</td>
+                    </tr>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+            act_rows.push(move row)
+        }
+        let act_table = if act_rows.is_empty() {
+            html.Html.empty()
+        } else {
+            let inner = html.Html.concat(act_rows.view_of())
+            try {
+                html.strict"""
+                    <div class="table-wrap">
+                      <table>
+                        <thead><tr><th>Declared Action</th><th>Scope</th><th>AI-Marked</th><th>Interpretation</th></tr></thead>
+                        <tbody>$inner</tbody>
+                      </table>
+                    </div>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+        }
+        let hist_html = try {
+            html.strict"""
+                <div style="margin-top: 0.9rem;">
+                  <h4 style="margin: 0 0 0.35rem;">Recorded History</h4>
+                  <p class="small">${hist.verification}</p>
+                  <p class="small muted">${hist.disclosure}</p>
+                  <p class="small muted">Ingredients referenced: ${hist.source_count} (AI-marked: ${hist.ai_source_count})</p>
+                  $act_table
+                </div>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        parts.push(move hist_html)
+    }
+
+    let badge = match report.c2pa_report {
+        .Some(c) => if c.manifest_present { "Manifest found" } else if c.remote_manifest_referenced { "Remote ref blocked" } else { "Not present" }
+        .None => "Not run"
+    }
+    let open_default = match report.c2pa_report {
+        .Some(c) => c.manifest_present || c.remote_manifest_referenced
+        .None => false
+    }
+    render_panel("Provenance & C2PA Content Credentials", badge, open_default, html.Html.concat(parts.view_of()))
+}
+
+priv fn render_signals_and_forensics_section(bundle: InspectionBundle) -> html.Html {
+    let report = bundle.report
+    let parts: Vec<html.Html> = []
+
+    // 1. Check results & findings table
+    let finding_rows: Vec<html.Html> = []
+    for chk in report.checks {
+        let loc_txt = if chk.location == .Local { "local" } else { "provider" }
+        let st_txt = run_status_label(chk.status)
+        if chk.findings.is_empty() {
+            let reason = chk.reason_code ?? "No positive findings"
+            let r = try {
+                html.strict"""
+                    <tr>
+                      <td class="mono">${chk.checker_id}</td>
+                      <td>$loc_txt</td>
+                      <td>$st_txt</td>
+                      <td>—</td>
+                      <td>—</td>
+                      <td>$reason</td>
+                    </tr>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+            finding_rows.push(move r)
+        } else {
+            for f in chk.findings {
+                let kind_s = evidence_kind_label(f.kind)
+                let det_s = detection_label(f.detection)
+                let val_s = validation_label(f.validation)
+                let sc_s = scope_label(f.scope)
+                let fp = f.field_path ?? "—"
+                let r = try {
+                    html.strict"""
+                        <tr>
+                          <td class="mono">${chk.checker_id}</td>
+                          <td>$loc_txt</td>
+                          <td>$kind_s / ${f.technique}</td>
+                          <td>$det_s ($val_s · $sc_s)</td>
+                          <td class="mono small">$fp</td>
+                          <td>${f.summary}</td>
+                        </tr>
+                        """?
+                } catch {
+                    err => fallback_template_error(err)
+                }
+                finding_rows.push(move r)
+            }
+        }
+    }
+    let f_html = html.Html.concat(finding_rows.view_of())
+    let checks_table = try {
+        html.strict"""
+            <h4 style="margin-top: 0;">Check Results &amp; Findings</h4>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Checker</th><th>Where</th><th>Technique</th><th>Outcome</th><th>Field</th><th>Summary</th></tr></thead>
+                <tbody>$f_html</tbody>
+              </table>
+            </div>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    parts.push(move checks_table)
+
+    // 2. Safe Metadata Inventory (redacted & HTML-escaped)
+    if report.forensic_context is .Some(fc) {
+        if !fc.safe_inventory.is_empty() {
+            let inv_rows: Vec<html.Html> = []
+            for item in fc.safe_inventory {
+                let r = try {
+                    html.strict"""
+                        <tr>
+                          <td>${item.label}</td>
+                          <td>${item.value}</td>
+                          <td class="mono small">${item.source}</td>
+                        </tr>
+                        """?
+                } catch {
+                    err => fallback_template_error(err)
+                }
+                inv_rows.push(move r)
+            }
+            let inv_html = html.Html.concat(inv_rows.view_of())
+            let inv_block = try {
+                html.strict"""
+                    <h4>Safe Metadata Inventory (Redacted)</h4>
+                    <div class="table-wrap">
+                      <table>
+                        <thead><tr><th>Field</th><th>Value</th><th>Source</th></tr></thead>
+                        <tbody>$inv_html</tbody>
+                      </table>
+                    </div>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+            parts.push(move inv_block)
+        }
+    }
+
+    // 3. Local Watermarks
+    if report.watermark_report is .Some(wm) {
+        let hit_items: Vec<html.Html> = []
+        for h in wm.hits {
+            let acc_txt = match h.bit_accuracy {
+                .Some(a) => " (bit accuracy ${std.text.fmt_f64_fixed(a * 100.0, 1u64)}%)"
+                .None => ""
+            }
+            let li = try {
+                html.strict"""
+                    <li><strong>${h.variant}</strong>$acc_txt: ${h.summary}</li>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+            hit_items.push(move li)
+        }
+        let wm_body = if hit_items.is_empty() {
+            try { html.strict"<p class=\"small muted\">No local open watermarks (stealth PNGInfo / SD DWT-DCT) detected.</p>"? } catch { err => fallback_template_error(err) }
+        } else {
+            let inner = html.Html.concat(hit_items.view_of())
+            try { html.strict"<ul>$inner</ul>"? } catch { err => fallback_template_error(err) }
+        }
+        let wm_block = try {
+            html.strict"""
+                <h4>Local Watermarks</h4>
+                $wm_body
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        parts.push(move wm_block)
+    }
+
+    // 4. Perceptual Hashes, EXIF Thumbnail, and JPEG DQT Fingerprint
+    let diag_items: Vec<html.Html> = []
+    if report.perceptual_hashes is .Some(ph) {
+        let ph_el = try {
+            html.strict"""
+                <dt>Perceptual hashes</dt>
+                <dd class="mono">pHash: ${ph.phash} · dHash: ${ph.dhash}</dd>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        diag_items.push(move ph_el)
+    }
+    if report.exif_thumbnail is .Some(th) {
+        let th_v = exif_thumb_verdict_label(th.verdict)
+        let th_el = try {
+            html.strict"""
+                <dt>EXIF thumbnail</dt>
+                <dd>$th_v — ${th.summary}</dd>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        diag_items.push(move th_el)
+    }
+    if report.jpeg_fingerprint is .Some(jf) {
+        let q_txt = match jf.estimated_quality {
+            .Some(q) => "~Q$q"
+            .None => "Unknown quality"
+        }
+        let sub_txt = jpeg_subsampling_label(jf.subsampling)
+        let enc_txt = jpeg_encoder_label(jf.encoder_hint)
+        let prog_txt = if jf.is_progressive { "Progressive" } else { "Baseline" }
+        let jf_el = try {
+            html.strict"""
+                <dt>JPEG DQT fingerprint</dt>
+                <dd>$q_txt · $sub_txt · $prog_txt · $enc_txt (${jf.quant_table_count} tables)</dd>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        diag_items.push(move jf_el)
+    }
+    if !diag_items.is_empty() {
+        let d_html = html.Html.concat(diag_items.view_of())
+        let d_block = try {
+            html.strict"""
+                <h4>Hashes, EXIF Thumbnail &amp; Compression Diagnostics</h4>
+                <dl class="kv-list">$d_html</dl>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        parts.push(move d_block)
+    }
+
+    // 5. Pixel Forensics (deep check)
+    let pf_block = match report.pixel_forensics {
+        .Some(pf) => {
+            let ind_rows: Vec<html.Html> = []
+            for ind in pf.indicators {
+                let (st_lbl, st_cls) = pixel_status_badge(ind.status)
+                let score_s = std.text.fmt_f64_fixed(ind.score, 2u64)
+                let r = try {
+                    html.strict"""
+                        <tr>
+                          <td><strong>${ind.label}</strong></td>
+                          <td><span class="$st_cls">$st_lbl</span></td>
+                          <td class="mono">$score_s</td>
+                          <td>${ind.summary}</td>
+                        </tr>
+                        """?
+                } catch {
+                    err => fallback_template_error(err)
+                }
+                ind_rows.push(move r)
+            }
+            let ind_html = html.Html.concat(ind_rows.view_of())
+            try {
+                html.strict"""
+                    <h4>Deep Pixel Forensics (${pf.width} × ${pf.height} analysed)</h4>
+                    <div class="table-wrap">
+                      <table>
+                        <thead><tr><th>Signal</th><th>Status</th><th>Score</th><th>Summary</th></tr></thead>
+                        <tbody>$ind_html</tbody>
+                      </table>
+                    </div>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+        }
+        .None => try {
+            html.strict"""
+                <h4>Deep Pixel Forensics</h4>
+                <p class="small muted">Not run on this check. Tick "Run deep pixel forensics" on the home form to include ELA, SRM noise, 2D FFT, and Bayer CFA analysis.</p>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+    parts.push(move pf_block)
+
+    let badge = if bundle.deep_forensics_ran { "Deep forensics included" } else { "Metadata & local signals" }
+    render_panel("Signal Breakdown & Forensics", badge, false, html.Html.concat(parts.view_of()))
+}
+
+priv fn render_stories_and_journey_section(report: prov_types.FullAnalysisReport) -> html.Html {
+    let parts: Vec<html.Html> = []
+
+    // Camera Story
+    let cam = report.camera_story
+    if cam.has_camera_story {
+        let pills: Vec<html.Html> = []
+        for p in cam.pills {
+            let el = try { html.strict"<span class=\"pill\"><strong>${p.label}:</strong> ${p.value}</span>"? } catch { err => fallback_template_error(err) }
+            pills.push(move el)
+        }
+        let cues: Vec<html.Html> = []
+        for c in cam.consistency_cues {
+            let el = try { html.strict"<li>${c.message}</li>"? } catch { err => fallback_template_error(err) }
+            cues.push(move el)
+        }
+        let pills_html = html.Html.concat(pills.view_of())
+        let cues_html = if cues.is_empty() {
+            html.Html.empty()
+        } else {
+            let inner = html.Html.concat(cues.view_of())
+            try { html.strict"<ul class=\"small\">$inner</ul>"? } catch { err => fallback_template_error(err) }
+        }
+        let cam_block = try {
+            html.strict"""
+                <h4 style="margin-top: 0;">Camera Story — ${prov_domain.CAMERA_FRAMING_NOTICE}</h4>
+                <p><strong>${cam.title}</strong> · ${cam.subtitle}</p>
+                <div class="pill-row">$pills_html</div>
+                $cues_html
+                <p class="small muted">${cam.caveat}</p>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        parts.push(move cam_block)
+    } else {
+        let none_cam = try {
+            html.strict"""
+                <h4 style="margin-top: 0;">Camera Story</h4>
+                <p class="small muted">No camera make/model EXIF story was found in this file. Absence of camera metadata is common and is not evidence of AI.</p>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        parts.push(move none_cam)
+    }
+
+    // Generator Attribution
+    let gen = report.generator_attribution
+    let gen_entries: Vec<html.Html> = []
+    for ge in gen.entries {
+        let tl = if ge.trust_level == .Verified { "Verified" } else { "Editable clue" }
+        let sf = ge.source_field ?? "—"
+        let el = try {
+            html.strict"""
+                <li><strong>${ge.tool_name}</strong> (${ge.family} · $tl · <span class="mono small">$sf</span>): ${ge.summary}</li>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        gen_entries.push(move el)
+    }
+    let gen_list = if gen_entries.is_empty() {
+        html.Html.empty()
+    } else {
+        let inner = html.Html.concat(gen_entries.view_of())
+        try { html.strict"<ul>$inner</ul>"? } catch { err => fallback_template_error(err) }
+    }
+    let gen_summary = if gen.summary.is_empty() { "No AI generator attribution clues found." } else { gen.summary }
+    let gen_block = try {
+        html.strict"""
+            <h4>Generator Attribution</h4>
+            <p class="small">$gen_summary</p>
+            $gen_list
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    parts.push(move gen_block)
+
+    // Image Journey
+    let journey = report.image_journey
+    if journey.has_any_steps {
+        let step_els: Vec<html.Html> = []
+        for st in journey.steps {
+            let b_cls = journey_tone_badge(st.tone)
+            let b_lbl = journey_badge_label(st.badge)
+            let ts = match st.timestamp {
+                .Some(t) => " · $t"
+                .None => ""
+            }
+            let li = try {
+                html.strict"""
+                    <li class="step-item">
+                      <div><span class="$b_cls">$b_lbl</span> <strong>${st.title}</strong><span class="small muted">$ts</span></div>
+                      <div class="small" style="margin-top: 0.25rem;">${st.detail}</div>
+                    </li>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+            step_els.push(move li)
+        }
+        let steps_html = html.Html.concat(step_els.view_of())
+        let j_block = try {
+            html.strict"""
+                <h4>Image Journey</h4>
+                <p class="small muted">${prov_domain.NON_CHRONOLOGY_DISCLAIMER}</p>
+                <ol class="step-list">$steps_html</ol>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        parts.push(move j_block)
+    }
+
+    render_panel("Camera Story, Generator Attribution & Image Journey", "${journey.steps.len()} steps", false, html.Html.concat(parts.view_of()))
+}
+
+priv fn render_container_section(report: prov_types.FullAnalysisReport) -> html.Html {
+    let .Some(cs) = report.container_structure else {
+        return html.Html.empty()
+    }
+    let rows: Vec<html.Html> = []
+    for seg in cs.segments {
+        let kind_s = segment_kind_label(seg.kind)
+        let det = seg.detail ?? "—"
+        let r = try {
+            html.strict"""
+                <tr>
+                  <td class="mono">${seg.offset}</td>
+                  <td class="mono">${seg.length}</td>
+                  <td class="mono">${seg.tag}</td>
+                  <td>${seg.label}</td>
+                  <td>$kind_s</td>
+                  <td class="small">$det</td>
+                </tr>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        rows.push(move r)
+    }
+    let rows_html = html.Html.concat(rows.view_of())
+    let c2pa_flag = if cs.has_c2pa_marker { "Yes" } else { "No" }
+    let trailer_note = if cs.trailing_bytes > 0u64 {
+        "Trailing bytes after end-of-image: ${cs.trailing_bytes}"
+    } else {
+        "No trailing bytes after end-of-image."
+    }
+    let body = try {
+        html.strict"""
+            <p class="small muted">Total size: ${fmt_bytes(cs.total_bytes)} · Segments: ${cs.total_segment_count} · C2PA marker: $c2pa_flag · $trailer_note</p>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Offset</th><th>Length</th><th>Tag</th><th>Label</th><th>Kind</th><th>Detail</th></tr></thead>
+                <tbody>$rows_html</tbody>
+              </table>
+            </div>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    render_panel("Container Segment Tree", "${cs.total_segment_count} segments", false, body)
+}
+
+priv fn render_sensitive_reveal_box(sd: prov_types.SensitiveLocalDetails) -> html.Html {
+    let gps_html = match sd.gps {
+        .Some(g) => {
+            let dec = prov_forensics.format_gps_decimal(g)
+            let dms = prov_forensics.format_gps_dms(g)
+            let alt = match g.altitude_m {
+                .Some(a) => " · Altitude ${std.text.fmt_f64_fixed(a, 1u64)} m"
+                .None => ""
+            }
+            try {
+                html.strict"""
+                    <p><strong>GPS Coordinates (${g.source}):</strong> <span class="mono">$dec</span> ($dms$alt)</p>
+                    """?
+            } catch {
+                err => fallback_template_error(err)
+            }
+        }
+        .None => try {
+            html.strict"""
+                <p class="small muted"><strong>GPS Coordinates:</strong> None found in this file.</p>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+
+    let prompt_blocks: Vec<html.Html> = []
+    for p in sd.prompts {
+        let blk = try {
+            html.strict"""
+                <div style="margin-top: 0.5rem;">
+                  <div class="small"><strong>${p.label}</strong> <span class="mono muted">(${p.source})</span></div>
+                  <pre class="code-box">${p.text}</pre>
+                </div>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        prompt_blocks.push(move blk)
+    }
+    let prompts_html = if prompt_blocks.is_empty() {
+        try {
+            html.strict"""
+                <p class="small muted"><strong>Prompts &amp; Workflows:</strong> None found in this file.</p>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    } else {
+        html.Html.concat(prompt_blocks.view_of())
+    }
+
+    let pii_rows: Vec<html.Html> = []
+    for entry in sd.personal_fields {
+        let r = try {
+            html.strict"""
+                <tr>
+                  <td>${entry.key}</td>
+                  <td>${entry.value}</td>
+                  <td class="mono small">${entry.field_path}</td>
+                </tr>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        pii_rows.push(move r)
+    }
+    let pii_html = if pii_rows.is_empty() {
+        html.Html.empty()
+    } else {
+        let inner = html.Html.concat(pii_rows.view_of())
+        try {
+            html.strict"""
+                <div class="table-wrap">
+                  <table>
+                    <thead><tr><th>Personal / Device Field</th><th>Value</th><th>Path</th></tr></thead>
+                    <tbody>$inner</tbody>
+                  </table>
+                </div>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+
+    try {
+        html.strict"""
+            <div class="local-reveal-box" role="region" aria-label="Local-only sensitive metadata reveal">
+              <h4>Local-Only Sensitive Details (Opt-In Reveal)</h4>
+              <p class="small">Shown only because you explicitly enabled reveal for this local check. These values are <strong>never</strong> included in the Technical Details JSON or Markdown report below.</p>
+              $gps_html
+              $prompts_html
+              $pii_html
+            </div>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+}
+
+priv fn render_privacy_section(bundle: InspectionBundle) -> html.Html {
+    let ps = bundle.report.privacy_summary
+    let badge_cls = privacy_badge_class(ps.risk_level)
+    let badge_lbl = privacy_risk_label(ps.risk_level)
+    let rows: Vec<html.Html> = []
+    for item in ps.items {
+        let st_lbl = if item.present { "Present" } else { "Not found" }
+        let st_cls = if item.present { privacy_badge_class(item.risk) } else { "badge badge-neutral" }
+        let r = try {
+            html.strict"""
+                <tr>
+                  <td><strong>${item.label}</strong></td>
+                  <td><span class="$st_cls">$st_lbl</span></td>
+                  <td>${item.summary}</td>
+                </tr>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        rows.push(move r)
+    }
+    let rows_html = html.Html.concat(rows.view_of())
+    let reveal_html = match bundle.sensitive_details {
+        .Some(sd) => render_sensitive_reveal_box(sd)
+        .None => try {
+            html.strict"""
+                <p class="small muted">GPS coordinates, hidden prompts, and personal identifier values are withheld by default. Tick "Reveal sensitive local details" when inspecting if you need to view them locally.</p>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+    let body = try {
+        html.strict"""
+            <p><span class="$badge_cls">$badge_lbl</span> <strong>${ps.title}</strong></p>
+            <p>${ps.summary}</p>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Category</th><th>Status</th><th>Detail</th></tr></thead>
+                <tbody>$rows_html</tbody>
+              </table>
+            </div>
+            $reveal_html
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    let open_default = ps.risk_level == .High || ps.risk_level == .Medium || bundle.sensitive_details.is_some()
+    render_panel("Privacy Summary", badge_lbl, open_default, body)
+}
+
+priv fn render_technical_exports_section(report: prov_types.FullAnalysisReport) -> html.Html {
+    let bounded_json = prov_domain.format_technical_details_json(report, prov_types.MAX_TECH_DETAILS_BYTES)
+    let md = prov_domain.export_markdown(report)
+    let trunc_note = if bounded_json.truncated {
+        "Truncated to 256 KiB safety cap (original ${bounded_json.original_bytes} bytes)."
+    } else {
+        "Sanitised JSON (${bounded_json.original_bytes} bytes, <= 256 KiB cap)."
+    }
+    let body = try {
+        html.strict"""
+            <p class="small muted">Both exports below are sanitised by default: uploaded filenames, full source URLs, raw GPS coordinates, and prompt/workflow text are omitted. $trunc_note</p>
+            <h4>Technical Details JSON</h4>
+            <pre class="code-box">${bounded_json.text}</pre>
+            <h4>Markdown Report</h4>
+            <pre class="code-box">$md</pre>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    render_panel("Technical Details (Sanitised JSON & Markdown)", "Redacted exports", false, body)
+}
+
+/// Renders the complete single-page inspection result view (`POST /inspect`, `GET /sample`).
+pub fn render_inspection_page(bundle: InspectionBundle) -> html.Html {
+    let report = bundle.report
+    let plain = bundle.plain
+    let tone_cls = verdict_tone_class(plain.tone)
+    let why_blank_html = match plain.why_blank_note {
+        .Some(note) => try { html.strict"<p class=\"small\">$note</p>"? } catch { err => fallback_template_error(err) }
+        .None => html.Html.empty()
+    }
+    let fusion_html = render_fusion_layers(report.signal_fusion)
+
+    let verdict_html = try {
+        html.strict"""
+            <section class="verdict-card $tone_cls" aria-live="polite">
+              <div><span class="badge">${plain.badge_label}</span></div>
+              <h2 class="verdict-title">${plain.heading}</h2>
+              <p style="margin: 0.25rem 0 0.45rem;"><strong>Headline:</strong> ${report.headline.title} — ${report.headline.detail}</p>
+              <p style="margin: 0.35rem 0;">${plain.meaning}</p>
+              $why_blank_html
+              $fusion_html
+              <div class="caveat-bar"><strong>Note:</strong> ${prov_types.NEGATIVE_CAVEAT}</div>
+            </section>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+
+    // Preview (ONLY when `can_preview` is true) + File Facts
+    let preview_inner = match bundle.preview_url {
+        .Some(url) => try {
+            html.strict"""
+                <img src="$url" alt="Inspected image preview" class="preview-img">
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        .None => try {
+            html.strict"""
+                <p class="muted small">Visual preview skipped (exceeds 16 MP preview cap or unsupported raster). Exact byte-level provenance and metadata checks still ran.</p>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+    }
+
+    let fmt_str = match report.image_info {
+        .Some(i) => std.text.ascii_upper_str(prov_types.ImageFormat.as_str(i.format))
+        .None => "Unknown"
+    }
+    let dims_str = match report.image_info {
+        .Some(i) => "${i.width} × ${i.height} px"
+        .None => "Unknown"
+    }
+    let bytes_str = match report.image_info {
+        .Some(i) => fmt_bytes(i.bytes)
+        .None => "—"
+    }
+
+    let identity_html = try {
+        html.strict"""
+            <section class="split-grid">
+              <div class="preview-wrap">$preview_inner</div>
+              <div class="card" style="margin-bottom: 0;">
+                <h3>File Identity</h3>
+                <dl class="kv-list">
+                  <dt>Format</dt><dd>$fmt_str</dd>
+                  <dt>Dimensions</dt><dd>$dims_str</dd>
+                  <dt>Size</dt><dd>$bytes_str</dd>
+                  <dt>Input method</dt><dd>${report.input_method}</dd>
+                  <dt>Scan ID</dt><dd class="mono">${report.scan_id}</dd>
+                  <dt>Scanned (UTC)</dt><dd class="mono">${report.scanned_at_utc}</dd>
+                  <dt>SHA-256</dt><dd class="mono">${report.sha256}</dd>
+                </dl>
+              </div>
+            </section>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+
+    // Guidance Cards + Chat Summary
+    let gcards: Vec<html.Html> = []
+    for gc in plain.action_cards {
+        let el = try {
+            html.strict"""
+                <div class="guidance-card">
+                  <div><span class="badge badge-neutral">${gc.badge}</span></div>
+                  <h4 style="margin: 0.45rem 0 0.25rem;">${gc.title}</h4>
+                  <p class="small muted" style="margin: 0;">${gc.description}</p>
+                </div>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        gcards.push(move el)
+    }
+    let gcards_html = html.Html.concat(gcards.view_of())
+    let guidance_html = try {
+        html.strict"""
+            <section class="card">
+              <h3>Guidance &amp; Shareable Summary</h3>
+              <div class="guidance-grid">$gcards_html</div>
+              <h4 style="margin: 0.9rem 0 0.35rem;">Plain-English Chat Summary</h4>
+              <pre class="code-box">${bundle.chat_summary}</pre>
+            </section>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+
+    let c2pa_html = render_c2pa_section(report, bundle.recorded_history)
+    let forensics_html = render_signals_and_forensics_section(bundle)
+    let stories_html = render_stories_and_journey_section(report)
+    let container_html = render_container_section(report)
+    let privacy_html = render_privacy_section(bundle)
+    let exports_html = render_technical_exports_section(report)
+
+    let all = html.Html.concat([
+        move verdict_html
+        move identity_html
+        move guidance_html
+        move c2pa_html
+        move forensics_html
+        move stories_html
+        move container_html
+        move privacy_html
+        move exports_html
+    ])
+    render_page_shell("Inspection Result", all)
+}
+
+/// Renders the side-by-side comparison result view (`POST /compare`).
+pub fn render_compare_page(bundle: CompareBundle) -> html.Html {
+    let cmp = bundle.compare
+    let sim_band = cmp.similarity_band ?? "not computed"
+    let phash_txt = match cmp.phash_distance {
+        .Some(d) => "$d / 64 bits"
+        .None => "—"
+    }
+    let dhash_txt = match cmp.dhash_distance {
+        .Some(d) => "$d / 64 bits"
+        .None => "—"
+    }
+    let pd_txt = match bundle.pixel_diff {
+        .Some(pd) => pd.summary
+        .None => "Not computed (unsupported raster or above 16 MP decode cap)."
+    }
+
+    let rows: Vec<html.Html> = []
+    for r in cmp.rows {
+        let (lbl, cls) = compare_diff_badge(r.diff)
+        let tr = try {
+            html.strict"""
+                <tr>
+                  <td class="small muted">${r.group}</td>
+                  <td><strong>${r.label}</strong></td>
+                  <td>${r.left_value}</td>
+                  <td>${r.right_value}</td>
+                  <td><span class="$cls">$lbl</span></td>
+                </tr>
+                """?
+        } catch {
+            err => fallback_template_error(err)
+        }
+        rows.push(move tr)
+    }
+    let rows_html = html.Html.concat(rows.view_of())
+
+    let body = try {
+        html.strict"""
+            <section class="verdict-card tone-neutral">
+              <div><span class="badge">Side-by-Side Comparison</span></div>
+              <h2 class="verdict-title">${cmp.summary}</h2>
+              <dl class="kv-list" style="margin-top: 0.75rem;">
+                <dt>Visual similarity</dt><dd>$sim_band (pHash distance: $phash_txt · dHash distance: $dhash_txt)</dd>
+                <dt>Decoded pixel delta</dt><dd>$pd_txt</dd>
+                <dt>Image A SHA-256</dt><dd class="mono">${cmp.left_sha256}</dd>
+                <dt>Image B SHA-256</dt><dd class="mono">${cmp.right_sha256}</dd>
+              </dl>
+              <div class="caveat-bar"><strong>Note:</strong> ${prov_types.NEGATIVE_CAVEAT}</div>
+            </section>
+            <section class="card">
+              <h3>Provenance &amp; Metadata Delta</h3>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Group</th><th>Signal</th><th>Image A</th><th>Image B</th><th>Change</th></tr></thead>
+                  <tbody>$rows_html</tbody>
+                </table>
+              </div>
+              <p><a class="btn-secondary" href="/">Back to workbench</a></p>
+            </section>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    render_page_shell("Compare Images", body)
+}
+
+/// Renders the offline URL validation & social-platform download guidance result (`POST /url-check`).
+pub fn render_url_check_page(raw_url: str) -> html.Html {
+    let social_opt = prov_formats.get_social_url_guidance(raw_url)
+    let val_res = prov_formats.validate_image_url(raw_url)
+
+    let card_html = match val_res {
+        .Err(err) => {
+            let err_code = std.text.show(err.code)
+            let social_extra = match social_opt {
+                .Some(sg) => try {
+                    html.strict"""
+                        <div class="caveat-bar">
+                          <strong>${sg.platform_name} guidance:</strong> ${sg.message} ${sg.tip}
+                        </div>
+                        """?
+                } catch {
+                    e => fallback_template_error(e)
+                }
+                .None => html.Html.empty()
+            }
+            try {
+                html.strict"""
+                    <section class="verdict-card tone-caution">
+                      <div><span class="badge">Link Blocked ($err_code)</span></div>
+                      <h2 class="verdict-title">This link cannot be used</h2>
+                      <p>${err.message}</p>
+                      <p class="small muted">This checker never proxies remote URLs or accesses local/private/IP-literal addresses. ${prov_formats.URL_DOWNLOAD_FALLBACK_PHRASE}.</p>
+                      $social_extra
+                      <p style="margin-top: 0.9rem;"><a class="btn" href="/">Upload a local image instead</a></p>
+                    </section>
+                    """?
+            } catch {
+                e => fallback_template_error(e)
+            }
+        }
+        .Ok(vurl) => match vurl.guidance {
+            .Some(sg) => try {
+                html.strict"""
+                    <section class="verdict-card tone-caution">
+                      <div><span class="badge">${sg.platform_name} Download Guide</span></div>
+                      <h2 class="verdict-title">${sg.platform_name} links point to a page, not the original image bytes</h2>
+                      <p>${sg.message}</p>
+                      <div class="caveat-bar"><strong>How to check it:</strong> ${sg.tip}</div>
+                      <p class="small muted" style="margin-top: 0.75rem;">This zero-JS local server never scrapes social pages or fetches external links. Save the image to your device and upload it on the workbench.</p>
+                      <p style="margin-top: 0.9rem;"><a class="btn" href="/">Upload saved image</a></p>
+                    </section>
+                    """?
+            } catch {
+                e => fallback_template_error(e)
+            }
+            .None => try {
+                html.strict"""
+                    <section class="verdict-card tone-neutral">
+                      <div><span class="badge">Valid Public HTTPS Link · Offline Mode</span></div>
+                      <h2 class="verdict-title">Link syntax passed offline safety checks</h2>
+                      <dl class="kv-list">
+                        <dt>Host</dt><dd class="mono">${vurl.host}</dd>
+                        <dt>Path</dt><dd class="mono">${vurl.path}</dd>
+                      </dl>
+                      <p style="margin-top: 0.75rem;">To prevent SSRF and keep your inspection strictly zero-egress, this server does not fetch external URLs. Download the original image file to your device and upload it on the workbench to inspect its exact bytes.</p>
+                      <p><a class="btn" href="/">Upload downloaded image</a></p>
+                    </section>
+                    """?
+            } catch {
+                e => fallback_template_error(e)
+            }
+        }
+    }
+
+    render_page_shell("URL Check", card_html)
+}
+
+/// Renders an honest, escaped HTML error page (validation failure, AVIF scrub refusal, 400/404/413/422).
+pub fn render_error_page(title: str, badge: str, message: str, tip: Option<str> = .None) -> html.Html {
+    let tip_html = match tip {
+        .Some(t) => try { html.strict"<div class=\"caveat-bar\"><strong>Tip:</strong> $t</div>"? } catch { err => fallback_template_error(err) }
+        .None => html.Html.empty()
+    }
+    let body = try {
+        html.strict"""
+            <section class="verdict-card tone-caution">
+              <div><span class="badge">$badge</span></div>
+              <h2 class="verdict-title">$title</h2>
+              <p>$message</p>
+              $tip_html
+              <p style="margin-top: 1rem;"><a class="btn" href="/">Return to workbench</a></p>
+            </section>
+            """?
+    } catch {
+        err => fallback_template_error(err)
+    }
+    render_page_shell(title, body)
+}

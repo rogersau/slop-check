@@ -1,0 +1,243 @@
+namespace prov_cli
+
+// Unified local image-provenance analysis pipeline.
+//
+// Orchestrates `prov_formats`, `prov_c2pa`, `prov_forensics`, and `prov_domain`
+// over an immutable read-only byte slice (`[u8]`) with zero network egress and
+// default redaction of GPS coordinates, prompts, and personal metadata.
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum PipelineMode {
+    FastLocalNoC2pa
+    FullWithC2pa
+    FullWithDeepForensics
+}
+
+pub fn pipeline_mode_str(mode: PipelineMode) -> str {
+    match mode {
+        .FastLocalNoC2pa => "parity"
+        .FullWithC2pa => "c2pa"
+        .FullWithDeepForensics => "deep"
+    }
+}
+
+pub struct PipelineOptions {
+    pub mode: PipelineMode = .FullWithC2pa
+    pub scan_id: str = "cli-local"
+    pub scanned_at_utc: str = ""
+    pub input_method: str = "file"
+    pub include_perceptual_hashes: bool = false
+    pub reveal_sensitive: bool = false
+    /// Benchmark-only parity flag: executes `inspect_sensitive_local` in `FastLocalNoC2pa`
+    /// mode to match the incumbent Node benchmark workload, while discarding the result
+    /// unless `reveal_sensitive` is explicitly true.
+    pub bench_include_sensitive: bool = false
+    pub trust_snapshot: Option<prov_types.C2paTrustSnapshot> = .None
+}
+
+pub fn fast_local_no_c2pa_options() -> PipelineOptions {
+    PipelineOptions {
+        mode: .FastLocalNoC2pa
+        include_perceptual_hashes: false
+    }
+}
+
+pub fn full_with_c2pa_options() -> PipelineOptions {
+    PipelineOptions {
+        mode: .FullWithC2pa
+        include_perceptual_hashes: false
+    }
+}
+
+pub fn full_with_deep_forensics_options() -> PipelineOptions {
+    PipelineOptions {
+        mode: .FullWithDeepForensics
+        include_perceptual_hashes: true
+    }
+}
+
+pub struct PipelineResult {
+    pub report: prov_types.FullAnalysisReport
+    pub sensitive: Option<prov_types.SensitiveLocalDetails> = .None
+    pub can_preview: bool = true
+}
+
+/// Builds a `C2paTrustSnapshot` describing the loaded PEM bundle.
+/// Recognizes the pinned production snapshot by exact SHA-256 digest.
+pub fn trust_snapshot_from_pem(trust_pem_bytes: [u8], source_label: str) -> prov_types.C2paTrustSnapshot {
+    let sha = prov_formats.sha256_hex(trust_pem_bytes)
+    let count = prov_c2pa.parse_pem_certificate_count(trust_pem_bytes)
+    if sha == prov_types.TRUST_SNAPSHOT_SHA256 && count == prov_types.TRUST_SNAPSHOT_CERT_COUNT {
+        return prov_types.C2paTrustSnapshot {}
+    }
+    prov_types.C2paTrustSnapshot {
+        source: source_label.clone()
+        retrieved_at: "custom"
+        sha256: move sha
+        certificate_count: count
+    }
+}
+
+/// Runs the local image-provenance analysis pipeline on exact received bytes.
+///
+/// Invariants:
+/// - `bytes` is borrowed read-only and never mutated or re-encoded before detector calls.
+/// - Zero external network egress: remote C2PA manifests and URLs are never fetched.
+/// - `PipelineResult.report` is always sanitised (no raw GPS coordinates or prompt text).
+/// - `PipelineResult.sensitive` is `.Some(...)` ONLY when `opts.reveal_sensitive == true`.
+pub fn analyze_image_bytes(
+    bytes: [u8],
+    trust_pem_bytes: [u8],
+    opts: PipelineOptions,
+) -> Result<PipelineResult, prov_types.ValidationError> {
+    let image_info = prov_formats.validate_image_bytes(bytes)?
+    let sha256 = prov_formats.sha256_hex(bytes)
+    let preview_ok = prov_formats.can_preview(image_info)
+    let metadata = prov_formats.parse_metadata(bytes)
+    let meta_check = prov_formats.build_metadata_check_result(opts.scan_id, metadata, 0u64)
+
+    let checks: Vec<prov_types.CheckResult> = []
+    let c2pa_opt: Option<prov_types.C2paReport> = match opts.mode {
+        .FastLocalNoC2pa => {
+            checks.push(move meta_check)
+            .None
+        }
+        .FullWithC2pa | .FullWithDeepForensics => {
+            let snap = match opts.trust_snapshot {
+                .Some(s) => s.clone()
+                .None => trust_snapshot_from_pem(trust_pem_bytes, "local-pem")
+            }
+            let (c2pa_rep, c2pa_chk) = prov_c2pa.check_c2pa_with_snapshot(
+                opts.scan_id,
+                bytes,
+                trust_pem_bytes,
+                snap,
+            )
+            checks.push(move c2pa_chk)
+            checks.push(move meta_check)
+            .Some(move c2pa_rep)
+        }
+    }
+
+    let forensic_context = prov_formats.inspect_forensic_context(
+        bytes,
+        image_info,
+        metadata,
+        c2pa_opt,
+    )
+    let container_structure = prov_formats.inspect_container_structure(bytes)
+    let jpeg_fingerprint = prov_formats.inspect_jpeg_fingerprint(bytes)
+    let exif_thumbnail = prov_forensics.analyze_exif_thumbnail(bytes)
+
+    let run_deep = opts.mode == .FullWithDeepForensics
+    let phash_opt: Option<prov_types.PerceptualHashes> = if run_deep || opts.include_perceptual_hashes {
+        prov_forensics.compute_perceptual_hashes(bytes)
+    } else {
+        .None
+    }
+    let watermark_opt: Option<prov_types.WatermarkReport> = if run_deep {
+        .Some(prov_forensics.detect_watermarks(bytes))
+    } else {
+        .None
+    }
+    let pixel_opt: Option<prov_types.PixelForensicsReport> = if run_deep {
+        .Some(prov_forensics.analyze_pixel_forensics(bytes))
+    } else {
+        .None
+    }
+
+    let sensitive_opt: Option<prov_types.SensitiveLocalDetails> = if opts.reveal_sensitive {
+        .Some(prov_forensics.inspect_sensitive_local(bytes))
+    } else if opts.mode == .FastLocalNoC2pa && opts.bench_include_sensitive {
+        let _discard = prov_forensics.inspect_sensitive_local(bytes)
+        .None
+    } else {
+        .None
+    }
+
+    let report = prov_domain.assemble_report(prov_domain.AssembleReportInput {
+        scan_id: opts.scan_id.clone()
+        scanned_at_utc: opts.scanned_at_utc.clone()
+        input_method: opts.input_method.clone()
+        sha256: move sha256
+        image_info: .Some(move image_info)
+        validation_error: .None
+        checks: move checks
+        metadata_summary: .Some(move metadata)
+        forensic_context: .Some(move forensic_context)
+        container_structure: .Some(move container_structure)
+        jpeg_fingerprint: move jpeg_fingerprint
+        c2pa_report: move c2pa_opt
+        exif_thumbnail: .Some(move exif_thumbnail)
+        watermark_report: move watermark_opt
+        perceptual_hashes: move phash_opt
+        pixel_forensics: move pixel_opt
+    })
+
+    .Ok(PipelineResult {
+        report: move report
+        sensitive: move sensitive_opt
+        can_preview: preview_ok
+    })
+}
+
+/// Builds a sanitised error report for batch items that failed container validation.
+pub fn build_error_report(
+    scan_id: str,
+    scanned_at_utc: str,
+    sha256: str,
+    err: prov_types.ValidationError,
+) -> prov_types.FullAnalysisReport {
+    prov_domain.assemble_report(prov_domain.AssembleReportInput {
+        scan_id: scan_id.clone()
+        scanned_at_utc: scanned_at_utc.clone()
+        input_method: "file"
+        sha256: sha256.clone()
+        image_info: .None
+        validation_error: .Some(err.clone())
+        checks: []
+    })
+}
+
+/// Formats the opt-in local-only sensitive metadata block for human-readable CLI output.
+/// Must ONLY be called when the user explicitly passed `--reveal-sensitive` (never in `--json`).
+pub fn format_sensitive_block(sens: prov_types.SensitiveLocalDetails) -> str {
+    let lines: Vec<str> = [
+        ""
+        "--- Sensitive Local Details (opt-in reveal; never included in --json) ---"
+    ]
+
+    let has_any = false
+    if sens.gps is .Some(g) {
+        has_any = true
+        let dec = prov_forensics.format_gps_decimal(g)
+        let dms = prov_forensics.format_gps_dms(g)
+        lines.push("GPS (${g.source}): $dec ($dms)")
+        if g.altitude_m is .Some(alt) {
+            let alt_s = std.text.fmt_f64_fixed(alt, 1u64)
+            lines.push("GPS Altitude: ${alt_s} m")
+        }
+    }
+
+    if !sens.prompts.is_empty() {
+        has_any = true
+        lines.push("Prompts / Parameters (${sens.prompts.len()}):")
+        for p in sens.prompts {
+            lines.push("  - [${p.source}] ${p.label}: ${p.text}")
+        }
+    }
+
+    if !sens.personal_fields.is_empty() {
+        has_any = true
+        lines.push("Personal / Device Fields (${sens.personal_fields.len()}):")
+        for pf in sens.personal_fields {
+            lines.push("  - ${pf.field_path}: ${pf.value}")
+        }
+    }
+
+    if !has_any {
+        lines.push("No hidden GPS coordinates, prompts, or personal/device PII fields were found.")
+    }
+
+    "${std.text.join(lines, "\n")}\n"
+}

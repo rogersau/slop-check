@@ -1,0 +1,287 @@
+namespace prov_web
+
+// Local inspection orchestration, sample allowlist, trust store loading, and runtime state.
+// Immutable original received bytes are borrowed read-only by every analyzer.
+
+@derive(Eq, Show)
+pub struct InspectOptions {
+    pub deep_forensics: bool = false
+    pub reveal_sensitive: bool = false
+    pub input_method: str = "file"
+}
+
+pub struct InspectionBundle {
+    pub report: prov_types.FullAnalysisReport
+    pub plain: prov_domain.PlainExplanation
+    pub chat_summary: str
+    pub recorded_history: Option<prov_domain.RecordedHistory> = .None
+    pub preview_url: Option<html.Url> = .None
+    pub can_preview: bool = false
+    pub deep_forensics_ran: bool = false
+    pub sensitive_details: Option<prov_types.SensitiveLocalDetails> = .None
+}
+
+pub struct CompareBundle {
+    pub left: prov_types.FullAnalysisReport
+    pub right: prov_types.FullAnalysisReport
+    pub compare: prov_types.CompareReport
+    pub pixel_diff: Option<prov_forensics.PixelDiffReport> = .None
+}
+
+/// Immutable server configuration & preloaded trust store shared by `ProvWebApp`.
+pub struct WebState {
+    pub trust_pem_bytes: Vec<u8> = []
+    pub trust_snapshot: prov_types.C2paTrustSnapshot = prov_types.C2paTrustSnapshot {}
+    pub examples_dir: str = "public/examples"
+    pub max_body_bytes: u64 = prov_types.MAX_MULTIPART_BODY_BYTES
+    pub allowed_origins: Vec<str> = []
+    pub trust_proxy_headers: bool = false
+}
+
+/// Mutable per-server runtime state guarded by `std.sync.Shared<std.sync.Mutex<WebRuntimeState>>`.
+pub struct WebRuntimeState {
+    pub limiter: Option<ratelimit.KeyedLimiter<str>>
+    pub scan_counter: u64
+}
+
+pub fn create_runtime_store() -> std.sync.Shared<std.sync.Mutex<WebRuntimeState>> {
+    let cfg = ratelimit.KeyedConfig {
+        rate: ratelimit.Rate.per_minute(5u64)
+        burst: 5u64
+        max_keys: 4096u64
+    }
+    let lim_opt: Option<ratelimit.KeyedLimiter<str>> = try {
+        let lim = ratelimit.KeyedLimiter.new<str>(cfg)?
+        Option.Some(move lim)
+    } catch {
+        ratelimit.Error.InvalidConfig | ratelimit.Error.KeyLimitReached => Option.None
+    }
+    std.sync.Shared.new_mutex<WebRuntimeState>(WebRuntimeState {
+        limiter: move lim_opt
+        scan_counter: 0u64
+    })
+}
+
+/// Loads `WebState` from a `WebConfig`, reading the C2PA trust PEM snapshot from disk.
+/// Fails closed if `config.trust_pem_path` is missing, unreadable, or contains 0 valid PEM certs.
+pub fn load_web_state(config: WebConfig) -> Result<WebState, str> needs { std.sys.Fs } {
+    let pem_bytes: Vec<u8> = try {
+        std.sys.Fs.read(config.trust_pem_path)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            return .Err("failed to read C2PA trust store at '$path' ($kind)")
+        }
+    }
+    let cert_count = prov_c2pa.parse_pem_certificate_count(pem_bytes.view_of())
+    if cert_count == 0u32 {
+        return .Err("C2PA trust store '${config.trust_pem_path}' contains 0 valid PEM certificates")
+    }
+    let pem_sha = prov_formats.sha256_hex(pem_bytes.view_of())
+    let is_bundled_prod = pem_sha == prov_types.TRUST_SNAPSHOT_SHA256
+        && cert_count == prov_types.TRUST_SNAPSHOT_CERT_COUNT
+    let snapshot = prov_types.C2paTrustSnapshot {
+        source: if is_bundled_prod { prov_types.TRUST_SNAPSHOT_SOURCE } else { config.trust_pem_path.clone() }
+        retrieved_at: if is_bundled_prod { prov_types.TRUST_SNAPSHOT_DATE } else { "custom" }
+        sha256: move pem_sha
+        certificate_count: cert_count
+    }
+    .Ok(WebState {
+        trust_pem_bytes: move pem_bytes
+        trust_snapshot: move snapshot
+        examples_dir: config.examples_dir.clone()
+        max_body_bytes: config.max_body_bytes
+        allowed_origins: []
+        trust_proxy_headers: false
+    })
+}
+
+/// Strict 4-file allowlist for `GET /sample?name=...`.
+/// Rejects path traversal (`../`), slashes, URL tricks, and unknown filenames.
+pub fn resolve_sample_filename(raw_name: str) -> Option<str> {
+    let name = raw_name.trim()
+    if name == "signed-photo.jpg" {
+        return .Some("signed-photo.jpg")
+    }
+    if name == "ai-metadata.webp" {
+        return .Some("ai-metadata.webp")
+    }
+    if name == "unmarked-ai.webp" {
+        return .Some("unmarked-ai.webp")
+    }
+    if name == "unmarked-photo.png" {
+        return .Some("unmarked-photo.png")
+    }
+    .None
+}
+
+/// Formats the current wall clock instant as RFC 3339 / ISO 8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn current_utc_iso() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = std.time.utc(ts)
+    std.time.format_datetime_utc(dt)
+}
+
+/// Generates a bounded scan ID (`^[A-Za-z0-9-]{1,64}$`) from the atomic runtime counter.
+pub fn next_scan_id(store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>) -> str {
+    let seq = std.sync.Shared.with_mutex<WebRuntimeState, u64>(store, |mut st: WebRuntimeState| -> u64 {
+        st.scan_counter = st.scan_counter + 1u64
+        st.scan_counter
+    })
+    "scan-$seq"
+}
+
+/// Runs the complete local zero-egress inspection pipeline over exact immutable received bytes.
+pub fn run_local_inspection(
+    bytes: [u8],
+    opts: InspectOptions,
+    trust_pem: [u8],
+    trust_snapshot: prov_types.C2paTrustSnapshot,
+    scan_id: str,
+    scanned_at_utc: str,
+) -> Result<InspectionBundle, prov_types.ValidationError> {
+    // 1. Authoritative magic-byte & dimension validation before anything else.
+    let info = prov_formats.validate_image_bytes(bytes)?
+
+    // 2. Local offline C2PA Content Credentials verification (zero network egress).
+    let (c2pa_report, c2pa_check) = prov_c2pa.check_c2pa_with_snapshot(
+        scan_id,
+        bytes,
+        trust_pem,
+        trust_snapshot,
+    )
+
+    // 3. Container format, metadata, forensic context, segment tree, and JPEG fingerprint.
+    let fmt = prov_formats.analyze_formats(bytes, .Some(c2pa_report.clone()))?
+    let meta_check = prov_formats.build_metadata_check_result(scan_id, fmt.metadata, 0u64)
+
+    // 4. Pure local forensics on exact immutable bytes (preview/rasters stay isolated inside forensics).
+    let exif_thumb = prov_forensics.analyze_exif_thumbnail(bytes)
+    let phashes = prov_forensics.compute_perceptual_hashes(bytes)
+    let watermarks = prov_forensics.detect_watermarks(bytes)
+
+    let pixel_opt: Option<prov_types.PixelForensicsReport> = if opts.deep_forensics {
+        .Some(prov_forensics.analyze_pixel_forensics(bytes))
+    } else {
+        .None
+    }
+
+    let checks: Vec<prov_types.CheckResult> = [
+        move c2pa_check
+        move meta_check
+    ]
+
+    // 5. Assemble sanitised FullAnalysisReport (NEVER includes SensitiveLocalDetails).
+    let report = prov_domain.assemble_report(prov_domain.AssembleReportInput {
+        scan_id: scan_id.clone()
+        scanned_at_utc: scanned_at_utc.clone()
+        input_method: opts.input_method.clone()
+        sha256: fmt.sha256.clone()
+        image_info: .Some(fmt.image_info.clone())
+        validation_error: .None
+        checks: move checks
+        metadata_summary: .Some(fmt.metadata.clone())
+        forensic_context: .Some(fmt.forensic_context.clone())
+        container_structure: .Some(fmt.container_structure.clone())
+        jpeg_fingerprint: fmt.jpeg_fingerprint.clone()
+        c2pa_report: .Some(c2pa_report.clone())
+        exif_thumbnail: .Some(move exif_thumb)
+        watermark_report: .Some(move watermarks)
+        perceptual_hashes: move phashes
+        pixel_forensics: move pixel_opt
+    })
+
+    // 6. Plain-language explanation, chat summary, and recorded C2PA history.
+    let can_scrub = info.format != .Avif
+    let plain_in = prov_domain.PlainExplanationInput {
+        headline: report.headline.clone()
+        fusion: .Some(report.signal_fusion.clone())
+        forensics: report.forensic_context.clone()
+        privacy: .Some(report.privacy_summary.clone())
+        can_scrub_metadata: can_scrub
+        input_method: opts.input_method.clone()
+        scanned_at_utc: .Some(scanned_at_utc.clone())
+    }
+    let plain = prov_domain.build_plain_explanation(plain_in)
+    let chat_summary = prov_domain.build_chat_summary(prov_domain.PlainExplanationInput {
+        headline: report.headline.clone()
+        fusion: .Some(report.signal_fusion.clone())
+        forensics: report.forensic_context.clone()
+        privacy: .Some(report.privacy_summary.clone())
+        can_scrub_metadata: can_scrub
+        input_method: opts.input_method.clone()
+        scanned_at_utc: .Some(scanned_at_utc.clone())
+    })
+    let recorded_history = prov_domain.derive_recorded_history(c2pa_report)
+
+    // 7. Safe data: preview ONLY when `can_preview(info)` holds (<= 16 MP).
+    let preview_ok = prov_formats.can_preview(info)
+    let preview_url: Option<html.Url> = if preview_ok {
+        try {
+            Option.Some(html.Url.from_data(info.mime, bytes)?)
+        } catch {
+            html.Error.InvalidMediaType { .. }
+            | html.Error.UnsafeUrl { .. }
+            | html.Error.DisallowedHole { .. }
+            | html.Error.InvalidTag { .. }
+            | html.Error.InvalidAttr { .. }
+            | html.Error.InvalidCss { .. }
+            | html.Error.MalformedTemplate { .. } => Option.None
+        }
+    } else {
+        .None
+    }
+
+    // 8. Opt-in Local-Only sensitive details (GPS, full prompts, PII).
+    // NEVER invoked unless user explicitly checked reveal; NEVER packed into `report`!
+    let sensitive_details: Option<prov_types.SensitiveLocalDetails> = if opts.reveal_sensitive {
+        .Some(prov_forensics.inspect_sensitive_local(bytes))
+    } else {
+        .None
+    }
+
+    .Ok(InspectionBundle {
+        report: move report
+        plain: move plain
+        chat_summary: move chat_summary
+        recorded_history: move recorded_history
+        preview_url: move preview_url
+        can_preview: preview_ok
+        deep_forensics_ran: opts.deep_forensics
+        sensitive_details: move sensitive_details
+    })
+}
+
+/// Runs local inspection on two image byte buffers plus aligned pixel diff and domain comparison.
+pub fn run_local_compare(
+    bytes_a: [u8],
+    bytes_b: [u8],
+    trust_pem: [u8],
+    trust_snapshot: prov_types.C2paTrustSnapshot,
+    scan_id_a: str,
+    scan_id_b: str,
+    scanned_at_utc: str,
+) -> Result<CompareBundle, prov_types.ValidationError> {
+    let opts = InspectOptions {
+        deep_forensics: false
+        reveal_sensitive: false
+        input_method: "compare"
+    }
+    let a = run_local_inspection(bytes_a, opts, trust_pem, trust_snapshot, scan_id_a, scanned_at_utc)?
+    let b = run_local_inspection(bytes_b, opts, trust_pem, trust_snapshot, scan_id_b, scanned_at_utc)?
+    let pd_opt = prov_forensics.diff_images(bytes_a, bytes_b)
+    let pd_input: Option<prov_domain.PixelDiffInput> = match pd_opt {
+        .Some(pd) => .Some(prov_domain.PixelDiffInput {
+            mean_abs_diff: pd.mean_delta
+            max_abs_diff: pd.max_delta.to_f64()
+            changed_pixel_ratio: pd.changed_pixels_pct / 100.0
+        })
+        .None => .None
+    }
+    let cmp = prov_domain.compare_reports(a.report, b.report, pd_input)
+    .Ok(CompareBundle {
+        left: move a.report
+        right: move b.report
+        compare: move cmp
+        pixel_diff: move pd_opt
+    })
+}
