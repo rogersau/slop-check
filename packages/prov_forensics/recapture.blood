@@ -1,0 +1,1839 @@
+namespace prov_forensics
+
+// Pure, dependency-free Multi-Patch Print / Screen Recapture Forensics &
+// Lightweight Edge/Hough Automatic Poster Quadrilateral Detector.
+//
+// Inspects up to 5 unscaled native-resolution patches (center + 4 quadrants,
+// or within a supplied poster quad ROI) for:
+//   1. Angled CMYK halftone screen / rosette periodicity in 2D FFT (Y, Cb, Cr)
+//      with JPEG 8x8/16x16 harmonic suppression & 1D ridge suppression.
+//   2. Camera-vs-halftone moire chroma beat & excess peaks + 75%-trimmed
+//      isotropic Laplacian chroma-to-luma ripple.
+//   3. Ink-on-paper tonal compression (p02 black floor, p98 highlight ceiling)
+//      and 10x10 planar room-illumination gradient + R^2 fit.
+//   4. Screen-vs-print distinction (axis-aligned grid + blue/green subpixel ratio).
+//   5. Edge/Hough `detect_poster_quad` with corner-termination, sheet-contrast,
+//      and weighted PCA sub-pixel edge refinement.
+
+priv const REC_TRUNCATED_RMS_75_FACTOR: f64 = 1.663
+priv const REC_MIN_PATCH_SIZE: u64 = 64u64
+priv const REC_PEAK_PROMINENCE_MIN: f64 = 4.5
+priv const REC_INV_SQRT20: f64 = 0.22360679774997896
+
+@derive(std.Json, Show)
+pub struct RecaptureIndicator {
+    pub id: str
+    pub label: str
+    pub status: str
+    pub score: f64
+    pub summary: str
+}
+
+@derive(std.Json, Show)
+pub struct RecapturePatchSummary {
+    pub name: str
+    pub x: u32
+    pub y: u32
+    pub size: u32
+    pub active: bool
+    pub luma_distinct_angles: u32 = 0u32
+    pub chroma_distinct_angles: u32 = 0u32
+    pub rosette_second_axis_ratio: f64 = 1.0
+    pub chroma_peak_ratio: f64 = 1.0
+    pub axial_grid_ratio: f64 = 1.0
+    pub jpeg_axial_ratio: f64 = 1.0
+    pub dominant_frequency: f64 = 0.0
+}
+
+@derive(std.Json, Copy, Show)
+pub struct HalftoneMetrics {
+    pub rosette_score: f64 = 0.0
+    pub luma_peak_ratio: f64 = 1.0
+    pub chroma_peak_ratio: f64 = 1.0
+    pub max_distinct_angles: u32 = 0u32
+    pub patches_with_rosette: u32 = 0u32
+    pub chroma_luma_angle_offset_deg: f64 = 0.0
+    pub frequency_consistency: f64 = 0.0
+    pub jpeg_axial_suppression_ratio: f64 = 1.0
+}
+
+@derive(std.Json, Copy, Show)
+pub struct MoireMetrics {
+    pub score: f64 = 0.0
+    pub chroma_beat_peak_ratio: f64 = 1.0
+    pub chroma_to_luma_ripple: f64 = 0.0
+    pub chroma_excess_peak_ratio: f64 = 1.0
+}
+
+@derive(std.Json, Copy, Show)
+pub struct TonalIlluminationMetrics {
+    pub score: f64 = 0.0
+    pub black_floor_p02: f64 = 0.0
+    pub highlight_ceiling_p98: f64 = 255.0
+    pub dynamic_range: f64 = 255.0
+    pub clipped_black_fraction: f64 = 0.0
+    pub clipped_white_fraction: f64 = 0.0
+    pub planar_gradient_span: f64 = 0.0
+    pub planar_fit_r2: f64 = 0.0
+}
+
+@derive(std.Json, Show)
+pub struct ScreenVsPrintMetrics {
+    pub screen_score: f64 = 0.0
+    pub print_score: f64 = 0.0
+    pub axial_grid_peak_ratio: f64 = 1.0
+    pub blue_subpixel_ratio: f64 = 0.0
+    pub classification: str = "none"
+}
+
+@derive(std.Json, Show)
+pub struct RecaptureDetailedReport {
+    pub likelihood_tier: str = "none"
+    pub surface_classification: str = "none"
+    pub screen_vs_print_note: str = ""
+    pub summary: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub patch_size: u32 = 0u32
+    pub active_patches: u32 = 0u32
+    pub halftone: HalftoneMetrics = HalftoneMetrics {}
+    pub moire: MoireMetrics = MoireMetrics {}
+    pub tonal_illumination: TonalIlluminationMetrics = TonalIlluminationMetrics {}
+    pub screen_vs_print: ScreenVsPrintMetrics = ScreenVsPrintMetrics {}
+    pub patches: Vec<RecapturePatchSummary> = []
+    pub indicators: Vec<RecaptureIndicator> = []
+    pub limitations: Vec<str> = []
+}
+
+@derive(std.Json, Show)
+pub struct PosterQuadDetection {
+    pub detected: bool
+    pub quad: PosterQuad
+    pub confidence: f64 = 0.0
+    pub area_fraction: f64 = 1.0
+    pub side_support: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    pub fallback_reason: Option<str> = .None
+}
+
+@derive(Copy)
+pub struct DetectPosterQuadOptions {
+    pub max_working_edge: u32 = 240u32
+    pub min_area_fraction: f64 = 0.12
+    pub max_area_fraction: f64 = 0.93
+    pub min_confidence: f64 = 0.56
+}
+
+priv fn angular_diff_mod180(a_deg: f64, b_deg: f64) -> f64 {
+    let diff = std.f64.rem_euclid(std.f64.abs(a_deg - b_deg), 180.0)
+    if diff > 90.0 { 180.0 - diff } else { diff }
+}
+
+priv fn rec_is_near_jpeg_harmonic(coord: i64, n: u64, period: f64) -> bool {
+    let nf = n.to_f64()
+    let scaled = (coord.to_f64() / nf) * period
+    let nearest = std.f64.round(scaled)
+    if std.f64.abs(nearest) < 0.5 { return false }
+    let bin_tol = ((if n >= 256u64 { 2.0 } else { 1.5 }) * period) / nf
+    std.f64.abs(scaled - nearest) <= bin_tol
+}
+
+@derive(Copy)
+priv struct RecSpectralPeak {
+    kx: i64
+    ky: i64
+    freq: f64
+    angle_deg: f64
+    amp_ratio: f64
+    is_jpeg_grid: bool
+}
+
+@derive(Copy)
+priv struct AngleCluster {
+    angle_deg: f64
+    max_ratio: f64
+    freq: f64
+}
+
+priv struct ChannelSpectrumStats {
+    off_axis_peaks: Vec<RecSpectralPeak>
+    axial_non_jpeg_max: f64
+    jpeg_axial_max: f64
+    distinct_angles: u32
+    second_axis_ratio: f64
+    dominant_angles: Vec<f64>
+    max_peak_ratio: f64
+    power_shifted: Vec<f64>
+}
+
+priv fn sort_rec_peaks_desc(mut peaks: Vec<RecSpectralPeak>) {
+    for i in 1u64..peaks.len() {
+        let key = peaks[i]
+        let j = i
+        while j > 0u64 && peaks[j - 1u64].amp_ratio < key.amp_ratio {
+            peaks[j] = peaks[j - 1u64]
+            j = j - 1u64
+        }
+        peaks[j] = key
+    }
+}
+
+priv fn merge_angle_peaks(mut cls: Vec<AngleCluster>, peaks: [RecSpectralPeak], replace_angle: bool) {
+    for pk in peaks {
+        let merged = for i in 0u64..cls.len() {
+            if angular_diff_mod180(cls[i].angle_deg, pk.angle_deg) <= 10.0 {
+                if pk.amp_ratio > cls[i].max_ratio {
+                    if replace_angle {
+                        cls[i] = AngleCluster { angle_deg: pk.angle_deg, max_ratio: pk.amp_ratio, freq: pk.freq }
+                    } else {
+                        cls[i].max_ratio = pk.amp_ratio
+                    }
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !merged {
+            cls.push(AngleCluster { angle_deg: pk.angle_deg, max_ratio: pk.amp_ratio, freq: pk.freq })
+        }
+    }
+}
+
+priv fn sort_angle_clusters_desc(mut cls: Vec<AngleCluster>) {
+    for i in 1u64..cls.len() {
+        let key = cls[i]
+        let j = i
+        while j > 0u64 && cls[j - 1u64].max_ratio < key.max_ratio {
+            cls[j] = cls[j - 1u64]
+            j = j - 1u64
+        }
+        cls[j] = key
+    }
+}
+
+priv fn analyze_rec_channel_spectrum(
+    channel: [f64],
+    plan: view FftPlan,
+    win: [f64],
+    is_chroma: bool,
+    min_amp_levels: f64,
+) -> ChannelSpectrumStats {
+    let n = plan.n
+    let total = n * n
+    let half = n >> 1u64
+    let mask = n - 1u64
+
+    let sum = 0.0
+    for i in 0u64..total { sum = sum + channel[i] }
+    let mean = sum / total.to_f64()
+
+    let re: Vec<f64> = Vec.with_capacity(total)
+    let im: Vec<f64> = Vec.filled(total, 0.0)
+    let sum_sq = 0.0
+    for y in 0u64..n {
+        let wy = win[y]
+        let roff = y * n
+        for x in 0u64..n {
+            let c = channel[roff + x] - mean
+            sum_sq = sum_sq + c * c
+            re.push(c * wy * win[x])
+        }
+    }
+    let variance = sum_sq / total.to_f64()
+    let power_shifted: Vec<f64> = Vec.filled(total, 0.0)
+    if variance < 0.25 {
+        return ChannelSpectrumStats {
+            off_axis_peaks: []
+            axial_non_jpeg_max: 1.0
+            jpeg_axial_max: 1.0
+            distinct_angles: 0u32
+            second_axis_ratio: 1.0
+            dominant_angles: []
+            max_peak_ratio: 1.0
+            power_shifted: move power_shifted
+        }
+    }
+
+    let sc_re: Vec<f64> = Vec.filled(total, 0.0)
+    let sc_im: Vec<f64> = Vec.filled(total, 0.0)
+    fft2d_with_plan(mut re, mut im, plan, false, mut sc_re, mut sc_im)
+
+    let buckets: Vec<Vec<f64>> = Vec.with_capacity(half)
+    for _ in 0u64..half { buckets.push([]) }
+
+    for v in 0u64..n {
+        let sy = (v + half) & mask
+        let ky = sy.to_i64() - half.to_i64()
+        let srow = v * n
+        let drow = sy * n
+        for u in 0u64..n {
+            let sx = (u + half) & mask
+            let kx = sx.to_i64() - half.to_i64()
+            let rv = re[srow + u]
+            let iv = im[srow + u]
+            let pwr = rv * rv + iv * iv
+            power_shifted[drow + sx] = pwr
+            let r = std.f64.round(std.f64.hypot(kx.to_f64(), ky.to_f64())).to_u64()
+            if r < half { buckets[r].push(pwr) }
+        }
+    }
+
+    let min_rad_freq = if is_chroma { 0.04 } else { 0.055 }
+    let min_rad = std.num.max<u64>(if is_chroma { 6u64 } else { 8u64 }, std.f64.round(n.to_f64() * min_rad_freq).to_u64())
+    let max_rad = std.f64.round(n.to_f64() * 0.46)
+    let radial_med: Vec<f64> = Vec.filled(half, 0.0)
+    let ring_meds: Vec<f64> = []
+    for r in 0u64..half {
+        let b = std.Vec.take(mut buckets, r) ?? []
+        if !b.is_empty() {
+            sort_f64_vec(mut b)
+            let med = b[b.len() >> 1u64]
+            radial_med[r] = med
+            if r >= min_rad { ring_meds.push(med) }
+        }
+    }
+    sort_f64_vec(mut ring_meds)
+    let global_ring_med = if !ring_meds.is_empty() { ring_meds[ring_meds.len() >> 1u64] } else { 0.0 }
+
+    let min_sig_amp = min_amp_levels * (total.to_f64() / 8.0)
+    let min_pwr_floor = min_sig_amp * min_sig_amp
+    let step = if n >= 256u64 { 4u64 } else { 3u64 }
+    let axial_tol = std.num.max<i64>(2i64, std.f64.round(n.to_f64() * 0.012).to_i64())
+
+    let raw_peaks: Vec<RecSpectralPeak> = []
+    let jpeg_axial_max = 1.0
+    let axial_non_jpeg_max = 1.0
+
+    for sy in 0u64..n {
+        let ky = sy.to_i64() - half.to_i64()
+        if ky < 0i64 { continue }
+        let roff = sy * n
+        let y_up = (sy + n - step) & mask
+        let y_dn = (sy + step) & mask
+        let r_up = y_up * n
+        let r_dn = y_dn * n
+
+        for sx in 0u64..n {
+            let kx = sx.to_i64() - half.to_i64()
+            if ky == 0i64 && kx <= 0i64 { continue }
+            let rad = std.f64.hypot(kx.to_f64(), ky.to_f64())
+            if rad < min_rad.to_f64() || rad > max_rad { continue }
+            let pwr = power_shifted[roff + sx]
+            if pwr <= min_pwr_floor { continue }
+
+            let is_max = true
+            for dy_u in 0u64..3u64 {
+                if !is_max { break }
+                let dy = dy_u.to_i64() - 1i64
+                let ny = (((sy.to_i64() + dy + n.to_i64()).to_u64()) & mask) * n
+                for dx_u in 0u64..3u64 {
+                    let dx = dx_u.to_i64() - 1i64
+                    if dx == 0i64 && dy == 0i64 { continue }
+                    let nx = ((sx.to_i64() + dx + n.to_i64()).to_u64()) & mask
+                    if power_shifted[ny + nx] > pwr {
+                        is_max = false
+                        break
+                    }
+                }
+            }
+            if !is_max { continue }
+
+            let x_lt = (sx + n - step) & mask
+            let x_rt = (sx + step) & mask
+            let r_h = std.f64.min(power_shifted[roff + x_lt], power_shifted[roff + x_rt])
+            let r_v = std.f64.min(power_shifted[r_up + sx], power_shifted[r_dn + sx])
+            let r_d1 = std.f64.min(power_shifted[r_up + x_lt], power_shifted[r_dn + x_rt])
+            let r_d2 = std.f64.min(power_shifted[r_up + x_rt], power_shifted[r_dn + x_lt])
+            let ridge_bg = std.f64.max(std.f64.max(r_h, r_v), std.f64.max(r_d1, r_d2))
+            let rad_idx = std.num.min<u64>(half - 1u64, std.f64.round(rad).to_u64())
+            let bg = std.f64.max(std.f64.max(radial_med[rad_idx], ridge_bg), std.f64.max(global_ring_med * 0.25, min_pwr_floor))
+            let amp_ratio = std.f64.sqrt(pwr / bg)
+            if amp_ratio < REC_PEAK_PROMINENCE_MIN { continue }
+
+            let is_ax_x = ky <= axial_tol && ky >= -axial_tol
+            let is_ax_y = kx <= axial_tol && kx >= -axial_tol
+            let is_axial = is_ax_x || is_ax_y
+            let near_jx = rec_is_near_jpeg_harmonic(kx, n, 8.0) || (is_chroma && rec_is_near_jpeg_harmonic(kx, n, 16.0))
+            let near_jy = rec_is_near_jpeg_harmonic(ky, n, 8.0) || (is_chroma && rec_is_near_jpeg_harmonic(ky, n, 16.0))
+            let is_jgrid = (is_ax_x && near_jx) || (is_ax_y && near_jy) || (!is_axial && near_jx && near_jy)
+
+            if is_axial {
+                if is_jgrid {
+                    if amp_ratio > jpeg_axial_max { jpeg_axial_max = amp_ratio }
+                } else if amp_ratio > axial_non_jpeg_max {
+                    axial_non_jpeg_max = amp_ratio
+                }
+                continue
+            }
+
+            let ang = std.f64.rem_euclid((std.f64.atan2(ky.to_f64(), kx.to_f64()) * 180.0) / std.f64.PI, 180.0)
+            raw_peaks.push(RecSpectralPeak {
+                kx
+                ky
+                freq: rad / n.to_f64()
+                angle_deg: ang
+                amp_ratio
+                is_jpeg_grid: is_jgrid
+            })
+        }
+    }
+
+    let off_peaks: Vec<RecSpectralPeak> = []
+    for pk in raw_peaks {
+        if !pk.is_jpeg_grid || jpeg_axial_max < pk.amp_ratio * 0.72 {
+            off_peaks.push(pk)
+        }
+    }
+    sort_rec_peaks_desc(mut off_peaks)
+
+    let clusters: Vec<AngleCluster> = []
+    merge_angle_peaks(mut clusters, off_peaks.view_of(), true)
+    sort_angle_clusters_desc(mut clusters)
+
+    let dom_angs: Vec<f64> = []
+    let lim = std.num.min<u64>(4u64, clusters.len())
+    for i in 0u64..lim { dom_angs.push(clusters[i].angle_deg) }
+
+    ChannelSpectrumStats {
+        off_axis_peaks: move off_peaks
+        axial_non_jpeg_max
+        jpeg_axial_max
+        distinct_angles: clusters.len().to_u32()
+        second_axis_ratio: if clusters.len() >= 2u64 { clusters[1u64].max_ratio } else { 1.0 }
+        dominant_angles: move dom_angs
+        max_peak_ratio: if !clusters.is_empty() { clusters[0u64].max_ratio } else { 1.0 }
+        power_shifted: move power_shifted
+    }
+}
+
+priv fn compute_trimmed_laplacian_rms(plane: [f64], n: u64) -> f64 {
+    if n < 3u64 { return 0.0 }
+    let interior = (n - 2u64) * (n - 2u64)
+    let counts: Vec<u32> = Vec.filled(512u64, 0u32)
+    let sum_sq_bins: Vec<f64> = Vec.filled(512u64, 0.0)
+
+    for y in 1u64..(n - 1u64) {
+        let rp = (y - 1u64) * n
+        let rc = y * n
+        let rn = (y + 1u64) * n
+        for x in 1u64..(n - 1u64) {
+            let idx = rc + x
+            let res = (4.0 * plane[idx] - plane[rp + x] - plane[rn + x] - plane[rc + x - 1u64] - plane[rc + x + 1u64]) * REC_INV_SQRT20
+            let bin = std.num.min<u64>(511u64, std.f64.floor(std.f64.abs(res) * 4.0).to_u64())
+            counts[bin] = counts[bin] + 1u32
+            sum_sq_bins[bin] = sum_sq_bins[bin] + res * res
+        }
+    }
+
+    let target = std.num.max<u64>(1u64, (interior * 3u64) / 4u64)
+    let kept: u64 = 0u64
+    let acc = 0.0
+    for b in 0u64..512u64 {
+        if kept >= target { break }
+        let c = counts[b].to_u64()
+        if c == 0u64 { continue }
+        let take = std.num.min<u64>(c, target - kept)
+        acc = acc + sum_sq_bins[b] * (take.to_f64() / c.to_f64())
+        kept = kept + take
+    }
+    if kept > 0u64 { std.f64.sqrt(acc / kept.to_f64()) * REC_TRUNCATED_RMS_75_FACTOR } else { 0.0 }
+}
+
+priv fn point_in_quad_convex(x: f64, y: f64, quad: PosterQuad) -> bool {
+    let sign = 0i32
+    for i in 0u64..4u64 {
+        let a = quad.at(i)
+        let b = quad.at((i + 1u64) & 3u64)
+        let c = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+        if std.f64.abs(c) < 0.000000001 { continue }
+        let s = if c > 0.0 { 1i32 } else { -1i32 }
+        if sign == 0i32 { sign = s } else if s != sign { return false }
+    }
+    true
+}
+
+priv fn analyze_tonal_and_illumination(
+    img: view image.Image,
+    region_quad: Option<PosterQuad>,
+) -> (TonalIlluminationMetrics, RecaptureIndicator) {
+    let wu = img.w.to_u64()
+    let hu = img.h.to_u64()
+    if img.w < 32u32 || img.h < 32u32 {
+        return (
+            TonalIlluminationMetrics {},
+            RecaptureIndicator {
+                id: "tonal-illumination"
+                label: "Paper ink & lighting profile"
+                status: "inconclusive"
+                score: 0.0
+                summary: "Image is too small (< 32 px) to evaluate tonal floor and planar illumination."
+            },
+        )
+    }
+
+    let x0 = std.f64.floor(wu.to_f64() * 0.15).to_u64()
+    let x1 = std.num.max<u64>(x0 + 1u64, std.f64.floor(wu.to_f64() * 0.85).to_u64())
+    let y0 = std.f64.floor(hu.to_f64() * 0.15).to_u64()
+    let y1 = std.num.max<u64>(y0 + 1u64, std.f64.floor(hu.to_f64() * 0.85).to_u64())
+    let inset_quad: Option<PosterQuad> = .None
+
+    if region_quad is .Some(rq) {
+        let mx = (wu - 1u64).to_f64()
+        let my = (hu - 1u64).to_f64()
+        let qpx = PosterQuad {
+            tl: Point2D { x: clamp_f64(rq.tl.x, 0.0, 1.0) * mx, y: clamp_f64(rq.tl.y, 0.0, 1.0) * my }
+            tr: Point2D { x: clamp_f64(rq.tr.x, 0.0, 1.0) * mx, y: clamp_f64(rq.tr.y, 0.0, 1.0) * my }
+            br: Point2D { x: clamp_f64(rq.br.x, 0.0, 1.0) * mx, y: clamp_f64(rq.br.y, 0.0, 1.0) * my }
+            bl: Point2D { x: clamp_f64(rq.bl.x, 0.0, 1.0) * mx, y: clamp_f64(rq.bl.y, 0.0, 1.0) * my }
+        }
+        let check = validate_poster_quad(qpx)
+        if check.valid && check.area >= 1024.0 {
+            let cx = 0.25 * (qpx.tl.x + qpx.tr.x + qpx.br.x + qpx.bl.x)
+            let cy = 0.25 * (qpx.tl.y + qpx.tr.y + qpx.br.y + qpx.bl.y)
+            let iq = PosterQuad {
+                tl: Point2D { x: cx + (qpx.tl.x - cx) * 0.9, y: cy + (qpx.tl.y - cy) * 0.9 }
+                tr: Point2D { x: cx + (qpx.tr.x - cx) * 0.9, y: cy + (qpx.tr.y - cy) * 0.9 }
+                br: Point2D { x: cx + (qpx.br.x - cx) * 0.9, y: cy + (qpx.br.y - cy) * 0.9 }
+                bl: Point2D { x: cx + (qpx.bl.x - cx) * 0.9, y: cy + (qpx.bl.y - cy) * 0.9 }
+            }
+            let min_qx = std.f64.min(std.f64.min(iq.tl.x, iq.tr.x), std.f64.min(iq.br.x, iq.bl.x))
+            let max_qx = std.f64.max(std.f64.max(iq.tl.x, iq.tr.x), std.f64.max(iq.br.x, iq.bl.x))
+            let min_qy = std.f64.min(std.f64.min(iq.tl.y, iq.tr.y), std.f64.min(iq.br.y, iq.bl.y))
+            let max_qy = std.f64.max(std.f64.max(iq.tl.y, iq.tr.y), std.f64.max(iq.br.y, iq.bl.y))
+            let qx0 = std.f64.floor(std.f64.max(0.0, min_qx)).to_u64()
+            let qx1 = std.num.min<u64>(wu, std.f64.ceil(max_qx).to_u64() + 1u64)
+            let qy0 = std.f64.floor(std.f64.max(0.0, min_qy)).to_u64()
+            let qy1 = std.num.min<u64>(hu, std.f64.ceil(max_qy).to_u64() + 1u64)
+            if qx1 >= qx0 + 24u64 && qy1 >= qy0 + 24u64 {
+                x0 = qx0
+                x1 = qx1
+                y0 = qy0
+                y1 = qy1
+                inset_quad = .Some(iq)
+            }
+        }
+    }
+
+    let roi_w = x1 - x0
+    let roi_h = y1 - y0
+    let stride = std.num.max<u64>(1u64, std.f64.floor(std.f64.sqrt((roi_w * roi_h).to_f64() / 65536.0)).to_u64())
+    let hist: Vec<u32> = Vec.filled(256u64, 0u32)
+    let total_s: u64 = 0u64
+    let clip_blk: u64 = 0u64
+    let clip_wht: u64 = 0u64
+    let data = img.pixels.view_of()
+
+    let y = y0
+    while y < y1 {
+        let roff = y * wu
+        let x = x0
+        while x < x1 {
+            let inside = match inset_quad {
+                .Some(iq) => point_in_quad_convex(x.to_f64(), y.to_f64(), iq)
+                .None => true
+            }
+            if inside {
+                let p = (roff + x) * 4u64
+                let lum = 0.299 * data[p].to_f64() + 0.587 * data[p + 1u64].to_f64() + 0.114 * data[p + 2u64].to_f64()
+                let bin = clamp_byte_f64(lum).to_u64()
+                hist[bin] = hist[bin] + 1u32
+                if bin <= 4u64 { clip_blk = clip_blk + 1u64 }
+                if bin >= 253u64 { clip_wht = clip_wht + 1u64 }
+                total_s = total_s + 1u64
+            }
+            x = x + stride
+        }
+        y = y + stride
+    }
+
+    let p02 = histogram_quantile_u32(hist.view_of(), total_s, 0.02).to_f64()
+    let p98 = histogram_quantile_u32(hist.view_of(), total_s, 0.98).to_f64()
+    let dyn_rng = std.f64.max(0.0, p98 - p02)
+    let cb_frac = if total_s > 0u64 { clip_blk.to_f64() / total_s.to_f64() } else { 0.0 }
+    let cw_frac = if total_s > 0u64 { clip_wht.to_f64() / total_s.to_f64() } else { 0.0 }
+
+    // 10x10 cell 65th-percentile planar illumination fit
+    let grid_n = 10u64
+    let su_vec: Vec<f64> = []
+    let sv_vec: Vec<f64> = []
+    let sl_vec: Vec<f64> = []
+    for gy in 0u64..grid_n {
+        let cy0 = y0 + (gy * roi_h) / grid_n
+        let cy1 = y0 + ((gy + 1u64) * roi_h) / grid_n
+        let sy_s = std.num.max<u64>(1u64, (cy1 - cy0) / 8u64)
+        for gx in 0u64..grid_n {
+            let cx0 = x0 + (gx * roi_w) / grid_n
+            let cx1 = x0 + ((gx + 1u64) * roi_w) / grid_n
+            let sx_s = std.num.max<u64>(1u64, (cx1 - cx0) / 8u64)
+            let cvals: Vec<f64> = []
+            let yy = cy0
+            while yy < cy1 {
+                let roff = yy * wu
+                let xx = cx0
+                while xx < cx1 {
+                    let inside = match inset_quad {
+                        .Some(iq) => point_in_quad_convex(xx.to_f64(), yy.to_f64(), iq)
+                        .None => true
+                    }
+                    if inside {
+                        let p = (roff + xx) * 4u64
+                        cvals.push(0.299 * data[p].to_f64() + 0.587 * data[p + 1u64].to_f64() + 0.114 * data[p + 2u64].to_f64())
+                    }
+                    xx = xx + sx_s
+                }
+                yy = yy + sy_s
+            }
+            if cvals.is_empty() { continue }
+            sort_f64_vec(mut cvals)
+            let qi = std.num.min<u64>(cvals.len() - 1u64, std.f64.floor(cvals.len().to_f64() * 0.65).to_u64())
+            su_vec.push(((gx.to_f64() + 0.5) / grid_n.to_f64()) * 2.0 - 1.0)
+            sv_vec.push(((gy.to_f64() + 0.5) / grid_n.to_f64()) * 2.0 - 1.0)
+            sl_vec.push(cvals[qi])
+        }
+    }
+
+    let grad_span = 0.0
+    let fit_r2 = 0.0
+    if sl_vec.len() >= 9u64 {
+        let sum_l = 0.0
+        let sum_u2 = 0.0
+        let sum_v2 = 0.0
+        let sum_ul = 0.0
+        let sum_vl = 0.0
+        for i in 0u64..sl_vec.len() {
+            let u = su_vec[i]
+            let v = sv_vec[i]
+            let l = sl_vec[i]
+            sum_l = sum_l + l
+            sum_u2 = sum_u2 + u * u
+            sum_v2 = sum_v2 + v * v
+            sum_ul = sum_ul + u * l
+            sum_vl = sum_vl + v * l
+        }
+        let c0 = sum_l / sl_vec.len().to_f64()
+        let cx = if sum_u2 > 0.000001 { sum_ul / sum_u2 } else { 0.0 }
+        let cy = if sum_v2 > 0.000001 { sum_vl / sum_v2 } else { 0.0 }
+        grad_span = 2.0 * std.f64.hypot(cx, cy)
+        let ss_tot = 0.0
+        let ss_res = 0.0
+        for i in 0u64..sl_vec.len() {
+            let pred = c0 + cx * su_vec[i] + cy * sv_vec[i]
+            let dt = sl_vec[i] - c0
+            let dr = sl_vec[i] - pred
+            ss_tot = ss_tot + dt * dt
+            ss_res = ss_res + dr * dr
+        }
+        fit_r2 = if ss_tot > 4.0 { clamp_f64(1.0 - ss_res / ss_tot, 0.0, 1.0) } else { 0.0 }
+    }
+
+    let lifted_blk = if p02 >= 10.0 && p02 <= 44.0 && cb_frac < 0.015 {
+        clamp_f64((p02 - 8.0) / 14.0, 0.0, 1.0) * clamp_f64((48.0 - p02) / 10.0, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let soft_wht = if p98 >= 175.0 && p98 <= 249.0 && cw_frac < 0.04 {
+        clamp_f64((252.0 - p98) / 18.0, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let comp_rng = if dyn_rng >= 110.0 && dyn_rng <= 228.0 {
+        clamp_f64((232.0 - dyn_rng) / 40.0, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let planar_sc = if grad_span >= 10.0 && grad_span <= 90.0 && fit_r2 >= 0.45 {
+        clamp_f64((grad_span - 8.0) / 26.0, 0.0, 1.0)
+            * clamp_f64((95.0 - grad_span) / 20.0, 0.0, 1.0)
+            * clamp_f64((fit_r2 - 0.35) / 0.45, 0.0, 1.0)
+    } else {
+        0.0
+    }
+
+    let score = clamp_f64(0.4 * lifted_blk + 0.25 * soft_wht + 0.15 * comp_rng + 0.2 * planar_sc, 0.0, 1.0)
+    let p02_r = std.f64.round(p02).to_u32()
+    let p98_r = std.f64.round(p98).to_u32()
+    let gs_r = std.f64.round(grad_span).to_u32()
+
+    let (status, summary) = if dyn_rng < 12.0 {
+        ("inconclusive", "Image is nearly flat/uniform — cannot evaluate ink tonal range or lighting.")
+    } else if score >= 0.55 {
+        ("elevated", "Lifted blacks (p02=$p02_r), soft highlights (p98=$p98_r), and planar lighting ramp ($gs_r levels) — consistent with ink on paper.")
+    } else {
+        ("typical", "Broad tonal range (p02=$p02_r to p98=$p98_r) without a clear print-paper tonal floor.")
+    }
+
+    (
+        TonalIlluminationMetrics {
+            score: round_metric(score, 3u32)
+            black_floor_p02: round_metric(p02, 1u32)
+            highlight_ceiling_p98: round_metric(p98, 1u32)
+            dynamic_range: round_metric(dyn_rng, 1u32)
+            clipped_black_fraction: round_metric(cb_frac, 4u32)
+            clipped_white_fraction: round_metric(cw_frac, 4u32)
+            planar_gradient_span: round_metric(grad_span, 2u32)
+            planar_fit_r2: round_metric(fit_r2, 3u32)
+        },
+        RecaptureIndicator {
+            id: "tonal-illumination"
+            label: "Paper ink & lighting profile"
+            status
+            score: round_metric(score, 3u32)
+            summary
+        },
+    )
+}
+
+priv struct PatchSpec {
+    name: str
+    x: u64
+    y: u64
+    size: u64
+}
+
+priv fn place_patch_centered(
+    min_x: u64,
+    max_x: u64,
+    min_y: u64,
+    max_y: u64,
+    roi_w: u64,
+    roi_h: u64,
+    ps: u64,
+    fx: f64,
+    fy: f64,
+) -> (u64, u64) {
+    let cx = min_x.to_f64() + roi_w.to_f64() * fx - ps.to_f64() * 0.5
+    let cy = min_y.to_f64() + roi_h.to_f64() * fy - ps.to_f64() * 0.5
+    let px = clamp_f64(std.f64.round(cx), min_x.to_f64(), (max_x - ps).to_f64()).to_u64()
+    let py = clamp_f64(std.f64.round(cy), min_y.to_f64(), (max_y - ps).to_f64()).to_u64()
+    (px, py)
+}
+
+priv fn build_patch_specs(w: u64, h: u64, region_quad: Option<PosterQuad>) -> (u64, Vec<PatchSpec>) {
+    let min_x = 0u64
+    let max_x = w
+    let min_y = 0u64
+    let max_y = h
+    if region_quad is .Some(rq) {
+        let wf = w.to_f64()
+        let hf = h.to_f64()
+        let qmin_x = std.f64.floor(std.f64.min(std.f64.min(clamp_f64(rq.tl.x, 0.0, 1.0), clamp_f64(rq.tr.x, 0.0, 1.0)), std.f64.min(clamp_f64(rq.br.x, 0.0, 1.0), clamp_f64(rq.bl.x, 0.0, 1.0))) * wf).to_u64()
+        let qmax_x = std.num.min<u64>(w, std.f64.ceil(std.f64.max(std.f64.max(clamp_f64(rq.tl.x, 0.0, 1.0), clamp_f64(rq.tr.x, 0.0, 1.0)), std.f64.max(clamp_f64(rq.br.x, 0.0, 1.0), clamp_f64(rq.bl.x, 0.0, 1.0))) * wf).to_u64())
+        let qmin_y = std.f64.floor(std.f64.min(std.f64.min(clamp_f64(rq.tl.y, 0.0, 1.0), clamp_f64(rq.tr.y, 0.0, 1.0)), std.f64.min(clamp_f64(rq.br.y, 0.0, 1.0), clamp_f64(rq.bl.y, 0.0, 1.0))) * hf).to_u64()
+        let qmax_y = std.num.min<u64>(h, std.f64.ceil(std.f64.max(std.f64.max(clamp_f64(rq.tl.y, 0.0, 1.0), clamp_f64(rq.tr.y, 0.0, 1.0)), std.f64.max(clamp_f64(rq.br.y, 0.0, 1.0), clamp_f64(rq.bl.y, 0.0, 1.0))) * hf).to_u64())
+        if qmax_x >= qmin_x + 128u64 && qmax_y >= qmin_y + 128u64 {
+            min_x = qmin_x
+            max_x = qmax_x
+            min_y = qmin_y
+            max_y = qmax_y
+        }
+    }
+
+    let roi_w = max_x - min_x
+    let roi_h = max_y - min_y
+    let min_side = std.num.min<u64>(roi_w, roi_h)
+    let ps: u64 = if min_side >= 384u64 { 256u64 } else if min_side >= 128u64 { 128u64 } else { REC_MIN_PATCH_SIZE }
+    if min_side < ps { return (ps, []) }
+
+    let (cx0, cy0) = place_patch_centered(min_x, max_x, min_y, max_y, roi_w, roi_h, ps, 0.5, 0.5)
+    if roi_w.to_f64() < ps.to_f64() * 1.4 || roi_h.to_f64() < ps.to_f64() * 1.4 {
+        return (ps, [PatchSpec { name: "center", x: cx0, y: cy0, size: ps }])
+    }
+
+    let (tlx, tly) = place_patch_centered(min_x, max_x, min_y, max_y, roi_w, roi_h, ps, 0.27, 0.27)
+    let (trx, try_) = place_patch_centered(min_x, max_x, min_y, max_y, roi_w, roi_h, ps, 0.73, 0.27)
+    let (blx, bly) = place_patch_centered(min_x, max_x, min_y, max_y, roi_w, roi_h, ps, 0.27, 0.73)
+    let (brx, bry) = place_patch_centered(min_x, max_x, min_y, max_y, roi_w, roi_h, ps, 0.73, 0.73)
+    (
+        ps,
+        [
+            PatchSpec { name: "center", x: cx0, y: cy0, size: ps }
+            PatchSpec { name: "top-left", x: tlx, y: tly, size: ps }
+            PatchSpec { name: "top-right", x: trx, y: try_, size: ps }
+            PatchSpec { name: "bottom-left", x: blx, y: bly, size: ps }
+            PatchSpec { name: "bottom-right", x: brx, y: bry, size: ps }
+        ],
+    )
+}
+
+/// Full multi-patch recapture analyzer (up to 5 patches: center + 4 quadrants, or
+/// inside `region_quad`), measuring distinct CMYK rosette angles, chroma-vs-luma
+/// angle offset, cross-patch frequency consistency, moire chroma beat & excess
+/// peaks, tonal/illumination profile, and screen-vs-print classification.
+pub fn analyze_recapture_detailed(
+    img: view image.Image,
+    region_quad: Option<PosterQuad>,
+) -> RecaptureDetailedReport {
+    let limitations: Vec<str> = [
+        "Recapture forensics checks for physical print/screen surface cues and never proves whether the artwork itself is AI-generated or human-made.",
+        "Fine woven fabrics, meshes, architectural grids, and electronic displays can mimic halftone periodicity; conversely, stochastic inkjet prints, blur, or heavy JPEG compression can lack visible AM halftone dots.",
+    ]
+
+    let wu = img.w.to_u64()
+    let hu = img.h.to_u64()
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < wu * hu * 4u64 {
+        return RecaptureDetailedReport {
+            screen_vs_print_note: "Image pixel buffer could not be analyzed for recapture cues."
+            summary: "Recapture analysis could not run on this buffer."
+            limitations
+        }
+    }
+
+    let (tonal_m, tonal_ind) = analyze_tonal_and_illumination(img, region_quad)
+    let (ps, specs) = build_patch_specs(wu, hu, region_quad)
+
+    let patches: Vec<RecapturePatchSummary> = []
+    let active_patches = 0u32
+    let max_chroma_second = 1.0
+    let max_comb_second = 1.0
+    let max_luma_peak = 1.0
+    let max_chroma_peak = 1.0
+    let max_distinct_angles = 0u32
+    let patches_with_rosette = 0u32
+    let max_chroma_luma_off = 0.0
+    let max_jpeg_axial = 1.0
+
+    let max_chroma_beat = 1.0
+    let max_chroma_excess = 1.0
+    let ripples: Vec<f64> = []
+    let max_axial_grid = 1.0
+    let patches_with_axial = 0u32
+    let blue_ratios: Vec<f64> = []
+    let rosette_freqs: Vec<f64> = []
+
+    if !specs.is_empty() {
+        let plan = make_fft_plan(ps)
+        let win = make_hann_window(ps)
+        let ptotal = ps * ps
+        let half = ps >> 1u64
+        let data = img.pixels.view_of()
+
+        for spec in specs {
+            let yp: Vec<f64> = Vec.with_capacity(ptotal)
+            let cbp: Vec<f64> = Vec.with_capacity(ptotal)
+            let crp: Vec<f64> = Vec.with_capacity(ptotal)
+            let bp: Vec<f64> = Vec.with_capacity(ptotal)
+            let gp: Vec<f64> = Vec.with_capacity(ptotal)
+            let sum_y = 0.0
+            let sum_y2 = 0.0
+
+            for py in 0u64..ps {
+                let srow = (spec.y + py) * wu + spec.x
+                for px in 0u64..ps {
+                    let p = (srow + px) * 4u64
+                    let r = data[p].to_f64()
+                    let g = data[p + 1u64].to_f64()
+                    let b = data[p + 2u64].to_f64()
+                    let yv = 0.299 * r + 0.587 * g + 0.114 * b
+                    yp.push(yv)
+                    cbp.push(-0.168736 * r - 0.331264 * g + 0.5 * b)
+                    crp.push(0.5 * r - 0.418688 * g - 0.081312 * b)
+                    bp.push(b)
+                    gp.push(g)
+                    sum_y = sum_y + yv
+                    sum_y2 = sum_y2 + yv * yv
+                }
+            }
+
+            let mean_y = sum_y / ptotal.to_f64()
+            let var_y = std.f64.max(0.0, sum_y2 / ptotal.to_f64() - mean_y * mean_y)
+            if var_y < 4.0 {
+                patches.push(RecapturePatchSummary {
+                    name: spec.name.clone()
+                    x: spec.x.to_u32()
+                    y: spec.y.to_u32()
+                    size: ps.to_u32()
+                    active: false
+                })
+                continue
+            }
+
+            active_patches = active_patches + 1u32
+            let y_spec = analyze_rec_channel_spectrum(yp.view_of(), plan, win.view_of(), false, 0.3)
+            let cb_spec = analyze_rec_channel_spectrum(cbp.view_of(), plan, win.view_of(), true, 0.22)
+            let cr_spec = analyze_rec_channel_spectrum(crp.view_of(), plan, win.view_of(), true, 0.22)
+
+            // Combine unique orientation clusters across Y, Cb, Cr
+            let comb_cls: Vec<AngleCluster> = []
+            merge_angle_peaks(mut comb_cls, y_spec.off_axis_peaks.view_of(), true)
+            merge_angle_peaks(mut comb_cls, cb_spec.off_axis_peaks.view_of(), true)
+            merge_angle_peaks(mut comb_cls, cr_spec.off_axis_peaks.view_of(), true)
+            sort_angle_clusters_desc(mut comb_cls)
+
+            let ch_cls: Vec<AngleCluster> = []
+            merge_angle_peaks(mut ch_cls, cb_spec.off_axis_peaks.view_of(), false)
+            merge_angle_peaks(mut ch_cls, cr_spec.off_axis_peaks.view_of(), false)
+            sort_angle_clusters_desc(mut ch_cls)
+
+            let comb_dist = comb_cls.len().to_u32()
+            let ch_dist = ch_cls.len().to_u32()
+            let ch_second = if ch_cls.len() >= 2u64 { ch_cls[1u64].max_ratio } else { 1.0 }
+            let comb_second = if comb_cls.len() >= 2u64 { comb_cls[1u64].max_ratio } else { 1.0 }
+            let patch_ch_peak = std.f64.max(cb_spec.max_peak_ratio, cr_spec.max_peak_ratio)
+            let patch_j_ax = std.f64.max(y_spec.jpeg_axial_max, std.f64.max(cb_spec.jpeg_axial_max, cr_spec.jpeg_axial_max))
+            let patch_ax_grid = std.f64.max(y_spec.axial_non_jpeg_max, std.f64.max(cb_spec.axial_non_jpeg_max, cr_spec.axial_non_jpeg_max))
+
+            if ch_second > max_chroma_second { max_chroma_second = ch_second }
+            if comb_second > max_comb_second { max_comb_second = comb_second }
+            if y_spec.max_peak_ratio > max_luma_peak { max_luma_peak = y_spec.max_peak_ratio }
+            if patch_ch_peak > max_chroma_peak { max_chroma_peak = patch_ch_peak }
+            if comb_dist > max_distinct_angles { max_distinct_angles = comb_dist }
+            if patch_j_ax > max_jpeg_axial { max_jpeg_axial = patch_j_ax }
+            if patch_ax_grid > max_axial_grid { max_axial_grid = patch_ax_grid }
+            if patch_ax_grid >= 6.5 { patches_with_axial = patches_with_axial + 1u32 }
+
+            let patch_cl_off = 0.0
+            if !y_spec.dominant_angles.is_empty() && !ch_cls.is_empty() {
+                let lim_ch = std.num.min<u64>(3u64, ch_cls.len())
+                for ci in 0u64..lim_ch {
+                    let min_d = 90.0
+                    for lang in y_spec.dominant_angles {
+                        let d = angular_diff_mod180(ch_cls[ci].angle_deg, lang)
+                        if d < min_d { min_d = d }
+                    }
+                    if min_d > patch_cl_off { patch_cl_off = min_d }
+                }
+                if patch_cl_off > max_chroma_luma_off { max_chroma_luma_off = patch_cl_off }
+            }
+
+            if comb_dist >= 2u32 && comb_second >= 4.8 {
+                patches_with_rosette = patches_with_rosette + 1u32
+                if !comb_cls.is_empty() && comb_cls[0u64].freq > 0.0 {
+                    rosette_freqs.push(comb_cls[0u64].freq)
+                }
+            }
+
+            let is_1d_collinear = comb_dist <= 1u32
+                && y_spec.distinct_angles >= 1u32
+                && patch_cl_off < 10.0
+                && patch_ax_grid < REC_PEAK_PROMINENCE_MIN
+
+            if !is_1d_collinear {
+                let p_beat = std.f64.max(patch_ch_peak, std.f64.max(cb_spec.axial_non_jpeg_max, cr_spec.axial_non_jpeg_max))
+                if p_beat > max_chroma_beat { max_chroma_beat = p_beat }
+
+                let lim_cb = std.num.min<u64>(4u64, cb_spec.off_axis_peaks.len())
+                for i in 0u64..lim_cb {
+                    let pk = cb_spec.off_axis_peaks[i]
+                    let idx = (pk.ky + half.to_i64()).to_u64() * ps + (pk.kx + half.to_i64()).to_u64()
+                    let rel = std.f64.sqrt(cb_spec.power_shifted[idx] / std.f64.max(y_spec.power_shifted[idx], 0.000001)) * (pk.amp_ratio / 6.0)
+                    if rel > max_chroma_excess { max_chroma_excess = rel }
+                }
+                let lim_cr = std.num.min<u64>(4u64, cr_spec.off_axis_peaks.len())
+                for i in 0u64..lim_cr {
+                    let pk = cr_spec.off_axis_peaks[i]
+                    let idx = (pk.ky + half.to_i64()).to_u64() * ps + (pk.kx + half.to_i64()).to_u64()
+                    let rel = std.f64.sqrt(cr_spec.power_shifted[idx] / std.f64.max(y_spec.power_shifted[idx], 0.000001)) * (pk.amp_ratio / 6.0)
+                    if rel > max_chroma_excess { max_chroma_excess = rel }
+                }
+
+                let hf_y = compute_trimmed_laplacian_rms(yp.view_of(), ps)
+                let hf_cb = compute_trimmed_laplacian_rms(cbp.view_of(), ps)
+                let hf_cr = compute_trimmed_laplacian_rms(crp.view_of(), ps)
+                let hf_ch = std.f64.sqrt(0.5 * (hf_cb * hf_cb + hf_cr * hf_cr))
+                if hf_y >= 0.8 { ripples.push(hf_ch / hf_y) }
+            }
+
+            let hf_b = compute_trimmed_laplacian_rms(bp.view_of(), ps)
+            let hf_g = compute_trimmed_laplacian_rms(gp.view_of(), ps)
+            if hf_g >= 0.6 { blue_ratios.push(hf_b / hf_g) }
+
+            patches.push(RecapturePatchSummary {
+                name: spec.name.clone()
+                x: spec.x.to_u32()
+                y: spec.y.to_u32()
+                size: ps.to_u32()
+                active: true
+                luma_distinct_angles: y_spec.distinct_angles
+                chroma_distinct_angles: ch_dist
+                rosette_second_axis_ratio: round_metric(comb_second, 3u32)
+                chroma_peak_ratio: round_metric(patch_ch_peak, 3u32)
+                axial_grid_ratio: round_metric(patch_ax_grid, 3u32)
+                jpeg_axial_ratio: round_metric(patch_j_ax, 3u32)
+                dominant_frequency: round_metric(if !comb_cls.is_empty() { comb_cls[0u64].freq } else { 0.0 }, 4u32)
+            })
+        }
+    }
+
+    // Frequency consistency across patches
+    let freq_cons = 0.0
+    if rosette_freqs.len() >= 2u64 {
+        sort_f64_vec(mut rosette_freqs)
+        let med_f = quantile_sorted(rosette_freqs.view_of(), 0.5)
+        let tol = std.f64.max(0.03, med_f * 0.28)
+        let matching: u64 = 0u64
+        for f in rosette_freqs {
+            if std.f64.abs(f - med_f) <= tol { matching = matching + 1u64 }
+        }
+        freq_cons = matching.to_f64() / rosette_freqs.len().to_f64()
+    } else if rosette_freqs.len() == 1u64 && active_patches == 1u32 {
+        freq_cons = 0.7
+    }
+
+    let halftone_score = 0.0
+    if active_patches > 0u32 && max_distinct_angles >= 2u32 && max_comb_second >= 4.8 {
+        let sec_sc = clamp_f64((max_comb_second - 4.5) / 8.0, 0.0, 1.0)
+        let ang_bonus = if max_distinct_angles >= 4u32 {
+            1.0
+        } else if max_distinct_angles == 3u32 {
+            0.85
+        } else if max_chroma_second >= 4.8 || max_chroma_luma_off >= 12.0 {
+            0.75
+        } else {
+            0.55
+        }
+        let sp_supp = if active_patches >= 3u32 {
+            clamp_f64(patches_with_rosette.to_f64() / std.num.min<u32>(3u32, active_patches).to_f64(), 0.35, 1.0)
+        } else {
+            0.85
+        }
+        let ch_bonus = if max_chroma_second >= 4.8 { 0.18 } else if max_chroma_luma_off >= 12.0 { 0.14 } else { 0.0 }
+        let cons_fac = if patches_with_rosette >= 2u32 { 0.7 + 0.3 * freq_cons } else { 0.85 }
+        halftone_score = clamp_f64((0.55 * sec_sc + 0.3 * ang_bonus + ch_bonus) * sp_supp * cons_fac, 0.0, 1.0)
+    }
+
+    sort_f64_vec(mut ripples)
+    let chroma_luma_ripple = if !ripples.is_empty() { quantile_sorted(ripples.view_of(), 0.5) } else { 0.0 }
+    let moire_score = 0.0
+    if active_patches > 0u32 {
+        let beat_sc = clamp_f64((max_chroma_beat - 5.2) / 8.5, 0.0, 1.0)
+        let exc_sc = clamp_f64((max_chroma_excess - 0.85) / 1.4, 0.0, 1.0)
+        let rip_sc = clamp_f64((chroma_luma_ripple - 0.55) / 0.55, 0.0, 1.0)
+        if max_chroma_beat >= 5.2 {
+            moire_score = clamp_f64(0.55 * beat_sc + 0.25 * exc_sc + 0.2 * rip_sc, 0.0, 1.0)
+        } else if chroma_luma_ripple >= 0.68 {
+            moire_score = clamp_f64(0.55 * rip_sc + 0.25 * exc_sc, 0.0, 0.72)
+        }
+    }
+
+    sort_f64_vec(mut blue_ratios)
+    let blue_subpixel = if !blue_ratios.is_empty() { quantile_sorted(blue_ratios.view_of(), 0.5) } else { 0.0 }
+    let screen_score = 0.0
+    if active_patches > 0u32 && max_axial_grid >= 6.0 {
+        let ax_sc = clamp_f64((max_axial_grid - 6.0) / 10.0, 0.0, 1.0)
+        let mp_ax = if active_patches >= 3u32 {
+            clamp_f64(patches_with_axial.to_f64() / 2.0, 0.4, 1.0)
+        } else if patches_with_axial > 0u32 {
+            0.85
+        } else {
+            0.0
+        }
+        let b_bon = clamp_f64((blue_subpixel - 1.35) / 0.8, 0.0, 1.0)
+        let em_bon = if tonal_m.black_floor_p02 < 10.0 && tonal_m.highlight_ceiling_p98 >= 245.0 { 0.15 } else { 0.0 }
+        let non_ros = if max_distinct_angles >= 3u32 { 0.35 } else { 1.0 }
+        screen_score = clamp_f64((0.68 * ax_sc * mp_ax + 0.22 * b_bon + em_bon) * non_ros, 0.0, 1.0)
+    }
+
+    let print_score = clamp_f64(
+        0.58 * halftone_score
+            + 0.24 * moire_score
+            + 0.18 * (if halftone_score >= 0.25 || moire_score >= 0.3 { tonal_m.score } else { 0.0 }),
+        0.0,
+        1.0,
+    )
+
+    let has_multi_supp = if active_patches >= 3u32 { patches_with_rosette >= 2u32 } else { patches_with_rosette >= 1u32 }
+    let has_cmyk_ros = max_distinct_angles >= 3u32 && (max_chroma_peak >= 4.5 || max_chroma_luma_off >= 12.0)
+    let has_print_dist = has_cmyk_ros || max_distinct_angles >= 3u32 || max_chroma_luma_off >= 12.0
+    let strong_print = has_multi_supp && halftone_score >= 0.58 && has_cmyk_ros && (screen_score < halftone_score * 0.9 || max_distinct_angles >= 3u32)
+    let corrob_print = has_multi_supp && has_print_dist && halftone_score >= 0.4
+        && (moire_score >= 0.38 || (tonal_m.score >= 0.48 && (moire_score >= 0.22 || max_chroma_peak >= 4.5)))
+        && screen_score < 0.65
+    let strong_screen = screen_score >= 0.52 && screen_score > halftone_score + 0.12
+    let possible = halftone_score >= 0.32 || moire_score >= 0.52 || screen_score >= 0.45
+        || (halftone_score >= 0.24 && (moire_score >= 0.3 || tonal_m.score >= 0.5))
+
+    let tier = "none"
+    let surface = "none"
+    if strong_print || corrob_print {
+        tier = "likely-print-recapture"
+        surface = "likely-print"
+    } else if strong_screen {
+        tier = "possible-print-or-screen"
+        surface = "likely-screen"
+    } else if possible {
+        tier = "possible-print-or-screen"
+        surface = if has_print_dist && halftone_score >= screen_score + 0.15 {
+            "likely-print"
+        } else if screen_score >= halftone_score + 0.15 {
+            "likely-screen"
+        } else {
+            "ambiguous-print-or-screen"
+        }
+    }
+
+    let ht_ind = if active_patches == 0u32 {
+        RecaptureIndicator { id: "halftone-rosette", label: "Halftone screen / rosette (2D FFT)", status: "inconclusive", score: 0.0, summary: "Too small or uniform for halftone FFT." }
+    } else if halftone_score >= 0.48 {
+        let s2 = std.text.fmt_f64_fixed(max_comb_second, 1u64)
+        RecaptureIndicator { id: "halftone-rosette", label: "Halftone screen / rosette (2D FFT)", status: "elevated", score: round_metric(halftone_score, 3u32), summary: "Angled multi-axis periodic screen detected ($max_distinct_angles orientations across $patches_with_rosette/$active_patches patches; 2nd-axis ${s2}x bg)." }
+    } else {
+        RecaptureIndicator { id: "halftone-rosette", label: "Halftone screen / rosette (2D FFT)", status: "typical", score: round_metric(halftone_score, 3u32), summary: "No angled 2D halftone rosette detected across native patches." }
+    }
+
+    let mr_ind = if active_patches == 0u32 {
+        RecaptureIndicator { id: "chroma-moire", label: "Chroma moire & beat energy", status: "inconclusive", score: 0.0, summary: "Too small or uniform for chroma moire." }
+    } else if moire_score >= 0.45 {
+        let bt = std.text.fmt_f64_fixed(max_chroma_beat, 1u64)
+        let rp = std.text.fmt_f64_fixed(chroma_luma_ripple, 2u64)
+        RecaptureIndicator { id: "chroma-moire", label: "Chroma moire & beat energy", status: "elevated", score: round_metric(moire_score, 3u32), summary: "Elevated chroma beat periodicity (${bt}x bg; chroma/luma ripple $rp)." }
+    } else {
+        let rp = std.text.fmt_f64_fixed(chroma_luma_ripple, 2u64)
+        RecaptureIndicator { id: "chroma-moire", label: "Chroma moire & beat energy", status: "typical", score: round_metric(moire_score, 3u32), summary: "Normal chroma-to-luma high-frequency balance (ripple $rp)." }
+    }
+
+    let sc_ind = if active_patches == 0u32 {
+        RecaptureIndicator { id: "screen-grid", label: "Display pixel grid (Screen vs Print)", status: "inconclusive", score: 0.0, summary: "Too small or uniform for display pixel-grid check." }
+    } else if screen_score >= 0.48 {
+        let ax = std.text.fmt_f64_fixed(max_axial_grid, 1u64)
+        let br_s = std.text.fmt_f64_fixed(blue_subpixel, 2u64)
+        RecaptureIndicator { id: "screen-grid", label: "Display pixel grid (Screen vs Print)", status: "elevated", score: round_metric(screen_score, 3u32), summary: "Axis-aligned display grid detected (${ax}x bg; blue/green HF ratio $br_s)." }
+    } else {
+        RecaptureIndicator { id: "screen-grid", label: "Display pixel grid (Screen vs Print)", status: "typical", score: round_metric(screen_score, 3u32), summary: "No strong axis-aligned LCD/OLED pixel grid detected." }
+    }
+
+    let sp_note = if surface == "likely-print" {
+        "Angled multi-axis halftone periodicity and ink tonal cues favor a printed paper surface over an electronic display."
+    } else if surface == "likely-screen" {
+        "Strong axis-aligned pixel-grid spikes without a multi-angle CMYK rosette favor a photographed electronic screen."
+    } else if surface == "ambiguous-print-or-screen" {
+        "Periodic recapture or chroma moire cues were found, but they do not cleanly separate print from display."
+    } else {
+        "No clear printed-halftone rosette or electronic screen pixel grid stood out in native patches."
+    }
+
+    let summary = if tier == "likely-print-recapture" {
+        "Likely photograph of a printed surface: angled halftone screen periodicity and corroborating print/moire cues detected across native patches."
+    } else if tier == "possible-print-or-screen" {
+        if surface == "likely-screen" {
+            "Possible photograph of an electronic display: axis-aligned pixel-grid periodicity detected."
+        } else {
+            "Possible print or screen recapture: moderate halftone or chroma moire cues detected."
+        }
+    } else {
+        "No strong print or screen recapture cues detected."
+    }
+
+    if max_jpeg_axial >= 6.0 {
+        limitations.push("Strong JPEG 8x8 block harmonics were detected and excluded from halftone scoring.")
+    }
+
+    RecaptureDetailedReport {
+        likelihood_tier: tier
+        surface_classification: surface.clone()
+        screen_vs_print_note: sp_note
+        summary
+        width: img.w
+        height: img.h
+        patch_size: ps.to_u32()
+        active_patches
+        halftone: HalftoneMetrics {
+            rosette_score: round_metric(halftone_score, 3u32)
+            luma_peak_ratio: round_metric(max_luma_peak, 3u32)
+            chroma_peak_ratio: round_metric(max_chroma_peak, 3u32)
+            max_distinct_angles
+            patches_with_rosette
+            chroma_luma_angle_offset_deg: round_metric(max_chroma_luma_off, 1u32)
+            frequency_consistency: round_metric(freq_cons, 3u32)
+            jpeg_axial_suppression_ratio: round_metric(max_jpeg_axial, 3u32)
+        }
+        moire: MoireMetrics {
+            score: round_metric(moire_score, 3u32)
+            chroma_beat_peak_ratio: round_metric(max_chroma_beat, 3u32)
+            chroma_to_luma_ripple: round_metric(chroma_luma_ripple, 3u32)
+            chroma_excess_peak_ratio: round_metric(max_chroma_excess, 3u32)
+        }
+        tonal_illumination: tonal_m
+        screen_vs_print: ScreenVsPrintMetrics {
+            screen_score: round_metric(screen_score, 3u32)
+            print_score: round_metric(print_score, 3u32)
+            axial_grid_peak_ratio: round_metric(max_axial_grid, 3u32)
+            blue_subpixel_ratio: round_metric(blue_subpixel, 3u32)
+            classification: surface
+        }
+        patches: move patches
+        indicators: [move ht_ind, move mr_ind, move tonal_ind, move sc_ind]
+        limitations
+    }
+}
+
+pub fn analyze_recapture_detailed_bytes(
+    bytes: [u8],
+    region_quad: Option<PosterQuad>,
+) -> Option<RecaptureDetailedReport> {
+    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
+    .Some(analyze_recapture_detailed(img, region_quad))
+}
+
+// =========================================================================
+// Lightweight Edge / Gradient-Guided Hough Poster Quadrilateral Detector
+// =========================================================================
+
+@derive(Copy)
+priv struct HoughLine {
+    theta_deg: f64
+    rho: f64
+    nx: f64
+    ny: f64
+    votes: f64
+}
+
+priv fn intersect_hough_lines(a: HoughLine, b: HoughLine) -> Option<Point2D> {
+    let det = a.nx * b.ny - a.ny * b.nx
+    if std.f64.abs(det) < 0.000001 { return .None }
+    let x = (a.rho * b.ny - a.ny * b.rho) / det
+    let y = (a.nx * b.rho - a.rho * b.nx) / det
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return .None }
+    .Some(Point2D { x, y })
+}
+
+priv fn blur3x3_plane(plane: [f64], w: u64, h: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(w * h)
+    for y in 0u64..h {
+        let yp = (if y > 0u64 { y - 1u64 } else { 0u64 }) * w
+        let yc = y * w
+        let yn = (if y + 1u64 < h { y + 1u64 } else { h - 1u64 }) * w
+        for x in 0u64..w {
+            let xp = if x > 0u64 { x - 1u64 } else { 0u64 }
+            let xn = if x + 1u64 < w { x + 1u64 } else { w - 1u64 }
+            let v = (
+                plane[yp + xp] + 2.0 * plane[yp + x] + plane[yp + xn]
+                + 2.0 * plane[yc + xp] + 4.0 * plane[yc + x] + 2.0 * plane[yc + xn]
+                + plane[yn + xp] + 2.0 * plane[yn + x] + plane[yn + xn]
+            ) / 16.0
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn measure_seg_support(
+    a: Point2D,
+    b: Point2D,
+    edge_mag: [f64],
+    gx_arr: [f64],
+    gy_arr: [f64],
+    w: u64,
+    h: u64,
+    thresh: f64,
+) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f64.hypot(dx, dy)
+    if len < 8.0 { return 0.0 }
+    let nx = -dy / len
+    let ny = dx / len
+    let steps = std.num.max<u64>(16u64, std.num.min<u64>(64u64, std.f64.round(len).to_u64()))
+    let hits: u64 = 0u64
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+
+    for i in 1u64..steps {
+        let t = 0.05 + (0.9 * i.to_f64()) / steps.to_f64()
+        let px = a.x + dx * t
+        let py = a.y + dy * t
+        let supp = for off_u in 0u64..5u64 {
+            let off = (off_u.to_i64() - 2i64).to_f64()
+            let sx = std.f64.round(px + nx * off).to_i64()
+            let sy = std.f64.round(py + ny * off).to_i64()
+            if sx <= 0i64 || sx >= wi - 1i64 || sy <= 0i64 || sy >= hi - 1i64 { continue }
+            let idx = sy.to_u64() * w + sx.to_u64()
+            if edge_mag[idx] < thresh { continue }
+            let gx = gx_arr[idx]
+            let gy = gy_arr[idx]
+            let glen = std.f64.hypot(gx, gy)
+            if glen > 0.0001 && std.f64.abs((gx * nx + gy * ny) / glen) >= 0.78 {
+                break true
+            }
+        } else {
+            false
+        }
+        if supp { hits = hits + 1u64 }
+    }
+    hits.to_f64() / std.num.max<u64>(1u64, steps - 1u64).to_f64()
+}
+
+priv fn refine_seg_line(
+    a: Point2D,
+    b: Point2D,
+    edge_mag: [f64],
+    gx_arr: [f64],
+    gy_arr: [f64],
+    w: u64,
+    h: u64,
+    thresh: f64,
+) -> Option<HoughLine> {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f64.hypot(dx, dy)
+    if len < 10.0 { return .None }
+    let inx = -dy / len
+    let iny = dx / len
+    let steps = std.num.max<u64>(20u64, std.f64.round(len).to_u64())
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+
+    let pxs: Vec<f64> = []
+    let pys: Vec<f64> = []
+    let pws: Vec<f64> = []
+    for i in 1u64..steps {
+        let t = 0.06 + (0.88 * i.to_f64()) / steps.to_f64()
+        let px = a.x + dx * t
+        let py = a.y + dy * t
+        let best_m = 0.0
+        let best_x = 0.0
+        let best_y = 0.0
+        for off_u in 0u64..5u64 {
+            let off = (off_u.to_i64() - 2i64).to_f64()
+            let sx = std.f64.round(px + inx * off).to_i64()
+            let sy = std.f64.round(py + iny * off).to_i64()
+            if sx <= 0i64 || sx >= wi - 1i64 || sy <= 0i64 || sy >= hi - 1i64 { continue }
+            let idx = sy.to_u64() * w + sx.to_u64()
+            let m = edge_mag[idx]
+            if m < thresh || m <= best_m { continue }
+            let gx = gx_arr[idx]
+            let gy = gy_arr[idx]
+            let glen = std.f64.hypot(gx, gy)
+            if glen > 0.0001 && std.f64.abs((gx * inx + gy * iny) / glen) >= 0.80 {
+                best_m = m
+                best_x = sx.to_f64()
+                best_y = sy.to_f64()
+            }
+        }
+        if best_m > 0.0 {
+            pxs.push(best_x)
+            pys.push(best_y)
+            pws.push(best_m)
+        }
+    }
+    if pxs.len() < 8u64 { return .None }
+
+    let sum_w = 0.0
+    let mx = 0.0
+    let my = 0.0
+    for i in 0u64..pxs.len() {
+        sum_w = sum_w + pws[i]
+        mx = mx + pws[i] * pxs[i]
+        my = my + pws[i] * pys[i]
+    }
+    mx = mx / sum_w
+    my = my / sum_w
+
+    let sxx = 0.0
+    let syy = 0.0
+    let sxy = 0.0
+    for i in 0u64..pxs.len() {
+        let ux = pxs[i] - mx
+        let uy = pys[i] - my
+        sxx = sxx + pws[i] * ux * ux
+        syy = syy + pws[i] * uy * uy
+        sxy = sxy + pws[i] * ux * uy
+    }
+    let phi = 0.5 * std.f64.atan2(2.0 * sxy, sxx - syy)
+    let nx = -std.f64.sin(phi)
+    let ny = std.f64.cos(phi)
+    let rho = nx * mx + ny * my
+    if rho < 0.0 {
+        nx = -nx
+        ny = -ny
+        rho = -rho
+    }
+    let theta_rad = std.f64.atan2(ny, nx)
+    if theta_rad < 0.0 { theta_rad = theta_rad + std.f64.PI }
+    .Some(HoughLine { theta_deg: (theta_rad * 180.0) / std.f64.PI, rho, nx, ny, votes: sum_w })
+}
+
+priv fn sort_hough_lines_desc(mut lines: Vec<HoughLine>) {
+    for i in 1u64..lines.len() {
+        let key = lines[i]
+        let j = i
+        while j > 0u64 && lines[j - 1u64].votes < key.votes {
+            lines[j] = lines[j - 1u64]
+            j = j - 1u64
+        }
+        lines[j] = key
+    }
+}
+
+priv fn quad_fallback(reason: str, conf: f64) -> PosterQuadDetection {
+    PosterQuadDetection {
+        detected: false
+        quad: PosterQuad.full_frame()
+        confidence: round_metric(clamp_f64(conf, 0.0, 1.0), 3u32)
+        area_fraction: 1.0
+        side_support: [0.0, 0.0, 0.0, 0.0]
+        fallback_reason: .Some(reason.clone())
+    }
+}
+
+/// Edge/Hough automatic quadrilateral detector for a framed or printed poster.
+/// Returns normalized `[0..1]` corners `[TL, TR, BR, BL]` with confidence and
+/// falls back cleanly to `PosterQuad.full_frame()` when no 4-sided poster stands out.
+pub fn detect_poster_quad_with(
+    img: view image.Image,
+    opts: DetectPosterQuadOptions,
+) -> PosterQuadDetection {
+    let wu_src = img.w.to_u64()
+    let hu_src = img.h.to_u64()
+    if img.w < 48u32 || img.h < 48u32 || img.pixels.len() < wu_src * hu_src * 4u64 {
+        return quad_fallback("Image is too small (< 48 px) for automatic poster quadrilateral detection.", 0.0)
+    }
+
+    let max_edge = std.num.clamp<u32>(opts.max_working_edge, 96u32, 360u32)
+    let min_area = clamp_f64(opts.min_area_fraction, 0.05, 0.5)
+    let max_area = clamp_f64(opts.max_area_fraction, 0.7, 0.98)
+    let min_conf = clamp_f64(opts.min_confidence, 0.3, 0.95)
+
+    let (w_u32, h_u32, _) = compute_bounded_dims(img.w, img.h, max_edge)
+    let w = std.num.max<u64>(16u64, w_u32.to_u64())
+    let h = std.num.max<u64>(16u64, h_u32.to_u64())
+    let ds = resample_rgba_bilinear(img, w.to_u32(), h.to_u32())
+    let ds_pix = ds.pixels.view_of()
+
+    let y_raw: Vec<f64> = Vec.with_capacity(w * h)
+    let cb_raw: Vec<f64> = Vec.with_capacity(w * h)
+    let cr_raw: Vec<f64> = Vec.with_capacity(w * h)
+    for i in 0u64..(w * h) {
+        let p = i * 4u64
+        let r = ds_pix[p].to_f64()
+        let g = ds_pix[p + 1u64].to_f64()
+        let b = ds_pix[p + 2u64].to_f64()
+        y_raw.push(0.299 * r + 0.587 * g + 0.114 * b)
+        cb_raw.push(-0.168736 * r - 0.331264 * g + 0.5 * b)
+        cr_raw.push(0.5 * r - 0.418688 * g - 0.081312 * b)
+    }
+
+    let y_sm = blur3x3_plane(y_raw.view_of(), w, h)
+    let cb_sm = blur3x3_plane(cb_raw.view_of(), w, h)
+    let cr_sm = blur3x3_plane(cr_raw.view_of(), w, h)
+
+    let edge_mag: Vec<f64> = Vec.filled(w * h, 0.0)
+    let grad_x: Vec<f64> = Vec.filled(w * h, 0.0)
+    let grad_y: Vec<f64> = Vec.filled(w * h, 0.0)
+    let mag_samples: Vec<f64> = []
+
+    for y in 1u64..(h - 1u64) {
+        let r0 = (y - 1u64) * w
+        let r1 = y * w
+        let r2 = (y + 1u64) * w
+        for x in 1u64..(w - 1u64) {
+            let gxy = -y_sm[r0 + x - 1u64] + y_sm[r0 + x + 1u64] - 2.0 * y_sm[r1 + x - 1u64] + 2.0 * y_sm[r1 + x + 1u64] - y_sm[r2 + x - 1u64] + y_sm[r2 + x + 1u64]
+            let gyy = -y_sm[r0 + x - 1u64] - 2.0 * y_sm[r0 + x] - y_sm[r0 + x + 1u64] + y_sm[r2 + x - 1u64] + 2.0 * y_sm[r2 + x] + y_sm[r2 + x + 1u64]
+            let gxcb = -cb_sm[r0 + x - 1u64] + cb_sm[r0 + x + 1u64] - 2.0 * cb_sm[r1 + x - 1u64] + 2.0 * cb_sm[r1 + x + 1u64] - cb_sm[r2 + x - 1u64] + cb_sm[r2 + x + 1u64]
+            let gycb = -cb_sm[r0 + x - 1u64] - 2.0 * cb_sm[r0 + x] - cb_sm[r0 + x + 1u64] + cb_sm[r2 + x - 1u64] + 2.0 * cb_sm[r2 + x] + cb_sm[r2 + x + 1u64]
+            let gxcr = -cr_sm[r0 + x - 1u64] + cr_sm[r0 + x + 1u64] - 2.0 * cr_sm[r1 + x - 1u64] + 2.0 * cr_sm[r1 + x + 1u64] - cr_sm[r2 + x - 1u64] + cr_sm[r2 + x + 1u64]
+            let gycr = -cr_sm[r0 + x - 1u64] - 2.0 * cr_sm[r0 + x] - cr_sm[r0 + x + 1u64] + cr_sm[r2 + x - 1u64] + 2.0 * cr_sm[r2 + x] + cr_sm[r2 + x + 1u64]
+
+            let m = std.f64.hypot(gxy, gyy)
+            let gx = gxy
+            let gy = gyy
+            let mcb = std.f64.hypot(gxcb, gycb) * 1.35
+            if mcb > m {
+                m = mcb
+                gx = gxcb
+                gy = gycb
+            }
+            let mcr = std.f64.hypot(gxcr, gycr) * 1.35
+            if mcr > m {
+                m = mcr
+                gx = gxcr
+                gy = gycr
+            }
+            let idx = r1 + x
+            edge_mag[idx] = m
+            grad_x[idx] = gx
+            grad_y[idx] = gy
+            if m > 0.0 { mag_samples.push(m) }
+        }
+    }
+
+    if mag_samples.len() < 32u64 {
+        return quad_fallback("Image has too few visible edges to detect a poster boundary.", 0.0)
+    }
+    sort_f64_vec(mut mag_samples)
+    let p88 = quantile_sorted(mag_samples.view_of(), 0.88)
+    let p95 = quantile_sorted(mag_samples.view_of(), 0.95)
+    if p95 < 24.0 {
+        return quad_fallback("No strong contrast border detected.", 0.0)
+    }
+
+    let edge_thr = std.f64.max(22.0, p88)
+    let supp_thr = std.f64.max(16.0, edge_thr * 0.65)
+    let max_rho = std.f64.ceil(std.f64.hypot(w.to_f64(), h.to_f64())).to_i64()
+    let rho_bins = (2i64 * max_rho + 1i64).to_u64()
+    let theta_bins = 180u64
+
+    let cos_tbl: Vec<f64> = Vec.with_capacity(theta_bins)
+    let sin_tbl: Vec<f64> = Vec.with_capacity(theta_bins)
+    for t in 0u64..theta_bins {
+        let rad = (t.to_f64() * std.f64.PI) / 180.0
+        cos_tbl.push(std.f64.cos(rad))
+        sin_tbl.push(std.f64.sin(rad))
+    }
+
+    let accum: Vec<f64> = Vec.filled(theta_bins * rho_bins, 0.0)
+    for y in 2u64..(h - 2u64) {
+        let roff = y * w
+        for x in 2u64..(w - 2u64) {
+            let idx = roff + x
+            let m = edge_mag[idx]
+            if m < edge_thr { continue }
+            let gx = grad_x[idx]
+            let gy = grad_y[idx]
+            let glen = std.f64.hypot(gx, gy)
+            if glen < 0.0001 { continue }
+            let ux = std.f64.round(gx / glen).to_i64()
+            let uy = std.f64.round(gy / glen).to_i64()
+            let m_prev = edge_mag[(y.to_i64() - uy).to_u64() * w + (x.to_i64() - ux).to_u64()]
+            let m_next = edge_mag[(y.to_i64() + uy).to_u64() * w + (x.to_i64() + ux).to_u64()]
+            if m < m_prev || m < m_next { continue }
+
+            let deg = std.f64.round(std.f64.rem_euclid((std.f64.atan2(gy, gx) * 180.0) / std.f64.PI, 180.0)).to_i64() % 180i64
+            let vote = std.f64.min(2.0, m / std.f64.max(edge_thr, 1.0))
+            for d_u in 0u64..9u64 {
+                let d = d_u.to_i64() - 4i64
+                let t = ((deg + d + 180i64) % 180i64).to_u64()
+                let r = std.f64.round(x.to_f64() * cos_tbl[t] + y.to_f64() * sin_tbl[t]).to_i64() + max_rho
+                if r >= 0i64 && r.to_u64() < rho_bins {
+                    let ai = t * rho_bins + r.to_u64()
+                    accum[ai] = accum[ai] + vote
+                }
+            }
+        }
+    }
+
+    let min_votes = std.f64.max(12.0, std.num.min<u64>(w, h).to_f64() * 0.16)
+    let raw_lines: Vec<HoughLine> = []
+    for t in 0u64..theta_bins {
+        let base = t * rho_bins
+        for r in 1u64..(rho_bins - 1u64) {
+            let v = accum[base + r]
+            if v < min_votes { continue }
+            if v >= accum[base + r - 1u64] && v >= accum[base + r + 1u64] {
+                raw_lines.push(HoughLine {
+                    theta_deg: t.to_f64()
+                    rho: (r.to_i64() - max_rho).to_f64()
+                    nx: cos_tbl[t]
+                    ny: sin_tbl[t]
+                    votes: v
+                })
+            }
+        }
+    }
+    sort_hough_lines_desc(mut raw_lines)
+
+    let rho_sep = std.f64.max(7.0, std.f64.round(std.num.min<u64>(w, h).to_f64() * 0.045))
+    let cand_lines: Vec<HoughLine> = []
+    for ln in raw_lines {
+        if cand_lines.len() >= 20u64 { break }
+        let dup = for ex in cand_lines {
+            let ang_d = angular_diff_mod180(ex.theta_deg, ln.theta_deg)
+            if ang_d <= 10.0 {
+                let raw_d = std.f64.abs(ex.theta_deg - ln.theta_deg)
+                let eff_rho = if raw_d > 90.0 { -ln.rho } else { ln.rho }
+                if std.f64.abs(ex.rho - eff_rho) <= rho_sep { break true }
+            }
+        } else {
+            false
+        }
+        if !dup { cand_lines.push(ln) }
+    }
+
+    let nl = cand_lines.len()
+    if nl < 4u64 {
+        return quad_fallback("No clean four-sided poster boundary stood out from the scene; using full frame.", 0.0)
+    }
+
+    let img_area = (w * h).to_f64()
+    let margin_px = std.f64.max(3.0, std.f64.round(std.num.min<u64>(w, h).to_f64() * 0.02))
+    let min_edge_px = std.num.min<u64>(w, h).to_f64() * 0.20
+    let probe_dist = std.f64.max(3.0, std.f64.round(std.num.min<u64>(w, h).to_f64() * 0.028))
+    let wf_m1 = (w - 1u64).to_f64()
+    let hf_m1 = (h - 1u64).to_f64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+
+    let best_found = false
+    let best_quad = PosterQuad.full_frame()
+    let best_score = 0.0
+    let best_area_f = 1.0
+    let best_supp: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+
+    for i in 0u64..nl {
+        let la1 = cand_lines[i]
+        for j in (i + 1u64)..nl {
+            let la2 = cand_lines[j]
+            if angular_diff_mod180(la1.theta_deg, la2.theta_deg) > 32.0 { continue }
+            for k in (i + 1u64)..nl {
+                if k == j { continue }
+                let lb1 = cand_lines[k]
+                let ca1 = angular_diff_mod180(la1.theta_deg, lb1.theta_deg)
+                if ca1 < 42.0 || ca1 > 138.0 { continue }
+                for m in (k + 1u64)..nl {
+                    if m == j { continue }
+                    let lb2 = cand_lines[m]
+                    if angular_diff_mod180(lb1.theta_deg, lb2.theta_deg) > 32.0 { continue }
+                    let ca2 = angular_diff_mod180(la2.theta_deg, lb2.theta_deg)
+                    if ca2 < 42.0 || ca2 > 138.0 { continue }
+
+                    let .Some(p0) = intersect_hough_lines(la1, lb1) else { continue }
+                    let .Some(p1) = intersect_hough_lines(la1, lb2) else { continue }
+                    let .Some(p2) = intersect_hough_lines(la2, lb2) else { continue }
+                    let .Some(p3) = intersect_hough_lines(la2, lb1) else { continue }
+                    if p0.x < -margin_px || p0.x > wf_m1 + margin_px || p0.y < -margin_px || p0.y > hf_m1 + margin_px
+                        || p1.x < -margin_px || p1.x > wf_m1 + margin_px || p1.y < -margin_px || p1.y > hf_m1 + margin_px
+                        || p2.x < -margin_px || p2.x > wf_m1 + margin_px || p2.y < -margin_px || p2.y > hf_m1 + margin_px
+                        || p3.x < -margin_px || p3.x > wf_m1 + margin_px || p3.y < -margin_px || p3.y > hf_m1 + margin_px
+                    {
+                        continue
+                    }
+
+                    let ord = order_quad_corners(p0, p1, p2, p3)
+                    let chk = validate_poster_quad(ord)
+                    if !chk.valid || !chk.clockwise { continue }
+                    let area_f = chk.area / img_area
+                    if area_f < min_area || area_f > max_area { continue }
+
+                    let et = std.f64.hypot(ord.tr.x - ord.tl.x, ord.tr.y - ord.tl.y)
+                    let er = std.f64.hypot(ord.br.x - ord.tr.x, ord.br.y - ord.tr.y)
+                    let eb = std.f64.hypot(ord.bl.x - ord.br.x, ord.bl.y - ord.br.y)
+                    let el = std.f64.hypot(ord.tl.x - ord.bl.x, ord.tl.y - ord.bl.y)
+                    if std.f64.min(std.f64.min(et, er), std.f64.min(eb, el)) < min_edge_px { continue }
+                    if std.f64.min(et, eb) / std.f64.max(et, eb) < 0.42 { continue }
+                    if std.f64.min(el, er) / std.f64.max(el, er) < 0.42 { continue }
+                    let asp = (et + eb) / std.f64.max(1.0, el + er)
+                    if asp < 0.25 || asp > 4.0 { continue }
+
+                    let bad_ang = for c in 0u64..4u64 {
+                        let pv = ord.at((c + 3u64) & 3u64)
+                        let cu = ord.at(c)
+                        let nx = ord.at((c + 1u64) & 3u64)
+                        let v1x = pv.x - cu.x
+                        let v1y = pv.y - cu.y
+                        let v2x = nx.x - cu.x
+                        let v2y = nx.y - cu.y
+                        let ca = (v1x * v2x + v1y * v2y) / (std.f64.hypot(v1x, v1y) * std.f64.hypot(v2x, v2y))
+                        if !std.f64.is_finite(ca) || std.f64.abs(ca) > 0.72 { break true }
+                    } else {
+                        false
+                    }
+                    if bad_ang { continue }
+
+                    let s0 = measure_seg_support(ord.tl, ord.tr, edge_mag.view_of(), grad_x.view_of(), grad_y.view_of(), w, h, supp_thr)
+                    let s1 = measure_seg_support(ord.tr, ord.br, edge_mag.view_of(), grad_x.view_of(), grad_y.view_of(), w, h, supp_thr)
+                    let s2 = measure_seg_support(ord.br, ord.bl, edge_mag.view_of(), grad_x.view_of(), grad_y.view_of(), w, h, supp_thr)
+                    let s3 = measure_seg_support(ord.bl, ord.tl, edge_mag.view_of(), grad_x.view_of(), grad_y.view_of(), w, h, supp_thr)
+                    let min_s = std.f64.min(std.f64.min(s0, s1), std.f64.min(s2, s3))
+                    let mean_s = 0.25 * (s0 + s1 + s2 + s3)
+                    if min_s < 0.42 || mean_s < 0.56 { continue }
+
+                    // Corner-termination & sheet-contrast guards
+                    let cx = 0.25 * (ord.tl.x + ord.tr.x + ord.br.x + ord.bl.x)
+                    let cy = 0.25 * (ord.tl.y + ord.tr.y + ord.br.y + ord.bl.y)
+                    let ext_sum: f64 = 0.0
+                    let ext_cnt: f64 = 0.0
+                    let high_ext = 0u32
+                    let step_sum: f64 = 0.0
+                    let sign_sum: f64 = 0.0
+                    let contrast_sides = 0u32
+
+                    for side in 0u64..4u64 {
+                        let pa = ord.at(side)
+                        let pb = ord.at((side + 1u64) & 3u64)
+                        let sdx = pb.x - pa.x
+                        let sdy = pb.y - pa.y
+                        let slen = std.f64.hypot(sdx, sdy)
+                        if slen < 1.0 { continue }
+                        let nx = -sdy / slen
+                        let ny = sdx / slen
+                        if (0.5 * (pa.x + pb.x) - cx) * nx + (0.5 * (pa.y + pb.y) - cy) * ny < 0.0 {
+                            nx = -nx
+                            ny = -ny
+                        }
+                        let in_y: f64 = 0.0
+                        let in_cb: f64 = 0.0
+                        let in_cr: f64 = 0.0
+                        let out_y: f64 = 0.0
+                        let out_cb: f64 = 0.0
+                        let out_cr: f64 = 0.0
+                        let pos: f64 = 0.0
+                        let neg: f64 = 0.0
+                        let cs: f64 = 0.0
+                        for sk in 1u64..=10u64 {
+                            let t = sk.to_f64() / 11.0
+                            let bx = pa.x + sdx * t
+                            let by = pa.y + sdy * t
+                            let ix = std.f64.round(bx - nx * probe_dist).to_i64()
+                            let iy = std.f64.round(by - ny * probe_dist).to_i64()
+                            let ox = std.f64.round(bx + nx * probe_dist).to_i64()
+                            let oy = std.f64.round(by + ny * probe_dist).to_i64()
+                            if ix < 0i64 || ix >= wi || iy < 0i64 || iy >= hi || ox < 0i64 || ox >= wi || oy < 0i64 || oy >= hi { continue }
+                            let ii = iy.to_u64() * w + ix.to_u64()
+                            let oi = oy.to_u64() * w + ox.to_u64()
+                            in_y = in_y + y_sm[ii]
+                            in_cb = in_cb + cb_sm[ii]
+                            in_cr = in_cr + cr_sm[ii]
+                            out_y = out_y + y_sm[oi]
+                            out_cb = out_cb + cb_sm[oi]
+                            out_cr = out_cr + cr_sm[oi]
+                            let dl = y_sm[ii] - y_sm[oi]
+                            if dl > 5.0 { pos = pos + 1.0 } else if dl < -5.0 { neg = neg + 1.0 }
+                            cs = cs + 1.0
+                        }
+                        if cs >= 3.0 {
+                            let dym = (in_y - out_y) / cs
+                            let dcbm = ((in_cb - out_cb) / cs) * 1.35
+                            let dcrm = ((in_cr - out_cr) / cs) * 1.35
+                            step_sum = step_sum + std.f64.sqrt(dym * dym + dcbm * dcbm + dcrm * dcrm)
+                            sign_sum = sign_sum + std.f64.max(pos, neg) / cs
+                            contrast_sides = contrast_sides + 1u32
+                        }
+
+                        // Aligned gradient on segment vs past corners
+                        let seg_g: f64 = 0.0
+                        let seg_n: f64 = 0.0
+                        for sk in 1u64..=12u64 {
+                            let t = sk.to_f64() / 13.0
+                            let px = pa.x + sdx * t
+                            let py = pa.y + sdy * t
+                            let bg = -1.0
+                            for off_u in 0u64..5u64 {
+                                let off = (off_u.to_i64() - 2i64).to_f64()
+                                let rx = std.f64.round(px + nx * off).to_i64()
+                                let ry = std.f64.round(py + ny * off).to_i64()
+                                if rx < 1i64 || rx >= wi - 1i64 || ry < 1i64 || ry >= hi - 1i64 { continue }
+                                let gi = ry.to_u64() * w + rx.to_u64()
+                                let gm = edge_mag[gi]
+                                let al = if gm >= 0.0001 && std.f64.abs((grad_x[gi] * nx + grad_y[gi] * ny) / gm) >= 0.72 { gm } else { 0.0 }
+                                if al > bg { bg = al }
+                            }
+                            if bg >= 0.0 {
+                                seg_g = seg_g + bg
+                                seg_n = seg_n + 1.0
+                            }
+                        }
+                        let ext_ts: [f64; 8] = [-0.26, -0.19, -0.12, -0.06, 1.06, 1.12, 1.19, 1.26]
+                        let ext_g: f64 = 0.0
+                        let ext_n: f64 = 0.0
+                        for et_v in ext_ts {
+                            let px = pa.x + sdx * et_v
+                            let py = pa.y + sdy * et_v
+                            let bg = -1.0
+                            for off_u in 0u64..5u64 {
+                                let off = (off_u.to_i64() - 2i64).to_f64()
+                                let rx = std.f64.round(px + nx * off).to_i64()
+                                let ry = std.f64.round(py + ny * off).to_i64()
+                                if rx < 1i64 || rx >= wi - 1i64 || ry < 1i64 || ry >= hi - 1i64 { continue }
+                                let gi = ry.to_u64() * w + rx.to_u64()
+                                let gm = edge_mag[gi]
+                                let al = if gm >= 0.0001 && std.f64.abs((grad_x[gi] * nx + grad_y[gi] * ny) / gm) >= 0.72 { gm } else { 0.0 }
+                                if al > bg { bg = al }
+                            }
+                            if bg >= 0.0 {
+                                ext_g = ext_g + bg
+                                ext_n = ext_n + 1.0
+                            }
+                        }
+                        if seg_n > 0.0 && ext_n >= 2.0 {
+                            let sr = (ext_g / ext_n) / std.f64.max(seg_g / seg_n, 1.0)
+                            ext_sum = ext_sum + sr
+                            ext_cnt = ext_cnt + 1.0
+                            if sr > 0.5 { high_ext = high_ext + 1u32 }
+                        }
+                    }
+
+                    let mean_ext = if ext_cnt > 0.0 { ext_sum / ext_cnt } else { 0.0 }
+                    let mean_step = if contrast_sides > 0u32 { step_sum / contrast_sides.to_f64() } else { 0.0 }
+                    let mean_sign = if contrast_sides > 0u32 { sign_sum / contrast_sides.to_f64() } else { 0.0 }
+                    if mean_ext > 0.42 || high_ext > 1u32 { continue }
+                    if contrast_sides >= 3u32 && (mean_step < 10.0 || (mean_step < 22.0 && mean_sign < 0.58)) { continue }
+
+                    let area_b = clamp_f64((area_f - 0.12) / 0.55, 0.0, 1.0)
+                    let term_b = clamp_f64((0.42 - mean_ext) / 0.34, 0.0, 1.0)
+                    let cont_b = clamp_f64((mean_step - 8.0) / 36.0, 0.0, 1.0)
+                    let score = 0.44 * mean_s + 0.28 * min_s + 0.12 * area_b + 0.10 * term_b + 0.06 * cont_b
+                    if score >= min_conf && (!best_found || score > best_score) {
+                        best_found = true
+                        best_quad = ord
+                        best_score = score
+                        best_area_f = area_f
+                        best_supp = [s0, s1, s2, s3]
+                    }
+                }
+            }
+        }
+    }
+
+    if !best_found || best_score < min_conf {
+        return quad_fallback("No clean four-sided poster boundary stood out from the scene; using full frame.", best_score)
+    }
+
+    // Weighted PCA sub-pixel edge refinement
+    let final_q = best_quad
+    let rt = refine_seg_line(best_quad.tl, best_quad.tr, edge_mag.view_of(), grad_x.view_of(), grad_y.view_of(), w, h, supp_thr)
+    let rr = refine_seg_line(best_quad.tr, best_quad.br, edge_mag.view_of(), grad_x.view_of(), grad_y.view_of(), w, h, supp_thr)
+    let rb = refine_seg_line(best_quad.br, best_quad.bl, edge_mag.view_of(), grad_x.view_of(), grad_y.view_of(), w, h, supp_thr)
+    let rl = refine_seg_line(best_quad.bl, best_quad.tl, edge_mag.view_of(), grad_x.view_of(), grad_y.view_of(), w, h, supp_thr)
+    match (rt, rr, rb, rl) {
+        (.Some(lt), .Some(lr), .Some(lb), .Some(ll)) => {
+            match (intersect_hough_lines(lt, ll), intersect_hough_lines(lt, lr), intersect_hough_lines(lb, lr), intersect_hough_lines(lb, ll)) {
+                (.Some(ctl), .Some(ctr), .Some(cbr), .Some(cbl)) => {
+                    let ref_q = order_quad_corners(ctl, ctr, cbr, cbl)
+                    let rchk = validate_poster_quad(ref_q)
+                    if rchk.valid && rchk.clockwise {
+                        let max_sh = std.num.max<u64>(w, h).to_f64() * 0.05
+                        let close = for idx in 0u64..4u64 {
+                            let a = ref_q.at(idx)
+                            let b = best_quad.at(idx)
+                            if std.f64.hypot(a.x - b.x, a.y - b.y) > max_sh { break false }
+                        } else {
+                            true
+                        }
+                        if close { final_q = ref_q }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+
+    let inv_mx = if w > 1u64 { 1.0 / (w - 1u64).to_f64() } else { 1.0 }
+    let inv_my = if h > 1u64 { 1.0 / (h - 1u64).to_f64() } else { 1.0 }
+    let norm_q = PosterQuad {
+        tl: Point2D { x: round_metric(clamp_f64(final_q.tl.x * inv_mx, 0.0, 1.0), 4u32), y: round_metric(clamp_f64(final_q.tl.y * inv_my, 0.0, 1.0), 4u32) }
+        tr: Point2D { x: round_metric(clamp_f64(final_q.tr.x * inv_mx, 0.0, 1.0), 4u32), y: round_metric(clamp_f64(final_q.tr.y * inv_my, 0.0, 1.0), 4u32) }
+        br: Point2D { x: round_metric(clamp_f64(final_q.br.x * inv_mx, 0.0, 1.0), 4u32), y: round_metric(clamp_f64(final_q.br.y * inv_my, 0.0, 1.0), 4u32) }
+        bl: Point2D { x: round_metric(clamp_f64(final_q.bl.x * inv_mx, 0.0, 1.0), 4u32), y: round_metric(clamp_f64(final_q.bl.y * inv_my, 0.0, 1.0), 4u32) }
+    }
+
+    if norm_q.tl.x <= 0.025 && norm_q.tl.y <= 0.025
+        && norm_q.tr.x >= 0.975 && norm_q.tr.y <= 0.025
+        && norm_q.br.x >= 0.975 && norm_q.br.y >= 0.975
+        && norm_q.bl.x <= 0.025 && norm_q.bl.y >= 0.975
+    {
+        return quad_fallback("Poster already fills the full frame.", best_score)
+    }
+
+    PosterQuadDetection {
+        detected: true
+        quad: norm_q
+        confidence: round_metric(clamp_f64(best_score, 0.0, 1.0), 3u32)
+        area_fraction: round_metric(best_area_f, 3u32)
+        side_support: [
+            round_metric(best_supp[0u64], 3u32),
+            round_metric(best_supp[1u64], 3u32),
+            round_metric(best_supp[2u64], 3u32),
+            round_metric(best_supp[3u64], 3u32),
+        ]
+        fallback_reason: .None
+    }
+}
+
+pub fn detect_poster_quad(img: view image.Image) -> PosterQuadDetection {
+    detect_poster_quad_with(img, DetectPosterQuadOptions {})
+}
+
+pub fn detect_poster_quad_bytes(bytes: [u8]) -> Option<PosterQuadDetection> {
+    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
+    .Some(detect_poster_quad(img))
+}

@@ -1,0 +1,409 @@
+namespace prov_forensics
+
+priv fn is_valid_png_bytes(data: [u8]) -> bool {
+    data.len() >= 24u64
+        && data[0u64] == 0x89u8
+        && data[1u64] == 0x50u8
+        && data[2u64] == 0x4Eu8
+        && data[3u64] == 0x47u8
+        && data[4u64] == 0x0Du8
+        && data[5u64] == 0x0Au8
+        && data[6u64] == 0x1Au8
+        && data[7u64] == 0x0Au8
+}
+
+priv fn inject_exif_ifd1_with_orientation(main_jpeg: [u8], thumb_jpeg: [u8], orientation: u16) -> Vec<u8> {
+    let tiff = std.bytes.Bytes.with_capacity(56u64 + thumb_jpeg.len())
+    tiff.push_str("II")
+    tiff.push_u16_le(42u16)
+    tiff.push_u32_le(8u32)
+    // IFD0 at 8
+    tiff.push_u16_le(1u16)
+    tiff.push_u16_le(0x0112u16) // Orientation
+    tiff.push_u16_le(3u16)      // SHORT
+    tiff.push_u32_le(1u32)
+    tiff.push_u16_le(orientation)
+    tiff.push_u16_le(0u16)
+    tiff.push_u32_le(26u32)     // IFD1 offset
+    // IFD1 at 26
+    tiff.push_u16_le(2u16)
+    tiff.push_u16_le(0x0201u16)
+    tiff.push_u16_le(4u16)
+    tiff.push_u32_le(1u32)
+    tiff.push_u32_le(56u32)
+    tiff.push_u16_le(0x0202u16)
+    tiff.push_u16_le(4u16)
+    tiff.push_u32_le(1u32)
+    tiff.push_u32_le(thumb_jpeg.len().to_u32())
+    tiff.push_u32_le(0u32)
+    tiff.push_bytes(thumb_jpeg)
+    let tiff_vec = std.bytes.Bytes.into_vec(move tiff)
+
+    let app1_payload_len = 6u64 + tiff_vec.len()
+    let seg_len = (2u64 + app1_payload_len).to_u16()
+    let out = std.bytes.Bytes.with_capacity(main_jpeg.len() + 2u64 + seg_len.to_u64())
+    out.push_byte(0xFFu8)
+    out.push_byte(0xD8u8)
+    out.push_byte(0xFFu8)
+    out.push_byte(0xE1u8)
+    out.push_u16_be(seg_len)
+    out.push_str("Exif")
+    out.push_byte(0x00u8)
+    out.push_byte(0x00u8)
+    out.push_bytes(tiff_vec.view_of())
+    out.push_bytes(main_jpeg[2u64..main_jpeg.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_asymmetric_scene(w: u32, h: u32) -> image.Image {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let pix: Vec<u8> = Vec.with_capacity(wu * hu * 4u64)
+    for y in 0u64..hu {
+        for x in 0u64..wu {
+            let xf = x.to_f64() / wu.to_f64()
+            let yf = y.to_f64() / hu.to_f64()
+            // Continuous strongly asymmetric ramps + directional waves (no flat plateaus)
+            let wave1 = std.f64.sin(xf * 6.28318 * 1.5 + yf * 2.1)
+            let wave2 = std.f64.cos(yf * 6.28318 * 2.0 - xf * 1.7)
+            let r_base = 35.0 + 165.0 * (1.0 - xf) + 30.0 * (1.0 - yf) + 18.0 * wave1
+            let g_base = 40.0 + 140.0 * (1.0 - yf) + 25.0 * xf + 22.0 * wave2
+            let b_base = 50.0 + 120.0 * xf + 40.0 * yf + 15.0 * wave1 * wave2
+            pix.push(clamp_byte_f64(r_base))
+            pix.push(clamp_byte_f64(g_base))
+            pix.push(clamp_byte_f64(b_base))
+            pix.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels: move pix }
+}
+
+test "maps: ELA, SRM noise, 2D FFT, 256-bin hist, YCbCr, bit planes 0..7, Sobel, HSV gradient & bundle" {
+    let scene = make_natural_scene(160u32, 120u32)
+    let jpg = image.jpeg_encode_420(scene, 88u32)?
+    let sha_before = sha256_hex(jpg.view_of())
+
+    // 1. ELA visual map with p95_diff & hotspot_fraction
+    let .Some(ela) = render_ela_map(jpg.view_of(), 90u32) else {
+        assert false
+        return
+    }
+    assert is_valid_png_bytes(ela.png.view_of())
+    assert probe_dimensions(ela.png.view_of()) == .Some((160u32, 120u32))
+    assert ela.quality_used == 90u32
+    assert ela.p95_diff >= 0.0 && std.f64.is_finite(ela.p95_diff)
+    assert ela.hotspot_fraction >= 0.0 && ela.hotspot_fraction <= 1.0
+
+    // 2. SRM Noise visual map with chroma_luma_ratio
+    let .Some(noise) = render_noise_map(jpg.view_of()) else {
+        assert false
+        return
+    }
+    assert is_valid_png_bytes(noise.png.view_of())
+    assert probe_dimensions(noise.png.view_of()) == .Some((160u32, 120u32))
+    assert noise.global_std > 0.0
+    assert noise.chroma_luma_ratio >= 0.0 && std.f64.is_finite(noise.chroma_luma_ratio)
+
+    // 3. 2D FFT visual power spectrum PNG (256x256)
+    let .Some(fft) = render_fft_map(jpg.view_of()) else {
+        assert false
+        return
+    }
+    assert is_valid_png_bytes(fft.png.view_of())
+    assert probe_dimensions(fft.png.view_of()) == .Some((256u32, 256u32))
+    assert fft.periodic_spike_ratio >= 1.0
+
+    // 4. 256-bin histograms, YCbCr/RGB channels, Bit planes 0..7, Sobel gain, HSV gradient
+    let hist = compute_channel_histogram_256(scene)
+    assert hist.bins_r.len() == 256u64
+    assert hist.bins_g.len() == 256u64
+    assert hist.bins_b.len() == 256u64
+    assert hist.bins_luma.len() == 256u64
+    let tot_r = 0u32
+    for c in hist.bins_r { tot_r = tot_r + c }
+    assert tot_r == 160u32 * 120u32
+    assert !hist.caption.is_empty()
+
+    let channels: [ColorChannel; 6] = [.R, .G, .B, .Y, .Cb, .Cr]
+    for ch in channels {
+        let .Some(cp) = render_color_channel_png(scene, ch, .Grayscale, 1.5) else {
+            assert false
+            return
+        }
+        assert is_valid_png_bytes(cp.view_of())
+        let .Some(iso) = render_color_channel_png(scene, ch, .Isolated, 2.0) else {
+            assert false
+            return
+        }
+        assert is_valid_png_bytes(iso.view_of())
+    }
+
+    for bit in 0u8..8u8 {
+        let .Some(bp) = render_bit_plane_png(scene, bit, .Luma) else {
+            assert false
+            return
+        }
+        assert bp.bit == bit
+        assert is_valid_png_bytes(bp.png.view_of())
+        assert bp.ones_fraction >= 0.0 && bp.ones_fraction <= 1.0
+        assert bp.transition_rate >= 0.0 && bp.transition_rate <= 1.0
+    }
+
+    let .Some(sobel_auto) = render_sobel_edges_png(scene, .None) else {
+        assert false
+        return
+    }
+    let .Some(sobel_gain) = render_sobel_edges_png(scene, .Some(2.5)) else {
+        assert false
+        return
+    }
+    assert is_valid_png_bytes(sobel_auto.png.view_of())
+    assert is_valid_png_bytes(sobel_gain.png.view_of())
+    assert sobel_auto.max_magnitude > 0.0
+
+    let .Some(grad_png) = render_luminance_gradient_png(scene) else {
+        assert false
+        return
+    }
+    assert is_valid_png_bytes(grad_png.view_of())
+    assert probe_dimensions(grad_png.view_of()) == .Some((160u32, 120u32))
+
+    // 5. Single-call ForensicVisualBundle on JPEG (including bounded <= 512 check on real fixture)
+    let .Some(bundle) = render_forensic_visual_bundle(jpg.view_of()) else {
+        assert false
+        return
+    }
+    assert bundle.width <= VISUAL_MAP_MAX_EDGE && bundle.height <= VISUAL_MAP_MAX_EDGE
+    assert bundle.ela is .Some(_)
+    assert bundle.bit_planes.len() == 8u64
+    assert is_valid_png_bytes(bundle.channel_y_png.view_of())
+    assert is_valid_png_bytes(bundle.channel_cb_png.view_of())
+    assert is_valid_png_bytes(bundle.channel_cr_png.view_of())
+    assert is_valid_png_bytes(bundle.luminance_gradient_png.view_of())
+    assert is_valid_png_bytes(bundle.level_sweep.shadows_png.view_of())
+    assert is_valid_png_bytes(bundle.level_sweep.midtones_png.view_of())
+    assert is_valid_png_bytes(bundle.level_sweep.highlights_png.view_of())
+    assert bundle.jpeg_ghost.is_jpeg
+    assert bundle.jpeg_ghost.frames.len() == 6u64
+    assert sha256_hex(jpg.view_of()) == sha_before
+}
+
+test "pro forensics: copy-move overlay (3 sensitivities), JPEG ghost sweep, level sweep & amplified pixel diff" {
+    // 1. Copy-move detailed with cloned 36x36 textured patch
+    let cloned_pix: Vec<u8> = Vec.with_capacity(144u64 * 144u64 * 4u64)
+    let rng = 777123u64
+    for y in 0u64..144u64 {
+        for x in 0u64..144u64 {
+            rng = (rng * 1_664_525u64 + 1_013_904_223u64) & 0xFFFF_FFFFu64
+            let n = ((rng >> 18u64) & 63u64).to_f64()
+            cloned_pix.push(clamp_byte_f64(50.0 + x.to_f64() * 0.8 + n))
+            cloned_pix.push(clamp_byte_f64(45.0 + y.to_f64() * 0.8 + n * 0.85))
+            cloned_pix.push(clamp_byte_f64(190.0 - x.to_f64() * 0.5 + n * 0.7))
+            cloned_pix.push(255u8)
+        }
+    }
+    for dy in 0u64..36u64 {
+        for dx in 0u64..36u64 {
+            let sp = ((16u64 + dy) * 144u64 + (16u64 + dx)) * 4u64
+            let dp = ((52u64 + dy) * 144u64 + (72u64 + dx)) * 4u64
+            for k in 0u64..4u64 { cloned_pix[dp + k] = cloned_pix[sp + k] }
+        }
+    }
+    let cloned_img = image.Image { w: 144u32, h: 144u32, pixels: move cloned_pix }
+    let cloned_png = image.png_encode(cloned_img)?
+
+    let .Some(cm_low) = detect_copy_move_detailed(cloned_png.view_of(), .Low) else {
+        assert false
+        return
+    }
+    let .Some(cm_med) = detect_copy_move_detailed(cloned_png.view_of(), .Medium) else {
+        assert false
+        return
+    }
+    let .Some(cm_high) = detect_copy_move_detailed(cloned_png.view_of(), .High) else {
+        assert false
+        return
+    }
+    assert cm_low.suspicious && cm_med.suspicious && cm_high.suspicious
+    assert cm_med.cluster_count >= 1u32
+    assert !cm_med.clusters.is_empty()
+    assert cm_med.clusters[0u64].dx >= 50i32 && cm_med.clusters[0u64].dx <= 62i32
+    assert cm_med.clusters[0u64].dy >= 30i32 && cm_med.clusters[0u64].dy <= 42i32
+    assert is_valid_png_bytes(cm_low.overlay_png.view_of())
+    assert is_valid_png_bytes(cm_med.overlay_png.view_of())
+    assert is_valid_png_bytes(cm_high.overlay_png.view_of())
+
+    // 2. JPEG Ghost Sweep (Q45..Q95) on JPEG vs clean rejection on PNG
+    let ghost_non_jpg = compute_jpeg_ghost_sweep(cloned_png.view_of())
+    assert !ghost_non_jpg.is_jpeg
+    assert ghost_non_jpg.frames.is_empty()
+    assert ghost_non_jpg.most_uneven_quality is .None
+
+    let jpg_for_ghost = image.jpeg_encode_420(cloned_img, 75u32)?
+    let ghost = compute_jpeg_ghost_sweep(jpg_for_ghost.view_of())
+    assert ghost.is_jpeg
+    assert ghost.frames.len() == 6u64
+    assert ghost.frames[0u64].quality == 45u32
+    assert ghost.frames[5u64].quality == 95u32
+    assert ghost.most_uneven_quality is .Some(_)
+    if ghost.heatmap_png is .Some(hpng) {
+        assert is_valid_png_bytes(hpng.view_of())
+    } else {
+        assert false
+    }
+    for f in ghost.frames {
+        assert is_valid_png_bytes(f.png.view_of())
+        assert std.f64.is_finite(f.regional_variance)
+    }
+
+    // 3. Level Sweep (Shadows 0..85, Midtones 85..170, Highlights 170..255)
+    let .Some(ls) = render_level_sweep(jpg_for_ghost.view_of()) else {
+        assert false
+        return
+    }
+    assert is_valid_png_bytes(ls.shadows_png.view_of())
+    assert is_valid_png_bytes(ls.midtones_png.view_of())
+    assert is_valid_png_bytes(ls.highlights_png.view_of())
+
+    // 4. Amplified Pixel Diff Detailed (1x / 5x / 15x gain + threshold)
+    let scene_a = make_natural_scene(128u32, 96u32)
+    let mod_pix: Vec<u8> = Vec.with_capacity(scene_a.pixels.len())
+    for b in scene_a.pixels { mod_pix.push(b) }
+    for y in 20u64..44u64 {
+        for x in 20u64..44u64 {
+            let p = (y * 128u64 + x) * 4u64
+            mod_pix[p] = if mod_pix[p] <= 230u8 { mod_pix[p] + 20u8 } else { mod_pix[p] - 20u8 }
+        }
+    }
+    let png_a = image.png_encode(scene_a)?
+    let png_b = image.png_encode(image.Image { w: 128u32, h: 96u32, pixels: move mod_pix })?
+
+    let .Some(d1) = diff_images_detailed(png_a.view_of(), png_b.view_of(), 1u32, 0u8) else {
+        assert false
+        return
+    }
+    let .Some(d5) = diff_images_detailed(png_a.view_of(), png_b.view_of(), 5u32, 0u8) else {
+        assert false
+        return
+    }
+    let .Some(d15) = diff_images_detailed(png_a.view_of(), png_b.view_of(), 15u32, 0u8) else {
+        assert false
+        return
+    }
+    let .Some(d_hi_thr) = diff_images_detailed(png_a.view_of(), png_b.view_of(), 5u32, 25u8) else {
+        assert false
+        return
+    }
+    assert d1.gain == 1u32 && d5.gain == 5u32 && d15.gain == 15u32
+    assert is_valid_png_bytes(d1.heatmap_png.view_of())
+    assert is_valid_png_bytes(d5.heatmap_png.view_of())
+    assert is_valid_png_bytes(d15.heatmap_png.view_of())
+    assert d5.report.changed_pixels_pct > 2.0
+    assert d5.report.max_delta == 20u32
+    // Threshold 25 > max delta 20 filters all changed pixels cleanly
+    assert d_hi_thr.report.changed_pixels_pct == 0.0
+}
+
+test "exif thumbnail: EXIF Orientation 6, 8, and 3 rotation alignment prevents false mismatches + preview bytes" {
+    // Raw sensor landscape image (160x96); upright portrait after Orientation 6 is 96x160
+    let sensor_raw = make_asymmetric_scene(160u32, 96u32)
+    let raw_thumb = resample_rgba_bilinear(sensor_raw, 40u32, 24u32)
+    let raw_thumb_jpg = image.jpeg_encode_420(raw_thumb, 90u32)?
+
+    // Case A: Orientation 6 (90 deg CW): main stored upright, thumbnail stored in raw sensor orientation
+    let main_rot6 = apply_exif_orientation(sensor_raw, 6u32)
+    assert main_rot6.w == 96u32 && main_rot6.h == 160u32
+    let main_rot6_jpg = image.jpeg_encode_420(main_rot6, 92u32)?
+    let file_rot6 = inject_exif_ifd1_with_orientation(main_rot6_jpg.view_of(), raw_thumb_jpg.view_of(), 6u16)
+
+    assert read_exif_orientation(file_rot6.view_of()) == 6u32
+    let det6 = analyze_exif_thumbnail_detailed(file_rot6.view_of())
+    assert det6.exif_orientation == 6u32
+    assert det6.orientation_adjusted
+    assert det6.report.verdict == .Matches
+    assert det6.report.summary.contains("orientation")
+    let .Some(tb6) = extract_exif_thumbnail_bytes(file_rot6.view_of()) else {
+        assert false
+        return
+    }
+    assert tb6.len() == raw_thumb_jpg.len()
+
+    // Case B: Orientation 8 (270 deg CW / 90 deg CCW)
+    let main_rot8 = apply_exif_orientation(sensor_raw, 8u32)
+    assert main_rot8.w == 96u32 && main_rot8.h == 160u32
+    let main_rot8_jpg = image.jpeg_encode_420(main_rot8, 92u32)?
+    let file_rot8 = inject_exif_ifd1_with_orientation(main_rot8_jpg.view_of(), raw_thumb_jpg.view_of(), 8u16)
+    let det8 = analyze_exif_thumbnail_detailed(file_rot8.view_of())
+    assert det8.exif_orientation == 8u32
+    assert det8.orientation_adjusted
+    assert det8.report.verdict == .Matches
+
+    // Case C: Orientation 3 (180 deg)
+    let main_rot3 = apply_exif_orientation(sensor_raw, 3u32)
+    assert main_rot3.w == 160u32 && main_rot3.h == 96u32
+    let main_rot3_jpg = image.jpeg_encode_420(main_rot3, 92u32)?
+    let file_rot3 = inject_exif_ifd1_with_orientation(main_rot3_jpg.view_of(), raw_thumb_jpg.view_of(), 3u16)
+    let det3 = analyze_exif_thumbnail_detailed(file_rot3.view_of())
+    assert det3.exif_orientation == 3u32
+    assert det3.orientation_adjusted
+    assert det3.report.verdict == .Matches
+
+    // Case D: Same rotated main image WITHOUT Orientation tag (Orientation=1) MUST still flag Mismatch!
+    let file_no_orient = inject_exif_ifd1_with_orientation(main_rot6_jpg.view_of(), raw_thumb_jpg.view_of(), 1u16)
+    let det_bad = analyze_exif_thumbnail_detailed(file_no_orient.view_of())
+    assert det_bad.exif_orientation == 1u32
+    assert !det_bad.orientation_adjusted
+    assert det_bad.report.verdict == .Mismatch
+
+    // Case E: Exact dihedral group identities across all 8 EXIF orientations
+    let small = make_asymmetric_scene(24u32, 16u32)
+    let r22 = apply_exif_orientation(apply_exif_orientation(small, 2u32), 2u32)
+    let r33 = apply_exif_orientation(apply_exif_orientation(small, 3u32), 3u32)
+    let r44 = apply_exif_orientation(apply_exif_orientation(small, 4u32), 4u32)
+    let r55 = apply_exif_orientation(apply_exif_orientation(small, 5u32), 5u32)
+    let r68 = apply_exif_orientation(apply_exif_orientation(small, 6u32), 8u32)
+    let r77 = apply_exif_orientation(apply_exif_orientation(small, 7u32), 7u32)
+    let r86 = apply_exif_orientation(apply_exif_orientation(small, 8u32), 6u32)
+    assert r22.w == 24u32 && r22.h == 16u32 && r22.pixels == small.pixels
+    assert r33.w == 24u32 && r33.h == 16u32 && r33.pixels == small.pixels
+    assert r44.w == 24u32 && r44.h == 16u32 && r44.pixels == small.pixels
+    assert r55.w == 24u32 && r55.h == 16u32 && r55.pixels == small.pixels
+    assert r68.w == 24u32 && r68.h == 16u32 && r68.pixels == small.pixels
+    assert r77.w == 24u32 && r77.h == 16u32 && r77.pixels == small.pixels
+    assert r86.w == 24u32 && r86.h == 16u32 && r86.pixels == small.pixels
+}
+
+test "maps: render_forensic_visual_bundle on real checked-in JPEG, PNG, and WebP fixtures preserves bytes & <= 512px bound" {
+    provide { std.sys.SystemFs } {
+        let jpg = std.sys.Fs.read("public/examples/signed-photo.jpg")?
+        let sha_jpg = sha256_hex(jpg.view_of())
+        let .Some(b_jpg) = render_forensic_visual_bundle(jpg.view_of()) else {
+            assert false
+            return
+        }
+        assert sha256_hex(jpg.view_of()) == sha_jpg
+        assert b_jpg.width <= VISUAL_MAP_MAX_EDGE && b_jpg.height <= VISUAL_MAP_MAX_EDGE
+        assert b_jpg.ela is .Some(_)
+        assert b_jpg.jpeg_ghost.is_jpeg && b_jpg.jpeg_ghost.frames.len() == 6u64
+        assert is_valid_png_bytes(b_jpg.noise.png.view_of())
+        assert is_valid_png_bytes(b_jpg.fft.png.view_of())
+        assert b_jpg.bit_planes.len() == 8u64
+
+        let png = std.sys.Fs.read("public/examples/unmarked-photo.png")?
+        let .Some(b_png) = render_forensic_visual_bundle(png.view_of()) else {
+            assert false
+            return
+        }
+        assert b_png.width <= VISUAL_MAP_MAX_EDGE && b_png.height <= VISUAL_MAP_MAX_EDGE
+        assert !b_png.jpeg_ghost.is_jpeg
+        assert is_valid_png_bytes(b_png.sobel.png.view_of())
+
+        let wp = std.sys.Fs.read("public/examples/ai-metadata.webp")?
+        let .Some(b_wp) = render_forensic_visual_bundle(wp.view_of()) else {
+            assert false
+            return
+        }
+        assert b_wp.width <= VISUAL_MAP_MAX_EDGE && b_wp.height <= VISUAL_MAP_MAX_EDGE
+        assert is_valid_png_bytes(b_wp.luminance_gradient_png.view_of())
+    }
+}

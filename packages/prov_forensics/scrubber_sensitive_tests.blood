@@ -66,14 +66,25 @@ test "scrubber: lossless scrub parity across all 30 JPEG/PNG/WebP fixtures + hon
         assert kept.result.verified_clean
         assert kept.result.scrubbed_bytes == 37104u64
 
-        // Verify honest unsupported rejection on BOTH AVIF fixtures
+        // Verify honest unsupported rejection on BOTH AVIF fixtures (lossless AND re-encode)
         let avif1 = std.sys.Fs.read("tests/fixtures/images/avif-exif-midjourney.avif")?
         let res_avif1 = scrub_lossless(avif1.view_of())
         assert !res_avif1.result.ok
         assert res_avif1.result.format == .Some(.Avif)
         if res_avif1.result.error is .Some(err_msg) {
             assert err_msg.contains("AVIF")
-            assert err_msg.contains("Re-encode")
+            assert err_msg.contains("pkg/image")
+            assert !err_msg.contains("use Re-encode clean copy instead")
+        } else {
+            assert false
+        }
+
+        let res_avif1_re = scrub_reencode(avif1.view_of(), .Png, 92u32)
+        assert !res_avif1_re.result.ok
+        assert res_avif1_re.result.format == .Some(.Avif)
+        if res_avif1_re.result.error is .Some(re_msg) {
+            assert re_msg.contains("AVIF")
+            assert re_msg.contains("pkg/image")
         } else {
             assert false
         }

@@ -1,15 +1,29 @@
 namespace prov_forensics
 
-/// Pure local forensic analyzers, invisible watermark detectors, perceptual hashing,
-/// EXIF thumbnail tamper checking, lossless & re-encode metadata scrubbers, and
+/// Pure local forensic analyzers, server-side PNG visual heatmaps, invisible watermark
+/// detectors, perceptual hashing, orientation-aware EXIF thumbnail tamper checking,
+/// multi-patch recapture forensics, phone screenshot auto-crop, perspective rectification,
+/// pure-CPU PosterQuadNet inference, lossless & re-encode metadata scrubbers, and
 /// opt-in local-only sensitive metadata inspection (`caps: []`, zero I/O, zero network).
 ///
 /// Modules in `prov_forensics`:
 /// - `phash.blood`: 64-bit DCT pHash, 64-bit gradient dHash, Hamming distance & similarity.
-/// - `exif_thumb.blood`: IFD1 JPEG thumbnail extraction & dHash/luma-MAD tamper check.
+/// - `exif_thumb.blood`: IFD1 JPEG thumbnail extraction, IFD0 Orientation (`0x0112`) alignment,
+///   raw preview bytes, and dHash/luma-MAD tamper checking.
 /// - `watermarks.blood`: Stealth PNG/RGB LSB + Stable Diffusion Haar DWT + 4x4 DCT detectors.
 /// - `pixel_forensics.blood`: ELA, 3x3 SRM noise, 2D Radix-2 FFT, Bayer CFA, channel/Sobel/LSB,
-///   copy-move clone detection, recapture periodicity, and aligned pixel diff.
+///   copy-move clone detection, recapture periodicity, and aligned + amplified heatmap pixel diff.
+/// - `maps.blood`: Server-side PNG visual forensic maps (ELA, SRM noise, 2D FFT spectrum,
+///   256-bin histograms, RGB/YCbCr planes, bit planes 0..7, Sobel, 360-deg HSV gradient,
+///   and single-call `ForensicVisualBundle`).
+/// - `pro_forensics.blood`: Copy-move clone overlay PNG (Low/Medium/High + cluster bboxes),
+///   JPEG Ghost quality sweep (Q45..Q95), and Shadows/Midtones/Highlights level sweep PNGs.
+/// - `recapture.blood`: Full multi-patch recapture forensics (up to 5 patches + quad ROI,
+///   rosette angles, chroma-luma offset, moire beats, illumination ramp) & Hough `detect_poster_quad`.
+/// - `screenshot_crop.blood`: Deterministic phone screenshot chrome/letterbox auto-crop + PNG.
+/// - `perspective_rectify.blood`: 4-point DLT homography, bilinear/bicubic unwarp, WOLA FFT-notch
+///   & lowpass halftone de-screening, and inner-artwork border/typography crop.
+/// - `poster_quad_net.blood`: Pure-Blood CPU INT8 31-layer FPN ConvNet (`PQNT` v1) + edge snapping.
 /// - `scrubber.blood`: Lossless JPEG/PNG/WebP stripper (honest AVIF rejection) & re-encode scrubber.
 /// - `sensitive.blood`: Opt-in local-only GPS, AI prompt/workflow, and author/device PII inspector.
 pub fn probe_dimensions(bytes: [u8]) -> Option<(u32, u32)> {

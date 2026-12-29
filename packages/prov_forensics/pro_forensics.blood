@@ -1,0 +1,1024 @@
+namespace prov_forensics
+
+// Pure, deterministic Pro Forensic lenses:
+// 1. Copy-Move / Clone Region Detector (3 sensitivities Low/Medium/High,
+//    3-pass multi-quantization matching, 3x3 shift-bin merging, BFS spatial
+//    coherence, cluster bounding boxes, and orange/cyan overlay PNG).
+// 2. JPEG Ghost Quality Sweep (Q45, Q55, Q65, Q75, Q85, Q95 unevenness stats,
+//    `most_uneven_quality`, and ghost heatmap PNG).
+// 3. Level Sweep (Shadows 0..85, Midtones 85..170, Highlights 170..255 PNGs).
+
+pub const CLONE_DETECT_MAX_EDGE: u32 = 512u32
+pub const JPEG_GHOST_MAX_EDGE: u32 = 512u32
+
+// =========================================================================
+// 1. Copy-Move / Clone Detector Detailed (3 Sensitivities + Overlay PNG)
+// =========================================================================
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum CopyMoveSensitivity {
+    Low
+    Medium
+    High
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct CloneRegionBounds {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct CloneCluster {
+    pub dx: i32
+    pub dy: i32
+    pub pair_count: u32
+    pub source_bounds: CloneRegionBounds
+    pub target_bounds: CloneRegionBounds
+}
+
+pub struct CopyMoveDetailedResult {
+    pub analyzed_width: u32
+    pub analyzed_height: u32
+    pub sensitivity: CopyMoveSensitivity
+    pub textured_blocks: u32
+    pub matched_block_pairs: u32
+    pub cluster_count: u32
+    pub largest_cluster_pairs: u32
+    pub suspicious: bool
+    pub clusters: Vec<CloneCluster>
+    pub summary: str
+    pub overlay_png: Vec<u8>
+}
+
+@derive(Copy)
+priv struct CloneThresholds {
+    min_block_std: f64
+    min_cell_range: f64
+    max_rgb_sum_diff: f64
+    max_pattern_mad: f64
+    max_relative_mad: f64
+    min_pattern_corr: f64
+    max_single_cell_diff: f64
+    min_cluster_stride4: u32
+    min_cluster_stride2: u32
+}
+
+priv fn clone_thresholds_for(s: CopyMoveSensitivity) -> CloneThresholds {
+    match s {
+        .Low => CloneThresholds {
+            min_block_std: 9.0
+            min_cell_range: 12.0
+            max_rgb_sum_diff: 12.0
+            max_pattern_mad: 5.0
+            max_relative_mad: 0.28
+            min_pattern_corr: 0.93
+            max_single_cell_diff: 16.0
+            min_cluster_stride4: 16u32
+            min_cluster_stride2: 45u32
+        }
+        .Medium => CloneThresholds {
+            min_block_std: 7.0
+            min_cell_range: 9.0
+            max_rgb_sum_diff: 20.0
+            max_pattern_mad: 8.0
+            max_relative_mad: 0.42
+            min_pattern_corr: 0.87
+            max_single_cell_diff: 24.0
+            min_cluster_stride4: 9u32
+            min_cluster_stride2: 24u32
+        }
+        .High => CloneThresholds {
+            min_block_std: 5.0
+            min_cell_range: 6.5
+            max_rgb_sum_diff: 30.0
+            max_pattern_mad: 12.0
+            max_relative_mad: 0.58
+            min_pattern_corr: 0.78
+            max_single_cell_diff: 34.0
+            min_cluster_stride4: 5u32
+            min_cluster_stride2: 14u32
+        }
+    }
+}
+
+priv fn sensitivity_label(s: CopyMoveSensitivity) -> str {
+    match s {
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+    }
+}
+
+priv fn make_dimmed_gray_overlay(img: view image.Image) -> Vec<u8> {
+    let total = img.w.to_u64() * img.h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(total * 4u64)
+    let src = img.pixels.view_of()
+    for i in 0u64..total {
+        let p = i * 4u64
+        let luma = 0.299 * src[p].to_f64() + 0.587 * src[p + 1u64].to_f64() + 0.114 * src[p + 2u64].to_f64()
+        let v = clamp_byte_f64(luma * 0.42)
+        out.push(v)
+        out.push(v)
+        out.push(v)
+        out.push(255u8)
+    }
+    out
+}
+
+priv fn draw_connector_line(
+    mut out: Vec<u8>,
+    w: u64,
+    h: u64,
+    src_mask: [u8],
+    tgt_mask: [u8],
+    x0_in: i64,
+    y0_in: i64,
+    x1_in: i64,
+    y1_in: i64,
+) {
+    if w == 0u64 || h == 0u64 { return }
+    let max_x = (w - 1u64).to_i64()
+    let max_y = (h - 1u64).to_i64()
+    let cx = std.num.clamp<i64>(x0_in, 0i64, max_x)
+    let cy = std.num.clamp<i64>(y0_in, 0i64, max_y)
+    let tx = std.num.clamp<i64>(x1_in, 0i64, max_x)
+    let ty = std.num.clamp<i64>(y1_in, 0i64, max_y)
+
+    let dx = if tx >= cx { tx - cx } else { cx - tx }
+    let dy = if ty >= cy { ty - cy } else { cy - ty }
+    let sx: i64 = if cx < tx { 1i64 } else { -1i64 }
+    let sy: i64 = if cy < ty { 1i64 } else { -1i64 }
+    let err = dx - dy
+    let max_steps = dx + dy + 2i64
+    let step = 0i64
+
+    while step < max_steps {
+        step = step + 1i64
+        let idx = cy.to_u64() * w + cx.to_u64()
+        if src_mask[idx] == 0u8 && tgt_mask[idx] == 0u8 {
+            let p = idx * 4u64
+            out[p] = clamp_byte_f64(out[p].to_f64() * 0.45 + 255.0 * 0.55)
+            out[p + 1u64] = clamp_byte_f64(out[p + 1u64].to_f64() * 0.45 + 236.0 * 0.55)
+            out[p + 2u64] = clamp_byte_f64(out[p + 2u64].to_f64() * 0.45 + 179.0 * 0.55)
+            out[p + 3u64] = 255u8
+        }
+        if cx == tx && cy == ty { break }
+        let e2 = 2i64 * err
+        if e2 > -dy {
+            err = err - dy
+            cx = cx + sx
+        }
+        if e2 < dx {
+            err = err + dx
+            cy = cy + sy
+        }
+    }
+}
+
+priv struct AcceptedCloneEntry {
+    cluster: CloneCluster
+    pairs: Vec<u64>
+}
+
+/// Full copy-move clone detector with 3 sensitivities (`Low`, `Medium`, `High`),
+/// cluster bounding boxes, spatial BFS coherence, and orange/cyan matched-pair overlay PNG.
+pub fn detect_copy_move_detailed_from_image(
+    img: view image.Image,
+    sensitivity: CopyMoveSensitivity,
+) -> Option<CopyMoveDetailedResult> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    let work = clone_or_downscale_image(img, CLONE_DETECT_MAX_EDGE)
+    let w = work.w
+    let h = work.h
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let sens_name = sensitivity_label(sensitivity)
+
+    if w < 48u32 || h < 48u32 {
+        let base = make_dimmed_gray_overlay(work)
+        let .Some(png) = encode_png_exact(image.Image { w, h, pixels: move base }) else { return .None }
+        return .Some(CopyMoveDetailedResult {
+            analyzed_width: w
+            analyzed_height: h
+            sensitivity
+            textured_blocks: 0u32
+            matched_block_pairs: 0u32
+            cluster_count: 0u32
+            largest_cluster_pairs: 0u32
+            suspicious: false
+            clusters: []
+            summary: "Image is too small (< 48 px) for block-level copy-move comparison."
+            overlay_png: move png
+        })
+    }
+
+    let cfg = clone_thresholds_for(sensitivity)
+    let stride = if wu * hu <= 90_000u64 { 2u64 } else { 4u64 }
+    let min_cluster = if stride == 2u64 { cfg.min_cluster_stride2 } else { cfg.min_cluster_stride4 }
+    let min_block_var = cfg.min_block_std * cfg.min_block_std
+    let min_dist_sq = 24i64 * 24i64
+
+    let int_w = wu + 1u64
+    let int_sz = int_w * (hu + 1u64)
+    let int_r: Vec<f64> = Vec.filled(int_sz, 0.0)
+    let int_g: Vec<f64> = Vec.filled(int_sz, 0.0)
+    let int_b: Vec<f64> = Vec.filled(int_sz, 0.0)
+    let int_y: Vec<f64> = Vec.filled(int_sz, 0.0)
+    let int_y2: Vec<f64> = Vec.filled(int_sz, 0.0)
+
+    let pix = work.pixels.view_of()
+    for y in 0u64..hu {
+        let srow = y * wu
+        let prow = y * int_w
+        let crow = (y + 1u64) * int_w
+        let rr = 0.0
+        let rg = 0.0
+        let rb = 0.0
+        let ry = 0.0
+        let ry2 = 0.0
+        for x in 0u64..wu {
+            let p = (srow + x) * 4u64
+            let r = pix[p].to_f64()
+            let g = pix[p + 1u64].to_f64()
+            let b = pix[p + 2u64].to_f64()
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b
+            rr = rr + r
+            rg = rg + g
+            rb = rb + b
+            ry = ry + luma
+            ry2 = ry2 + luma * luma
+            let idx = crow + x + 1u64
+            let abv = prow + x + 1u64
+            int_r[idx] = int_r[abv] + rr
+            int_g[idx] = int_g[abv] + rg
+            int_b[idx] = int_b[abv] + rb
+            int_y[idx] = int_y[abv] + ry
+            int_y2[idx] = int_y2[abv] + ry2
+        }
+    }
+
+    let bx_coords: Vec<u32> = []
+    let by_coords: Vec<u32> = []
+    let m_r: Vec<f64> = []
+    let m_g: Vec<f64> = []
+    let m_b: Vec<f64> = []
+    let m_y: Vec<f64> = []
+    let c_norm: Vec<f64> = []
+    let hx_feat: Vec<f64> = []
+    let vy_feat: Vec<f64> = []
+    let dg_feat: Vec<f64> = []
+    let rg_feat: Vec<f64> = []
+    let bg_feat: Vec<f64> = []
+    let cells: Vec<f64> = []
+
+    let max_blocks = 60_000u64
+    let y = 0u64
+    while y + 16u64 <= hu && bx_coords.len() < max_blocks {
+        let x = 0u64
+        while x + 16u64 <= wu && bx_coords.len() < max_blocks {
+            let sy = box_sum(int_y.view_of(), int_w, x, y, x + 16u64, y + 16u64) / 256.0
+            let sy2 = box_sum(int_y2.view_of(), int_w, x, y, x + 16u64, y + 16u64) / 256.0
+            let vy = sy2 - sy * sy
+            if vy >= min_block_var {
+                let cmin = 255.0
+                let cmax = 0.0
+                let sum_sq = 0.0
+                let q_tl = 0.0
+                let q_tr = 0.0
+                let q_bl = 0.0
+                let q_br = 0.0
+                let tmp16: [f64; 16] = [0.0; 16]
+                for cy in 0u64..4u64 {
+                    let py0 = y + cy * 4u64
+                    for cx in 0u64..4u64 {
+                        let px0 = x + cx * 4u64
+                        let cm = box_sum(int_y.view_of(), int_w, px0, py0, px0 + 4u64, py0 + 4u64) / 16.0
+                        tmp16[cy * 4u64 + cx] = cm
+                        let dc = cm - sy
+                        sum_sq = sum_sq + dc * dc
+                        if cm < cmin { cmin = cm }
+                        if cm > cmax { cmax = cm }
+                        if cy < 2u64 {
+                            if cx < 2u64 { q_tl = q_tl + cm } else { q_tr = q_tr + cm }
+                        } else {
+                            if cx < 2u64 { q_bl = q_bl + cm } else { q_br = q_br + cm }
+                        }
+                    }
+                }
+                let cn = std.f64.sqrt(sum_sq)
+                if cmax - cmin >= cfg.min_cell_range && cn >= 8.0 {
+                    let mr = box_sum(int_r.view_of(), int_w, x, y, x + 16u64, y + 16u64) / 256.0
+                    let mg = box_sum(int_g.view_of(), int_w, x, y, x + 16u64, y + 16u64) / 256.0
+                    let mb = box_sum(int_b.view_of(), int_w, x, y, x + 16u64, y + 16u64) / 256.0
+                    bx_coords.push(x.to_u32())
+                    by_coords.push(y.to_u32())
+                    m_r.push(mr)
+                    m_g.push(mg)
+                    m_b.push(mb)
+                    m_y.push(sy)
+                    c_norm.push(cn)
+                    hx_feat.push((q_tr + q_br - (q_tl + q_bl)) * 0.125)
+                    vy_feat.push((q_bl + q_br - (q_tl + q_tr)) * 0.125)
+                    dg_feat.push((q_tl + q_br - (q_tr + q_bl)) * 0.125)
+                    rg_feat.push(mr - mg)
+                    bg_feat.push(mb - mg)
+                    for k in 0u64..16u64 { cells.push(tmp16[k]) }
+                }
+            }
+            x = x + stride
+        }
+        y = y + stride
+    }
+
+    let blk_n = bx_coords.len()
+    if blk_n < min_cluster.to_u64() * 2u64 {
+        let base = make_dimmed_gray_overlay(work)
+        let .Some(png) = encode_png_exact(image.Image { w, h, pixels: move base }) else { return .None }
+        return .Some(CopyMoveDetailedResult {
+            analyzed_width: w
+            analyzed_height: h
+            sensitivity
+            textured_blocks: blk_n.to_u32()
+            matched_block_pairs: 0u32
+            cluster_count: 0u32
+            largest_cluster_pairs: 0u32
+            suspicious: false
+            clusters: []
+            summary: "No repeated copy-move block clusters found at $sens_name sensitivity."
+            overlay_png: move png
+        })
+    }
+
+    // 3-pass packed lexicographical matching
+    let seen_pairs: Set<u64> = Set.new()
+    let pair_first: Vec<u64> = []
+    let pair_second: Vec<u64> = []
+    let max_pairs = 45_000u64
+
+    for pass in 0u32..3u32 {
+        if pair_first.len() >= max_pairs { break }
+        let packed: Vec<u64> = Vec.with_capacity(blk_n)
+        for i in 0u64..blk_n {
+            let dc = m_y[i]
+            let hx = hx_feat[i]
+            let vy = vy_feat[i]
+            let dg = dg_feat[i]
+            let rg = rg_feat[i]
+            let bg = bg_feat[i]
+            let key32 = if pass == 0u32 {
+                (quant_bin_u64(dc, 0.0, 8.0, 31u64) << 27u64)
+                    | (quant_bin_u64(hx, -256.0, 8.0, 63u64) << 21u64)
+                    | (quant_bin_u64(vy, -256.0, 8.0, 63u64) << 15u64)
+                    | (quant_bin_u64(rg, -256.0, 16.0, 31u64) << 10u64)
+                    | (quant_bin_u64(bg, -256.0, 16.0, 31u64) << 5u64)
+                    | quant_bin_u64(dg, -256.0, 16.0, 31u64)
+            } else if pass == 1u32 {
+                (quant_bin_u64(dc + 4.0, 0.0, 8.0, 31u64) << 27u64)
+                    | (quant_bin_u64(hx + 4.0, -256.0, 8.0, 63u64) << 21u64)
+                    | (quant_bin_u64(vy + 4.0, -256.0, 8.0, 63u64) << 15u64)
+                    | (quant_bin_u64(rg + 8.0, -256.0, 16.0, 31u64) << 10u64)
+                    | (quant_bin_u64(bg + 8.0, -256.0, 16.0, 31u64) << 5u64)
+                    | quant_bin_u64(dg + 8.0, -256.0, 16.0, 31u64)
+            } else {
+                (quant_bin_u64(hx, -256.0, 16.0, 31u64) << 27u64)
+                    | (quant_bin_u64(vy, -256.0, 16.0, 31u64) << 22u64)
+                    | (quant_bin_u64(dc, 0.0, 16.0, 15u64) << 18u64)
+                    | (quant_bin_u64(rg, -256.0, 20.0, 31u64) << 13u64)
+                    | (quant_bin_u64(bg, -256.0, 20.0, 31u64) << 8u64)
+                    | quant_bin_u64(dg, -256.0, 20.0, 31u64)
+            }
+            packed.push((key32 << 16u64) | (i & 0xFFFFu64))
+        }
+        std.Vec.sort_u64(mut packed)
+
+        for i in 0u64..blk_n {
+            if pair_first.len() >= max_pairs { break }
+            let a = packed[i] & 0xFFFFu64
+            let ax = bx_coords[a].to_i64()
+            let ay = by_coords[a].to_i64()
+            let a_off = a * 16u64
+            let lim = std.num.min<u64>(blk_n, i + 15u64)
+            for j in (i + 1u64)..lim {
+                let b = packed[j] & 0xFFFFu64
+                let bx = bx_coords[b].to_i64()
+                let by = by_coords[b].to_i64()
+                let ddx = bx - ax
+                let ddy = by - ay
+                if ddx * ddx + ddy * ddy < min_dist_sq { continue }
+
+                let rgb_diff = std.f64.abs(m_r[a] - m_r[b])
+                    + std.f64.abs(m_g[a] - m_g[b])
+                    + std.f64.abs(m_b[a] - m_b[b])
+                if rgb_diff > cfg.max_rgb_sum_diff { continue }
+
+                let b_off = b * 16u64
+                let sum_abs = 0.0
+                let dot = 0.0
+                let ok = for c in 0u64..16u64 {
+                    let ca = cells[a_off + c]
+                    let cb = cells[b_off + c]
+                    let diff = std.f64.abs(ca - cb)
+                    if diff > cfg.max_single_cell_diff { break false }
+                    sum_abs = sum_abs + diff
+                    dot = dot + (ca - m_y[a]) * (cb - m_y[b])
+                } else {
+                    true
+                }
+                if !ok || sum_abs > cfg.max_pattern_mad * 16.0 { continue }
+
+                let norm_a = c_norm[a]
+                let norm_b = c_norm[b]
+                let corr = dot / (norm_a * norm_b + 0.000001)
+                if corr < cfg.min_pattern_corr { continue }
+
+                let avg_std = (norm_a + norm_b) * 0.125
+                let rel_mad = (sum_abs / 16.0) / std.f64.max(avg_std, 1.0)
+                if rel_mad > cfg.max_relative_mad { continue }
+
+                let a_first = ax < bx || (ax == bx && ay < by)
+                let first = if a_first { a } else { b }
+                let second = if a_first { b } else { a }
+                let pkey = (first << 16u64) | (second & 0xFFFFu64)
+                if seen_pairs.insert(pkey) {
+                    pair_first.push(first)
+                    pair_second.push(second)
+                    if pair_first.len() >= max_pairs { break }
+                }
+            }
+        }
+    }
+
+    // Group pairs by quantized shift bin
+    let shift_bins: Map<u64, Vec<u64>> = Map.new()
+    let shift_off = 1024i64
+    let shift_stride = 2048u64
+    for i in 0u64..pair_first.len() {
+        let a = pair_first[i]
+        let b = pair_second[i]
+        let dx = bx_coords[b].to_i64() - bx_coords[a].to_i64()
+        let dy = by_coords[b].to_i64() - by_coords[a].to_i64()
+        let qx = std.f64.round(dx.to_f64() / stride.to_f64()).to_i64() + shift_off
+        let qy = std.f64.round(dy.to_f64() / stride.to_f64()).to_i64() + shift_off
+        if qx < 0i64 || qy < 0i64 { continue }
+        let bkey = qx.to_u64() * shift_stride + qy.to_u64()
+        let existing = shift_bins.remove(bkey)
+        let list = match existing {
+            .Some(v) => move v
+            .None => []
+        }
+        list.push(i)
+        shift_bins.insert(bkey, move list)
+    }
+
+    // Sort bin keys by descending pair count (deterministic tie-break by bin key)
+    let bin_keys: Vec<u64> = []
+    let bin_counts: Vec<u64> = []
+    for k in shift_bins.keys_view() {
+        if shift_bins.get_view(k) is .Some(v) {
+            bin_keys.push(k)
+            bin_counts.push(v.len())
+        }
+    }
+    // Simple selection-by-descending-count sort on compact active shift bins
+    let sorted_order: Vec<u64> = Vec.with_capacity(bin_keys.len())
+    for i in 0u64..bin_keys.len() {
+        // Pack inverted count in high 32 bits? Just sort indices with insertion sort on small bins,
+        // or pack ((0xFFFF_FFFF - count) << 32) | idx — wait, bin_keys can be up to ~10k, pack works!
+        let inv_cnt = if bin_counts[i] < 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 - bin_counts[i] } else { 0u64 }
+        sorted_order.push((inv_cnt << 32u64) | (i & 0xFFFF_FFFFu64))
+    }
+    std.Vec.sort_u64(mut sorted_order)
+
+    let consumed: Set<u64> = Set.new()
+    let accepted: Vec<AcceptedCloneEntry> = []
+    let grid_stride = 1024u64
+
+    for entry_u64 in sorted_order {
+        if accepted.len() >= 12u64 { break }
+        let bidx = entry_u64 & 0xFFFF_FFFFu64
+        let bkey = bin_keys[bidx]
+        if consumed.contains(bkey) { continue }
+
+        let qx = (bkey / shift_stride).to_i64() - shift_off
+        let qy = (bkey % shift_stride).to_i64() - shift_off
+
+        // Merge 3x3 neighboring shift bins
+        let merged: Vec<u64> = []
+        let nb_keys: Vec<u64> = []
+        for ox_u in 0u64..3u64 {
+            let ox = ox_u.to_i64() - 1i64
+            for oy_u in 0u64..3u64 {
+                let oy = oy_u.to_i64() - 1i64
+                let nqx = qx + ox + shift_off
+                let nqy = qy + oy + shift_off
+                if nqx < 0i64 || nqy < 0i64 { continue }
+                let nk = nqx.to_u64() * shift_stride + nqy.to_u64()
+                if consumed.contains(nk) { continue }
+                if shift_bins.get_view(nk) is .Some(lst) {
+                    if !lst.is_empty() {
+                        nb_keys.push(nk)
+                        for pi in lst { merged.push(pi) }
+                    }
+                }
+            }
+        }
+        if merged.len() < min_cluster.to_u64() { continue }
+
+        // Deduplicate by unique source cell and run 8-neighbor BFS for spatially coherent patches
+        let cell_to_pair: Map<u64, u64> = Map.new()
+        let cell_keys: Vec<u64> = []
+        for pi in merged {
+            let src_b = pair_first[pi]
+            let gx = bx_coords[src_b].to_u64() / stride
+            let gy = by_coords[src_b].to_u64() / stride
+            let ck = gx * grid_stride + gy
+            if !cell_to_pair.contains(ck) {
+                cell_to_pair.insert(ck, pi)
+                cell_keys.push(ck)
+            }
+        }
+        if cell_keys.len() < min_cluster.to_u64() { continue }
+
+        let visited: Set<u64> = Set.new()
+        let coherent: Vec<u64> = []
+        for start_ck in cell_keys {
+            if visited.contains(start_ck) { continue }
+            let queue: Vec<u64> = [start_ck]
+            let _ = visited.insert(start_ck)
+            let comp: Vec<u64> = []
+            let head = 0u64
+            while head < queue.len() {
+                let cur_ck = queue[head]
+                head = head + 1u64
+                if cell_to_pair.lookup(cur_ck) is .Some(p_idx) {
+                    comp.push(p_idx)
+                }
+                let gx = (cur_ck / grid_stride).to_i64()
+                let gy = (cur_ck % grid_stride).to_i64()
+                for oy_u in 0u64..3u64 {
+                    let oy = oy_u.to_i64() - 1i64
+                    for ox_u in 0u64..3u64 {
+                        let ox = ox_u.to_i64() - 1i64
+                        if ox == 0i64 && oy == 0i64 { continue }
+                        let ngx = gx + ox
+                        let ngy = gy + oy
+                        if ngx < 0i64 || ngy < 0i64 { continue }
+                        let nck = ngx.to_u64() * grid_stride + ngy.to_u64()
+                        if !visited.contains(nck) && cell_to_pair.contains(nck) {
+                            let _ = visited.insert(nck)
+                            queue.push(nck)
+                        }
+                    }
+                }
+            }
+            if comp.len() >= min_cluster.to_u64() {
+                for p_idx in comp { coherent.push(p_idx) }
+            }
+        }
+
+        if coherent.len() < min_cluster.to_u64() { continue }
+        for nk in nb_keys { let _ = consumed.insert(nk) }
+
+        let sum_dx = 0i64
+        let sum_dy = 0i64
+        let s_min_x = w
+        let s_min_y = h
+        let s_max_x = 0u32
+        let s_max_y = 0u32
+        let t_min_x = w
+        let t_min_y = h
+        let t_max_x = 0u32
+        let t_max_y = 0u32
+
+        for pi in coherent {
+            let a = pair_first[pi]
+            let b = pair_second[pi]
+            let ax = bx_coords[a]
+            let ay = by_coords[a]
+            let bx = bx_coords[b]
+            let by = by_coords[b]
+            sum_dx = sum_dx + (bx.to_i64() - ax.to_i64())
+            sum_dy = sum_dy + (by.to_i64() - ay.to_i64())
+            if ax < s_min_x { s_min_x = ax }
+            if ay < s_min_y { s_min_y = ay }
+            if ax + 16u32 > s_max_x { s_max_x = ax + 16u32 }
+            if ay + 16u32 > s_max_y { s_max_y = ay + 16u32 }
+            if bx < t_min_x { t_min_x = bx }
+            if by < t_min_y { t_min_y = by }
+            if bx + 16u32 > t_max_x { t_max_x = bx + 16u32 }
+            if by + 16u32 > t_max_y { t_max_y = by + 16u32 }
+        }
+
+        let cnt_f = coherent.len().to_f64()
+        let cl = CloneCluster {
+            dx: std.f64.round(sum_dx.to_f64() / cnt_f).to_i32()
+            dy: std.f64.round(sum_dy.to_f64() / cnt_f).to_i32()
+            pair_count: coherent.len().to_u32()
+            source_bounds: CloneRegionBounds {
+                x: s_min_x
+                y: s_min_y
+                width: std.num.max<u32>(16u32, s_max_x - s_min_x)
+                height: std.num.max<u32>(16u32, s_max_y - s_min_y)
+            }
+            target_bounds: CloneRegionBounds {
+                x: t_min_x
+                y: t_min_y
+                width: std.num.max<u32>(16u32, t_max_x - t_min_x)
+                height: std.num.max<u32>(16u32, t_max_y - t_min_y)
+            }
+        }
+        accepted.push(AcceptedCloneEntry { cluster: cl, pairs: move coherent })
+    }
+
+    // Render RGBA overlay: dimmed grayscale base + orange source + cyan target + connector lines
+    let out = make_dimmed_gray_overlay(work)
+    let src_mask: Vec<u8> = Vec.filled(wu * hu, 0u8)
+    let tgt_mask: Vec<u8> = Vec.filled(wu * hu, 0u8)
+    let total_pairs = 0u32
+    let largest_cluster = 0u32
+    let clusters: Vec<CloneCluster> = Vec.with_capacity(accepted.len())
+
+    for entry in accepted {
+        let pc = entry.cluster.pair_count
+        total_pairs = total_pairs + pc
+        if pc > largest_cluster { largest_cluster = pc }
+        clusters.push(entry.cluster)
+        for pi in entry.pairs {
+            let a = pair_first[pi]
+            let b = pair_second[pi]
+            let ax = bx_coords[a].to_u64()
+            let ay = by_coords[a].to_u64()
+            let bx = bx_coords[b].to_u64()
+            let by = by_coords[b].to_u64()
+            for dy in 0u64..16u64 {
+                let srow = (ay + dy) * wu + ax
+                let trow = (by + dy) * wu + bx
+                for dx in 0u64..16u64 {
+                    if srow + dx < wu * hu { src_mask[srow + dx] = 1u8 }
+                    if trow + dx < wu * hu { tgt_mask[trow + dx] = 1u8 }
+                }
+            }
+        }
+    }
+
+    for y in 0u64..hu {
+        let row = y * wu
+        for x in 0u64..wu {
+            let idx = row + x
+            let is_src = src_mask[idx] == 1u8
+            let is_tgt = tgt_mask[idx] == 1u8
+            if !is_src && !is_tgt { continue }
+
+            let is_border = x == 0u64 || y == 0u64 || x + 1u64 == wu || y + 1u64 == hu
+                || (is_src && (src_mask[idx - 1u64] == 0u8 || src_mask[idx + 1u64] == 0u8 || src_mask[idx - wu] == 0u8 || src_mask[idx + wu] == 0u8))
+                || (is_tgt && (tgt_mask[idx - 1u64] == 0u8 || tgt_mask[idx + 1u64] == 0u8 || tgt_mask[idx - wu] == 0u8 || tgt_mask[idx + wu] == 0u8))
+
+            let p = idx * 4u64
+            let base = out[p].to_f64()
+            let alpha = if is_border { 0.94 } else { 0.72 }
+            let inv = 1.0 - alpha
+
+            if is_src && is_tgt {
+                out[p] = clamp_byte_f64(base * inv + 255.0 * alpha)
+                out[p + 1u64] = clamp_byte_f64(base * inv + 220.0 * alpha)
+                out[p + 2u64] = clamp_byte_f64(base * inv + 92.0 * alpha)
+            } else if is_src {
+                out[p] = clamp_byte_f64(base * inv + 255.0 * alpha)
+                out[p + 1u64] = clamp_byte_f64(base * inv + 138.0 * alpha)
+                out[p + 2u64] = clamp_byte_f64(base * inv + 31.0 * alpha)
+            } else {
+                out[p] = clamp_byte_f64(base * inv)
+                out[p + 1u64] = clamp_byte_f64(base * inv + 212.0 * alpha)
+                out[p + 2u64] = clamp_byte_f64(base * inv + 255.0 * alpha)
+            }
+            out[p + 3u64] = 255u8
+        }
+    }
+
+    for cl in clusters {
+        let sx = cl.source_bounds.x.to_i64() + (cl.source_bounds.width / 2u32).to_i64()
+        let sy = cl.source_bounds.y.to_i64() + (cl.source_bounds.height / 2u32).to_i64()
+        let tx = cl.target_bounds.x.to_i64() + (cl.target_bounds.width / 2u32).to_i64()
+        let ty = cl.target_bounds.y.to_i64() + (cl.target_bounds.height / 2u32).to_i64()
+        draw_connector_line(mut out, wu, hu, src_mask.view_of(), tgt_mask.view_of(), sx, sy, tx, ty)
+    }
+
+    let .Some(overlay_png) = encode_png_exact(image.Image { w, h, pixels: move out }) else { return .None }
+
+    let cl_cnt = clusters.len().to_u32()
+    let suspicious = cl_cnt > 0u32
+    let summary = if suspicious {
+        "Found $cl_cnt repeated copy-move cluster(s) ($total_pairs matched block pairs, $sens_name sensitivity) — source regions shown in orange, matched copies in cyan."
+    } else {
+        "No repeated copy-move block clusters found at $sens_name sensitivity."
+    }
+
+    .Some(CopyMoveDetailedResult {
+        analyzed_width: w
+        analyzed_height: h
+        sensitivity
+        textured_blocks: blk_n.to_u32()
+        matched_block_pairs: total_pairs
+        cluster_count: cl_cnt
+        largest_cluster_pairs: largest_cluster
+        suspicious
+        clusters: move clusters
+        summary
+        overlay_png: move overlay_png
+    })
+}
+
+pub fn detect_copy_move_detailed(
+    bytes: [u8],
+    sensitivity: CopyMoveSensitivity,
+) -> Option<CopyMoveDetailedResult> {
+    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
+    detect_copy_move_detailed_from_image(img, sensitivity)
+}
+
+// =========================================================================
+// 2. JPEG Ghost Quality Sweep (Q45, Q55, Q65, Q75, Q85, Q95)
+// =========================================================================
+
+pub struct JpegGhostFrameResult {
+    pub quality: u32
+    pub mean_diff: f64
+    pub regional_variance: f64
+    pub png: Vec<u8>
+}
+
+pub struct JpegGhostSweepResult {
+    pub is_jpeg: bool
+    pub width: u32
+    pub height: u32
+    pub frames: Vec<JpegGhostFrameResult>
+    pub most_uneven_quality: Option<u32>
+    pub heatmap_png: Option<Vec<u8>>
+    pub summary: str
+}
+
+priv fn is_jpeg_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 3u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xD8u8 && bytes[2u64] == 0xFFu8
+}
+
+priv fn compute_single_ghost_frame(
+    orig: view image.Image,
+    recomp: view image.Image,
+    quality: u32,
+    lut: [u8],
+) -> Option<JpegGhostFrameResult> {
+    if orig.w != recomp.w || orig.h != recomp.h || orig.w == 0u32 || orig.h == 0u32 {
+        return .None
+    }
+    let w = orig.w
+    let h = orig.h
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let pix_count = wu * hu
+    let diffs: Vec<f64> = Vec.with_capacity(pix_count)
+    let hist: Vec<u32> = Vec.filled(766u64, 0u32)
+    let total_sum = 0.0
+
+    for i in 0u64..pix_count {
+        let p = i * 4u64
+        let dr = std.f64.abs(orig.pixels[p].to_f64() - recomp.pixels[p].to_f64())
+        let dg = std.f64.abs(orig.pixels[p + 1u64].to_f64() - recomp.pixels[p + 1u64].to_f64())
+        let db = std.f64.abs(orig.pixels[p + 2u64].to_f64() - recomp.pixels[p + 2u64].to_f64())
+        let sum3 = dr + dg + db
+        let s_bin = std.num.min<u64>(765u64, std.f64.round(sum3).to_u64())
+        hist[s_bin] = hist[s_bin] + 1u32
+        let avg = sum3 / 3.0
+        diffs.push(avg)
+        total_sum = total_sum + avg
+    }
+
+    let mean_diff = total_sum / pix_count.to_f64()
+    let p02 = histogram_quantile_u32(hist.view_of(), pix_count, 0.02).to_f64() / 3.0
+    let p98 = histogram_quantile_u32(hist.view_of(), pix_count, 0.98).to_f64() / 3.0
+
+    let grid_cols = std.num.min<u64>(8u64, wu)
+    let grid_rows = std.num.min<u64>(8u64, hu)
+    let cell_means: Vec<f64> = Vec.with_capacity(grid_cols * grid_rows)
+    for gy in 0u64..grid_rows {
+        let y0 = (gy * hu) / grid_rows
+        let y1 = ((gy + 1u64) * hu) / grid_rows
+        for gx in 0u64..grid_cols {
+            let x0 = (gx * wu) / grid_cols
+            let x1 = ((gx + 1u64) * wu) / grid_cols
+            let s = 0.0
+            let c: u64 = 0u64
+            for y in y0..y1 {
+                let row = y * wu
+                for x in x0..x1 {
+                    s = s + diffs[row + x]
+                    c = c + 1u64
+                }
+            }
+            if c > 0u64 { cell_means.push(s / c.to_f64()) }
+        }
+    }
+
+    let reg_var = 0.0
+    if cell_means.len() > 1u64 {
+        let mean_c = 0.0
+        for m in cell_means { mean_c = mean_c + m }
+        mean_c = mean_c / cell_means.len().to_f64()
+        let sq = 0.0
+        for m in cell_means {
+            let d = m - mean_c
+            sq = sq + d * d
+        }
+        let raw_var = sq / cell_means.len().to_f64()
+        let denom = (mean_diff + 1.0) * (mean_diff + 1.0)
+        reg_var = raw_var / denom
+    }
+
+    let span = std.f64.max(p98 - p02, 4.0)
+    let out: Vec<u8> = Vec.with_capacity(pix_count * 4u64)
+    for i in 0u64..pix_count {
+        let norm = clamp_f64((diffs[i] - p02) / span, 0.0, 1.0)
+        let lut_i = clamp_byte_f64(norm * 255.0).to_u64() * 3u64
+        out.push(lut[lut_i])
+        out.push(lut[lut_i + 1u64])
+        out.push(lut[lut_i + 2u64])
+        out.push(255u8)
+    }
+
+    let .Some(png) = encode_png_exact(image.Image { w, h, pixels: move out }) else { return .None }
+    .Some(JpegGhostFrameResult {
+        quality
+        mean_diff: round_metric(mean_diff, 4u32)
+        regional_variance: round_metric(reg_var, 4u32)
+        png: move png
+    })
+}
+
+/// Runs a multi-quality JPEG Ghost sweep across Q45, Q55, Q65, Q75, Q85, and Q95
+/// on a bounded derived copy (<= 512 px), returning per-quality unevenness stats,
+/// `most_uneven_quality`, and the ghost heatmap PNG. Non-JPEG inputs return cleanly
+/// with `is_jpeg: false`. Never mutates `bytes`.
+pub fn compute_jpeg_ghost_sweep(bytes: [u8]) -> JpegGhostSweepResult {
+    if !is_jpeg_magic(bytes) {
+        return JpegGhostSweepResult {
+            is_jpeg: false
+            width: 0u32
+            height: 0u32
+            frames: []
+            most_uneven_quality: .None
+            heatmap_png: .None
+            summary: "JPEG Ghost sweep only applies to JPEG images — this file is not a JPEG."
+        }
+    }
+
+    let .Some(decoded) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else {
+        return JpegGhostSweepResult {
+            is_jpeg: true
+            width: 0u32
+            height: 0u32
+            frames: []
+            most_uneven_quality: .None
+            heatmap_png: .None
+            summary: "JPEG could not be decoded within safety bounds for ghost sweep."
+        }
+    }
+
+    let base = clone_or_downscale_image(decoded, JPEG_GHOST_MAX_EDGE)
+    let flat = flatten_rgba_white(base)
+    let lut = make_ghost_lut()
+    let qualities: [u32; 6] = [45u32, 55u32, 65u32, 75u32, 85u32, 95u32]
+    let frames: Vec<JpegGhostFrameResult> = Vec.with_capacity(6u64)
+
+    for q in qualities {
+        if reencode_flat_jpeg_for_ela(flat, q) is .Some(recomp) {
+            if compute_single_ghost_frame(flat, recomp, q, lut.view_of()) is .Some(frame) {
+                frames.push(move frame)
+            }
+        }
+    }
+
+    if frames.is_empty() {
+        return JpegGhostSweepResult {
+            is_jpeg: true
+            width: flat.w
+            height: flat.h
+            frames: []
+            most_uneven_quality: .None
+            heatmap_png: .None
+            summary: "No JPEG Ghost frames could be computed for this image."
+        }
+    }
+
+    let best_idx = 0u64
+    for i in 1u64..frames.len() {
+        let cur_v = frames[i].regional_variance
+        let best_v = frames[best_idx].regional_variance
+        if cur_v > best_v || (cur_v == best_v && frames[i].quality > frames[best_idx].quality) {
+            best_idx = i
+        }
+    }
+    let best_q = frames[best_idx].quality
+    let best_png: Vec<u8> = Vec.with_capacity(frames[best_idx].png.len())
+    for b in frames[best_idx].png { best_png.push(b) }
+    let n_frames = frames.len()
+
+    JpegGhostSweepResult {
+        is_jpeg: true
+        width: flat.w
+        height: flat.h
+        frames: move frames
+        most_uneven_quality: .Some(best_q)
+        heatmap_png: .Some(move best_png)
+        summary: "Swept $n_frames JPEG qualities (Q45–Q95). Spatial unevenness peaks at Q$best_q — inspect darker patches that stand out from surrounding areas."
+    }
+}
+
+// =========================================================================
+// 3. Level Sweep (Shadows 0..85, Midtones 85..170, Highlights 170..255)
+// =========================================================================
+
+pub struct LevelSweepResult {
+    pub width: u32
+    pub height: u32
+    pub shadows_png: Vec<u8>
+    pub midtones_png: Vec<u8>
+    pub highlights_png: Vec<u8>
+}
+
+/// Stretches luminance in `[position - window_width/2, position + window_width/2]`
+/// linearly across `[0, 255]` and encodes a bounded PNG (<= 512 px).
+pub fn render_level_sweep_slice_from_image(
+    img: view image.Image,
+    position: f64,
+    window_width: f64,
+) -> Option<Vec<u8>> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    let work = clone_or_downscale_image(img, VISUAL_MAP_MAX_EDGE)
+    let w = work.w
+    let h = work.h
+    let total = w.to_u64() * h.to_u64()
+    let pos = clamp_f64(position, 0.0, 255.0)
+    let win_w = clamp_f64(window_width, 1.0, 255.0)
+    let lo = pos - win_w * 0.5
+    let hi = pos + win_w * 0.5
+    let inv_span = 255.0 / win_w
+
+    let src = work.pixels.view_of()
+    let out: Vec<u8> = Vec.with_capacity(total * 4u64)
+    for i in 0u64..total {
+        let p = i * 4u64
+        let r = src[p]
+        let g = src[p + 1u64]
+        let b = src[p + 2u64]
+        let luma = if r == g && g == b {
+            r.to_f64()
+        } else {
+            (299.0 * r.to_f64() + 587.0 * g.to_f64() + 114.0 * b.to_f64()) / 1000.0
+        }
+        let mapped: u8 = if luma <= lo {
+            0u8
+        } else if luma >= hi {
+            255u8
+        } else {
+            clamp_byte_f64((luma - lo) * inv_span)
+        }
+        out.push(mapped)
+        out.push(mapped)
+        out.push(mapped)
+        out.push(255u8)
+    }
+
+    encode_png_exact(image.Image { w, h, pixels: move out })
+}
+
+/// Renders Shadows (`0..85`), Midtones (`85..170`), and Highlights (`170..255`)
+/// contrast-stretched level sweep PNGs (<= 512 px) from a decoded image.
+pub fn render_level_sweep_from_image(img: view image.Image) -> Option<LevelSweepResult> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    let work = clone_or_downscale_image(img, VISUAL_MAP_MAX_EDGE)
+    let .Some(shadows) = render_level_sweep_slice_from_image(work, 42.5, 85.0) else { return .None }
+    let .Some(midtones) = render_level_sweep_slice_from_image(work, 127.5, 85.0) else { return .None }
+    let .Some(highlights) = render_level_sweep_slice_from_image(work, 212.5, 85.0) else { return .None }
+    .Some(LevelSweepResult {
+        width: work.w
+        height: work.h
+        shadows_png: move shadows
+        midtones_png: move midtones
+        highlights_png: move highlights
+    })
+}
+
+/// Decodes `bytes` cleanly and generates Shadows/Midtones/Highlights level sweep PNGs.
+/// Never mutates `bytes`.
+pub fn render_level_sweep(bytes: [u8]) -> Option<LevelSweepResult> {
+    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
+    render_level_sweep_from_image(img)
+}

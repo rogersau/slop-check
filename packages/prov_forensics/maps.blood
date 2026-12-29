@@ -1,0 +1,1536 @@
+namespace prov_forensics
+
+// Server-side PNG visual forensic map renderers (`caps: []`, bounded <= 512 px long edge).
+// Generates real, crisp PNG visual outputs via `image.png_encode` for ELA heatmaps,
+// 3x3 SRM noise residual maps, 2D Radix-2 FFT log-magnitude power spectra, 256-bin
+// RGB/luma histograms, YCbCr & RGB channel separations, bit planes 0..7, configurable
+// Sobel edges, 360-degree HSV luminance-gradient direction/coherence maps, and a
+// single-call `ForensicVisualBundle` for zero-JS Forensic Lab rendering.
+
+pub const VISUAL_MAP_MAX_EDGE: u32 = 512u32
+
+@derive(Copy)
+priv struct ColorStop {
+    t: f64
+    r: f64
+    g: f64
+    b: f64
+}
+
+priv fn build_color_lut(stops: [ColorStop]) -> Vec<u8> {
+    let lut: Vec<u8> = Vec.with_capacity(256u64 * 3u64)
+    let n = stops.len()
+    if n == 0u64 {
+        for _ in 0u64..(256u64 * 3u64) { lut.push(0u8) }
+        return lut
+    }
+    for i in 0u64..256u64 {
+        let t = i.to_f64() / 255.0
+        let s0 = stops[0u64]
+        let s1 = stops[n - 1u64]
+        if n > 1u64 {
+            for k in 0u64..(n - 1u64) {
+                let a = stops[k]
+                let b = stops[k + 1u64]
+                if t >= a.t && t <= b.t {
+                    s0 = a
+                    s1 = b
+                    break
+                }
+            }
+        }
+        let span = s1.t - s0.t
+        let u = if span > 0.0 { clamp_f64((t - s0.t) / span, 0.0, 1.0) } else { 0.0 }
+        lut.push(clamp_byte_f64(s0.r + (s1.r - s0.r) * u))
+        lut.push(clamp_byte_f64(s0.g + (s1.g - s0.g) * u))
+        lut.push(clamp_byte_f64(s0.b + (s1.b - s0.b) * u))
+    }
+    lut
+}
+
+priv fn make_inferno_lut() -> Vec<u8> {
+    let stops: [ColorStop; 9] = [
+        ColorStop { t: 0.0, r: 0.0, g: 0.0, b: 4.0 }
+        ColorStop { t: 0.14, r: 27.0, g: 12.0, b: 65.0 }
+        ColorStop { t: 0.28, r: 74.0, g: 12.0, b: 107.0 }
+        ColorStop { t: 0.42, r: 120.0, g: 28.0, b: 109.0 }
+        ColorStop { t: 0.56, r: 165.0, g: 44.0, b: 96.0 }
+        ColorStop { t: 0.70, r: 207.0, g: 68.0, b: 70.0 }
+        ColorStop { t: 0.82, r: 237.0, g: 105.0, b: 37.0 }
+        ColorStop { t: 0.92, r: 251.0, g: 155.0, b: 6.0 }
+        ColorStop { t: 1.0, r: 252.0, g: 255.0, b: 164.0 }
+    ]
+    build_color_lut(stops)
+}
+
+priv fn make_noise_lut() -> Vec<u8> {
+    let stops: [ColorStop; 6] = [
+        ColorStop { t: 0.0, r: 8.0, g: 16.0, b: 30.0 }
+        ColorStop { t: 0.22, r: 18.0, g: 56.0, b: 84.0 }
+        ColorStop { t: 0.45, r: 29.0, g: 126.0, b: 146.0 }
+        ColorStop { t: 0.68, r: 86.0, g: 210.0, b: 218.0 }
+        ColorStop { t: 0.86, r: 252.0, g: 208.0, b: 92.0 }
+        ColorStop { t: 1.0, r: 255.0, g: 112.0, b: 74.0 }
+    ]
+    build_color_lut(stops)
+}
+
+priv fn make_fft_lut() -> Vec<u8> {
+    let stops: [ColorStop; 6] = [
+        ColorStop { t: 0.0, r: 7.0, g: 8.0, b: 22.0 }
+        ColorStop { t: 0.22, r: 23.0, g: 30.0, b: 88.0 }
+        ColorStop { t: 0.45, r: 26.0, g: 98.0, b: 145.0 }
+        ColorStop { t: 0.68, r: 62.0, g: 188.0, b: 176.0 }
+        ColorStop { t: 0.86, r: 246.0, g: 186.0, b: 70.0 }
+        ColorStop { t: 1.0, r: 255.0, g: 252.0, b: 236.0 }
+    ]
+    build_color_lut(stops)
+}
+
+priv fn make_ghost_lut() -> Vec<u8> {
+    let stops: [ColorStop; 6] = [
+        ColorStop { t: 0.0, r: 9.0, g: 12.0, b: 34.0 }
+        ColorStop { t: 0.22, r: 43.0, g: 20.0, b: 87.0 }
+        ColorStop { t: 0.48, r: 138.0, g: 32.0, b: 107.0 }
+        ColorStop { t: 0.74, r: 230.0, g: 97.0, b: 46.0 }
+        ColorStop { t: 0.90, r: 252.0, g: 188.0, b: 62.0 }
+        ColorStop { t: 1.0, r: 255.0, g: 246.0, b: 168.0 }
+    ]
+    build_color_lut(stops)
+}
+
+priv fn make_diff_heatmap_lut() -> Vec<u8> {
+    let stops: [ColorStop; 5] = [
+        ColorStop { t: 0.0, r: 32.0, g: 16.0, b: 72.0 }
+        ColorStop { t: 0.25, r: 114.0, g: 28.0, b: 122.0 }
+        ColorStop { t: 0.50, r: 214.0, g: 66.0, b: 70.0 }
+        ColorStop { t: 0.75, r: 251.0, g: 155.0, b: 6.0 }
+        ColorStop { t: 1.0, r: 252.0, g: 255.0, b: 164.0 }
+    ]
+    build_color_lut(stops)
+}
+
+priv fn encode_png_exact(img: view image.Image) -> Option<Vec<u8>> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    try {
+        let out = image.png_encode(img)?
+        .Some(move out)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+}
+
+priv fn encode_png_bounded(img: view image.Image, max_edge: u32) -> Option<Vec<u8>> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    let (tw, th, scaled) = compute_bounded_dims(img.w, img.h, max_edge)
+    if scaled {
+        let small = resample_rgba_bilinear(img, tw, th)
+        encode_png_exact(small)
+    } else {
+        encode_png_exact(img)
+    }
+}
+
+priv fn clone_or_downscale_image(img: view image.Image, max_edge: u32) -> image.Image {
+    let (tw, th, scaled) = compute_bounded_dims(img.w, img.h, max_edge)
+    if scaled {
+        return resample_rgba_bilinear(img, tw, th)
+    }
+    let total = img.w.to_u64() * img.h.to_u64() * 4u64
+    let cp: Vec<u8> = Vec.with_capacity(total)
+    for i in 0u64..total {
+        cp.push(img.pixels[i])
+    }
+    image.Image { w: img.w, h: img.h, pixels: move cp }
+}
+
+// =========================================================================
+// 1. ELA Heatmap PNG + p95_diff & hotspot_fraction
+// =========================================================================
+
+pub struct ElaVisualMap {
+    pub width: u32
+    pub height: u32
+    pub quality_used: u32
+    pub mean_diff: f64
+    pub p95_diff: f64
+    pub max_diff: f64
+    pub regional_ratio: f64
+    pub hotspot_fraction: f64
+    pub status: prov_types.PixelSignalStatus
+    pub score: f64
+    pub summary: str
+    pub png: Vec<u8>
+}
+
+/// Renders an Inferno false-color Error Level Analysis (ELA) heatmap PNG (<= 512 px)
+/// along with `p95_diff`, `hotspot_fraction`, and regional variance metrics.
+pub fn render_ela_map_from_image(img: view image.Image, quality: u32) -> Option<ElaVisualMap> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    let q = if quality < 50u32 { 50u32 } else if quality > 100u32 { 100u32 } else { quality }
+    let work = clone_or_downscale_image(img, VISUAL_MAP_MAX_EDGE)
+    let flat = flatten_rgba_white(work)
+    let .Some(recomp) = reencode_flat_jpeg_for_ela(flat, q) else { return .None }
+    if recomp.w != flat.w || recomp.h != flat.h { return .None }
+
+    let w = flat.w
+    let h = flat.h
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let pix_count = wu * hu
+
+    let diffs: Vec<f64> = Vec.with_capacity(pix_count)
+    let hist: Vec<u32> = Vec.filled(766u64, 0u32)
+    let sum_diff = 0.0
+    let max_diff = 0.0
+
+    for i in 0u64..pix_count {
+        let p = i * 4u64
+        let dr = std.f64.abs(flat.pixels[p].to_f64() - recomp.pixels[p].to_f64())
+        let dg = std.f64.abs(flat.pixels[p + 1u64].to_f64() - recomp.pixels[p + 1u64].to_f64())
+        let db = std.f64.abs(flat.pixels[p + 2u64].to_f64() - recomp.pixels[p + 2u64].to_f64())
+        let s = dr + dg + db
+        let s_bin = std.num.min<u64>(765u64, std.f64.round(s).to_u64())
+        hist[s_bin] = hist[s_bin] + 1u32
+        let d_avg = s / 3.0
+        sum_diff = sum_diff + d_avg
+        if d_avg > max_diff { max_diff = d_avg }
+        diffs.push(d_avg)
+    }
+
+    let mean_diff = if pix_count > 0u64 { sum_diff / pix_count.to_f64() } else { 0.0 }
+    let p50 = histogram_quantile_u32(hist.view_of(), pix_count, 0.5).to_f64() / 3.0
+    let p75 = histogram_quantile_u32(hist.view_of(), pix_count, 0.75).to_f64() / 3.0
+    let p95 = histogram_quantile_u32(hist.view_of(), pix_count, 0.95).to_f64() / 3.0
+    let p99 = histogram_quantile_u32(hist.view_of(), pix_count, 0.99).to_f64() / 3.0
+
+    let grid_cols = std.num.min<u64>(8u64, wu)
+    let grid_rows = std.num.min<u64>(8u64, hu)
+    let reg_means: Vec<f64> = Vec.with_capacity(grid_cols * grid_rows)
+    for gy in 0u64..grid_rows {
+        let y0 = (gy * hu) / grid_rows
+        let y1 = ((gy + 1u64) * hu) / grid_rows
+        for gx in 0u64..grid_cols {
+            let x0 = (gx * wu) / grid_cols
+            let x1 = ((gx + 1u64) * wu) / grid_cols
+            let rsum = 0.0
+            let rcnt: u64 = 0u64
+            for y in y0..y1 {
+                let row_off = y * wu
+                for x in x0..x1 {
+                    rsum = rsum + diffs[row_off + x]
+                    rcnt = rcnt + 1u64
+                }
+            }
+            if rcnt > 0u64 { reg_means.push(rsum / rcnt.to_f64()) }
+        }
+    }
+
+    sort_f64_vec(mut reg_means)
+    let med_reg = quantile_sorted(reg_means.view_of(), 0.5)
+    let top_cnt = std.num.min<u64>(2u64, reg_means.len())
+    let top_sum = 0.0
+    if top_cnt > 0u64 {
+        let st = reg_means.len() - top_cnt
+        for i in st..reg_means.len() { top_sum = top_sum + reg_means[i] }
+    }
+    let top_mean = if top_cnt > 0u64 { top_sum / top_cnt.to_f64() } else { 0.0 }
+    let regional_ratio = if top_mean < 0.25 { 1.0 } else { top_mean / std.f64.max(med_reg, 1.5) }
+
+    let hotspot_thr = std.f64.max(10.0, std.f64.max(p50 * 2.5 + 4.0, p75 * 2.0 + 3.0))
+    let hotspots: u64 = 0u64
+    for i in 0u64..pix_count {
+        if diffs[i] >= hotspot_thr { hotspots = hotspots + 1u64 }
+    }
+    let hotspot_frac = if pix_count > 0u64 { hotspots.to_f64() / pix_count.to_f64() } else { 0.0 }
+
+    let lut = make_inferno_lut()
+    let gain = clamp_f64(255.0 / std.f64.max(p99 * 1.15, 16.0), 4.0, 22.0)
+    let map_pix: Vec<u8> = Vec.with_capacity(pix_count * 4u64)
+    for i in 0u64..pix_count {
+        let lut_i = clamp_byte_f64(diffs[i] * gain).to_u64() * 3u64
+        map_pix.push(lut[lut_i])
+        map_pix.push(lut[lut_i + 1u64])
+        map_pix.push(lut[lut_i + 2u64])
+        map_pix.push(255u8)
+    }
+    let map_img = image.Image { w, h, pixels: move map_pix }
+    let .Some(png) = encode_png_exact(map_img) else { return .None }
+
+    let status: prov_types.PixelSignalStatus = .Typical
+    let score = 0.0
+    let summary = ""
+    if w < 64u32 || h < 64u32 {
+        status = .Inconclusive
+        summary = "Too small (< 64 px) for regional ELA."
+    } else if mean_diff < 0.15 && p95 < 0.5 {
+        status = .Inconclusive
+        summary = "Near-zero delta (very flat or uniform image)."
+    } else {
+        let ratio_score = clamp_f64((regional_ratio - 1.8) / 3.2, 0.0, 1.0)
+        let hs_score = clamp_f64(hotspot_frac / 0.08, 0.0, 1.0)
+        score = clamp_f64(0.65 * ratio_score + 0.35 * hs_score, 0.0, 1.0)
+        let ratio_txt = std.text.fmt_f64_fixed(regional_ratio, 1u64)
+        if (regional_ratio >= 3.2 && hotspot_frac >= 0.015) || score >= 0.65 {
+            status = .Elevated
+            summary = "Localized error jump (${ratio_txt}x baseline) — inspect bright areas."
+        } else {
+            status = .Typical
+            summary = "Consistent compression across regions (${ratio_txt}x ratio)."
+        }
+    }
+
+    .Some(ElaVisualMap {
+        width: w
+        height: h
+        quality_used: q
+        mean_diff: round_metric(mean_diff, 3u32)
+        p95_diff: round_metric(p95, 3u32)
+        max_diff: round_metric(max_diff, 3u32)
+        regional_ratio: round_metric(regional_ratio, 3u32)
+        hotspot_fraction: round_metric(hotspot_frac, 4u32)
+        status
+        score: round_metric(score, 3u32)
+        summary
+        png: move png
+    })
+}
+
+pub fn render_ela_map(bytes: [u8], quality: u32) -> Option<ElaVisualMap> {
+    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
+    render_ela_map_from_image(img, quality)
+}
+
+// =========================================================================
+// 2. 3x3 SRM Noise Residual Map PNG + chroma_luma_ratio
+// =========================================================================
+
+pub struct NoiseVisualMap {
+    pub width: u32
+    pub height: u32
+    pub global_std: f64
+    pub grid_min_std: f64
+    pub grid_max_std: f64
+    pub variance_ratio: f64
+    pub block_cv: f64
+    pub chroma_luma_ratio: f64
+    pub status: prov_types.PixelSignalStatus
+    pub score: f64
+    pub summary: str
+    pub png: Vec<u8>
+}
+
+/// Renders a 3x3 SRM KB high-pass noise residual heatmap PNG (<= 512 px) and
+/// computes `chroma_luma_ratio` alongside spatial block noise inconsistency metrics.
+pub fn render_noise_map_from_image(img: view image.Image) -> Option<NoiseVisualMap> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    let work = clone_or_downscale_image(img, VISUAL_MAP_MAX_EDGE)
+    let w = work.w
+    let h = work.h
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let pix_count = wu * hu
+    let src = work.pixels.view_of()
+
+    let luma: Vec<f64> = Vec.with_capacity(pix_count)
+    let cb: Vec<f64> = Vec.with_capacity(pix_count)
+    let cr: Vec<f64> = Vec.with_capacity(pix_count)
+    for i in 0u64..pix_count {
+        let p = i * 4u64
+        let r = src[p].to_f64()
+        let g = src[p + 1u64].to_f64()
+        let b = src[p + 2u64].to_f64()
+        luma.push(0.299 * r + 0.587 * g + 0.114 * b)
+        cb.push(-0.168736 * r - 0.331264 * g + 0.5 * b)
+        cr.push(0.5 * r - 0.418688 * g - 0.081312 * b)
+    }
+
+    let res_y: Vec<f64> = Vec.filled(pix_count, 0.0)
+    let y_cnt: Vec<u32> = Vec.filled(1024u64, 0u32)
+    let y_sq: Vec<f64> = Vec.filled(1024u64, 0.0)
+    let cb_cnt: Vec<u32> = Vec.filled(1024u64, 0u32)
+    let cb_sq: Vec<f64> = Vec.filled(1024u64, 0.0)
+    let cr_cnt: Vec<u32> = Vec.filled(1024u64, 0u32)
+    let cr_sq: Vec<f64> = Vec.filled(1024u64, 0.0)
+    let interior: u64 = 0u64
+
+    if hu >= 3u64 && wu >= 3u64 {
+        for y in 1u64..(hu - 1u64) {
+            let rp = (y - 1u64) * wu
+            let rc = y * wu
+            let rn = (y + 1u64) * wu
+            for x in 1u64..(wu - 1u64) {
+                let idx = rc + x
+                let ry = (
+                    -luma[rp + x - 1u64] + 2.0 * luma[rp + x] - luma[rp + x + 1u64]
+                    + 2.0 * luma[rc + x - 1u64] - 4.0 * luma[idx] + 2.0 * luma[rc + x + 1u64]
+                    - luma[rn + x - 1u64] + 2.0 * luma[rn + x] - luma[rn + x + 1u64]
+                ) / 6.0
+                res_y[idx] = ry
+                let by_i = std.num.min<u64>(1023u64, std.f64.floor(std.f64.abs(ry) * 8.0).to_u64())
+                y_cnt[by_i] = y_cnt[by_i] + 1u32
+                y_sq[by_i] = y_sq[by_i] + ry * ry
+
+                let rcb = (
+                    -cb[rp + x - 1u64] + 2.0 * cb[rp + x] - cb[rp + x + 1u64]
+                    + 2.0 * cb[rc + x - 1u64] - 4.0 * cb[idx] + 2.0 * cb[rc + x + 1u64]
+                    - cb[rn + x - 1u64] + 2.0 * cb[rn + x] - cb[rn + x + 1u64]
+                ) / 6.0
+                let bcb_i = std.num.min<u64>(1023u64, std.f64.floor(std.f64.abs(rcb) * 8.0).to_u64())
+                cb_cnt[bcb_i] = cb_cnt[bcb_i] + 1u32
+                cb_sq[bcb_i] = cb_sq[bcb_i] + rcb * rcb
+
+                let rcr = (
+                    -cr[rp + x - 1u64] + 2.0 * cr[rp + x] - cr[rp + x + 1u64]
+                    + 2.0 * cr[rc + x - 1u64] - 4.0 * cr[idx] + 2.0 * cr[rc + x + 1u64]
+                    - cr[rn + x - 1u64] + 2.0 * cr[rn + x] - cr[rn + x + 1u64]
+                ) / 6.0
+                let bcr_i = std.num.min<u64>(1023u64, std.f64.floor(std.f64.abs(rcr) * 8.0).to_u64())
+                cr_cnt[bcr_i] = cr_cnt[bcr_i] + 1u32
+                cr_sq[bcr_i] = cr_sq[bcr_i] + rcr * rcr
+
+                interior = interior + 1u64
+            }
+        }
+    }
+
+    let global_std = trimmed_rms_from_hist(y_cnt.view_of(), y_sq.view_of(), interior)
+    let std_cb = trimmed_rms_from_hist(cb_cnt.view_of(), cb_sq.view_of(), interior)
+    let std_cr = trimmed_rms_from_hist(cr_cnt.view_of(), cr_sq.view_of(), interior)
+    let chroma_std = std.f64.sqrt(0.5 * (std_cb * std_cb + std_cr * std_cr))
+    let chroma_luma_ratio = if global_std > 0.2 { chroma_std / global_std } else { 0.0 }
+
+    let bx_cnt = wu / 8u64
+    let by_cnt = hu / 8u64
+    let grid_len = std.num.max<u64>(1u64, bx_cnt * by_cnt)
+    let block_grid: Vec<f64> = Vec.filled(grid_len, 0.0)
+    let block_stds: Vec<f64> = []
+
+    for by in 0u64..by_cnt {
+        let y0 = by * 8u64
+        for bx in 0u64..bx_cnt {
+            let x0 = bx * 8u64
+            let vals: Vec<f64> = Vec.with_capacity(64u64)
+            let min_y = 255.0
+            let max_y = 0.0
+            for y in y0..(y0 + 8u64) {
+                if y == 0u64 || y + 1u64 >= hu { continue }
+                let row_off = y * wu
+                for x in x0..(x0 + 8u64) {
+                    if x == 0u64 || x + 1u64 >= wu { continue }
+                    let idx = row_off + x
+                    let yv = luma[idx]
+                    if yv < min_y { min_y = yv }
+                    if yv > max_y { max_y = yv }
+                    vals.push(std.f64.abs(res_y[idx]))
+                }
+            }
+            let clipped = max_y <= 2.0 || min_y >= 253.0
+            if vals.len() < 9u64 || clipped { continue }
+            sort_f64_vec(mut vals)
+            let keep = std.num.max<u64>(1u64, (vals.len() * 8u64) / 10u64)
+            let sq = 0.0
+            for k in 0u64..keep { sq = sq + vals[k] * vals[k] }
+            let bstd = std.f64.sqrt(sq / keep.to_f64()) * TRUNCATED_RMS_80_FACTOR
+            block_grid[by * bx_cnt + bx] = bstd
+            block_stds.push(bstd)
+        }
+    }
+
+    sort_f64_vec(mut block_stds)
+    let min_std = 0.0
+    let max_std = 0.0
+    let p90 = 0.0
+    let block_cv = 0.0
+    let variance_ratio = 1.0
+    if !block_stds.is_empty() {
+        min_std = block_stds[0u64]
+        max_std = block_stds[block_stds.len() - 1u64]
+        let p10 = quantile_sorted(block_stds.view_of(), 0.1)
+        p90 = quantile_sorted(block_stds.view_of(), 0.9)
+        variance_ratio = if p90 < 0.25 { 1.0 } else { p90 / std.f64.max(p10, 0.25) }
+        let sumb = 0.0
+        for v in block_stds { sumb = sumb + v }
+        let meanb = sumb / block_stds.len().to_f64()
+        let varb = 0.0
+        for v in block_stds {
+            let d = v - meanb
+            varb = varb + d * d
+        }
+        let stdb = std.f64.sqrt(varb / block_stds.len().to_f64())
+        block_cv = if meanb > 0.05 { stdb / meanb } else { 0.0 }
+    }
+
+    let lut = make_noise_lut()
+    let res_scale = std.f64.max(global_std * 3.5, 4.0)
+    let blk_scale = std.f64.max(p90 * 1.35, 3.0)
+    let map_pix: Vec<u8> = Vec.with_capacity(pix_count * 4u64)
+
+    for y in 0u64..hu {
+        let row_off = y * wu
+        let fy = if by_cnt > 0u64 { clamp_f64((y.to_f64() - 3.5) / 8.0, 0.0, (by_cnt - 1u64).to_f64()) } else { 0.0 }
+        let by0 = std.f64.floor(fy).to_u64()
+        let by1 = if by_cnt > 0u64 && by0 + 1u64 < by_cnt { by0 + 1u64 } else { by0 }
+        let ty = fy - by0.to_f64()
+
+        for x in 0u64..wu {
+            let idx = row_off + x
+            let local_std = global_std
+            if bx_cnt > 0u64 && by_cnt > 0u64 {
+                let fx = clamp_f64((x.to_f64() - 3.5) / 8.0, 0.0, (bx_cnt - 1u64).to_f64())
+                let bx0 = std.f64.floor(fx).to_u64()
+                let bx1 = if bx0 + 1u64 < bx_cnt { bx0 + 1u64 } else { bx0 }
+                let tx = fx - bx0.to_f64()
+                let b00 = block_grid[by0 * bx_cnt + bx0]
+                let b10 = block_grid[by0 * bx_cnt + bx1]
+                let b01 = block_grid[by1 * bx_cnt + bx0]
+                let b11 = block_grid[by1 * bx_cnt + bx1]
+                local_std = (b00 * (1.0 - tx) + b10 * tx) * (1.0 - ty) + (b01 * (1.0 - tx) + b11 * tx) * ty
+            }
+            let norm_res = clamp_f64(std.f64.abs(res_y[idx]) / res_scale, 0.0, 1.0)
+            let norm_blk = clamp_f64(local_std / blk_scale, 0.0, 1.0)
+            let comb = clamp_f64(0.62 * norm_res + 0.38 * norm_blk, 0.0, 1.0)
+            let lut_i = clamp_byte_f64(comb * 255.0).to_u64() * 3u64
+            map_pix.push(lut[lut_i])
+            map_pix.push(lut[lut_i + 1u64])
+            map_pix.push(lut[lut_i + 2u64])
+            map_pix.push(255u8)
+        }
+    }
+
+    let map_img = image.Image { w, h, pixels: move map_pix }
+    let .Some(png) = encode_png_exact(map_img) else { return .None }
+
+    let status: prov_types.PixelSignalStatus = .Typical
+    let score = 0.0
+    let summary = ""
+    if block_stds.len() < 16u64 || global_std < 0.25 {
+        status = .Inconclusive
+        summary = "Too small or smooth to measure noise variation."
+    } else {
+        score = clamp_f64((variance_ratio - 2.6) / 4.4, 0.0, 1.0)
+        let ratio_txt = std.text.fmt_f64_fixed(variance_ratio, 1u64)
+        if variance_ratio >= 4.2 {
+            status = .Elevated
+            summary = "Uneven noise floor (${ratio_txt}x ratio) — mixed smooth and grainy regions."
+        } else {
+            status = .Typical
+            summary = "Even noise floor across regions (${ratio_txt}x ratio)."
+        }
+    }
+
+    .Some(NoiseVisualMap {
+        width: w
+        height: h
+        global_std: round_metric(global_std, 3u32)
+        grid_min_std: round_metric(min_std, 3u32)
+        grid_max_std: round_metric(max_std, 3u32)
+        variance_ratio: round_metric(variance_ratio, 3u32)
+        block_cv: round_metric(block_cv, 3u32)
+        chroma_luma_ratio: round_metric(chroma_luma_ratio, 3u32)
+        status
+        score: round_metric(score, 3u32)
+        summary
+        png: move png
+    })
+}
+
+pub fn render_noise_map(bytes: [u8]) -> Option<NoiseVisualMap> {
+    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
+    render_noise_map_from_image(img)
+}
+
+// =========================================================================
+// 3. 2D Radix-2 FFT Log-Magnitude Power Spectrum PNG (256x256, DC-centered)
+// =========================================================================
+
+pub struct FftVisualMap {
+    pub width: u32
+    pub height: u32
+    pub high_freq_slope: f64
+    pub periodic_spike_ratio: f64
+    pub mid_high_energy_ratio: f64
+    pub periodic_status: prov_types.PixelSignalStatus
+    pub periodic_summary: str
+    pub rolloff_status: prov_types.PixelSignalStatus
+    pub rolloff_summary: str
+    pub png: Vec<u8>
+}
+
+/// Renders a 256x256 DC-centered, contrast-stretched log-magnitude 2D Radix-2 FFT
+/// power spectrum PNG along with periodic spike and roll-off slope metrics.
+pub fn render_fft_map_from_image(img: view image.Image) -> Option<FftVisualMap> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    let n = 256u64
+    let half = 128u64
+    let total_bins = n * n
+    let mask = 255u64
+    let wu = img.w.to_u64()
+    let hu = img.h.to_u64()
+    let patch_w = std.num.min<u64>(wu, n)
+    let patch_h = std.num.min<u64>(hu, n)
+    let src_x0 = (wu - patch_w) / 2u64
+    let src_y0 = (hu - patch_h) / 2u64
+
+    let patch: Vec<f64> = Vec.with_capacity(patch_w * patch_h)
+    for py in 0u64..patch_h {
+        let srow = (src_y0 + py) * wu + src_x0
+        for px in 0u64..patch_w {
+            let p = (srow + px) * 4u64
+            let yv = 0.299 * img.pixels[p].to_f64()
+                + 0.587 * img.pixels[p + 1u64].to_f64()
+                + 0.114 * img.pixels[p + 2u64].to_f64()
+            patch.push(yv)
+        }
+    }
+
+    let (power, patch_var) = compute_fft2d_power_shifted(patch.view_of(), patch_w, patch_h, n, 8u32)
+
+    let log_mag: Vec<f64> = Vec.with_capacity(total_bins)
+    let min_log = std.f64.INFINITY
+    let max_log = std.f64.NEG_INFINITY
+
+    let radial_sum: Vec<f64> = Vec.filled(half, 0.0)
+    let radial_cnt: Vec<u64> = Vec.filled(half, 0u64)
+    let radial_bins: Vec<Vec<f64>> = Vec.with_capacity(half)
+    for _ in 0u64..half { radial_bins.push([]) }
+
+    for sy in 0u64..n {
+        let ky = sy.to_f64() - half.to_f64()
+        let roff = sy * n
+        for sx in 0u64..n {
+            let kx = sx.to_f64() - half.to_f64()
+            let pwr = power[roff + sx]
+            let lm = std.f64.log1p(std.f64.sqrt(pwr))
+            log_mag.push(lm)
+            if lm < min_log { min_log = lm }
+            if lm > max_log { max_log = lm }
+            let rad = std.f64.round(std.f64.hypot(kx, ky)).to_u64()
+            if rad < half {
+                radial_sum[rad] = radial_sum[rad] + pwr
+                radial_cnt[rad] = radial_cnt[rad] + 1u64
+                radial_bins[rad].push(pwr)
+            }
+        }
+    }
+
+    let radial_mean: Vec<f64> = Vec.filled(half, 0.0)
+    let radial_med: Vec<f64> = Vec.filled(half, 0.0)
+    for r in 0u64..half {
+        if radial_cnt[r] > 0u64 {
+            radial_mean[r] = radial_sum[r] / radial_cnt[r].to_f64()
+            let bucket = std.Vec.take(mut radial_bins, r) ?? []
+            sort_f64_vec(mut bucket)
+            radial_med[r] = quantile_sorted(bucket.view_of(), 0.5)
+        }
+    }
+
+    let sx_acc: f64 = 0.0
+    let sy_acc: f64 = 0.0
+    let sxx_acc: f64 = 0.0
+    let sxy_acc: f64 = 0.0
+    let reg_n: f64 = 0.0
+    for r in 16u64..=112u64 {
+        let x = std.f64.log10(r.to_f64())
+        let y = std.f64.log10(radial_mean[r] + 0.000000000001)
+        sx_acc = sx_acc + x
+        sy_acc = sy_acc + y
+        sxx_acc = sxx_acc + x * x
+        sxy_acc = sxy_acc + x * y
+        reg_n = reg_n + 1.0
+    }
+    let denom = reg_n * sxx_acc - sx_acc * sx_acc
+    let slope = if patch_var > 0.0001 && denom > 0.000000000001 {
+        (reg_n * sxy_acc - sx_acc * sy_acc) / denom
+    } else {
+        0.0
+    }
+
+    let mid_sum = 0.0
+    for r in 16u64..=56u64 { mid_sum = mid_sum + radial_mean[r] }
+    let high_sum = 0.0
+    for r in 64u64..=120u64 { high_sum = high_sum + radial_mean[r] }
+    let mid_e = mid_sum / 41.0
+    let high_e = high_sum / 57.0
+    let high_freq_ratio = if patch_var > 0.0001 && mid_e > 0.000000000001 {
+        high_e / mid_e
+    } else {
+        0.0
+    }
+
+    let all_rings: Vec<f64> = []
+    let high_rings: Vec<f64> = []
+    for r in 16u64..half {
+        all_rings.push(radial_med[r])
+        if r >= 96u64 { high_rings.push(radial_med[r]) }
+    }
+    sort_f64_vec(mut all_rings)
+    sort_f64_vec(mut high_rings)
+    let global_ring_med = quantile_sorted(all_rings.view_of(), 0.5)
+    let high_ring_med = quantile_sorted(high_rings.view_of(), 0.5)
+    let min_sig_amp = 0.15 * ((patch_w * patch_h).to_f64() / 8.0)
+    let min_pwr_floor = min_sig_amp * min_sig_amp
+
+    let peak_ratio = 1.0
+    if patch_var > 0.0001 && patch_w >= 32u64 && patch_h >= 32u64 {
+        let max_ratio = 1.0
+        for sy in 0u64..n {
+            let ky = sy.to_f64() - half.to_f64()
+            let y_up = (sy + n - 4u64) & mask
+            let y_dn = (sy + 4u64) & mask
+            let roff = sy * n
+            let r_up = y_up * n
+            let r_dn = y_dn * n
+            for sx in 0u64..n {
+                let kx = sx.to_f64() - half.to_f64()
+                let rad = std.f64.hypot(kx, ky)
+                if rad < 12.0 { continue }
+                let pwr = power[roff + sx]
+                if pwr <= min_pwr_floor { continue }
+                let x_lt = (sx + n - 4u64) & mask
+                let x_rt = (sx + 4u64) & mask
+                let r_h = std.f64.min(power[roff + x_lt], power[roff + x_rt])
+                let r_v = std.f64.min(power[r_up + sx], power[r_dn + sx])
+                let r_d1 = std.f64.min(power[r_up + x_lt], power[r_dn + x_rt])
+                let r_d2 = std.f64.min(power[r_up + x_rt], power[r_dn + x_lt])
+                let ridge_bg = std.f64.max(std.f64.max(r_h, r_v), std.f64.max(r_d1, r_d2))
+                let rad_idx = std.f64.round(rad).to_u64()
+                let rad_bg = if rad_idx < half { radial_med[rad_idx] } else { high_ring_med }
+                let bg = std.f64.max(std.f64.max(rad_bg, ridge_bg), std.f64.max(global_ring_med * 0.2, min_pwr_floor))
+                let amp_ratio = std.f64.sqrt(pwr / bg)
+                if amp_ratio > max_ratio { max_ratio = amp_ratio }
+            }
+        }
+        peak_ratio = max_ratio
+    }
+
+    // Visual-only DC pinhole smoothing from 4 neighbors
+    if patch_var > 0.0001 {
+        let dc_idx = half * n + half
+        let dc_nb = 0.25 * (log_mag[dc_idx - 1u64] + log_mag[dc_idx + 1u64] + log_mag[dc_idx - n] + log_mag[dc_idx + n])
+        if dc_nb > log_mag[dc_idx] {
+            log_mag[dc_idx] = dc_nb
+            if dc_nb > max_log { max_log = dc_nb }
+        }
+    }
+
+    // Contrast stretch using 4% .. 99.6% quantiles
+    let low_bound = min_log
+    let high_bound = max_log
+    let log_range = max_log - min_log
+    if log_range > 0.000001 {
+        let hbins = 512u64
+        let lhist: Vec<u32> = Vec.filled(hbins, 0u32)
+        let inv_range = (hbins - 1u64).to_f64() / log_range
+        for i in 0u64..total_bins {
+            let b = std.num.min<u64>(hbins - 1u64, std.f64.floor(std.f64.max(0.0, (log_mag[i] - min_log) * inv_range)).to_u64())
+            lhist[b] = lhist[b] + 1u32
+        }
+        let qlo = histogram_quantile_u32(lhist.view_of(), total_bins, 0.04)
+        let qhi = histogram_quantile_u32(lhist.view_of(), total_bins, 0.996)
+        low_bound = min_log + (qlo.to_f64() / (hbins - 1u64).to_f64()) * log_range
+        high_bound = min_log + (qhi.to_f64() / (hbins - 1u64).to_f64()) * log_range
+    }
+    let span = std.f64.max(high_bound - low_bound, 0.001)
+    let lut = make_fft_lut()
+    let map_pix: Vec<u8> = Vec.with_capacity(total_bins * 4u64)
+    for i in 0u64..total_bins {
+        let norm = if patch_var > 0.0001 { clamp_f64((log_mag[i] - low_bound) / span, 0.0, 1.0) } else { 0.0 }
+        let lut_i = clamp_byte_f64(norm * 255.0).to_u64() * 3u64
+        map_pix.push(lut[lut_i])
+        map_pix.push(lut[lut_i + 1u64])
+        map_pix.push(lut[lut_i + 2u64])
+        map_pix.push(255u8)
+    }
+    let map_img = image.Image { w: 256u32, h: 256u32, pixels: move map_pix }
+    let .Some(png) = encode_png_exact(map_img) else { return .None }
+
+    let p_status: prov_types.PixelSignalStatus = .Typical
+    let p_summary = ""
+    if patch_w < 32u64 || patch_h < 32u64 || patch_var <= 0.0001 {
+        p_status = .Inconclusive
+        p_summary = "Too small or uniform for 2D FFT."
+    } else {
+        let pr_txt = std.text.fmt_f64_fixed(peak_ratio, 1u64)
+        if peak_ratio >= 9.0 {
+            p_status = .Elevated
+            p_summary = "Periodic off-center spike (${pr_txt}x bg) — upsampling or grid pattern."
+        } else {
+            p_status = .Typical
+            p_summary = "No strong periodic grid spikes (${pr_txt}x peak)."
+        }
+    }
+
+    let r_status: prov_types.PixelSignalStatus = .Typical
+    let r_summary = ""
+    if patch_w < 64u64 || patch_h < 64u64 || patch_var <= 0.0001 {
+        r_status = .Inconclusive
+        r_summary = "Too small or uniform to measure roll-off."
+    } else {
+        let r_score = if slope < -4.2 {
+            clamp_f64((-4.2 - slope) / 2.0, 0.0, 1.0)
+        } else if slope > -0.9 && high_freq_ratio > 0.55 {
+            clamp_f64((slope + 0.9) / 1.0, 0.0, 1.0)
+        } else {
+            0.0
+        }
+        let sl_txt = std.text.fmt_f64_fixed(slope, 2u64)
+        if r_score >= 0.55 {
+            r_status = .Elevated
+            r_summary = if slope < -4.2 {
+                "Steep high-frequency drop (slope $sl_txt) — smoothing or upscaling."
+            } else {
+                "Flat high-frequency shelf (slope $sl_txt) — aliasing or synthetic texture."
+            }
+        } else {
+            r_status = .Typical
+            r_summary = "Normal frequency roll-off (slope $sl_txt)."
+        }
+    }
+
+    .Some(FftVisualMap {
+        width: 256u32
+        height: 256u32
+        high_freq_slope: round_metric(slope, 3u32)
+        periodic_spike_ratio: round_metric(peak_ratio, 3u32)
+        mid_high_energy_ratio: round_metric(high_freq_ratio, 4u32)
+        periodic_status: p_status
+        periodic_summary: p_summary
+        rolloff_status: r_status
+        rolloff_summary: r_summary
+        png: move png
+    })
+}
+
+pub fn render_fft_map(bytes: [u8]) -> Option<FftVisualMap> {
+    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
+    render_fft_map_from_image(img)
+}
+
+// =========================================================================
+// 4. Channel Forensics Upgrades: 256-Bin Histograms, YCbCr, Bit Planes 0..7,
+//    Configurable Sobel Edges, and 360-deg HSV Luminance Gradient Map
+// =========================================================================
+
+@derive(std.Json, Show)
+pub struct ChannelHistogram256 {
+    pub total_pixels: u64
+    pub bins_r: Vec<u32>
+    pub bins_g: Vec<u32>
+    pub bins_b: Vec<u32>
+    pub bins_luma: Vec<u32>
+    pub max_r: u32
+    pub max_g: u32
+    pub max_b: u32
+    pub max_luma: u32
+    pub max_rgb: u32
+    pub mean_r: f64
+    pub mean_g: f64
+    pub mean_b: f64
+    pub mean_luma: f64
+    pub shadow_fraction: f64
+    pub highlight_fraction: f64
+    pub rgb_shadow_fraction: f64
+    pub rgb_highlight_fraction: f64
+    pub interior_comb_gaps: u32
+    pub active_luma_span: u32
+    pub caption: str
+}
+
+/// Computes full 256-bin R, G, B, and BT.601 Luma histograms plus clipping,
+/// interior comb-gap counts, and a plain-English caption.
+pub fn compute_channel_histogram_256(img: view image.Image) -> ChannelHistogram256 {
+    let r_bins: Vec<u32> = Vec.filled(256u64, 0u32)
+    let g_bins: Vec<u32> = Vec.filled(256u64, 0u32)
+    let b_bins: Vec<u32> = Vec.filled(256u64, 0u32)
+    let y_bins: Vec<u32> = Vec.filled(256u64, 0u32)
+
+    let wu = img.w.to_u64()
+    let hu = img.h.to_u64()
+    let total = wu * hu
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < total * 4u64 {
+        return ChannelHistogram256 {
+            total_pixels: 0u64
+            bins_r: move r_bins
+            bins_g: move g_bins
+            bins_b: move b_bins
+            bins_luma: move y_bins
+            max_r: 0u32
+            max_g: 0u32
+            max_b: 0u32
+            max_luma: 0u32
+            max_rgb: 0u32
+            mean_r: 0.0
+            mean_g: 0.0
+            mean_b: 0.0
+            mean_luma: 0.0
+            shadow_fraction: 0.0
+            highlight_fraction: 0.0
+            rgb_shadow_fraction: 0.0
+            rgb_highlight_fraction: 0.0
+            interior_comb_gaps: 0u32
+            active_luma_span: 0u32
+            caption: "Tone distribution is unavailable for this image."
+        }
+    }
+
+    let pix = img.pixels.view_of()
+    let sum_r = 0.0
+    let sum_g = 0.0
+    let sum_b = 0.0
+    let sum_y = 0.0
+    let rgb_sh: u64 = 0u64
+    let rgb_hi: u64 = 0u64
+
+    for i in 0u64..total {
+        let p = i * 4u64
+        let r = pix[p]
+        let g = pix[p + 1u64]
+        let b = pix[p + 2u64]
+        let y = clamp_byte_f64(0.299 * r.to_f64() + 0.587 * g.to_f64() + 0.114 * b.to_f64())
+        r_bins[r.to_u64()] = r_bins[r.to_u64()] + 1u32
+        g_bins[g.to_u64()] = g_bins[g.to_u64()] + 1u32
+        b_bins[b.to_u64()] = b_bins[b.to_u64()] + 1u32
+        y_bins[y.to_u64()] = y_bins[y.to_u64()] + 1u32
+        sum_r = sum_r + r.to_f64()
+        sum_g = sum_g + g.to_f64()
+        sum_b = sum_b + b.to_f64()
+        sum_y = sum_y + y.to_f64()
+        if r == 0u8 || g == 0u8 || b == 0u8 { rgb_sh = rgb_sh + 1u64 }
+        if r == 255u8 || g == 255u8 || b == 255u8 { rgb_hi = rgb_hi + 1u64 }
+    }
+
+    let max_r = 0u32
+    let max_g = 0u32
+    let max_b = 0u32
+    let max_y = 0u32
+    let min_act: Option<u64> = .None
+    let max_act: Option<u64> = .None
+    for i in 0u64..256u64 {
+        if r_bins[i] > max_r { max_r = r_bins[i] }
+        if g_bins[i] > max_g { max_g = g_bins[i] }
+        if b_bins[i] > max_b { max_b = b_bins[i] }
+        if y_bins[i] > max_y { max_y = y_bins[i] }
+        if y_bins[i] > 0u32 {
+            if min_act is .None { min_act = .Some(i) }
+            max_act = .Some(i)
+        }
+    }
+    let max_rgb = std.num.max<u32>(max_r, std.num.max<u32>(max_g, max_b))
+
+    let active_span = 0u32
+    let comb_gaps = 0u32
+    if min_act is .Some(lo) {
+        if max_act is .Some(hi) {
+            if hi > lo {
+                active_span = (hi - lo).to_u32()
+                if active_span >= 16u32 {
+                    for i in (lo + 1u64)..hi {
+                        if y_bins[i] == 0u32 { comb_gaps = comb_gaps + 1u32 }
+                    }
+                }
+            }
+        }
+    }
+
+    let tf = total.to_f64()
+    let sh_frac = round_metric(y_bins[0u64].to_f64() / tf, 4u32)
+    let hi_frac = round_metric(y_bins[255u64].to_f64() / tf, 4u32)
+    let sh_pct = std.text.fmt_f64_fixed(sh_frac * 100.0, 1u64)
+    let hi_pct = std.text.fmt_f64_fixed(hi_frac * 100.0, 1u64)
+
+    let caption = if sh_frac >= 0.05 && hi_frac >= 0.05 {
+        "Both dark shadows (${sh_pct}% at 0) and bright highlights (${hi_pct}% at 255) are clipped."
+    } else if hi_frac >= 0.05 {
+        "Highlights clip at pure white (${hi_pct}% at 255)."
+    } else if sh_frac >= 0.05 {
+        "Shadows clip at pure black (${sh_pct}% at 0)."
+    } else if active_span >= 32u32 && comb_gaps >= 12u32 {
+        "There are $comb_gaps empty tone levels ('combing') across the luminance histogram."
+    } else {
+        "Tones span without heavy edge clipping or severe comb-like gaps."
+    }
+
+    ChannelHistogram256 {
+        total_pixels: total
+        bins_r: move r_bins
+        bins_g: move g_bins
+        bins_b: move b_bins
+        bins_luma: move y_bins
+        max_r
+        max_g
+        max_b
+        max_luma: max_y
+        max_rgb
+        mean_r: round_metric(sum_r / tf, 2u32)
+        mean_g: round_metric(sum_g / tf, 2u32)
+        mean_b: round_metric(sum_b / tf, 2u32)
+        mean_luma: round_metric(sum_y / tf, 2u32)
+        shadow_fraction: sh_frac
+        highlight_fraction: hi_frac
+        rgb_shadow_fraction: round_metric(rgb_sh.to_f64() / tf, 4u32)
+        rgb_highlight_fraction: round_metric(rgb_hi.to_f64() / tf, 4u32)
+        interior_comb_gaps: comb_gaps
+        active_luma_span: active_span
+        caption
+    }
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum ColorChannel {
+    R
+    G
+    B
+    Y
+    Cb
+    Cr
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum ChannelPresentation {
+    Grayscale
+    Isolated
+}
+
+/// Extracts an RGB or ITU-R BT.601 YCbCr channel plane and encodes it as a bounded PNG (<= 512 px).
+pub fn render_color_channel_png(
+    img: view image.Image,
+    channel: ColorChannel,
+    presentation: ChannelPresentation,
+    chroma_gain: f64,
+) -> Option<Vec<u8>> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    let work = clone_or_downscale_image(img, VISUAL_MAP_MAX_EDGE)
+    let w = work.w
+    let h = work.h
+    let total = w.to_u64() * h.to_u64()
+    let gain = clamp_f64(chroma_gain, 1.0, 6.0)
+    let src = work.pixels.view_of()
+    let out: Vec<u8> = Vec.with_capacity(total * 4u64)
+
+    for i in 0u64..total {
+        let p = i * 4u64
+        let r = src[p]
+        let g = src[p + 1u64]
+        let b = src[p + 2u64]
+        let rf = r.to_f64()
+        let gf = g.to_f64()
+        let bf = b.to_f64()
+
+        if presentation == .Isolated {
+            match channel {
+                .R => {
+                    out.push(r)
+                    out.push(0u8)
+                    out.push(0u8)
+                }
+                .G => {
+                    out.push(0u8)
+                    out.push(g)
+                    out.push(0u8)
+                }
+                .B => {
+                    out.push(0u8)
+                    out.push(0u8)
+                    out.push(b)
+                }
+                .Y => {
+                    let yv = clamp_byte_f64(0.299 * rf + 0.587 * gf + 0.114 * bf)
+                    out.push(yv)
+                    out.push(yv)
+                    out.push(yv)
+                }
+                .Cb => {
+                    let dcb = (-0.168736 * rf - 0.331264 * gf + 0.5 * bf) * gain
+                    out.push(128u8)
+                    out.push(clamp_byte_f64(128.0 - 0.344136 * dcb))
+                    out.push(clamp_byte_f64(128.0 + 1.772 * dcb))
+                }
+                .Cr => {
+                    let dcr = (0.5 * rf - 0.418688 * gf - 0.081312 * bf) * gain
+                    out.push(clamp_byte_f64(128.0 + 1.402 * dcr))
+                    out.push(clamp_byte_f64(128.0 - 0.714136 * dcr))
+                    out.push(128u8)
+                }
+            }
+            out.push(255u8)
+        } else {
+            let v: u8 = match channel {
+                .R => r
+                .G => g
+                .B => b
+                .Y => clamp_byte_f64(0.299 * rf + 0.587 * gf + 0.114 * bf)
+                .Cb => clamp_byte_f64(128.0 + (-0.168736 * rf - 0.331264 * gf + 0.5 * bf) * gain)
+                .Cr => clamp_byte_f64(128.0 + (0.5 * rf - 0.418688 * gf - 0.081312 * bf) * gain)
+            }
+            out.push(v)
+            out.push(v)
+            out.push(v)
+            out.push(255u8)
+        }
+    }
+
+    let out_img = image.Image { w, h, pixels: move out }
+    encode_png_exact(out_img)
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum BitPlaneChannel {
+    Rgb
+    R
+    G
+    B
+    Luma
+}
+
+pub struct BitPlaneMap {
+    pub bit: u8
+    pub channel: BitPlaneChannel
+    pub ones_fraction: f64
+    pub transition_rate: f64
+    pub png: Vec<u8>
+}
+
+/// Renders bit plane `bit` (`0..=7`, clamped) for the selected channel as a PNG
+/// (<= 512 px) along with `ones_fraction` and adjacent pixel `transition_rate`.
+pub fn render_bit_plane_png(
+    img: view image.Image,
+    bit: u8,
+    channel: BitPlaneChannel,
+) -> Option<BitPlaneMap> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    let safe_bit = if bit > 7u8 { 7u8 } else { bit }
+    let mask = 1u8 << safe_bit
+    let work = clone_or_downscale_image(img, VISUAL_MAP_MAX_EDGE)
+    let w = work.w
+    let h = work.h
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let total = wu * hu
+    let src = work.pixels.view_of()
+
+    let out: Vec<u8> = Vec.with_capacity(total * 4u64)
+    let bits: Vec<u8> = Vec.with_capacity(total)
+    let ones: u64 = 0u64
+
+    for i in 0u64..total {
+        let p = i * 4u64
+        let r = src[p]
+        let g = src[p + 1u64]
+        let b = src[p + 2u64]
+        if channel == .Rgb {
+            let rb: u8 = if (r & mask) != 0u8 { 1u8 } else { 0u8 }
+            let gb: u8 = if (g & mask) != 0u8 { 1u8 } else { 0u8 }
+            let bb: u8 = if (b & mask) != 0u8 { 1u8 } else { 0u8 }
+            ones = ones + rb.to_u64() + gb.to_u64() + bb.to_u64()
+            bits.push(rb | (gb << 1u8) | (bb << 2u8))
+            out.push(if rb != 0u8 { 255u8 } else { 0u8 })
+            out.push(if gb != 0u8 { 255u8 } else { 0u8 })
+            out.push(if bb != 0u8 { 255u8 } else { 0u8 })
+            out.push(255u8)
+        } else {
+            let sv = match channel {
+                .R => r
+                .G => g
+                .B => b
+                _ => clamp_byte_f64(0.299 * r.to_f64() + 0.587 * g.to_f64() + 0.114 * b.to_f64())
+            }
+            let bv: u8 = if (sv & mask) != 0u8 { 1u8 } else { 0u8 }
+            ones = ones + bv.to_u64()
+            bits.push(bv)
+            let px = if bv != 0u8 { 255u8 } else { 0u8 }
+            out.push(px)
+            out.push(px)
+            out.push(px)
+            out.push(255u8)
+        }
+    }
+
+    let flips: u64 = 0u64
+    let pairs: u64 = 0u64
+    for y in 0u64..hu {
+        let row = y * wu
+        for x in 0u64..wu {
+            let cur = bits[row + x]
+            if x + 1u64 < wu {
+                pairs = pairs + 1u64
+                if cur != bits[row + x + 1u64] { flips = flips + 1u64 }
+            }
+            if y + 1u64 < hu {
+                pairs = pairs + 1u64
+                if cur != bits[row + wu + x] { flips = flips + 1u64 }
+            }
+        }
+    }
+
+    let denom_ones = if channel == .Rgb { total * 3u64 } else { total }
+    let ones_frac = if denom_ones > 0u64 { ones.to_f64() / denom_ones.to_f64() } else { 0.0 }
+    let trans_rate = if pairs > 0u64 { flips.to_f64() / pairs.to_f64() } else { 0.0 }
+
+    let out_img = image.Image { w, h, pixels: move out }
+    let .Some(png) = encode_png_exact(out_img) else { return .None }
+
+    .Some(BitPlaneMap {
+        bit: safe_bit
+        channel
+        ones_fraction: round_metric(ones_frac, 4u32)
+        transition_rate: round_metric(trans_rate, 4u32)
+        png: move png
+    })
+}
+
+pub struct SobelEdgeMap {
+    pub width: u32
+    pub height: u32
+    pub mean_magnitude: f64
+    pub max_magnitude: f64
+    pub strong_edge_fraction: f64
+    pub png: Vec<u8>
+}
+
+/// Renders a high-contrast 3x3 Sobel edge map PNG (<= 512 px). When `gain` is `.Some(g)`
+/// with `g > 0`, applies explicit magnitude scaling; otherwise adapts to p98 gradient.
+pub fn render_sobel_edges_png(img: view image.Image, gain: Option<f64>) -> Option<SobelEdgeMap> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    let work = clone_or_downscale_image(img, VISUAL_MAP_MAX_EDGE)
+    let w = work.w
+    let h = work.h
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let total = wu * hu
+
+    if wu < 3u64 || hu < 3u64 {
+        let out: Vec<u8> = Vec.with_capacity(total * 4u64)
+        for _ in 0u64..total {
+            out.push(0u8)
+            out.push(0u8)
+            out.push(0u8)
+            out.push(255u8)
+        }
+        let .Some(png) = encode_png_exact(image.Image { w, h, pixels: move out }) else { return .None }
+        return .Some(SobelEdgeMap {
+            width: w
+            height: h
+            mean_magnitude: 0.0
+            max_magnitude: 0.0
+            strong_edge_fraction: 0.0
+            png: move png
+        })
+    }
+
+    let luma = rgba_to_luma_f64(work.pixels.view_of(), w, h)
+    let mags: Vec<f64> = Vec.filled(total, 0.0)
+    let mag_hist: Vec<u32> = Vec.filled(1446u64, 0u32)
+    let sum_mag = 0.0
+    let max_mag = 0.0
+    let inner_cnt = (wu - 2u64) * (hu - 2u64)
+
+    for y in 1u64..(hu - 1u64) {
+        let rp = (y - 1u64) * wu
+        let rc = y * wu
+        let rn = (y + 1u64) * wu
+        for x in 1u64..(wu - 1u64) {
+            let tl = luma[rp + x - 1u64]
+            let tc = luma[rp + x]
+            let tr = luma[rp + x + 1u64]
+            let ml = luma[rc + x - 1u64]
+            let mr = luma[rc + x + 1u64]
+            let bl = luma[rn + x - 1u64]
+            let bc = luma[rn + x]
+            let br = luma[rn + x + 1u64]
+            let gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br
+            let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br
+            let mag = std.f64.hypot(gx, gy)
+            mags[rc + x] = mag
+            sum_mag = sum_mag + mag
+            if mag > max_mag { max_mag = mag }
+            let bin = std.num.min<u64>(1445u64, std.f64.round(mag).to_u64())
+            mag_hist[bin] = mag_hist[bin] + 1u32
+        }
+    }
+
+    let scale = 1.0
+    let explicit_ok = false
+    if gain is .Some(g) {
+        if std.f64.is_finite(g) && g > 0.0 {
+            scale = g
+            explicit_ok = true
+        }
+    }
+    if !explicit_ok {
+        let target = std.f64.floor(inner_cnt.to_f64() * 0.98).to_u64()
+        let acc: u64 = 0u64
+        let p98 = 64u64
+        for b in 0u64..1446u64 {
+            acc = acc + mag_hist[b].to_u64()
+            if acc >= target {
+                p98 = b
+                break
+            }
+        }
+        let eff_ceil = std.f64.max(64.0, p98.to_f64())
+        scale = 255.0 / eff_ceil
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(total * 4u64)
+    let strong: u64 = 0u64
+    for i in 0u64..total {
+        let v = clamp_byte_f64(mags[i] * scale)
+        out.push(v)
+        out.push(v)
+        out.push(v)
+        out.push(255u8)
+        if v >= 160u8 { strong = strong + 1u64 }
+    }
+    let .Some(png) = encode_png_exact(image.Image { w, h, pixels: move out }) else { return .None }
+
+    .Some(SobelEdgeMap {
+        width: w
+        height: h
+        mean_magnitude: round_metric(if inner_cnt > 0u64 { sum_mag / inner_cnt.to_f64() } else { 0.0 }, 3u32)
+        max_magnitude: round_metric(max_mag, 3u32)
+        strong_edge_fraction: round_metric(if total > 0u64 { strong.to_f64() / total.to_f64() } else { 0.0 }, 4u32)
+        png: move png
+    })
+}
+
+priv fn hsv_to_rgb(h_deg: f64, s: f64, v: f64) -> (u8, u8, u8) {
+    let h = std.f64.rem_euclid(h_deg, 360.0)
+    let c = v * s
+    let x = c * (1.0 - std.f64.abs(std.f64.rem_euclid(h / 60.0, 2.0) - 1.0))
+    let m = v - c
+    let (r1, g1, b1): (f64, f64, f64) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    }
+    (
+        clamp_byte_f64((r1 + m) * 255.0),
+        clamp_byte_f64((g1 + m) * 255.0),
+        clamp_byte_f64((b1 + m) * 255.0),
+    )
+}
+
+/// Renders a 360-degree HSV luminance-gradient direction & 3x3 directional coherence PNG
+/// (<= 512 px): 0 deg Red = brightens right, 90 deg Yellow-Green = down, 180 deg Cyan = left,
+/// 270 deg Violet = up. Flat areas stay black; chaotic noise is attenuated by local coherence.
+pub fn render_luminance_gradient_png(img: view image.Image) -> Option<Vec<u8>> {
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4u64 {
+        return .None
+    }
+    let work = clone_or_downscale_image(img, VISUAL_MAP_MAX_EDGE)
+    let w = work.w
+    let h = work.h
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let total = wu * hu
+
+    if wu < 3u64 || hu < 3u64 {
+        let out: Vec<u8> = Vec.with_capacity(total * 4u64)
+        for _ in 0u64..total {
+            out.push(0u8)
+            out.push(0u8)
+            out.push(0u8)
+            out.push(255u8)
+        }
+        return encode_png_exact(image.Image { w, h, pixels: move out })
+    }
+
+    let luma = rgba_to_luma_f64(work.pixels.view_of(), w, h)
+    let gx_arr: Vec<f64> = Vec.filled(total, 0.0)
+    let gy_arr: Vec<f64> = Vec.filled(total, 0.0)
+    let mag_arr: Vec<f64> = Vec.filled(total, 0.0)
+    let mag_hist: Vec<u32> = Vec.filled(1446u64, 0u32)
+
+    for y in 0u64..hu {
+        let ym = if y > 0u64 { y - 1u64 } else { 0u64 }
+        let yp = if y + 1u64 < hu { y + 1u64 } else { hu - 1u64 }
+        let rp = ym * wu
+        let rc = y * wu
+        let rn = yp * wu
+        for x in 0u64..wu {
+            let xm = if x > 0u64 { x - 1u64 } else { 0u64 }
+            let xp = if x + 1u64 < wu { x + 1u64 } else { wu - 1u64 }
+            let tl = luma[rp + xm]
+            let tc = luma[rp + x]
+            let tr = luma[rp + xp]
+            let ml = luma[rc + xm]
+            let mr = luma[rc + xp]
+            let bl = luma[rn + xm]
+            let bc = luma[rn + x]
+            let br = luma[rn + xp]
+            let gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br
+            let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br
+            let mag = std.f64.hypot(gx, gy)
+            let idx = rc + x
+            gx_arr[idx] = gx
+            gy_arr[idx] = gy
+            mag_arr[idx] = mag
+            let bin = std.num.min<u64>(1445u64, std.f64.round(mag).to_u64())
+            mag_hist[bin] = mag_hist[bin] + 1u32
+        }
+    }
+
+    let target = std.f64.floor(total.to_f64() * 0.98).to_u64()
+    let acc: u64 = 0u64
+    let p98 = 24u64
+    for b in 0u64..1446u64 {
+        acc = acc + mag_hist[b].to_u64()
+        if acc >= target {
+            p98 = b
+            break
+        }
+    }
+    let eff_ceil = std.f64.max(24.0, p98.to_f64())
+
+    let out: Vec<u8> = Vec.with_capacity(total * 4u64)
+    for y in 0u64..hu {
+        let y0 = if y > 0u64 { y - 1u64 } else { 0u64 }
+        let y1 = if y + 1u64 < hu { y + 1u64 } else { hu - 1u64 }
+        let rc = y * wu
+        for x in 0u64..wu {
+            let idx = rc + x
+            let mag = mag_arr[idx]
+            if mag < 1.5 {
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+                out.push(255u8)
+                continue
+            }
+            let x0 = if x > 0u64 { x - 1u64 } else { 0u64 }
+            let x1 = if x + 1u64 < wu { x + 1u64 } else { wu - 1u64 }
+            let sgx = 0.0
+            let sgy = 0.0
+            let smag = 0.0
+            for ny in y0..=y1 {
+                let nr = ny * wu
+                for nx in x0..=x1 {
+                    let ni = nr + nx
+                    sgx = sgx + gx_arr[ni]
+                    sgy = sgy + gy_arr[ni]
+                    smag = smag + mag_arr[ni]
+                }
+            }
+            let coh = if smag > 0.000001 { clamp_f64(std.f64.hypot(sgx, sgy) / smag, 0.0, 1.0) } else { 0.0 }
+            let hue = std.f64.rem_euclid((std.f64.atan2(gy_arr[idx], gx_arr[idx]) * 180.0) / std.f64.PI, 360.0)
+            let norm_m = clamp_f64(mag / eff_ceil, 0.0, 1.0)
+            let val = clamp_f64(std.f64.pow(norm_m, 0.75) * (0.25 + 0.75 * coh), 0.0, 1.0)
+            let sat = clamp_f64(0.35 + 0.65 * coh, 0.0, 1.0)
+            let (r, g, b) = hsv_to_rgb(hue, sat, val)
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(255u8)
+        }
+    }
+
+    encode_png_exact(image.Image { w, h, pixels: move out })
+}
+
+// =========================================================================
+// 5. Complete Single-Call Forensic Visual Gallery Bundle
+// =========================================================================
+
+pub struct ForensicVisualBundle {
+    pub width: u32
+    pub height: u32
+    pub ela: Option<ElaVisualMap>
+    pub noise: NoiseVisualMap
+    pub fft: FftVisualMap
+    pub histogram: ChannelHistogram256
+    pub channel_r_png: Vec<u8>
+    pub channel_g_png: Vec<u8>
+    pub channel_b_png: Vec<u8>
+    pub channel_y_png: Vec<u8>
+    pub channel_cb_png: Vec<u8>
+    pub channel_cr_png: Vec<u8>
+    pub bit_planes: Vec<BitPlaneMap>
+    pub sobel: SobelEdgeMap
+    pub luminance_gradient_png: Vec<u8>
+    pub copy_move: Option<CopyMoveDetailedResult>
+    pub jpeg_ghost: JpegGhostSweepResult
+    pub level_sweep: LevelSweepResult
+}
+
+/// Decodes image bytes once (bounded) and renders the full Forensic Lab visual PNG
+/// gallery (<= 512 px long edge) in one clean zero-JS server-side call.
+/// Never mutates original image bytes.
+pub fn render_forensic_visual_bundle(bytes: [u8]) -> Option<ForensicVisualBundle> {
+    let .Some(img) = decode_image_bounded(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else {
+        return .None
+    }
+    let work = clone_or_downscale_image(img, VISUAL_MAP_MAX_EDGE)
+
+    let ela = render_ela_map_from_image(work, ELA_JPEG_QUALITY)
+    let .Some(noise) = render_noise_map_from_image(work) else { return .None }
+    let .Some(fft) = render_fft_map_from_image(work) else { return .None }
+    let histogram = compute_channel_histogram_256(work)
+
+    let .Some(ch_r) = render_color_channel_png(work, .R, .Grayscale, 1.0) else { return .None }
+    let .Some(ch_g) = render_color_channel_png(work, .G, .Grayscale, 1.0) else { return .None }
+    let .Some(ch_b) = render_color_channel_png(work, .B, .Grayscale, 1.0) else { return .None }
+    let .Some(ch_y) = render_color_channel_png(work, .Y, .Grayscale, 1.0) else { return .None }
+    let .Some(ch_cb) = render_color_channel_png(work, .Cb, .Isolated, 2.0) else { return .None }
+    let .Some(ch_cr) = render_color_channel_png(work, .Cr, .Isolated, 2.0) else { return .None }
+
+    let bit_planes: Vec<BitPlaneMap> = Vec.with_capacity(8u64)
+    for b in 0u8..8u8 {
+        let .Some(bp) = render_bit_plane_png(work, b, .Luma) else { return .None }
+        bit_planes.push(move bp)
+    }
+
+    let .Some(sobel) = render_sobel_edges_png(work, .None) else { return .None }
+    let .Some(grad_png) = render_luminance_gradient_png(work) else { return .None }
+    let copy_move = detect_copy_move_detailed_from_image(work, .Medium)
+    let jpeg_ghost = compute_jpeg_ghost_sweep(bytes)
+    let .Some(level_sweep) = render_level_sweep_from_image(work) else { return .None }
+
+    .Some(ForensicVisualBundle {
+        width: work.w
+        height: work.h
+        ela: move ela
+        noise: move noise
+        fft: move fft
+        histogram: move histogram
+        channel_r_png: move ch_r
+        channel_g_png: move ch_g
+        channel_b_png: move ch_b
+        channel_y_png: move ch_y
+        channel_cb_png: move ch_cb
+        channel_cr_png: move ch_cr
+        bit_planes: move bit_planes
+        sobel: move sobel
+        luminance_gradient_png: move grad_png
+        copy_move: move copy_move
+        jpeg_ghost: move jpeg_ghost
+        level_sweep: move level_sweep
+    })
+}

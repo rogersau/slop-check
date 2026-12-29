@@ -1,0 +1,928 @@
+namespace prov_forensics
+
+// Pure, zero-dependency Blood CPU inference engine for PosterQuadNet-v1
+// (per-channel INT8 depthwise-separable 31-layer FPN ConvNet in exact `PQNT` v1
+// binary format matching `master:src/analysis/weights/poster-quad-v1.bin`) +
+// hybrid RANSAC sub-pixel edge snapping.
+//
+// Strictly geometry-only (4-corner poster/printed-page localization):
+// caps: [], never mutates input image or weight bytes, never alters provenance verdicts.
+
+pub const POSTER_QUAD_NET_INPUT_SIZE: u32 = 128u32
+pub const POSTER_QUAD_NET_GRID_SIZE: u32 = 32u32
+pub const POSTER_QUAD_NET_EXPECTED_TENSORS: u32 = 31u32
+pub const POSTER_QUAD_NET_BYTES: u64 = 120_816u64
+pub const POSTER_QUAD_NET_SHA256: str = "8870f0cfb8d63db1745f12ac5707b3182d9deb4624303cc230ce45c1e7242333"
+pub const POSTER_QUAD_NET_DEFAULT_THRESHOLD: f64 = 0.75
+
+pub struct QuantizedLayer {
+    pub out_ch: u32
+    pub in_ch: u32
+    pub kh: u32
+    pub kw: u32
+    pub stride: u32
+    pub groups: u32
+    pub weight: Vec<f32>
+    pub bias: Vec<f32>
+}
+
+pub struct PosterQuadNetWeights {
+    pub version: u32
+    pub layers: Vec<QuantizedLayer>
+}
+
+@derive(std.Json, Show)
+pub struct PosterQuadNetRawPrediction {
+    pub presence_prob: f64
+    pub corners: PosterQuad
+    pub mask_mean: f64
+    pub mask_consistency: f64
+    pub valid_quad: bool
+    pub area_fraction: f64
+}
+
+@derive(Copy)
+pub struct PosterQuadNetOptions {
+    pub min_presence_prob: f64 = 0.62
+    pub min_mask_consistency: f64 = 0.52
+    pub min_area_fraction: f64 = 0.045
+    pub max_area_fraction: f64 = 0.94
+    pub snap_to_edges: bool = true
+}
+
+@derive(std.Json, Show)
+pub struct HybridPosterQuadResult {
+    pub detected: bool
+    pub quad: PosterQuad
+    pub confidence: f64
+    pub area_fraction: f64
+    pub presence_prob: f64
+    pub mask_consistency: f64
+    pub snapped_sides: u32
+    pub fallback_reason: Option<str> = .None
+}
+
+priv fn read_f32_le(bytes: [u8], off: u64) -> Option<f32> {
+    if !can_read(bytes, off, 4u64) { return .None }
+    let bits: u32 = bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+    .Some(std.f32.from_bits(bits))
+}
+
+priv fn sigmoid_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        let z = std.f64.exp(-x)
+        1.0 / (1.0 + z)
+    } else {
+        let z = std.f64.exp(x)
+        z / (1.0 + z)
+    }
+}
+
+/// Verifies exact byte length (`120_816`) and SHA-256 digest of a `poster-quad-v1.bin`
+/// weight buffer. Never mutates `weights_bytes`.
+pub fn verify_poster_quad_weights_bytes(weights_bytes: [u8]) -> bool {
+    if weights_bytes.len() != POSTER_QUAD_NET_BYTES { return false }
+    sha256_hex(weights_bytes) == POSTER_QUAD_NET_SHA256
+}
+
+/// Parses a `PQNT` v1 per-channel INT8 binary weight buffer into dequantized
+/// Float32 layers. Returns `.None` cleanly on truncated, corrupted, or unsupported files.
+pub fn parse_poster_quad_weights(weights_bytes: [u8]) -> Option<PosterQuadNetWeights> {
+    if weights_bytes.len() < 8u64 { return .None }
+    if weights_bytes[0u64] != 0x50u8
+        || weights_bytes[1u64] != 0x51u8
+        || weights_bytes[2u64] != 0x4Eu8
+        || weights_bytes[3u64] != 0x54u8
+    {
+        return .None
+    }
+
+    let .Some(version) = read_u16_le(weights_bytes, 4u64) else { return .None }
+    let .Some(num_tensors) = read_u16_le(weights_bytes, 6u64) else { return .None }
+    if version != 1u32 || num_tensors != POSTER_QUAD_NET_EXPECTED_TENSORS {
+        return .None
+    }
+
+    let offset = 8u64
+    let layers: Vec<QuantizedLayer> = Vec.with_capacity(num_tensors.to_u64())
+
+    for _ in 0u32..num_tensors {
+        if !can_read(weights_bytes, offset, 8u64) { return .None }
+        let .Some(out_ch) = read_u16_le(weights_bytes, offset) else { return .None }
+        let .Some(in_ch) = read_u16_le(weights_bytes, offset + 2u64) else { return .None }
+        let kh = weights_bytes[offset + 4u64].to_u32()
+        let kw = weights_bytes[offset + 5u64].to_u32()
+        let stride = weights_bytes[offset + 6u64].to_u32()
+        let groups = weights_bytes[offset + 7u64].to_u32()
+        offset = offset + 8u64
+
+        if out_ch == 0u32 || in_ch == 0u32 || kh == 0u32 || kw == 0u32 || groups == 0u32 || (in_ch % groups) != 0u32 {
+            return .None
+        }
+
+        let in_per_grp = (in_ch / groups).to_u64()
+        let w_per_out = in_per_grp * kh.to_u64() * kw.to_u64()
+        let total_w = out_ch.to_u64() * w_per_out
+        let need = out_ch.to_u64() * 8u64 + total_w
+        if !can_read(weights_bytes, offset, need) { return .None }
+
+        let scales: Vec<f32> = Vec.with_capacity(out_ch.to_u64())
+        for o in 0u64..out_ch.to_u64() {
+            let .Some(s) = read_f32_le(weights_bytes, offset + o * 4u64) else { return .None }
+            if !std.f32.is_finite(s) { return .None }
+            scales.push(s)
+        }
+        offset = offset + out_ch.to_u64() * 4u64
+
+        let bias: Vec<f32> = Vec.with_capacity(out_ch.to_u64())
+        for o in 0u64..out_ch.to_u64() {
+            let .Some(b) = read_f32_le(weights_bytes, offset + o * 4u64) else { return .None }
+            if !std.f32.is_finite(b) { return .None }
+            bias.push(b)
+        }
+        offset = offset + out_ch.to_u64() * 4u64
+
+        let weight: Vec<f32> = Vec.with_capacity(total_w)
+        for o in 0u64..out_ch.to_u64() {
+            let s = scales[o]
+            let base = offset + o * w_per_out
+            for k in 0u64..w_per_out {
+                let raw_b = weights_bytes[base + k]
+                let q_f: f32 = if raw_b >= 128u8 {
+                    (raw_b.to_i32() - 256i32).to_f32()
+                } else {
+                    raw_b.to_f32()
+                }
+                weight.push(q_f * s)
+            }
+        }
+        offset = offset + total_w
+
+        layers.push(QuantizedLayer {
+            out_ch
+            in_ch
+            kh
+            kw
+            stride
+            groups
+            weight: move weight
+            bias: move bias
+        })
+    }
+
+    .Some(PosterQuadNetWeights { version, layers: move layers })
+}
+
+/// Resizes an RGBA8 image to `128 x 128 x 3` CHW Float32 in `[-1, 1]` using exact
+/// box-area downsampling when `scale >= 1.5` and bilinear sampling otherwise.
+/// Never mutates `img`.
+pub fn preprocess_poster_net_input(img: view image.Image) -> Vec<f32> {
+    let s = POSTER_QUAD_NET_INPUT_SIZE.to_u64()
+    let plane = s * s
+    let zero_f: f32 = 0.0
+    let out: Vec<f32> = Vec.filled(3u64 * plane, zero_f)
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if w == 0u64 || h == 0u64 || img.pixels.len() < w * h * 4u64 { return out }
+
+    let data = img.pixels.view_of()
+    let scale_x = w.to_f64() / s.to_f64()
+    let scale_y = h.to_f64() / s.to_f64()
+    let inv1275 = 1.0 / 127.5
+
+    if scale_x >= 1.5 || scale_y >= 1.5 {
+        let xs0: Vec<u64> = Vec.with_capacity(s)
+        let xs1: Vec<u64> = Vec.with_capacity(s)
+        for u in 0u64..s {
+            let s0 = std.f64.floor(u.to_f64() * scale_x).to_u64()
+            let s1 = std.num.max<u64>(s0 + 1u64, std.num.min<u64>(w, std.f64.ceil((u + 1u64).to_f64() * scale_x).to_u64()))
+            xs0.push(std.num.min<u64>(w - 1u64, s0))
+            xs1.push(s1)
+        }
+        for v in 0u64..s {
+            let y0 = std.num.min<u64>(h - 1u64, std.f64.floor(v.to_f64() * scale_y).to_u64())
+            let y1 = std.num.max<u64>(y0 + 1u64, std.num.min<u64>(h, std.f64.ceil((v + 1u64).to_f64() * scale_y).to_u64()))
+            let drow = v * s
+            for u in 0u64..s {
+                let x0 = xs0[u]
+                let x1 = xs1[u]
+                let r_sum = 0.0
+                let g_sum = 0.0
+                let b_sum = 0.0
+                let cnt: u64 = 0u64
+                for sy in y0..y1 {
+                    let srow = sy * w
+                    for sx in x0..x1 {
+                        let p = (srow + sx) * 4u64
+                        r_sum = r_sum + data[p].to_f64()
+                        g_sum = g_sum + data[p + 1u64].to_f64()
+                        b_sum = b_sum + data[p + 2u64].to_f64()
+                        cnt = cnt + 1u64
+                    }
+                }
+                let inv = 1.0 / std.num.max<u64>(1u64, cnt).to_f64()
+                let dst = drow + u
+                out[dst] = (r_sum * inv * inv1275 - 1.0).to_f32()
+                out[plane + dst] = (g_sum * inv * inv1275 - 1.0).to_f32()
+                out[2u64 * plane + dst] = (b_sum * inv * inv1275 - 1.0).to_f32()
+            }
+        }
+        return out
+    }
+
+    let max_x = (w - 1u64).to_f64()
+    let max_y = (h - 1u64).to_f64()
+    for v in 0u64..s {
+        let sy = clamp_f64((v.to_f64() + 0.5) * scale_y - 0.5, 0.0, max_y)
+        let y0 = std.f64.floor(sy).to_u64()
+        let y1 = if y0 + 1u64 < h { y0 + 1u64 } else { h - 1u64 }
+        let fy = sy - y0.to_f64()
+        let fy0 = 1.0 - fy
+        let row0 = y0 * w
+        let row1 = y1 * w
+        let drow = v * s
+        for u in 0u64..s {
+            let sx = clamp_f64((u.to_f64() + 0.5) * scale_x - 0.5, 0.0, max_x)
+            let x0 = std.f64.floor(sx).to_u64()
+            let x1 = if x0 + 1u64 < w { x0 + 1u64 } else { w - 1u64 }
+            let fx = sx - x0.to_f64()
+            let fx0 = 1.0 - fx
+            let w00 = fx0 * fy0
+            let w10 = fx * fy0
+            let w01 = fx0 * fy
+            let w11 = fx * fy
+            let p00 = (row0 + x0) * 4u64
+            let p10 = (row0 + x1) * 4u64
+            let p01 = (row1 + x0) * 4u64
+            let p11 = (row1 + x1) * 4u64
+            let r = data[p00].to_f64() * w00 + data[p10].to_f64() * w10 + data[p01].to_f64() * w01 + data[p11].to_f64() * w11
+            let g = data[p00 + 1u64].to_f64() * w00 + data[p10 + 1u64].to_f64() * w10 + data[p01 + 1u64].to_f64() * w01 + data[p11 + 1u64].to_f64() * w11
+            let b = data[p00 + 2u64].to_f64() * w00 + data[p10 + 2u64].to_f64() * w10 + data[p01 + 2u64].to_f64() * w01 + data[p11 + 2u64].to_f64() * w11
+            let dst = drow + u
+            out[dst] = (r * inv1275 - 1.0).to_f32()
+            out[plane + dst] = (g * inv1275 - 1.0).to_f32()
+            out[2u64 * plane + dst] = (b * inv1275 - 1.0).to_f32()
+        }
+    }
+    out
+}
+
+priv fn conv3x3_stride2_rgb(input: [f32], in_h: u64, in_w: u64, layer: view QuantizedLayer) -> Vec<f32> {
+    let out_h = in_h >> 1u64
+    let out_w = in_w >> 1u64
+    let out_ch = layer.out_ch.to_u64()
+    let in_plane = in_h * in_w
+    let out_plane = out_h * out_w
+    let zero_f: f32 = 0.0
+    let out: Vec<f32> = Vec.filled(out_ch * out_plane, zero_f)
+    let w = layer.weight.view_of()
+    let bias = layer.bias.view_of()
+    let inh_i = in_h.to_i64()
+    let inw_i = in_w.to_i64()
+
+    for oc in 0u64..out_ch {
+        let bval: f32 = bias[oc]
+        let wbase = oc * 27u64
+        let obase = oc * out_plane
+        for oy in 0u64..out_h {
+            let iy_c = (oy * 2u64).to_i64()
+            let orow = obase + oy * out_w
+            for ox in 0u64..out_w {
+                let ix_c = (ox * 2u64).to_i64()
+                let acc: f32 = bval
+                for ic in 0u64..3u64 {
+                    let ic_base = ic * in_plane
+                    let w_ic = wbase + ic * 9u64
+                    for ky_u in 0u64..3u64 {
+                        let iy = iy_c + ky_u.to_i64() - 1i64
+                        if iy < 0i64 || iy >= inh_i { continue }
+                        let irow = ic_base + iy.to_u64() * in_w
+                        let wrow = w_ic + ky_u * 3u64
+                        for kx_u in 0u64..3u64 {
+                            let ix = ix_c + kx_u.to_i64() - 1i64
+                            if ix < 0i64 || ix >= inw_i { continue }
+                            acc = acc + input[irow + ix.to_u64()] * w[wrow + kx_u]
+                        }
+                    }
+                }
+                out[orow + ox] = if acc > zero_f { acc } else { zero_f }
+            }
+        }
+    }
+    out
+}
+
+priv fn conv_depthwise_3x3(input: [f32], ch: u64, in_h: u64, in_w: u64, layer: view QuantizedLayer) -> Vec<f32> {
+    let stride = layer.stride.to_u64()
+    let out_h = if stride == 2u64 { in_h >> 1u64 } else { in_h }
+    let out_w = if stride == 2u64 { in_w >> 1u64 } else { in_w }
+    let in_plane = in_h * in_w
+    let out_plane = out_h * out_w
+    let zero_f: f32 = 0.0
+    let out: Vec<f32> = Vec.filled(ch * out_plane, zero_f)
+    let w = layer.weight.view_of()
+    let bias = layer.bias.view_of()
+    let inh_i = in_h.to_i64()
+    let inw_i = in_w.to_i64()
+
+    for c in 0u64..ch {
+        let bval: f32 = bias[c]
+        let wb = c * 9u64
+        let w0: f32 = w[wb]
+        let w1: f32 = w[wb + 1u64]
+        let w2: f32 = w[wb + 2u64]
+        let w3: f32 = w[wb + 3u64]
+        let w4: f32 = w[wb + 4u64]
+        let w5: f32 = w[wb + 5u64]
+        let w6: f32 = w[wb + 6u64]
+        let w7: f32 = w[wb + 7u64]
+        let w8: f32 = w[wb + 8u64]
+        let ibase = c * in_plane
+        let obase = c * out_plane
+
+        for oy in 0u64..out_h {
+            let iy = (oy * stride).to_i64()
+            let has_top = iy > 0i64
+            let has_bot = iy + 1i64 < inh_i
+            let row_mid = ibase + iy.to_u64() * in_w
+            let row_top = if has_top { ibase + (iy - 1i64).to_u64() * in_w } else { 0u64 }
+            let row_bot = if has_bot { ibase + (iy + 1i64).to_u64() * in_w } else { 0u64 }
+            let orow = obase + oy * out_w
+
+            for ox in 0u64..out_w {
+                let ix = (ox * stride).to_i64()
+                let has_l = ix > 0i64
+                let has_r = ix + 1i64 < inw_i
+                let ix_u = ix.to_u64()
+                let acc: f32 = bval + input[row_mid + ix_u] * w4
+                if has_l { acc = acc + input[row_mid + ix_u - 1u64] * w3 }
+                if has_r { acc = acc + input[row_mid + ix_u + 1u64] * w5 }
+                if has_top {
+                    acc = acc + input[row_top + ix_u] * w1
+                    if has_l { acc = acc + input[row_top + ix_u - 1u64] * w0 }
+                    if has_r { acc = acc + input[row_top + ix_u + 1u64] * w2 }
+                }
+                if has_bot {
+                    acc = acc + input[row_bot + ix_u] * w7
+                    if has_l { acc = acc + input[row_bot + ix_u - 1u64] * w6 }
+                    if has_r { acc = acc + input[row_bot + ix_u + 1u64] * w8 }
+                }
+                out[orow + ox] = if acc > zero_f { acc } else { zero_f }
+            }
+        }
+    }
+    out
+}
+
+priv fn conv_pointwise_1x1(
+    input: [f32],
+    in_ch: u64,
+    h: u64,
+    w: u64,
+    layer: view QuantizedLayer,
+    relu: bool,
+    residual: Option<[f32]>,
+) -> Vec<f32> {
+    let out_ch = layer.out_ch.to_u64()
+    let hw = h * w
+    let zero_f: f32 = 0.0
+    let out: Vec<f32> = Vec.filled(out_ch * hw, zero_f)
+    let wt = layer.weight.view_of()
+    let bias = layer.bias.view_of()
+
+    for oc in 0u64..out_ch {
+        let obase = oc * hw
+        let bval: f32 = bias[oc]
+        for i in 0u64..hw { out[obase + i] = bval }
+        let wbase = oc * in_ch
+        for ic in 0u64..in_ch {
+            let wv: f32 = wt[wbase + ic]
+            if wv == zero_f { continue }
+            let ibase = ic * hw
+            for i in 0u64..hw {
+                out[obase + i] = out[obase + i] + input[ibase + i] * wv
+            }
+        }
+        if relu {
+            match residual {
+                .Some(res) => {
+                    for i in 0u64..hw {
+                        let v: f32 = out[obase + i]
+                        out[obase + i] = (if v > zero_f { v } else { zero_f }) + res[obase + i]
+                    }
+                }
+                .None => {
+                    for i in 0u64..hw {
+                        if out[obase + i] < zero_f { out[obase + i] = zero_f }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn run_ds_block(
+    input: [f32],
+    in_ch: u64,
+    in_h: u64,
+    in_w: u64,
+    dw: view QuantizedLayer,
+    pw: view QuantizedLayer,
+    residual: bool,
+) -> Vec<f32> {
+    let d = conv_depthwise_3x3(input, in_ch, in_h, in_w, dw)
+    let out_h = if dw.stride == 2u32 { in_h >> 1u64 } else { in_h }
+    let out_w = if dw.stride == 2u32 { in_w >> 1u64 } else { in_w }
+    let res_opt: Option<[f32]> = if residual { .Some(input) } else { .None }
+    conv_pointwise_1x1(d.view_of(), in_ch, out_h, out_w, pw, true, res_opt)
+}
+
+priv fn upsample_2x_concat(
+    low: [f32],
+    low_ch: u64,
+    low_h: u64,
+    low_w: u64,
+    skip: [f32],
+    skip_ch: u64,
+) -> Vec<f32> {
+    let high_h = low_h * 2u64
+    let high_w = low_w * 2u64
+    let high_plane = high_h * high_w
+    let low_plane = low_h * low_w
+    let zero_f: f32 = 0.0
+    let out: Vec<f32> = Vec.filled((low_ch + skip_ch) * high_plane, zero_f)
+
+    for c in 0u64..low_ch {
+        let lbase = c * low_plane
+        let obase = c * high_plane
+        for y in 0u64..low_h {
+            let lrow = lbase + y * low_w
+            let orow0 = obase + y * 2u64 * high_w
+            let orow1 = orow0 + high_w
+            for x in 0u64..low_w {
+                let v: f32 = low[lrow + x]
+                let x2 = x * 2u64
+                out[orow0 + x2] = v
+                out[orow0 + x2 + 1u64] = v
+                out[orow1 + x2] = v
+                out[orow1 + x2 + 1u64] = v
+            }
+        }
+    }
+    let skip_off = low_ch * high_plane
+    let skip_len = skip_ch * high_plane
+    for i in 0u64..skip_len {
+        out[skip_off + i] = skip[i]
+    }
+    out
+}
+
+priv fn linear_vec_f32(input: [f32], layer: view QuantizedLayer, relu: bool) -> Vec<f32> {
+    let out_ch = layer.out_ch.to_u64()
+    let in_ch = layer.in_ch.to_u64()
+    let zero_f: f32 = 0.0
+    let out: Vec<f32> = Vec.with_capacity(out_ch)
+    let w = layer.weight.view_of()
+    let bias = layer.bias.view_of()
+    for o in 0u64..out_ch {
+        let acc: f32 = bias[o]
+        let wb = o * in_ch
+        for i in 0u64..in_ch {
+            acc = acc + input[i] * w[wb + i]
+        }
+        out.push(if relu && acc < zero_f { zero_f } else { acc })
+    }
+    out
+}
+
+priv fn point_in_convex_cw_quad(px: f64, py: f64, quad: PosterQuad) -> bool {
+    for i in 0u64..4u64 {
+        let a = quad.at(i)
+        let b = quad.at((i + 1u64) & 3u64)
+        let cross = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)
+        if cross < -0.000001 { return false }
+    }
+    true
+}
+
+/// Runs a single pure-Blood CPU forward pass of PosterQuadNet-v1 (31-layer FPN ConvNet).
+/// Never mutates `img` or `weights`.
+pub fn infer_poster_quad_net_raw(
+    img: view image.Image,
+    weights: view PosterQuadNetWeights,
+) -> Option<PosterQuadNetRawPrediction> {
+    if weights.layers.len() != POSTER_QUAD_NET_EXPECTED_TENSORS.to_u64() { return .None }
+    let l = weights.layers.view_of()
+    let x0 = preprocess_poster_net_input(img)
+
+    // Encoder: 128 -> 64 -> 32 -> 16 -> 8 -> 4
+    let stem = conv3x3_stride2_rgb(x0.view_of(), 128u64, 128u64, l[0u64])
+    let e1a = run_ds_block(stem.view_of(), 24u64, 64u64, 64u64, l[1u64], l[2u64], false)
+    let s32 = run_ds_block(e1a.view_of(), 32u64, 32u64, 32u64, l[3u64], l[4u64], true)
+
+    let e2a = run_ds_block(s32.view_of(), 32u64, 32u64, 32u64, l[5u64], l[6u64], false)
+    let s16 = run_ds_block(e2a.view_of(), 56u64, 16u64, 16u64, l[7u64], l[8u64], true)
+
+    let e3a = run_ds_block(s16.view_of(), 56u64, 16u64, 16u64, l[9u64], l[10u64], false)
+    let e3b = run_ds_block(e3a.view_of(), 88u64, 8u64, 8u64, l[11u64], l[12u64], true)
+    let s8 = run_ds_block(e3b.view_of(), 88u64, 8u64, 8u64, l[13u64], l[14u64], true)
+
+    let e4a = run_ds_block(s8.view_of(), 88u64, 8u64, 8u64, l[15u64], l[16u64], false)
+    let f4 = run_ds_block(e4a.view_of(), 128u64, 4u64, 4u64, l[17u64], l[18u64], true)
+
+    // Global presence head: concat(avgPool, maxPool) -> 256 -> 64 -> 1
+    let zero_f: f32 = 0.0
+    let g_pool: Vec<f32> = Vec.filled(256u64, zero_f)
+    for c in 0u64..128u64 {
+        let base = c * 16u64
+        let sum: f32 = zero_f
+        let mx: f32 = f4[base]
+        for i in 0u64..16u64 {
+            let v: f32 = f4[base + i]
+            sum = sum + v
+            if v > mx { mx = v }
+        }
+        let inv16: f32 = 0.0625
+        g_pool[c] = sum * inv16
+        g_pool[128u64 + c] = mx
+    }
+    let g_hid = linear_vec_f32(g_pool.view_of(), l[19u64], true)
+    let g_out = linear_vec_f32(g_hid.view_of(), l[20u64], false)
+    let presence_prob = sigmoid_f64(g_out[0u64].to_f64())
+
+    // FPN Decoder: 4 -> 8 -> 16 -> 32
+    let u8_f = upsample_2x_concat(f4.view_of(), 128u64, 4u64, 4u64, s8.view_of(), 88u64)
+    let d8_p = conv_pointwise_1x1(u8_f.view_of(), 216u64, 8u64, 8u64, l[21u64], true, .None)
+    let d8 = run_ds_block(d8_p.view_of(), 64u64, 8u64, 8u64, l[22u64], l[23u64], true)
+
+    let u16_f = upsample_2x_concat(d8.view_of(), 64u64, 8u64, 8u64, s16.view_of(), 56u64)
+    let d16_p = conv_pointwise_1x1(u16_f.view_of(), 120u64, 16u64, 16u64, l[24u64], true, .None)
+    let d16 = run_ds_block(d16_p.view_of(), 40u64, 16u64, 16u64, l[25u64], l[26u64], true)
+
+    let u32_f = upsample_2x_concat(d16.view_of(), 40u64, 16u64, 16u64, s32.view_of(), 32u64)
+    let d32_p = conv_pointwise_1x1(u32_f.view_of(), 72u64, 32u64, 32u64, l[27u64], true, .None)
+    let d32 = run_ds_block(d32_p.view_of(), 32u64, 32u64, 32u64, l[28u64], l[29u64], true)
+
+    let spatial = conv_pointwise_1x1(d32.view_of(), 32u64, 32u64, 32u64, l[30u64], false, .None)
+
+    // DSNT spatial softmax over each of the 4 corner maps
+    let g = POSTER_QUAD_NET_GRID_SIZE.to_u64()
+    let gf = g.to_f64()
+    let cells = g * g
+    let pts: [Point2D; 4] = [Point2D { x: 0.5, y: 0.5 }; 4]
+    for c in 0u64..4u64 {
+        let base = (c + 1u64) * cells
+        let max_l = std.f64.NEG_INFINITY
+        for i in 0u64..cells {
+            let v = spatial[base + i].to_f64()
+            if v > max_l { max_l = v }
+        }
+        let exp_sum = 0.0
+        let px = 0.0
+        let py = 0.0
+        for gy in 0u64..g {
+            let cy = (gy.to_f64() + 0.5) / gf
+            let roff = base + gy * g
+            for gx in 0u64..g {
+                let wv = std.f64.exp(spatial[roff + gx].to_f64() - max_l)
+                exp_sum = exp_sum + wv
+                px = px + wv * ((gx.to_f64() + 0.5) / gf)
+                py = py + wv * cy
+            }
+        }
+        let denom = std.f64.max(exp_sum, 0.000000000001)
+        pts[c] = Point2D {
+            x: round_metric(clamp_f64(px / denom, 0.0, 1.0), 5u32)
+            y: round_metric(clamp_f64(py / denom, 0.0, 1.0), 5u32)
+        }
+    }
+
+    let ordered = order_quad_corners(pts[0u64], pts[1u64], pts[2u64], pts[3u64])
+    let val = validate_poster_quad(ordered)
+    let valid_quad = val.valid && val.clockwise
+    let area_frac = if val.valid { val.area } else { 0.0 }
+
+    let mask_sum = 0.0
+    let inter: u64 = 0u64
+    let uni: u64 = 0u64
+    for gy in 0u64..g {
+        let cy = (gy.to_f64() + 0.5) / gf
+        let roff = gy * g
+        for gx in 0u64..g {
+            let cx = (gx.to_f64() + 0.5) / gf
+            let mp = sigmoid_f64(spatial[roff + gx].to_f64())
+            mask_sum = mask_sum + mp
+            let in_m = mp >= 0.45
+            let in_p = valid_quad && point_in_convex_cw_quad(cx, cy, ordered)
+            if in_m && in_p { inter = inter + 1u64 }
+            if in_m || in_p { uni = uni + 1u64 }
+        }
+    }
+
+    let mask_mean = mask_sum / cells.to_f64()
+    let mask_cons = if uni > 0u64 { inter.to_f64() / uni.to_f64() } else { 0.0 }
+
+    .Some(PosterQuadNetRawPrediction {
+        presence_prob: round_metric(presence_prob, 5u32)
+        corners: ordered
+        mask_mean: round_metric(mask_mean, 5u32)
+        mask_consistency: round_metric(mask_cons, 4u32)
+        valid_quad
+        area_fraction: round_metric(area_frac, 4u32)
+    })
+}
+
+@derive(Copy)
+priv struct Line2D {
+    a: f64
+    b: f64
+    c: f64
+}
+
+@derive(Copy)
+priv struct EdgeOffsetSample {
+    t: f64
+    off: f64
+    strength: f64
+}
+
+priv fn line2d_from_pts(p1: Point2D, p2: Point2D) -> Line2D {
+    let dx = p2.x - p1.x
+    let dy = p2.y - p1.y
+    let len = std.f64.max(std.f64.hypot(dx, dy), 0.000001)
+    let a = dy / len
+    let b = -dx / len
+    let c = -(a * p1.x + b * p1.y)
+    Line2D { a, b, c }
+}
+
+priv fn intersect_line2d(l1: Line2D, l2: Line2D, wm1: f64, hm1: f64) -> Option<Point2D> {
+    let det = l1.a * l2.b - l2.a * l1.b
+    if std.f64.abs(det) < 0.000001 { return .None }
+    let x = (l1.b * l2.c - l2.b * l1.c) / det
+    let y = (l2.a * l1.c - l1.a * l2.c) / det
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return .None }
+    .Some(Point2D { x: clamp_f64(x / wm1, 0.0, 1.0), y: clamp_f64(y / hm1, 0.0, 1.0) })
+}
+
+/// Refines each side of a predicted poster quad onto nearby crisp chroma+luma edges
+/// via RANSAC-like consensus line fitting. Never mutates `img`.
+pub fn snap_quad_to_edges(img: view image.Image, quad: PosterQuad) -> (PosterQuad, u32) {
+    let sw = img.w.to_u64()
+    let sh = img.h.to_u64()
+    if img.w < 48u32 || img.h < 48u32 || img.pixels.len() < sw * sh * 4u64 {
+        return (quad, 0u32)
+    }
+
+    let scale = std.f64.min(1.0, 320.0 / std.num.max<u64>(sw, sh).to_f64())
+    let w = std.num.max<u64>(32u64, std.f64.round(sw.to_f64() * scale).to_u64())
+    let h = std.num.max<u64>(32u64, std.f64.round(sh.to_f64() * scale).to_u64())
+    let data = img.pixels.view_of()
+
+    let y_buf: Vec<f64> = Vec.with_capacity(w * h)
+    let cb_buf: Vec<f64> = Vec.with_capacity(w * h)
+    let cr_buf: Vec<f64> = Vec.with_capacity(w * h)
+    for y in 0u64..h {
+        let sy = std.num.min<u64>(sh - 1u64, std.f64.floor((y.to_f64() + 0.5) / scale).to_u64())
+        let srow = sy * sw
+        for x in 0u64..w {
+            let sx = std.num.min<u64>(sw - 1u64, std.f64.floor((x.to_f64() + 0.5) / scale).to_u64())
+            let p = (srow + sx) * 4u64
+            let r = data[p].to_f64()
+            let g = data[p + 1u64].to_f64()
+            let b = data[p + 2u64].to_f64()
+            y_buf.push(0.299 * r + 0.587 * g + 0.114 * b)
+            cb_buf.push(-0.1687 * r - 0.3313 * g + 0.5 * b)
+            cr_buf.push(0.5 * r - 0.4187 * g - 0.0813 * b)
+        }
+    }
+
+    let wm1 = (w - 1u64).to_f64()
+    let hm1 = (h - 1u64).to_f64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let px_c: [Point2D; 4] = [
+        Point2D { x: quad.tl.x * wm1, y: quad.tl.y * hm1 },
+        Point2D { x: quad.tr.x * wm1, y: quad.tr.y * hm1 },
+        Point2D { x: quad.br.x * wm1, y: quad.br.y * hm1 },
+        Point2D { x: quad.bl.x * wm1, y: quad.bl.y * hm1 },
+    ]
+    let ref_lines: Vec<Line2D> = Vec.with_capacity(4u64)
+    let snapped = 0u32
+    let search_rad = std.f64.max(2.5, std.f64.round(std.num.min<u64>(w, h).to_f64() * 0.024))
+    let n_samples = 28u64
+
+    for side in 0u64..4u64 {
+        let p1 = px_c[side]
+        let p2 = px_c[(side + 1u64) & 3u64]
+        let base_line = line2d_from_pts(p1, p2)
+        let dx = p2.x - p1.x
+        let dy = p2.y - p1.y
+        let slen = std.f64.hypot(dx, dy)
+        if slen < 16.0 {
+            ref_lines.push(base_line)
+            continue
+        }
+        let nx = dy / slen
+        let ny = -dx / slen
+
+        let offsets: Vec<EdgeOffsetSample> = []
+        for s in 0u64..n_samples {
+            let t = 0.14 + (0.72 * s.to_f64()) / (n_samples - 1u64).to_f64()
+            let bx = p1.x + dx * t
+            let by = p1.y + dy * t
+            let best_off = 0.0
+            let best_val = 0.0
+            let off = -search_rad
+            while off <= search_rad + 0.001 {
+                let xi = std.f64.round(bx + nx * off).to_i64()
+                let yi = std.f64.round(by + ny * off).to_i64()
+                if xi > 1i64 && xi < wi - 2i64 && yi > 1i64 && yi < hi - 2i64 {
+                    let idx = yi.to_u64() * w + xi.to_u64()
+                    let py_p = std.f64.abs((y_buf[idx + 1u64] - y_buf[idx - 1u64]) * nx + (y_buf[idx + w] - y_buf[idx - w]) * ny)
+                    let pcb_p = std.f64.abs((cb_buf[idx + 1u64] - cb_buf[idx - 1u64]) * nx + (cb_buf[idx + w] - cb_buf[idx - w]) * ny) * 1.5
+                    let pcr_p = std.f64.abs((cr_buf[idx + 1u64] - cr_buf[idx - 1u64]) * nx + (cr_buf[idx + w] - cr_buf[idx - w]) * ny) * 1.5
+                    let val = std.f64.max(py_p, std.f64.max(pcb_p, pcr_p))
+                    if val > best_val {
+                        best_val = val
+                        best_off = off
+                    }
+                }
+                off = off + 0.5
+            }
+            if best_val >= 24.0 {
+                offsets.push(EdgeOffsetSample { t, off: best_off, strength: best_val })
+            }
+        }
+
+        if offsets.len() < std.f64.round(n_samples.to_f64() * 0.65).to_u64() {
+            ref_lines.push(base_line)
+            continue
+        }
+
+        let best_in_cnt = 0u64
+        let best_slope = 0.0
+        let best_int = 0.0
+        let i = 0u64
+        while i < offsets.len() {
+            let j = i + 2u64
+            while j < offsets.len() {
+                let dt = offsets[j].t - offsets[i].t
+                if std.f64.abs(dt) >= 0.2 {
+                    let slope = (offsets[j].off - offsets[i].off) / dt
+                    if std.f64.abs(slope) <= slen * 0.07 {
+                        let icpt = offsets[i].off - slope * offsets[i].t
+                        let cnt: u64 = 0u64
+                        for pt in offsets {
+                            if std.f64.abs(pt.off - (slope * pt.t + icpt)) <= 1.15 {
+                                cnt = cnt + 1u64
+                            }
+                        }
+                        if cnt > best_in_cnt {
+                            best_in_cnt = cnt
+                            best_slope = slope
+                            best_int = icpt
+                        }
+                    }
+                }
+                j = j + 2u64
+            }
+            i = i + 2u64
+        }
+
+        if best_in_cnt < std.f64.round(n_samples.to_f64() * 0.62).to_u64() {
+            ref_lines.push(base_line)
+            continue
+        }
+
+        let sw_sum = 0.0
+        let st_sum = 0.0
+        let so_sum = 0.0
+        let stt_sum = 0.0
+        let sto_sum = 0.0
+        for pt in offsets {
+            if std.f64.abs(pt.off - (best_slope * pt.t + best_int)) <= 1.15 {
+                let wt = pt.strength
+                sw_sum = sw_sum + wt
+                st_sum = st_sum + wt * pt.t
+                so_sum = so_sum + wt * pt.off
+                stt_sum = stt_sum + wt * pt.t * pt.t
+                sto_sum = sto_sum + wt * pt.t * pt.off
+            }
+        }
+        let det = sw_sum * stt_sum - st_sum * st_sum
+        if std.f64.abs(det) < 0.000001 {
+            ref_lines.push(base_line)
+            continue
+        }
+        let slope = (sw_sum * sto_sum - st_sum * so_sum) / det
+        let icpt = (so_sum - slope * st_sum) / sw_sum
+        let off_start = icpt
+        let off_end = slope + icpt
+        if std.f64.abs(off_start) > search_rad + 1.5 || std.f64.abs(off_end) > search_rad + 1.5 {
+            ref_lines.push(base_line)
+            continue
+        }
+        let q1 = Point2D { x: p1.x + nx * off_start, y: p1.y + ny * off_start }
+        let q2 = Point2D { x: p2.x + nx * off_end, y: p2.y + ny * off_end }
+        ref_lines.push(line2d_from_pts(q1, q2))
+        snapped = snapped + 1u32
+    }
+
+    if snapped == 0u32 { return (quad, 0u32) }
+
+    let next_pts: [Point2D; 4] = [Point2D { x: 0.0, y: 0.0 }; 4]
+    for i in 0u64..4u64 {
+        let .Some(pt) = intersect_line2d(ref_lines[(i + 3u64) & 3u64], ref_lines[i], wm1, hm1) else {
+            return (quad, 0u32)
+        }
+        let orig = quad.at(i)
+        if std.f64.hypot(pt.x - orig.x, pt.y - orig.y) > 0.065 {
+            return (quad, 0u32)
+        }
+        next_pts[i] = Point2D { x: round_metric(pt.x, 4u32), y: round_metric(pt.y, 4u32) }
+    }
+
+    let cand = order_quad_corners(next_pts[0u64], next_pts[1u64], next_pts[2u64], next_pts[3u64])
+    let chk = validate_poster_quad(cand)
+    if !chk.valid || !chk.clockwise { return (quad, 0u32) }
+    (cand, snapped)
+}
+
+/// Full hybrid PosterQuadNet-v1 + sub-pixel edge-snapping detector.
+pub fn detect_poster_quad_hybrid(
+    img: view image.Image,
+    weights: view PosterQuadNetWeights,
+    opts: PosterQuadNetOptions,
+) -> HybridPosterQuadResult {
+    let .Some(raw) = infer_poster_quad_net_raw(img, weights) else {
+        return HybridPosterQuadResult {
+            detected: false
+            quad: PosterQuad.full_frame()
+            confidence: 0.0
+            area_fraction: 1.0
+            presence_prob: 0.0
+            mask_consistency: 0.0
+            snapped_sides: 0u32
+            fallback_reason: .Some("PosterQuadNet weights are invalid or incomplete.")
+        }
+    }
+
+    if raw.presence_prob < opts.min_presence_prob
+        || !raw.valid_quad
+        || raw.mask_consistency < opts.min_mask_consistency
+        || raw.area_fraction < opts.min_area_fraction
+        || raw.area_fraction > opts.max_area_fraction
+    {
+        return HybridPosterQuadResult {
+            detected: false
+            quad: PosterQuad.full_frame()
+            confidence: 0.0
+            area_fraction: 1.0
+            presence_prob: raw.presence_prob
+            mask_consistency: raw.mask_consistency
+            snapped_sides: 0u32
+            fallback_reason: .Some("No framed poster boundary stood out strongly enough; using full frame.")
+        }
+    }
+
+    let final_q = raw.corners
+    let snapped = 0u32
+    if opts.snap_to_edges {
+        let (sq, ss) = snap_quad_to_edges(img, raw.corners)
+        final_q = sq
+        snapped = ss
+    }
+    let fchk = validate_poster_quad(final_q)
+    let farea = if fchk.valid { fchk.area } else { raw.area_fraction }
+    let conf = round_metric(
+        clamp_f64(0.6 * raw.presence_prob + 0.3 * raw.mask_consistency + 0.1 * (snapped.to_f64() / 4.0), 0.0, 0.99),
+        3u32,
+    )
+
+    HybridPosterQuadResult {
+        detected: true
+        quad: final_q
+        confidence: conf
+        area_fraction: round_metric(farea, 4u32)
+        presence_prob: raw.presence_prob
+        mask_consistency: raw.mask_consistency
+        snapped_sides: snapped
+        fallback_reason: .None
+    }
+}
+
+/// Convenience entry point accepting raw image bytes and `PQNT` v1 weight bytes
+/// (e.g. `poster-quad-v1.bin`) and returning predicted 4 normalized quad corners + confidence.
+pub fn infer_poster_quad_from_bytes(
+    image_bytes: [u8],
+    weights_bytes: [u8],
+) -> Option<HybridPosterQuadResult> {
+    let .Some(weights) = parse_poster_quad_weights(weights_bytes) else { return .None }
+    let .Some(img) = decode_image_bounded(image_bytes, prov_types.PREVIEW_PIXEL_LIMIT) else { return .None }
+    .Some(detect_poster_quad_hybrid(img, weights, PosterQuadNetOptions {}))
+}
