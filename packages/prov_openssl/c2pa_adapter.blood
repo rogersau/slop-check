@@ -1,0 +1,168 @@
+namespace prov_openssl
+
+// OpenSSL 3 `prov_c2pa.C2paCrypto` adapter and convenience entry points.
+// Fail-closed: `UnsupportedOrError` maps to `.Error(...)` and never to `.Valid`.
+
+priv fn map_c2pa_alg(alg: prov_c2pa.C2paSigAlg) -> OpenSslSigAlg {
+    match alg {
+        .Es256 => .Es256
+        .Es384 => .Es384
+        .Es512 => .Es512
+        .Ps256 => .Ps256
+        .Ps384 => .Ps384
+        .Ps512 => .Ps512
+        .Rs256 => .Rs256
+        .Rs384 => .Rs384
+        .Rs512 => .Rs512
+        .Ed25519 => .Ed25519
+    }
+}
+
+priv fn map_verify_result(res: OpenSslVerifyResult) -> prov_c2pa.C2paSigVerifyOutcome {
+    match res {
+        .Valid => .Valid
+        .Invalid => .Invalid
+        .UnsupportedOrError => .Error("OpenSSL 3 verification error or policy rejection")
+    }
+}
+
+/// `prov_c2pa.C2paCrypto` backend backed by the native OpenSSL 3 `libcrypto` shim.
+/// Advertises audited status and ES512 support only when the isolated OpenSSL context is
+/// initialized (and for ES512, only when the live P-521 sign/verify selftest passes).
+pub layer OpenSslC2paCrypto: prov_c2pa.C2paCrypto needs { OpenSslSys } {
+    fn verify_cose_signature(
+        alg: prov_c2pa.C2paSigAlg,
+        pubkey_spki_der: [u8],
+        message: [u8],
+        signature: [u8]
+    ) -> prov_c2pa.C2paSigVerifyOutcome {
+        let mapped = map_verify_result(
+            verify_cose_signature_openssl(map_c2pa_alg(alg), pubkey_spki_der, message, signature)
+        )
+        move mapped
+    }
+
+    fn verify_x509_signature(
+        alg: prov_c2pa.C2paSigAlg,
+        issuer_spki_der: [u8],
+        tbs_der: [u8],
+        signature_der: [u8]
+    ) -> prov_c2pa.C2paSigVerifyOutcome {
+        let mapped = map_verify_result(
+            verify_x509_signature_openssl(map_c2pa_alg(alg), issuer_spki_der, tbs_der, signature_der)
+        )
+        move mapped
+    }
+
+    fn supports_es512() -> bool {
+        openssl_available() && selftest_es512_openssl()
+    }
+
+    fn is_audited_backend() -> bool {
+        openssl_available()
+    }
+
+    fn backend_name() -> str {
+        if openssl_available() {
+            "openssl-3 (${openssl_version_string()})"
+        } else {
+            "openssl-unavailable"
+        }
+    }
+}
+
+/// Analyzes exact received C2PA image bytes through OpenSSL 3 `OpenSslC2paCrypto`.
+pub fn analyze_c2pa_openssl(
+    image_bytes: [u8],
+    trust_pem_bytes: [u8]
+) -> prov_types.C2paReport needs { OpenSslSys } {
+    provide { prov_c2pa.C2paCrypto = OpenSslC2paCrypto } {
+        prov_c2pa.analyze_c2pa_with_crypto(image_bytes, trust_pem_bytes)
+    }
+}
+
+/// Analyzes image bytes at an explicit UTC Unix epoch timestamp through OpenSSL 3.
+pub fn analyze_c2pa_at_time_openssl(
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    eval_epoch_secs: i64
+) -> prov_types.C2paReport needs { OpenSslSys } {
+    provide { prov_c2pa.C2paCrypto = OpenSslC2paCrypto } {
+        prov_c2pa.analyze_c2pa_at_time_with_crypto(image_bytes, trust_pem_bytes, eval_epoch_secs)
+    }
+}
+
+/// Analyzes image bytes with an explicit trust snapshot through OpenSSL 3.
+pub fn analyze_c2pa_with_snapshot_openssl(
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    trust_snapshot: prov_types.C2paTrustSnapshot
+) -> prov_types.C2paReport needs { OpenSslSys } {
+    provide { prov_c2pa.C2paCrypto = OpenSslC2paCrypto } {
+        prov_c2pa.analyze_c2pa_with_snapshot_with_crypto(image_bytes, trust_pem_bytes, trust_snapshot)
+    }
+}
+
+/// Analyzes image bytes with an explicit trust snapshot and evaluation timestamp through OpenSSL 3.
+pub fn analyze_c2pa_with_snapshot_at_time_openssl(
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    trust_snapshot: prov_types.C2paTrustSnapshot,
+    eval_epoch_secs: i64
+) -> prov_types.C2paReport needs { OpenSslSys } {
+    provide { prov_c2pa.C2paCrypto = OpenSslC2paCrypto } {
+        prov_c2pa.analyze_c2pa_with_snapshot_at_time_with_crypto(
+            image_bytes,
+            trust_pem_bytes,
+            trust_snapshot,
+            eval_epoch_secs
+        )
+    }
+}
+
+/// Runs C2PA analysis + `CheckResult` construction through OpenSSL 3.
+pub fn check_c2pa_openssl(
+    scan_id: str,
+    image_bytes: [u8],
+    trust_pem_bytes: [u8]
+) -> (prov_types.C2paReport, prov_types.CheckResult) needs { OpenSslSys } {
+    provide { prov_c2pa.C2paCrypto = OpenSslC2paCrypto } {
+        prov_c2pa.check_c2pa_with_crypto(scan_id, image_bytes, trust_pem_bytes)
+    }
+}
+
+/// Runs C2PA analysis with an explicit trust snapshot through OpenSSL 3.
+pub fn check_c2pa_with_snapshot_openssl(
+    scan_id: str,
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    trust_snapshot: prov_types.C2paTrustSnapshot
+) -> (prov_types.C2paReport, prov_types.CheckResult) needs { OpenSslSys } {
+    provide { prov_c2pa.C2paCrypto = OpenSslC2paCrypto } {
+        prov_c2pa.check_c2pa_with_snapshot_with_crypto(
+            scan_id,
+            image_bytes,
+            trust_pem_bytes,
+            trust_snapshot
+        )
+    }
+}
+
+/// Runs C2PA analysis with an explicit trust snapshot and evaluation timestamp through OpenSSL 3.
+pub fn check_c2pa_with_snapshot_at_time_openssl(
+    scan_id: str,
+    image_bytes: [u8],
+    trust_pem_bytes: [u8],
+    trust_snapshot: prov_types.C2paTrustSnapshot,
+    eval_epoch_secs: i64
+) -> (prov_types.C2paReport, prov_types.CheckResult) needs { OpenSslSys } {
+    provide { prov_c2pa.C2paCrypto = OpenSslC2paCrypto } {
+        prov_c2pa.check_c2pa_with_snapshot_at_time_with_crypto(
+            scan_id,
+            image_bytes,
+            trust_pem_bytes,
+            trust_snapshot,
+            eval_epoch_secs
+        )
+    }
+}

@@ -400,7 +400,7 @@ pub fn write_forensic_maps_dir(
 
 priv fn cmd_inspect(
     args: InspectArgs,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
     let img_bytes = match load_file_bytes(args.file) {
         .Ok(b) => b
         .Err(msg) => {
@@ -484,7 +484,7 @@ priv fn cmd_inspect(
 
 priv fn cmd_batch(
     args: BatchArgs,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
     let (trust_pem, trust_label) = match load_trust_pem(args.trust_pem) {
         .Ok(pair) => pair
         .Err(msg) => {
@@ -549,7 +549,7 @@ priv fn cmd_batch(
 
 priv fn cmd_compare(
     args: CompareArgs,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
     let bytes_a = match load_file_bytes(args.file_a) {
         .Ok(b) => b
         .Err(msg) => {
@@ -965,7 +965,7 @@ priv fn cmd_url(args: UrlArgs) -> u8 needs { std.sys.Stdio } {
 
 priv fn cmd_bench(
     args: BenchArgs,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
     let target_files = if args.files.is_empty() {
         default_corpus_paths()
     } else {
