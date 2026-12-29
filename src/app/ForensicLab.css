@@ -308,6 +308,16 @@
   border-color: var(--accent);
 }
 
+.forensic-pro-btn[data-unavailable="true"] {
+  border-style: dashed;
+  color: var(--muted);
+}
+
+.forensic-pro-btn[data-unavailable="true"][aria-pressed="true"] {
+  border-style: solid;
+  color: var(--on);
+}
+
 .forensic-pro-tool[aria-pressed="true"] {
   background: var(--coral);
   color: #fffdfa;
@@ -371,6 +381,129 @@
 
 .forensic-sub-btn-alt {
   background: var(--paper);
+}
+
+.forensic-sub-btn-text {
+  font-family: var(--font-sans);
+  padding: 4px 11px;
+}
+
+.forensic-sub-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.forensic-sub-bar-stack {
+  display: grid;
+  gap: 8px;
+  justify-content: stretch;
+}
+
+.forensic-sub-labeled-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.forensic-sub-label {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.forensic-sub-stat {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.forensic-sub-slider-row {
+  display: grid;
+  grid-template-columns: minmax(4.2rem, auto) minmax(0, 1fr) minmax(2.5rem, auto);
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.forensic-sub-range {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  accent-color: var(--coral);
+  cursor: pointer;
+}
+
+.forensic-sub-range:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.forensic-sub-value {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--ink);
+  text-align: right;
+}
+
+.forensic-sub-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.forensic-ghost-uneven-btn {
+  background: var(--v-caution-bg);
+  color: var(--v-caution-fg);
+  border-color: var(--v-caution-bd);
+}
+
+.forensic-ghost-uneven-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on);
+  border-color: var(--accent);
+}
+
+.forensic-sub-note {
+  font-size: 0.75rem;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.forensic-ghost-disabled-note {
+  justify-content: flex-start;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--muted);
+  border-style: dashed;
+}
+
+.forensic-ghost-disabled-note strong {
+  color: var(--ink);
+}
+
+/* ---------- Honest Pro Lens Microcopy ("What this shows" / "What fools it") ---------- */
+.forensic-lens-notes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  background: var(--paper);
+  border: 1px solid var(--line-strong);
+  font-size: 0.81rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.forensic-lens-notes strong {
+  color: var(--ink);
 }
 
 .forensic-sub-check {
@@ -600,8 +733,45 @@
 }
 
 .forensic-legend-gray,
-.forensic-legend-edges {
+.forensic-legend-edges,
+.forensic-legend-levels {
   background: linear-gradient(90deg, #0b0a09 0%, #7d7873 50%, #fffdf9 100%);
+}
+
+.forensic-legend-gradient {
+  background: linear-gradient(
+    90deg,
+    #ff2b2b 0%,
+    #ffe600 17%,
+    #18e62a 33%,
+    #00e5ff 50%,
+    #2a5cff 67%,
+    #d926ff 83%,
+    #ff2b2b 100%
+  );
+}
+
+.forensic-legend-clone {
+  background: linear-gradient(
+    90deg,
+    #ff8a1f 0%,
+    #ff8a1f 46%,
+    #2b241f 46%,
+    #2b241f 54%,
+    #00d4ff 54%,
+    #00d4ff 100%
+  );
+}
+
+.forensic-legend-ghost {
+  background: linear-gradient(
+    90deg,
+    #090c22 0%,
+    #2b1457 24%,
+    #8a206b 48%,
+    #e6612e 76%,
+    #fff6a8 100%
+  );
 }
 
 .forensic-legend-binary {
@@ -878,6 +1048,34 @@
     min-height: 44px;
     min-width: 44px;
     padding: 0 11px;
+  }
+
+  .forensic-sub-range {
+    min-height: 44px;
+  }
+
+  .forensic-sub-slider-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 8px;
+  }
+
+  .forensic-sub-slider-row .forensic-sub-label {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .forensic-sub-slider-row .forensic-sub-value {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .forensic-sub-slider-row .forensic-sub-range {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .forensic-lens-notes {
+    grid-template-columns: 1fr;
   }
 
   .forensic-sub-check,

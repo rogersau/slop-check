@@ -1416,6 +1416,12 @@ input::placeholder {
   min-width: 0;
 }
 
+.workbench-section-stack {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
 .workbench-empty {
   padding: 18px;
   border-radius: var(--radius-md);
@@ -2144,6 +2150,15 @@ input::placeholder {
 .fingerprint-tools p {
   font-size: 0.8rem;
   color: var(--muted);
+}
+
+.fingerprint-tools kbd {
+  display: block;
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  word-break: break-all;
+  color: var(--ink);
 }
 
 .fingerprint-tools input {

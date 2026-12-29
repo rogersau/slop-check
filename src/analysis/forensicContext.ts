@@ -43,6 +43,16 @@ export type ForensicCamera = {
   lens: string | null;
   capturedAt: string | null;
   exposure: string | null;
+  focalLengthMm?: number | null;
+  focalLength35mm?: number | null;
+  apertureFNumber?: number | null;
+  shutterSeconds?: number | null;
+  iso?: number | null;
+  flash?: string | null;
+  whiteBalance?: string | null;
+  exposureBias?: string | null;
+  meteringMode?: string | null;
+  modifiedAt?: string | null;
 };
 
 export type ForensicDigitalSource = {
@@ -73,6 +83,7 @@ export type ForensicContext = {
   jpegFingerprint?: JpegFingerprint | null;
   containerBlocks?: ForensicContainerBlocks;
   metadataInventory?: SafeMetadataEntry[];
+  hasEmbeddedThumbnail?: boolean;
 };
 
 const textDecoder = new TextDecoder();
@@ -229,39 +240,162 @@ function readRational(tiff: Uint8Array, entryOffset: number, le: boolean): [numb
   return [num, den];
 }
 
+function readI32(data: Uint8Array, offset: number, le: boolean): number | null {
+  const u = readU32(data, offset, le);
+  if (u === null) return null;
+  return u > 0x7fffffff ? u - 0x100000000 : u;
+}
+
+function readSRational(
+  tiff: Uint8Array,
+  entryOffset: number,
+  le: boolean,
+): [number, number] | null {
+  const valOffset = readU32(tiff, entryOffset + 8, le);
+  if (valOffset === null || !canRead(tiff, valOffset, 8)) return null;
+  const num = readI32(tiff, valOffset, le);
+  const den = readI32(tiff, valOffset + 4, le);
+  if (num === null || den === null || den === 0) return null;
+  return [num, den];
+}
+
+function readFirstShort(
+  tiff: Uint8Array,
+  entryOffset: number,
+  le: boolean,
+  count: number,
+): number | null {
+  if (count < 1) return null;
+  if (count <= 2) return readU16(tiff, entryOffset + 8, le);
+  const valOffset = readU32(tiff, entryOffset + 8, le);
+  if (valOffset === null) return null;
+  return readU16(tiff, valOffset, le);
+}
+
+function readU16OrU32Scalar(
+  tiff: Uint8Array,
+  entryOffset: number,
+  type: number,
+  le: boolean,
+): number | null {
+  if (type === 4) return readU32(tiff, entryOffset + 8, le);
+  if (type === 3) return readU16(tiff, entryOffset + 8, le);
+  return null;
+}
+
+function decodeFlashMode(code: number): string {
+  if ((code & 0x20) !== 0) return "No flash function";
+  const fired = (code & 0x01) !== 0;
+  const mode = (code >> 3) & 0x03;
+  const redEye = (code & 0x40) !== 0;
+  if (fired) {
+    if (redEye) return "Fired (red-eye reduction)";
+    if (mode === 3) return "Fired (auto)";
+    if (mode === 1) return "Fired (forced)";
+    return "Fired";
+  }
+  if (mode === 3) return "Did not fire (auto)";
+  if (mode === 2) return "Did not fire (off)";
+  return "Did not fire";
+}
+
+function decodeWhiteBalance(code: number): string | null {
+  if (code === 0) return "Auto";
+  if (code === 1) return "Manual";
+  return null;
+}
+
+function formatExposureBias(val: [number, number]): string | null {
+  const ev = val[0] / val[1];
+  if (!Number.isFinite(ev) || ev < -20 || ev > 20) return null;
+  if (Math.abs(ev) < 0.005) return "0 EV";
+  const rounded = Number(ev.toFixed(2));
+  return `${rounded > 0 ? "+" : ""}${rounded} EV`;
+}
+
+const METERING_MODE_LABELS: Record<number, string> = {
+  1: "Average",
+  2: "Center-weighted",
+  3: "Spot",
+  4: "Multi-spot",
+  5: "Multi-segment (pattern)",
+  6: "Partial",
+  255: "Other",
+};
+
+function decodeMeteringMode(code: number): string | null {
+  return METERING_MODE_LABELS[code] ?? null;
+}
+
+function hasIfd1JpegThumbnail(tiff: Uint8Array, ifd1Offset: number, le: boolean): boolean {
+  const count1 = readU16(tiff, ifd1Offset, le);
+  if (count1 === null || count1 === 0) return false;
+  const start1 = ifd1Offset + 2;
+  const max1 = Math.min(count1, Math.floor((tiff.byteLength - start1) / 12), 256);
+  let thumbOffset: number | null = null;
+  let thumbLength: number | null = null;
+
+  for (let i = 0; i < max1; i += 1) {
+    const entry = start1 + i * 12;
+    const tag = readU16(tiff, entry, le);
+    const type = readU16(tiff, entry + 2, le);
+    const count = readU32(tiff, entry + 4, le) ?? 0;
+    if (tag === null || type === null || count < 1) continue;
+    if (tag === 0x0201) {
+      thumbOffset = readU16OrU32Scalar(tiff, entry, type, le);
+    } else if (tag === 0x0202) {
+      thumbLength = readU16OrU32Scalar(tiff, entry, type, le);
+    }
+  }
+
+  return (
+    thumbOffset !== null &&
+    thumbLength !== null &&
+    thumbLength > 0 &&
+    canRead(tiff, thumbOffset, thumbLength)
+  );
+}
+
 function formatExifDate(raw: string): string | null {
   const m = /^(\d{4}):(\d{2}):(\d{2})(?:\s+(\d{2}):(\d{2}))?/.exec(raw.trim());
   if (!m) return null;
   const [, y, mo, d, hh, mm] = m;
-  return hh && mm ? `${y}-${mo}-${d} ${hh}:${mm}` : `${y}-${mo}-${d}`;
+  const year = Number(y);
+  const month = Number(mo);
+  const day = Number(d);
+  if (year < 1900 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  if (hh !== undefined && mm !== undefined) {
+    const hour = Number(hh);
+    const minute = Number(mm);
+    if (hour > 23 || minute > 59) return null;
+    return `${y}-${mo}-${d} ${hh}:${mm}`;
+  }
+  return `${y}-${mo}-${d}`;
 }
 
 function formatExposure(parts: {
-  exposureTime: [number, number] | null;
-  fNumber: [number, number] | null;
+  shutterSeconds: number | null;
+  apertureFNumber: number | null;
   iso: number | null;
-  focalLength: [number, number] | null;
+  focalLengthMm: number | null;
 }): string | null {
   const out: string[] = [];
-  if (parts.exposureTime) {
-    const [n, d] = parts.exposureTime;
-    const secs = n / d;
+  if (parts.shutterSeconds !== null) {
+    const secs = parts.shutterSeconds;
     if (secs > 0 && secs < 0.5) {
       out.push(`1/${Math.round(1 / secs)} s`);
     } else if (secs >= 0.5 && secs <= 300) {
       out.push(`${Number(secs.toFixed(1))} s`);
     }
   }
-  if (parts.fNumber) {
-    const f = parts.fNumber[0] / parts.fNumber[1];
-    if (f > 0 && f < 128) out.push(`f/${Number(f.toFixed(1))}`);
+  if (parts.apertureFNumber !== null && parts.apertureFNumber > 0 && parts.apertureFNumber < 128) {
+    out.push(`f/${Number(parts.apertureFNumber.toFixed(1))}`);
   }
   if (parts.iso !== null && parts.iso > 0 && parts.iso < 1_000_000) {
     out.push(`ISO ${parts.iso}`);
   }
-  if (parts.focalLength) {
-    const mm = parts.focalLength[0] / parts.focalLength[1];
-    if (mm > 0 && mm < 5000) out.push(`${Math.round(mm)} mm`);
+  if (parts.focalLengthMm !== null && parts.focalLengthMm > 0 && parts.focalLengthMm < 5000) {
+    out.push(`${Math.round(parts.focalLengthMm)} mm`);
   }
   return out.length > 0 ? out.join(" · ") : null;
 }
@@ -279,6 +413,7 @@ type TiffScan = {
   orientation: string | null;
   software: string | null;
   hasDateTime: boolean;
+  hasEmbeddedThumbnail: boolean;
   redactedTags: RedactedExifTag[];
 };
 
@@ -297,6 +432,7 @@ function scanTiff(tiff: Uint8Array): TiffScan {
     orientation: null,
     software: null,
     hasDateTime: false,
+    hasEmbeddedThumbnail: false,
     redactedTags: [],
   };
   if (tiff.byteLength < 8) return empty;
@@ -316,15 +452,25 @@ function scanTiff(tiff: Uint8Array): TiffScan {
   let model: string | null = null;
   let lens: string | null = null;
   let capturedAt: string | null = null;
+  let modifiedAt: string | null = null;
   let exposureTime: [number, number] | null = null;
+  let shutterApex: [number, number] | null = null;
   let fNumber: [number, number] | null = null;
+  let apertureApex: [number, number] | null = null;
   let iso: number | null = null;
+  let isoSpeedFallback: number | null = null;
   let focalLength: [number, number] | null = null;
+  let focalLength35mm: number | null = null;
+  let flash: string | null = null;
+  let whiteBalance: string | null = null;
+  let exposureBias: string | null = null;
+  let meteringMode: string | null = null;
   let orientation: string | null = null;
   let software: string | null = null;
   let hasDateTime = false;
   let exifIfdOffset: number | null = null;
   let hasGps = false;
+  let hasEmbeddedThumbnail = false;
   const redactedTags: RedactedExifTag[] = [];
   const seenRedacted = new Set<string>();
 
@@ -346,7 +492,7 @@ function scanTiff(tiff: Uint8Array): TiffScan {
     } else if (tag === 0x0110 && type === 2) {
       model = readAsciiTag(tiff, entry, le, count);
     } else if (tag === 0x0112 && type === 3 && count >= 1) {
-      const orientCode = readU16(tiff, entry + 8, le);
+      const orientCode = readFirstShort(tiff, entry, le, count);
       if (orientCode !== null && ORIENTATION_LABELS[orientCode]) {
         orientation = ORIENTATION_LABELS[orientCode]!;
       }
@@ -354,6 +500,10 @@ function scanTiff(tiff: Uint8Array): TiffScan {
       software = readAsciiTag(tiff, entry, le, count);
     } else if (tag === 0x0132 && type === 2 && count > 0) {
       hasDateTime = true;
+      const rawModified = readAsciiTag(tiff, entry, le, count);
+      if (rawModified) {
+        modifiedAt = formatExifDate(rawModified);
+      }
     } else if (tag === 0x010e && count > 0) {
       recordRedacted({
         key: "EXIF:ImageDescription",
@@ -382,6 +532,21 @@ function scanTiff(tiff: Uint8Array): TiffScan {
     }
   }
 
+  // Check IFD0 next-IFD pointer for IFD1 embedded JPEG thumbnail presence without decoding bytes.
+  const nextIfdPtrOffset = start0 + count0 * 12;
+  if (count0 <= 256 && canRead(tiff, nextIfdPtrOffset, 4)) {
+    const ifd1Offset = readU32(tiff, nextIfdPtrOffset, le);
+    if (
+      ifd1Offset !== null &&
+      ifd1Offset !== 0 &&
+      ifd1Offset !== ifd0 &&
+      ifd1Offset !== exifIfdOffset &&
+      canRead(tiff, ifd1Offset, 2)
+    ) {
+      hasEmbeddedThumbnail = hasIfd1JpegThumbnail(tiff, ifd1Offset, le);
+    }
+  }
+
   if (exifIfdOffset !== null) {
     const countExif = readU16(tiff, exifIfdOffset, le) ?? 0;
     const startExif = exifIfdOffset + 2;
@@ -405,12 +570,54 @@ function scanTiff(tiff: Uint8Array): TiffScan {
         lens = readAsciiTag(tiff, entry, le, count);
       } else if (tag === 0x829a && type === 5 && count === 1) {
         exposureTime = readRational(tiff, entry, le);
+      } else if (tag === 0x9201 && type === 10 && count === 1) {
+        shutterApex = readSRational(tiff, entry, le);
       } else if (tag === 0x829d && type === 5 && count === 1) {
         fNumber = readRational(tiff, entry, le);
-      } else if (tag === 0x8827 && type === 3 && count >= 1) {
-        iso = readU16(tiff, entry + 8, le);
+      } else if (tag === 0x9202 && type === 5 && count === 1) {
+        apertureApex = readRational(tiff, entry, le);
+      } else if (tag === 0x8827 && (type === 3 || type === 4) && count >= 1) {
+        const parsedIso =
+          type === 3
+            ? readFirstShort(tiff, entry, le, count)
+            : count === 1
+              ? readU32(tiff, entry + 8, le)
+              : null;
+        if (parsedIso !== null && parsedIso > 0 && parsedIso < 1_000_000) {
+          iso = parsedIso;
+        }
+      } else if (tag === 0x8833 && type === 4 && count === 1) {
+        const parsedSpeed = readU32(tiff, entry + 8, le);
+        if (parsedSpeed !== null && parsedSpeed > 0 && parsedSpeed < 1_000_000) {
+          isoSpeedFallback = parsedSpeed;
+        }
       } else if (tag === 0x920a && type === 5 && count === 1) {
         focalLength = readRational(tiff, entry, le);
+      } else if (tag === 0xa405 && type === 3 && count >= 1) {
+        const fl35 = readFirstShort(tiff, entry, le, count);
+        if (fl35 !== null && fl35 > 0 && fl35 < 5000) {
+          focalLength35mm = fl35;
+        }
+      } else if (tag === 0x9209 && type === 3 && count >= 1) {
+        const flashCode = readFirstShort(tiff, entry, le, count);
+        if (flashCode !== null) {
+          flash = decodeFlashMode(flashCode);
+        }
+      } else if (tag === 0xa403 && type === 3 && count >= 1) {
+        const wbCode = readFirstShort(tiff, entry, le, count);
+        if (wbCode !== null) {
+          whiteBalance = decodeWhiteBalance(wbCode);
+        }
+      } else if (tag === 0x9204 && type === 10 && count === 1) {
+        const bias = readSRational(tiff, entry, le);
+        if (bias) {
+          exposureBias = formatExposureBias(bias);
+        }
+      } else if (tag === 0x9207 && type === 3 && count >= 1) {
+        const meterCode = readFirstShort(tiff, entry, le, count);
+        if (meterCode !== null) {
+          meteringMode = decodeMeteringMode(meterCode);
+        }
       } else if (tag === 0x9286 && count > 0) {
         recordRedacted({
           key: "EXIF:UserComment",
@@ -430,13 +637,93 @@ function scanTiff(tiff: Uint8Array): TiffScan {
     }
   }
 
-  const exposure = formatExposure({ exposureTime, fNumber, iso, focalLength });
-  const camera =
-    make || model || lens || capturedAt || exposure
-      ? { make, model, lens, capturedAt, exposure }
-      : null;
+  let shutterSeconds: number | null = null;
+  if (exposureTime) {
+    const secs = exposureTime[0] / exposureTime[1];
+    if (Number.isFinite(secs) && secs > 0 && secs <= 3600) {
+      shutterSeconds = secs;
+    }
+  } else if (shutterApex) {
+    const apex = shutterApex[0] / shutterApex[1];
+    if (Number.isFinite(apex) && apex >= -12 && apex <= 20) {
+      const secs = Math.pow(2, -apex);
+      if (secs > 0 && secs <= 3600) shutterSeconds = secs;
+    }
+  }
 
-  return { camera, hasGps, orientation, software, hasDateTime, redactedTags };
+  let apertureFNumber: number | null = null;
+  if (fNumber) {
+    const f = fNumber[0] / fNumber[1];
+    if (Number.isFinite(f) && f > 0 && f < 128) {
+      apertureFNumber = Math.round(f * 100) / 100;
+    }
+  } else if (apertureApex) {
+    const apex = apertureApex[0] / apertureApex[1];
+    if (Number.isFinite(apex) && apex >= -2 && apex <= 14) {
+      const f = Math.pow(2, apex / 2);
+      if (f > 0 && f < 128) apertureFNumber = Math.round(f * 100) / 100;
+    }
+  }
+
+  const effectiveIso = iso ?? isoSpeedFallback;
+
+  let focalLengthMm: number | null = null;
+  if (focalLength) {
+    const mm = focalLength[0] / focalLength[1];
+    if (Number.isFinite(mm) && mm > 0 && mm < 5000) {
+      focalLengthMm = Math.round(mm * 100) / 100;
+    }
+  }
+
+  const exposure = formatExposure({
+    shutterSeconds,
+    apertureFNumber,
+    iso: effectiveIso,
+    focalLengthMm,
+  });
+
+  const hasCameraSignal = Boolean(
+    make ||
+    model ||
+    lens ||
+    capturedAt ||
+    exposure ||
+    focalLength35mm !== null ||
+    flash !== null ||
+    whiteBalance !== null ||
+    exposureBias !== null ||
+    meteringMode !== null,
+  );
+
+  const camera: ForensicCamera | null = hasCameraSignal
+    ? {
+        make,
+        model,
+        lens,
+        capturedAt,
+        exposure,
+        focalLengthMm,
+        focalLength35mm,
+        apertureFNumber,
+        shutterSeconds,
+        iso: effectiveIso,
+        flash,
+        whiteBalance,
+        exposureBias,
+        meteringMode,
+        modifiedAt,
+      }
+    : null;
+
+  return {
+    camera,
+    hasGps,
+    orientation,
+    software,
+    hasDateTime,
+    hasEmbeddedThumbnail,
+    redactedTags,
+  };
 }
 
 function readIccProfileDescription(icc: Uint8Array): string | null {
@@ -577,6 +864,7 @@ type ContainerDetails = {
   orientation: string | null;
   exifSoftware: string | null;
   hasDateTime: boolean;
+  hasEmbeddedThumbnail: boolean;
   hasGps: boolean;
   hasExifGps: boolean;
   hasXmpGps: boolean;
@@ -601,6 +889,7 @@ function createEmptyContainerDetails(): ContainerDetails {
     orientation: null,
     exifSoftware: null,
     hasDateTime: false,
+    hasEmbeddedThumbnail: false,
     hasGps: false,
     hasExifGps: false,
     hasXmpGps: false,
@@ -625,6 +914,7 @@ function applyTiffScan(details: ContainerDetails, tiff: Uint8Array): void {
   if (scan.orientation && !details.orientation) details.orientation = scan.orientation;
   if (scan.software && !details.exifSoftware) details.exifSoftware = scan.software;
   if (scan.hasDateTime) details.hasDateTime = true;
+  if (scan.hasEmbeddedThumbnail) details.hasEmbeddedThumbnail = true;
   if (scan.hasGps) {
     details.hasGps = true;
     details.hasExifGps = true;
@@ -1239,6 +1529,66 @@ function buildMetadataInventory(params: {
         redacted: false,
       });
     }
+    if (cam.focalLength35mm !== undefined && cam.focalLength35mm !== null) {
+      push({
+        category: "camera",
+        source: exifSource,
+        key: "EXIF:FocalLengthIn35mmFilm",
+        label: "35mm equivalent focal length",
+        value: `${cam.focalLength35mm} mm`,
+        redacted: false,
+      });
+    }
+    if (cam.flash) {
+      push({
+        category: "camera",
+        source: exifSource,
+        key: "EXIF:Flash",
+        label: "Flash",
+        value: cam.flash,
+        redacted: false,
+      });
+    }
+    if (cam.whiteBalance) {
+      push({
+        category: "camera",
+        source: exifSource,
+        key: "EXIF:WhiteBalance",
+        label: "White balance",
+        value: cam.whiteBalance,
+        redacted: false,
+      });
+    }
+    if (cam.exposureBias) {
+      push({
+        category: "camera",
+        source: exifSource,
+        key: "EXIF:ExposureBiasValue",
+        label: "Exposure bias",
+        value: cam.exposureBias,
+        redacted: false,
+      });
+    }
+    if (cam.meteringMode) {
+      push({
+        category: "camera",
+        source: exifSource,
+        key: "EXIF:MeteringMode",
+        label: "Metering mode",
+        value: cam.meteringMode,
+        redacted: false,
+      });
+    }
+  }
+  if (params.details.hasEmbeddedThumbnail) {
+    push({
+      category: "camera",
+      source: exifSource,
+      key: "EXIF:EmbeddedThumbnail",
+      label: "Embedded EXIF thumbnail",
+      value: "Present (hidden until revealed)",
+      redacted: false,
+    });
   }
   if (params.details.orientation) {
     push({
@@ -1727,5 +2077,6 @@ export function inspectForensicContext(
     jpegFingerprint,
     containerBlocks,
     metadataInventory,
+    hasEmbeddedThumbnail: details.hasEmbeddedThumbnail,
   };
 }

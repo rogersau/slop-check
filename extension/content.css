@@ -1,0 +1,414 @@
+/* ==========================================================================
+   Slop Check Extension — Shadow DOM Editorial Toast, Popover & Hover Pill
+   Warm Sunny design tokens matching Slop Check (src/index.css)
+   ========================================================================== */
+
+#slop-check-ext-host {
+  all: initial;
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  pointer-events: none;
+}
+
+:host {
+  --sc-font-serif:
+    "Iowan Old Style", "Palatino Linotype", Georgia, Cambria, "Times New Roman", serif;
+  --sc-font-sans:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --sc-font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+
+  --sc-paper: #fdfaf3;
+  --sc-surface: #f5ecdc;
+  --sc-bubble: #ffffff;
+  --sc-ink: #241a12;
+  --sc-muted: #655547;
+  --sc-line: #e9decb;
+  --sc-line-strong: #d3c2a6;
+  --sc-accent: #241a12;
+  --sc-accent-hover: #3d2d20;
+  --sc-on: #fffcf7;
+  --sc-sun: #ffcf3e;
+  --sc-focus: #d95229;
+
+  --sc-ai-bg: #fff0e6;
+  --sc-ai-fg: #9a3412;
+  --sc-ai-bd: #f5b994;
+  --sc-ai-bar: #ea580c;
+
+  --sc-caution-bg: #fef6d8;
+  --sc-caution-fg: #784405;
+  --sc-caution-bd: #e8c768;
+  --sc-caution-bar: #d97706;
+
+  --sc-neutral-bg: #eef1fb;
+  --sc-neutral-fg: #343c73;
+  --sc-neutral-bd: #c5cde9;
+  --sc-neutral-bar: #4f5d95;
+
+  --sc-warn-bg: #feeceb;
+  --sc-warn-fg: #991b1b;
+  --sc-warn-bd: #f2aba6;
+  --sc-warn-bar: #dc2626;
+
+  --sc-shadow: 0 14px 36px -12px rgb(36 26 18 / 28%), 0 2px 8px -1px rgb(36 26 18 / 12%);
+
+  color-scheme: light dark;
+  font-family: var(--sc-font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--sc-ink);
+}
+
+@media (prefers-color-scheme: dark) {
+  :host {
+    --sc-paper: #1c1612;
+    --sc-surface: #29211b;
+    --sc-bubble: #231c17;
+    --sc-ink: #faf2e3;
+    --sc-muted: #c8b8a2;
+    --sc-line: #3e3228;
+    --sc-line-strong: #5c4b3c;
+    --sc-accent: #ffda59;
+    --sc-accent-hover: #ffe585;
+    --sc-on: #241911;
+    --sc-focus: #ffda59;
+
+    --sc-ai-bg: #3f2414;
+    --sc-ai-fg: #ffd6a5;
+    --sc-ai-bd: #7c4623;
+    --sc-ai-bar: #f97316;
+
+    --sc-caution-bg: #3c2e12;
+    --sc-caution-fg: #ffe199;
+    --sc-caution-bd: #745821;
+    --sc-caution-bar: #f59e0b;
+
+    --sc-neutral-bg: #24273e;
+    --sc-neutral-fg: #cfd6ff;
+    --sc-neutral-bd: #454b75;
+    --sc-neutral-bar: #818cf8;
+
+    --sc-warn-bg: #401c1a;
+    --sc-warn-fg: #ffc0b8;
+    --sc-warn-bd: #7a332e;
+    --sc-warn-bar: #f87171;
+
+    --sc-shadow: 0 18px 42px -12px rgb(0 0 0 / 68%), 0 2px 10px -1px rgb(0 0 0 / 45%);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+.sc-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  font-family: var(--sc-font-sans);
+  color: var(--sc-ink);
+}
+
+.sc-sun-icon {
+  flex: none;
+  display: block;
+}
+
+/* Hover check pill */
+.sc-pill {
+  position: fixed;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--sc-line-strong);
+  background: var(--sc-paper);
+  color: var(--sc-ink);
+  font-family: var(--sc-font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  box-shadow: var(--sc-shadow);
+  transition:
+    transform 0.14s ease,
+    background-color 0.14s ease;
+}
+
+.sc-pill[hidden] {
+  display: none;
+}
+
+.sc-pill:hover {
+  background: var(--sc-surface);
+  transform: translateY(-1px);
+}
+
+.sc-pill:focus-visible {
+  outline: 3px solid var(--sc-focus);
+  outline-offset: 2px;
+}
+
+/* Shared editorial card (Toast & Popover) */
+.sc-card {
+  position: fixed;
+  pointer-events: auto;
+  width: min(350px, calc(100vw - 16px));
+  max-height: min(520px, calc(100vh - 24px));
+  overflow-y: auto;
+  background: var(--sc-paper);
+  color: var(--sc-ink);
+  border: 1px solid var(--sc-line-strong);
+  border-radius: 16px;
+  box-shadow: var(--sc-shadow);
+  font-family: var(--sc-font-sans);
+  text-align: left;
+}
+
+.sc-toast {
+  right: 16px;
+  bottom: 16px;
+}
+
+.sc-bar {
+  height: 4px;
+  width: 100%;
+  background: var(--sc-neutral-bar);
+}
+
+.sc-bar.sc-tone-ai {
+  background: var(--sc-ai-bar);
+}
+
+.sc-bar.sc-tone-caution {
+  background: var(--sc-caution-bar);
+}
+
+.sc-bar.sc-tone-warn {
+  background: var(--sc-warn-bar);
+}
+
+.sc-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px 8px;
+  border-bottom: 1px solid var(--sc-line);
+}
+
+.sc-brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.sc-brand-name {
+  font-family: var(--sc-font-serif);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--sc-ink);
+}
+
+.sc-mode-tag {
+  font-size: 11px;
+  color: var(--sc-muted);
+  white-space: nowrap;
+}
+
+.sc-close-btn {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--sc-line);
+  border-radius: 8px;
+  background: var(--sc-bubble);
+  color: var(--sc-ink);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sc-close-btn:hover {
+  background: var(--sc-surface);
+}
+
+.sc-close-btn:focus-visible {
+  outline: 3px solid var(--sc-focus);
+  outline-offset: 2px;
+}
+
+.sc-loading {
+  margin: 0;
+  padding: 16px 14px;
+  font-size: 13.5px;
+  color: var(--sc-muted);
+}
+
+.sc-verdict {
+  margin: 12px 12px 8px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--sc-neutral-bd);
+  background: var(--sc-neutral-bg);
+  color: var(--sc-neutral-fg);
+}
+
+.sc-verdict.sc-tone-ai {
+  border-color: var(--sc-ai-bd);
+  background: var(--sc-ai-bg);
+  color: var(--sc-ai-fg);
+}
+
+.sc-verdict.sc-tone-caution {
+  border-color: var(--sc-caution-bd);
+  background: var(--sc-caution-bg);
+  color: var(--sc-caution-fg);
+}
+
+.sc-verdict.sc-tone-warn {
+  border-color: var(--sc-warn-bd);
+  background: var(--sc-warn-bg);
+  color: var(--sc-warn-fg);
+}
+
+.sc-verdict-pill {
+  display: inline-block;
+  margin-bottom: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  background: rgb(255 255 255 / 55%);
+  color: inherit;
+}
+
+@media (prefers-color-scheme: dark) {
+  .sc-verdict-pill {
+    background: rgb(0 0 0 / 28%);
+  }
+}
+
+.sc-headline {
+  margin: 0 0 4px;
+  font-family: var(--sc-font-serif);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: inherit;
+}
+
+.sc-summary {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.42;
+  color: inherit;
+}
+
+.sc-meta-line {
+  margin: 0 12px 8px;
+  font-family: var(--sc-font-mono);
+  font-size: 11.5px;
+  color: var(--sc-muted);
+  word-break: break-word;
+}
+
+.sc-clue-list {
+  list-style: none;
+  margin: 0 12px 10px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sc-clue {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--sc-line);
+  background: var(--sc-bubble);
+}
+
+.sc-clue-ai {
+  border-color: var(--sc-ai-bd);
+}
+
+.sc-clue-caution {
+  border-color: var(--sc-caution-bd);
+}
+
+.sc-clue-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--sc-ink);
+  word-break: break-word;
+}
+
+.sc-clue-detail {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--sc-muted);
+  line-height: 1.38;
+}
+
+.sc-caveat {
+  margin: 0 12px 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--sc-surface);
+  border: 1px solid var(--sc-line);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--sc-muted);
+}
+
+.sc-actions {
+  display: flex;
+  align-items: center;
+  justify-content: stretch;
+  padding: 0 12px 12px;
+}
+
+.sc-lab-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 36px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--sc-accent);
+  color: var(--sc-on);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  transition: background-color 0.14s ease;
+}
+
+.sc-lab-link:hover {
+  background: var(--sc-accent-hover);
+}
+
+.sc-lab-link:focus-visible {
+  outline: 3px solid var(--sc-focus);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sc-pill,
+  .sc-lab-link {
+    transition: none;
+  }
+}

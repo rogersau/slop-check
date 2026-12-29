@@ -1,6 +1,11 @@
 import { useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { C2paReport } from "../analysis/c2paReport";
 import type { ForensicContext } from "../analysis/forensicContext";
+import {
+  stripMetadataLossless,
+  supportsLosslessScrub,
+  type LosslessScrubResult,
+} from "../analysis/losslessScrubber";
 import type { MetadataReport } from "../analysis/metadata";
 import {
   defaultScrubFormat,
@@ -41,10 +46,16 @@ export type PrivacyScrubberCardProps = {
   compact?: boolean;
 };
 
+type ScrubMethod = "lossless" | "reencode";
+
+type ScrubOutcome =
+  | { mode: "lossless"; result: LosslessScrubResult }
+  | { mode: "reencode"; result: ScrubResult };
+
 type ScrubUiState = {
   forBlob: Blob | null;
   status: "idle" | "scrubbing" | "ready" | "error";
-  result: ScrubResult | null;
+  outcome: ScrubOutcome | null;
   error: string | null;
 };
 
@@ -52,6 +63,22 @@ type FormatChoiceState = {
   forBlob: Blob | null;
   format: ScrubOutputFormat;
 };
+
+type MethodChoiceState = {
+  forBlob: Blob | null;
+  method: ScrubMethod;
+};
+
+type KeepIccChoiceState = {
+  forBlob: Blob | null;
+  keep: boolean;
+};
+
+function formatShortLabel(mime: ScrubOutputFormat): string {
+  if (mime === "image/png") return "PNG";
+  if (mime === "image/webp") return "WebP";
+  return "JPEG";
+}
 
 const RISK_PILL_LABELS = {
   high: "Location found",
@@ -297,14 +324,27 @@ export function PrivacyScrubberCard({
   compact = false,
 }: PrivacyScrubberCardProps) {
   const headingId = useId();
+  const methodLabelId = useId();
   const formatLabelId = useId();
+  const keepIccId = useId();
   const summary = useMemo(
     () => derivePrivacySummary({ forensics, metadata, c2pa }),
     [forensics, metadata, c2pa],
   );
 
-  const recommendedFormat = defaultScrubFormat(sourceMime ?? blob?.type ?? null);
+  const effectiveMime = sourceMime ?? blob?.type ?? null;
+  const canLossless = supportsLosslessScrub(effectiveMime);
+  const recommendedMethod: ScrubMethod = canLossless ? "lossless" : "reencode";
+  const recommendedFormat = defaultScrubFormat(effectiveMime);
 
+  const [methodChoice, setMethodChoice] = useState<MethodChoiceState>({
+    forBlob: blob,
+    method: recommendedMethod,
+  });
+  const [keepIccChoice, setKeepIccChoice] = useState<KeepIccChoiceState>({
+    forBlob: blob,
+    keep: false,
+  });
   const [formatChoice, setFormatChoice] = useState<FormatChoiceState>({
     forBlob: blob,
     format: recommendedFormat,
@@ -312,7 +352,7 @@ export function PrivacyScrubberCard({
   const [scrubState, setScrubState] = useState<ScrubUiState>({
     forBlob: blob,
     status: "idle",
-    result: null,
+    outcome: null,
     error: null,
   });
   const [revealState, setRevealState] = useState<RevealUiState>({
@@ -327,11 +367,14 @@ export function PrivacyScrubberCard({
   const runIdRef = useRef(0);
   const revealRunIdRef = useRef(0);
 
+  const selectedMethod: ScrubMethod =
+    canLossless && methodChoice.forBlob === blob ? methodChoice.method : recommendedMethod;
+  const keepColorProfile = keepIccChoice.forBlob === blob ? keepIccChoice.keep : false;
   const selectedFormat = formatChoice.forBlob === blob ? formatChoice.format : recommendedFormat;
   const activeScrub =
     scrubState.forBlob === blob
       ? scrubState
-      : { forBlob: blob, status: "idle" as const, result: null, error: null };
+      : { forBlob: blob, status: "idle" as const, outcome: null, error: null };
   const activeReveal: RevealUiState =
     revealState.forBlob === blob
       ? revealState
@@ -452,37 +495,71 @@ export function PrivacyScrubberCard({
 
   const activeFormatInfo =
     SCRUB_OUTPUT_FORMATS.find((item) => item.format === selectedFormat) ?? SCRUB_OUTPUT_FORMATS[0]!;
+  const losslessLabel = canLossless ? formatShortLabel(effectiveMime) : null;
+
+  function resetScrubIfFinished() {
+    if (activeScrub.status === "ready" || activeScrub.status === "error") {
+      setScrubState({ forBlob: blob, status: "idle", outcome: null, error: null });
+    }
+  }
+
+  function handleSelectMethod(nextMethod: ScrubMethod) {
+    if (nextMethod === "lossless" && !canLossless) return;
+    setMethodChoice({ forBlob: blob, method: nextMethod });
+    resetScrubIfFinished();
+  }
+
+  function handleToggleKeepIcc(nextKeep: boolean) {
+    setKeepIccChoice({ forBlob: blob, keep: nextKeep });
+    resetScrubIfFinished();
+  }
 
   function handleSelectFormat(nextFormat: ScrubOutputFormat) {
     setFormatChoice({ forBlob: blob, format: nextFormat });
-    if (activeScrub.status === "ready" || activeScrub.status === "error") {
-      setScrubState({ forBlob: blob, status: "idle", result: null, error: null });
-    }
+    resetScrubIfFinished();
   }
 
   async function handleScrubAndDownload() {
     if (!blob || activeScrub.status === "scrubbing") return;
     const targetBlob = blob;
+    const targetMethod = selectedMethod;
     const targetFormat = selectedFormat;
+    const targetKeepIcc = keepColorProfile;
+    const targetMime = effectiveMime;
     const runId = ++runIdRef.current;
 
     setScrubState({
       forBlob: targetBlob,
       status: "scrubbing",
-      result: null,
+      outcome: null,
       error: null,
     });
 
     try {
-      const result = await scrubImageMetadata(targetBlob, { format: targetFormat });
-      if (runId !== runIdRef.current) return;
-      setScrubState({
-        forBlob: targetBlob,
-        status: "ready",
-        result,
-        error: null,
-      });
-      downloadCleanBlob(result.blob, result.filename);
+      if (targetMethod === "lossless" && supportsLosslessScrub(targetMime)) {
+        const buffer = await targetBlob.arrayBuffer();
+        const result = await stripMetadataLossless(buffer, targetMime, {
+          keepColorProfile: targetKeepIcc,
+        });
+        if (runId !== runIdRef.current) return;
+        setScrubState({
+          forBlob: targetBlob,
+          status: "ready",
+          outcome: { mode: "lossless", result },
+          error: null,
+        });
+        downloadCleanBlob(result.blob, result.filename);
+      } else {
+        const result = await scrubImageMetadata(targetBlob, { format: targetFormat });
+        if (runId !== runIdRef.current) return;
+        setScrubState({
+          forBlob: targetBlob,
+          status: "ready",
+          outcome: { mode: "reencode", result },
+          error: null,
+        });
+        downloadCleanBlob(result.blob, result.filename);
+      }
     } catch (err) {
       if (runId !== runIdRef.current) return;
       const message =
@@ -492,15 +569,16 @@ export function PrivacyScrubberCard({
       setScrubState({
         forBlob: targetBlob,
         status: "error",
-        result: null,
+        outcome: null,
         error: message,
       });
     }
   }
 
   function handleDownloadAgain() {
-    if (!activeScrub.result) return;
-    downloadCleanBlob(activeScrub.result.blob, activeScrub.result.filename);
+    if (!activeScrub.outcome) return;
+    const { blob: cleanBlob, filename } = activeScrub.outcome.result;
+    downloadCleanBlob(cleanBlob, filename);
   }
 
   const foundItems = summary.items.filter((item) => item.found);
@@ -560,33 +638,95 @@ export function PrivacyScrubberCard({
       ) : null}
 
       <div className="privacy-scrubber-controls">
-        <div className="privacy-format-row">
-          <span className="privacy-format-label" id={formatLabelId}>
-            Clean copy format
+        <div className="privacy-method-row">
+          <span className="privacy-format-label" id={methodLabelId}>
+            Clean copy method
           </span>
-          <div className="privacy-format-group" role="group" aria-labelledby={formatLabelId}>
-            {SCRUB_OUTPUT_FORMATS.map((option) => {
-              const selected = option.format === selectedFormat;
-              return (
-                <button
-                  key={option.format}
-                  type="button"
-                  className="privacy-format-btn"
-                  aria-pressed={selected}
-                  disabled={!blob || activeScrub.status === "scrubbing"}
-                  onClick={() => handleSelectFormat(option.format)}
-                >
-                  {option.label}
-                </button>
-              );
-            })}
+          <div className="privacy-method-group" role="group" aria-labelledby={methodLabelId}>
+            <button
+              type="button"
+              className="privacy-method-btn"
+              aria-pressed={selectedMethod === "lossless"}
+              disabled={!blob || !canLossless || activeScrub.status === "scrubbing"}
+              onClick={() => handleSelectMethod("lossless")}
+            >
+              Lossless strip (keep exact pixels)
+            </button>
+            <button
+              type="button"
+              className="privacy-method-btn"
+              aria-pressed={selectedMethod === "reencode"}
+              disabled={!blob || activeScrub.status === "scrubbing"}
+              onClick={() => handleSelectMethod("reencode")}
+            >
+              Re-encode clean copy (strongest)
+            </button>
           </div>
-          <span className="privacy-format-desc">
-            {sourceMime === "image/avif"
-              ? `${activeFormatInfo.description} (AVIF exports as clean JPEG, PNG, or WebP)`
-              : activeFormatInfo.description}
-          </span>
+          {!canLossless && effectiveMime === "image/avif" ? (
+            <p className="privacy-method-note">
+              Lossless binary stripping supports JPEG, PNG, and WebP. AVIF exports as a re-encoded
+              clean JPEG, PNG, or WebP copy.
+            </p>
+          ) : selectedMethod === "lossless" ? (
+            <p className="privacy-method-note">
+              Removes metadata blocks directly from the file container without re-encoding a single
+              pixel.
+            </p>
+          ) : (
+            <p className="privacy-method-note">
+              Redraws pixels onto a fresh canvas — drops all metadata blocks and any container-level
+              hidden data.
+            </p>
+          )}
         </div>
+
+        {selectedMethod === "lossless" && canLossless ? (
+          <label className="privacy-icc-option" htmlFor={keepIccId}>
+            <input
+              id={keepIccId}
+              type="checkbox"
+              className="privacy-icc-checkbox"
+              checked={keepColorProfile}
+              disabled={!blob || activeScrub.status === "scrubbing"}
+              onChange={(event) => handleToggleKeepIcc(event.target.checked)}
+            />
+            <span className="privacy-icc-text">
+              <strong>Keep color profile (ICC)</strong>
+              <span className="privacy-icc-hint">
+                Preserves wide-gamut profiles such as Display P3. Removing ICC can slightly shift
+                wide-gamut colors in some viewers.
+              </span>
+            </span>
+          </label>
+        ) : (
+          <div className="privacy-format-row">
+            <span className="privacy-format-label" id={formatLabelId}>
+              Clean copy format
+            </span>
+            <div className="privacy-format-group" role="group" aria-labelledby={formatLabelId}>
+              {SCRUB_OUTPUT_FORMATS.map((option) => {
+                const selected = option.format === selectedFormat;
+                return (
+                  <button
+                    key={option.format}
+                    type="button"
+                    className="privacy-format-btn"
+                    aria-pressed={selected}
+                    disabled={!blob || activeScrub.status === "scrubbing"}
+                    onClick={() => handleSelectFormat(option.format)}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+            <span className="privacy-format-desc">
+              {sourceMime === "image/avif"
+                ? `${activeFormatInfo.description} (AVIF exports as clean JPEG, PNG, or WebP)`
+                : activeFormatInfo.description}
+            </span>
+          </div>
+        )}
 
         <div className="privacy-action-row">
           <button
@@ -597,8 +737,12 @@ export function PrivacyScrubberCard({
           >
             <DownloadIcon />
             {activeScrub.status === "scrubbing"
-              ? "Creating & verifying clean copy…"
-              : `Save clean ${activeFormatInfo.label} copy`}
+              ? selectedMethod === "lossless"
+                ? "Stripping & verifying clean copy…"
+                : "Creating & verifying clean copy…"
+              : selectedMethod === "lossless" && losslessLabel
+                ? `Save lossless clean ${losslessLabel} copy`
+                : `Save clean ${activeFormatInfo.label} copy`}
           </button>
           <p className="privacy-local-note">
             <LockIcon className="privacy-note-lock" />
@@ -610,29 +754,80 @@ export function PrivacyScrubberCard({
         </div>
       </div>
 
-      {activeScrub.status === "ready" && activeScrub.result ? (
+      {activeScrub.status === "ready" && activeScrub.outcome ? (
         <div
           className="privacy-verify-box"
-          data-verified={activeScrub.result.verification.verifiedClean}
+          data-verified={activeScrub.outcome.result.verification.verifiedClean}
           role="status"
           aria-live="polite"
         >
           <div className="privacy-verify-top">
-            <strong>
-              {activeScrub.result.verification.verifiedClean
-                ? "Clean copy verified & downloaded"
-                : "Clean copy created — review post-check"}
-            </strong>
+            <div className="privacy-verify-heading">
+              <strong>
+                {activeScrub.outcome.result.verification.verifiedClean
+                  ? "Clean copy verified & downloaded"
+                  : "Clean copy created — review post-check"}
+              </strong>
+              {activeScrub.outcome.mode === "lossless" ? (
+                <span className="privacy-lossless-badge">0 pixels re-encoded</span>
+              ) : null}
+            </div>
             <span className="privacy-verify-sizes">
-              {formatBytes(activeScrub.result.originalBytes)} →{" "}
-              {formatBytes(activeScrub.result.cleanBytes)} ({activeScrub.result.filename})
+              {formatBytes(activeScrub.outcome.result.originalBytes)} →{" "}
+              {formatBytes(activeScrub.outcome.result.cleanBytes)}
+              {activeScrub.outcome.result.originalBytes > activeScrub.outcome.result.cleanBytes
+                ? ` (−${formatBytes(
+                    activeScrub.outcome.result.originalBytes -
+                      activeScrub.outcome.result.cleanBytes,
+                  )} saved)`
+                : ""}{" "}
+              · {activeScrub.outcome.result.filename}
             </span>
           </div>
-          <p className="privacy-verify-summary">{activeScrub.result.verification.summary}</p>
+          <p className="privacy-verify-summary">
+            {activeScrub.outcome.result.verification.summary}
+          </p>
+
+          {activeScrub.outcome.mode === "lossless" ? (
+            <div className="privacy-manifest" aria-label="Removed metadata manifest">
+              <div className="privacy-manifest-head">
+                <strong>Removed metadata manifest</strong>
+                <span className="privacy-manifest-meta">
+                  {activeScrub.outcome.result.removedBlocks.length > 0
+                    ? `${activeScrub.outcome.result.removedBlocks.length} ${
+                        activeScrub.outcome.result.removedBlocks.length === 1 ? "block" : "blocks"
+                      } stripped · ${formatBytes(
+                        Math.max(
+                          0,
+                          activeScrub.outcome.result.originalBytes -
+                            activeScrub.outcome.result.cleanBytes,
+                        ),
+                      )} saved`
+                    : "0 removable blocks found"}
+                  {activeScrub.outcome.result.keptColorProfile ? " · Color profile (ICC) kept" : ""}
+                </span>
+              </div>
+              {activeScrub.outcome.result.removedBlocks.length > 0 ? (
+                <ul className="privacy-manifest-list">
+                  {activeScrub.outcome.result.removedBlocks.map((block) => (
+                    <li key={block.name} className="privacy-manifest-pill">
+                      <span className="privacy-manifest-name">{block.name}</span>
+                      <span className="privacy-manifest-bytes">−{formatBytes(block.bytes)}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="privacy-manifest-empty">
+                  No removable metadata blocks were found — exact pixels preserved unchanged.
+                </p>
+              )}
+            </div>
+          ) : null}
+
           <p className="privacy-verify-caveat">
-            {summary.hasC2paCredentials
+            {summary.hasC2paCredentials || activeScrub.outcome.result.c2paRemoved
               ? "Content Credentials (C2PA) were also removed from this clean copy. Your original inspected image was not changed."
-              : "Any Content Credentials (C2PA) are not included in re-encoded copies. Your original inspected image was not changed."}
+              : "Any Content Credentials (C2PA) are not included in clean copies. Your original inspected image was not changed."}
           </p>
           <div className="privacy-verify-actions">
             <button
@@ -641,7 +836,7 @@ export function PrivacyScrubberCard({
               onClick={handleDownloadAgain}
             >
               <DownloadIcon />
-              Download {activeScrub.result.filename} again
+              Download {activeScrub.outcome.result.filename} again
             </button>
           </div>
         </div>

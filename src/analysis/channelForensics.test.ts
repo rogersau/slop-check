@@ -7,6 +7,7 @@ import {
   COLOR_CHANNELS,
   computeBitPlaneStats,
   computeChannelHistogram,
+  computeLuminanceGradient,
   computeSobelEdges,
   extractBitPlane,
   extractColorChannel,
@@ -323,6 +324,116 @@ describe("channelForensics", () => {
       expect(res.raster.width).toBe(2);
       expect(res.raster.height).toBe(2);
       expect(res.maxMagnitude).toBe(0);
+    });
+  });
+
+  describe("computeLuminanceGradient", () => {
+    it("returns pure black opaque pixels on flat images and preserves source bytes", () => {
+      const flat = makeRaster(16, 16, () => [130, 130, 130, 255]);
+      const before = snapshotBytes(flat);
+      const out = computeLuminanceGradient(flat);
+
+      expect(out.width).toBe(16);
+      expect(out.height).toBe(16);
+      expect(out.data.every((v, idx) => (idx % 4 === 3 ? v === 255 : v === 0))).toBe(true);
+      expect(flat.data).toEqual(before);
+    });
+
+    it("maps opposing horizontal and vertical lighting directions to distinct complementary hues", () => {
+      // Brightening left-to-right (+X => 0° Red)
+      const leftToRight = makeRaster(24, 24, (x) => {
+        const v = Math.round((x / 23) * 255);
+        return [v, v, v, 255];
+      });
+      // Brightening right-to-left (-X => 180° Cyan)
+      const rightToLeft = makeRaster(24, 24, (x) => {
+        const v = Math.round(((23 - x) / 23) * 255);
+        return [v, v, v, 255];
+      });
+      // Brightening top-to-bottom (+Y => 90° Yellow-Green)
+      const topToBottom = makeRaster(24, 24, (_x, y) => {
+        const v = Math.round((y / 23) * 255);
+        return [v, v, v, 255];
+      });
+      // Brightening bottom-to-top (-Y => 270° Violet)
+      const bottomToTop = makeRaster(24, 24, (_x, y) => {
+        const v = Math.round(((23 - y) / 23) * 255);
+        return [v, v, v, 255];
+      });
+
+      const center = (12 * 24 + 12) * 4;
+
+      const lr = computeLuminanceGradient(leftToRight);
+      expect(lr.data[center]!).toBeGreaterThan(200); // Red dominant
+      expect(lr.data[center + 1]!).toBeLessThan(20);
+      expect(lr.data[center + 2]!).toBeLessThan(20);
+
+      const rl = computeLuminanceGradient(rightToLeft);
+      expect(rl.data[center]!).toBeLessThan(20); // Cyan dominant
+      expect(rl.data[center + 1]!).toBeGreaterThan(200);
+      expect(rl.data[center + 2]!).toBeGreaterThan(200);
+
+      const tb = computeLuminanceGradient(topToBottom);
+      expect(tb.data[center + 1]!).toBeGreaterThan(200); // Yellow-Green: G > R > B
+      expect(tb.data[center]!).toBeGreaterThan(90);
+      expect(tb.data[center + 2]!).toBeLessThan(20);
+
+      const bt = computeLuminanceGradient(bottomToTop);
+      expect(bt.data[center + 2]!).toBeGreaterThan(200); // Violet: B > R > G
+      expect(bt.data[center]!).toBeGreaterThan(90);
+      expect(bt.data[center + 1]!).toBeLessThan(20);
+    });
+
+    it("attenuates incoherent checkerboard noise relative to coherent directional edges", () => {
+      // Coherent vertical step edge
+      const coherent = makeRaster(20, 20, (x) =>
+        x < 10 ? [40, 40, 40, 255] : [220, 220, 220, 255],
+      );
+      // Incoherent 2x2 alternating blocks (opposing gradients cancel in 3x3 neighborhood)
+      const chaotic = makeRaster(20, 20, (x, y) => {
+        const on = ((x >> 1) + (y >> 1)) % 2 === 0;
+        return on ? [40, 40, 40, 255] : [220, 220, 220, 255];
+      });
+
+      const cohOut = computeLuminanceGradient(coherent);
+      const chaOut = computeLuminanceGradient(chaotic);
+
+      const cohIdx = (10 * 20 + 9) * 4;
+      const cohPeak = Math.max(
+        cohOut.data[cohIdx]!,
+        cohOut.data[cohIdx + 1]!,
+        cohOut.data[cohIdx + 2]!,
+      );
+
+      let chaMaxSum = 0;
+      let chaCount = 0;
+      for (let y = 4; y < 16; y += 1) {
+        for (let x = 4; x < 16; x += 1) {
+          const p = (y * 20 + x) * 4;
+          chaMaxSum += Math.max(chaOut.data[p]!, chaOut.data[p + 1]!, chaOut.data[p + 2]!);
+          chaCount += 1;
+        }
+      }
+      const chaMeanPeak = chaMaxSum / chaCount;
+
+      expect(cohPeak).toBeGreaterThan(230);
+      expect(chaMeanPeak).toBeLessThan(cohPeak * 0.65);
+    });
+
+    it("handles tiny sub-3x3 and empty buffers cleanly without throwing", () => {
+      const tiny = makeRaster(2, 2, () => [180, 90, 45, 255]);
+      const tinyOut = computeLuminanceGradient(tiny);
+      expect(tinyOut.width).toBe(2);
+      expect(tinyOut.height).toBe(2);
+      expect(tinyOut.data[3]).toBe(255);
+
+      const emptyOut = computeLuminanceGradient({
+        width: 0,
+        height: 0,
+        data: new Uint8ClampedArray(0),
+      });
+      expect(emptyOut.width).toBe(1);
+      expect(emptyOut.height).toBe(1);
     });
   });
 

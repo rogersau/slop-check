@@ -1,18 +1,37 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { computePerceptualHashesFromBlob } from "../analysis/perceptualHash";
 
 type Comparison = "match" | "different" | "invalid" | null;
 
-export function ImageFingerprint({
-  hash,
-  unavailable,
-}: {
+export type ImageFingerprintProps = {
   hash: string | null;
   unavailable: boolean;
-}) {
+  /** Optional immutable image Blob for lazy local 64-bit pHash display. Never mutated. */
+  blob?: Blob | null;
+};
+
+type PhashState = {
+  forBlob: Blob | null;
+  status: "idle" | "ready" | "unavailable";
+  pHash: string | null;
+};
+
+export function ImageFingerprint({ hash, unavailable, blob = null }: ImageFingerprintProps) {
+  const [open, setOpen] = useState(false);
   const [expected, setExpected] = useState("");
   const [comparison, setComparison] = useState<Comparison>(null);
   const [copy, setCopy] = useState<"idle" | "copied" | "manual">("idle");
+  const [phashState, setPhashState] = useState<PhashState>({
+    forBlob: null,
+    status: "idle",
+    pHash: null,
+  });
+  const [phashCopy, setPhashCopy] = useState<{
+    forHash: string | null;
+    state: "idle" | "copied" | "manual";
+  }>({ forHash: null, state: "idle" });
   const manualRef = useRef<HTMLInputElement>(null);
+  const phashManualRef = useRef<HTMLInputElement>(null);
   const inputId = useId();
   const helpId = useId();
   const statusId = useId();
@@ -23,6 +42,43 @@ export function ImageFingerprint({
       manualRef.current?.select();
     }
   }, [copy]);
+
+  const activePhash =
+    blob && phashState.forBlob === blob
+      ? phashState
+      : { forBlob: blob, status: "idle" as const, pHash: null };
+  const activePhashValue = activePhash.status === "ready" ? activePhash.pHash : null;
+  const activePhashCopyState =
+    activePhashValue && phashCopy.forHash === activePhashValue ? phashCopy.state : "idle";
+
+  useEffect(() => {
+    if (activePhashCopyState === "manual") {
+      phashManualRef.current?.focus();
+      phashManualRef.current?.select();
+    }
+  }, [activePhashCopyState]);
+
+  useEffect(() => {
+    if (!open || !blob || phashState.forBlob === blob) return;
+
+    const controller = new AbortController();
+    let active = true;
+    const targetBlob = blob;
+
+    void computePerceptualHashesFromBlob(targetBlob, { signal: controller.signal }).then((res) => {
+      if (!active || controller.signal.aborted) return;
+      if (res) {
+        setPhashState({ forBlob: targetBlob, status: "ready", pHash: res.pHash });
+      } else {
+        setPhashState({ forBlob: targetBlob, status: "unavailable", pHash: null });
+      }
+    });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [open, blob, phashState.forBlob]);
 
   async function copyFingerprint() {
     if (!hash) return;
@@ -36,6 +92,18 @@ export function ImageFingerprint({
     }
   }
 
+  async function copyVisualFingerprint() {
+    if (!activePhashValue) return;
+    try {
+      await navigator.clipboard.writeText(activePhashValue);
+      setPhashCopy({ forHash: activePhashValue, state: "copied" });
+    } catch {
+      setPhashCopy({ forHash: activePhashValue, state: "manual" });
+      phashManualRef.current?.focus();
+      phashManualRef.current?.select();
+    }
+  }
+
   function compare() {
     if (!hash) return;
     const value = expected.trim().toLowerCase();
@@ -45,7 +113,7 @@ export function ImageFingerprint({
   }
 
   return (
-    <details className="image-fingerprint">
+    <details className="image-fingerprint" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>Digital fingerprint · SHA-256</summary>
       <code>{hash ?? (unavailable ? "Unavailable" : "calculating…")}</code>
       {hash ? (
@@ -102,6 +170,46 @@ export function ImageFingerprint({
                     : ""}
             </p>
           </form>
+        </div>
+      ) : null}
+      {blob ? (
+        <div className="fingerprint-tools" data-testid="visual-fingerprint">
+          <p>
+            <strong>Visual fingerprint (pHash)</strong>
+          </p>
+          <kbd>
+            {activePhashValue
+              ? activePhashValue
+              : activePhash.status === "unavailable"
+                ? "Unavailable"
+                : "calculating…"}
+          </kbd>
+          <p>
+            Unlike SHA-256, this 64-bit visual fingerprint stays close across resizes, format
+            conversions, and re-saves (crops or rotations still change it). Computed locally on a
+            derived copy.
+          </p>
+          {activePhashValue ? (
+            <>
+              <button type="button" onClick={() => void copyVisualFingerprint()}>
+                Copy visual fingerprint
+              </button>
+              {activePhashCopyState === "copied" ? (
+                <p role="status">Visual fingerprint copied.</p>
+              ) : null}
+              {activePhashCopyState === "manual" ? (
+                <label className="fingerprint-manual">
+                  Copy visual fingerprint manually
+                  <input
+                    ref={phashManualRef}
+                    readOnly
+                    value={activePhashValue}
+                    onFocus={(event) => event.target.select()}
+                  />
+                </label>
+              ) : null}
+            </>
+          ) : null}
         </div>
       ) : null}
     </details>

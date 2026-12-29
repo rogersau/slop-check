@@ -1,4 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import {
+  HOTSPOT_HONESTY_NOTE,
+  renderHotspotHeatmapBlobUrl,
+  type VisualHotspotResult,
+} from "../analysis/visualHotspots";
 import {
   DEEP_VISUAL_PROFILE,
   formatModelSize,
@@ -11,7 +16,11 @@ import {
   type VisualScanTier,
   type VisualVerdict,
 } from "../analysis/visualModel";
-import { runVisualModelScan, VisualModelCancelledError } from "../analysis/visualModelClient";
+import {
+  runVisualHotspotMap,
+  runVisualModelScan,
+  VisualModelCancelledError,
+} from "../analysis/visualModelClient";
 import type { VisualScanController, VisualScanStatus } from "./useDetectionLayers";
 import "./VisualModelPanel.css";
 
@@ -27,6 +36,8 @@ export type VisualModelPanelProps = {
   onRunDeep?: () => void;
   result?: VisualModelResult | null;
   onResult?: (result: VisualModelResult | null) => void;
+  /** Optional controlled/precomputed hotspot map result (primarily for tests or pre-populated views). */
+  hotspotResult?: VisualHotspotResult | null;
 };
 
 type LocalPanelState = {
@@ -36,6 +47,25 @@ type LocalPanelState = {
   progress: VisualScanProgress | null;
   errorMessage: string | null;
 };
+
+type HotspotViewStatus = "idle" | "running" | "ready" | "error";
+
+type LocalHotspotState = {
+  targetKey: string | Blob | null;
+  open: boolean;
+  status: HotspotViewStatus;
+  result: VisualHotspotResult | null;
+  progress: VisualScanProgress | null;
+  errorMessage: string | null;
+  opacity: number;
+};
+
+const DEFAULT_HOTSPOT_OPACITY = 65;
+
+function snapOpacityStep(value: number): number {
+  const clamped = Math.max(0, Math.min(100, Math.round(value)));
+  return Math.round(clamped / 5) * 5;
+}
 
 const VERDICT_TONE: Record<VisualVerdict, "ai" | "caution" | "neutral" | "clean"> = {
   "strong-ai-visual": "ai",
@@ -64,7 +94,9 @@ export function VisualModelPanel({
   onRunDeep,
   result: controlledResult,
   onResult,
+  hotspotResult: controlledHotspotResult,
 }: VisualModelPanelProps) {
+  const opacitySliderId = useId();
   const targetKey: string | Blob | null = scanId ?? blob;
   const [panelState, setPanelState] = useState<LocalPanelState>(() => ({
     targetKey,
@@ -73,13 +105,30 @@ export function VisualModelPanel({
     progress: null,
     errorMessage: null,
   }));
+  const [hotspotState, setHotspotState] = useState<LocalHotspotState>(() => ({
+    targetKey,
+    open: Boolean(controlledHotspotResult),
+    status: controlledHotspotResult ? "ready" : "idle",
+    result: controlledHotspotResult ?? null,
+    progress: null,
+    errorMessage: null,
+    opacity: DEFAULT_HOTSPOT_OPACITY,
+  }));
+  const [hotspotUrls, setHotspotUrls] = useState<{
+    owner: VisualHotspotResult | null;
+    previewUrl: string | null;
+    heatmapUrl: string | null;
+  }>({ owner: null, previewUrl: null, heatmapUrl: null });
   const abortRef = useRef<AbortController | null>(null);
+  const hotspotAbortRef = useRef<AbortController | null>(null);
 
   // Synchronize external cancellation cleanly when the active image changes or unmounts.
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
       abortRef.current = null;
+      hotspotAbortRef.current?.abort();
+      hotspotAbortRef.current = null;
     };
   }, [blob, scanId]);
 
@@ -109,7 +158,202 @@ export function VisualModelPanel({
       ? panelState.errorMessage
       : null;
 
+  const hotspotMatches = hotspotState.targetKey === targetKey;
+  const activeHotspotResult =
+    controlledHotspotResult !== undefined
+      ? controlledHotspotResult
+      : hotspotMatches
+        ? hotspotState.result
+        : null;
+  const hotspotOpen =
+    controlledHotspotResult !== undefined
+      ? Boolean(controlledHotspotResult) && (hotspotMatches ? hotspotState.open : true)
+      : hotspotMatches
+        ? hotspotState.open
+        : false;
+  const hotspotStatus: HotspotViewStatus =
+    controlledHotspotResult !== undefined
+      ? controlledHotspotResult
+        ? "ready"
+        : "idle"
+      : hotspotMatches
+        ? hotspotState.status
+        : "idle";
+  const hotspotProgress = hotspotMatches ? hotspotState.progress : null;
+  const hotspotError = hotspotMatches ? hotspotState.errorMessage : null;
+  const hotspotOpacity = hotspotMatches ? hotspotState.opacity : DEFAULT_HOTSPOT_OPACITY;
+
+  const hotspotUrlOwner =
+    hotspotOpen && status !== "running" && activeHotspotResult && blob ? activeHotspotResult : null;
+
+  // Manage CSP-safe blob: object URLs (canvas.toBlob + URL.createObjectURL) strictly on demand,
+  // with full revocation on hide, re-run, image switch, or unmount.
+  useEffect(() => {
+    if (!hotspotUrlOwner || !blob) return;
+
+    let active = true;
+    const ownedPreviewUrl = URL.createObjectURL(blob);
+    let ownedHeatmapUrl: string | null = null;
+
+    void renderHotspotHeatmapBlobUrl(hotspotUrlOwner)
+      .then((url) => {
+        if (!active) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        ownedHeatmapUrl = url;
+        setHotspotUrls({
+          owner: hotspotUrlOwner,
+          previewUrl: ownedPreviewUrl,
+          heatmapUrl: url,
+        });
+      })
+      .catch(() => {
+        if (!active) return;
+        setHotspotState((prev) =>
+          prev.targetKey === targetKey
+            ? {
+                ...prev,
+                status: "error",
+                errorMessage: "Could not render the hotspot overlay in this browser.",
+              }
+            : prev,
+        );
+      });
+
+    return () => {
+      active = false;
+      URL.revokeObjectURL(ownedPreviewUrl);
+      if (ownedHeatmapUrl) {
+        URL.revokeObjectURL(ownedHeatmapUrl);
+        ownedHeatmapUrl = null;
+      }
+    };
+  }, [hotspotUrlOwner, blob, targetKey]);
+
+  const activeHotspotUrls =
+    hotspotUrlOwner && hotspotUrls.owner === hotspotUrlOwner ? hotspotUrls : null;
+
+  function resetHotspotForRerun() {
+    hotspotAbortRef.current?.abort();
+    hotspotAbortRef.current = null;
+    setHotspotState({
+      targetKey,
+      open: false,
+      status: "idle",
+      result: null,
+      progress: null,
+      errorMessage: null,
+      opacity: DEFAULT_HOTSPOT_OPACITY,
+    });
+  }
+
+  async function handleShowHotspotMap() {
+    if (!blob || disabled || status === "running") return;
+
+    // Re-open instantly if the 3×3 map was already computed for this exact image.
+    if (activeHotspotResult && hotspotStatus === "ready") {
+      setHotspotState((prev) => ({
+        targetKey,
+        open: true,
+        status: "ready",
+        result: activeHotspotResult,
+        progress: null,
+        errorMessage: null,
+        opacity: prev.targetKey === targetKey ? prev.opacity : DEFAULT_HOTSPOT_OPACITY,
+      }));
+      return;
+    }
+
+    hotspotAbortRef.current?.abort();
+    const controller = new AbortController();
+    hotspotAbortRef.current = controller;
+
+    setHotspotState((prev) => ({
+      targetKey,
+      open: true,
+      status: "running",
+      result: null,
+      progress: {
+        phase: "inferring",
+        percent: 0,
+        bytesLoaded: 0,
+        bytesTotal: 0,
+        detail: "Starting 3×3 spatial hotspot scan on your device…",
+      },
+      errorMessage: null,
+      opacity: prev.targetKey === targetKey ? prev.opacity : DEFAULT_HOTSPOT_OPACITY,
+    }));
+
+    try {
+      const hotspot = await runVisualHotspotMap(blob, {
+        signal: controller.signal,
+        onProgress: (next) => {
+          if (!controller.signal.aborted) {
+            setHotspotState((prev) =>
+              prev.targetKey === targetKey ? { ...prev, progress: next } : prev,
+            );
+          }
+        },
+      });
+      if (controller.signal.aborted) return;
+      setHotspotState((prev) => ({
+        targetKey,
+        open: true,
+        status: "ready",
+        result: hotspot,
+        progress: null,
+        errorMessage: null,
+        opacity: prev.targetKey === targetKey ? prev.opacity : DEFAULT_HOTSPOT_OPACITY,
+      }));
+    } catch (error) {
+      if (error instanceof VisualModelCancelledError || controller.signal.aborted) {
+        setHotspotState((prev) => ({
+          targetKey,
+          open: false,
+          status: prev.targetKey === targetKey && prev.result ? "ready" : "idle",
+          result: prev.targetKey === targetKey ? prev.result : null,
+          progress: null,
+          errorMessage: null,
+          opacity: prev.targetKey === targetKey ? prev.opacity : DEFAULT_HOTSPOT_OPACITY,
+        }));
+        return;
+      }
+      setHotspotState((prev) => ({
+        targetKey,
+        open: true,
+        status: "error",
+        result: null,
+        progress: null,
+        errorMessage:
+          error instanceof Error
+            ? error.message
+            : "The spatial AI hotspot map could not complete. Retry to try again.",
+        opacity: prev.targetKey === targetKey ? prev.opacity : DEFAULT_HOTSPOT_OPACITY,
+      }));
+    } finally {
+      if (hotspotAbortRef.current === controller) {
+        hotspotAbortRef.current = null;
+      }
+    }
+  }
+
+  function handleHideHotspotMap() {
+    hotspotAbortRef.current?.abort();
+    hotspotAbortRef.current = null;
+    setHotspotState((prev) => ({
+      targetKey,
+      open: false,
+      status: prev.targetKey === targetKey && prev.result ? "ready" : "idle",
+      result: prev.targetKey === targetKey ? prev.result : null,
+      progress: null,
+      errorMessage: null,
+      opacity: prev.targetKey === targetKey ? prev.opacity : DEFAULT_HOTSPOT_OPACITY,
+    }));
+  }
+
   async function handleRun(tier: VisualScanTier = "standard") {
+    resetHotspotForRerun();
     if (tier === "deep" && onRunDeep) {
       if (!disabled) onRunDeep();
       return;
@@ -421,6 +665,175 @@ export function VisualModelPanel({
               </p>
             )}
           </div>
+
+          {/* Opt-in Real Spatial AI Hotspot Map (3×3 ONNX crop overlay) */}
+          {blob && status !== "running" ? (
+            <div className="visual-hotspot-section">
+              {!hotspotOpen ? (
+                <div className="visual-hotspot-cta-row">
+                  <button
+                    type="button"
+                    className="button visual-hotspot-trigger"
+                    disabled={disabled}
+                    onClick={() => void handleShowHotspotMap()}
+                  >
+                    Show AI hotspot map
+                  </button>
+                  {!compact ? (
+                    <span className="visual-hotspot-cta-hint">
+                      Scores a 3×3 grid locally with the loaded model (no extra download)
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {hotspotOpen && hotspotStatus === "running" ? (
+                <div className="visual-hotspot-running" role="status" aria-live="polite">
+                  <div className="visual-hotspot-running-top">
+                    <span className="visual-hotspot-running-label">
+                      {hotspotProgress?.detail ?? "Mapping spatial regions on your device…"}
+                    </span>
+                    <span className="visual-hotspot-running-pct">
+                      {hotspotProgress?.percent ?? 0}%
+                    </span>
+                  </div>
+                  <progress
+                    className="visual-hotspot-progress"
+                    max={100}
+                    value={hotspotProgress?.percent ?? 0}
+                    aria-label="Spatial AI hotspot scan progress"
+                  />
+                  <div className="visual-hotspot-running-actions">
+                    <button
+                      type="button"
+                      className="button button-small visual-hotspot-hide"
+                      onClick={handleHideHotspotMap}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {hotspotOpen && hotspotStatus === "error" && hotspotError ? (
+                <div className="visual-hotspot-error" role="alert">
+                  <p>{hotspotError}</p>
+                  <div className="visual-hotspot-error-actions">
+                    <button
+                      type="button"
+                      className="button button-small"
+                      disabled={disabled}
+                      onClick={() => void handleShowHotspotMap()}
+                    >
+                      Retry
+                    </button>
+                    <button
+                      type="button"
+                      className="button button-small visual-hotspot-hide"
+                      onClick={handleHideHotspotMap}
+                    >
+                      Hide
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {hotspotOpen && hotspotStatus === "ready" && activeHotspotResult ? (
+                <div className="visual-hotspot-viewer">
+                  <div className="visual-hotspot-head">
+                    <div className="visual-hotspot-head-copy">
+                      <span className="visual-hotspot-title">Spatial AI hotspot map</span>
+                      <p className="visual-hotspot-peak">{activeHotspotResult.peak.description}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="button button-small visual-hotspot-hide"
+                      onClick={handleHideHotspotMap}
+                    >
+                      Hide
+                    </button>
+                  </div>
+
+                  <div className="visual-hotspot-frame">
+                    <div className="visual-hotspot-stage">
+                      {activeHotspotUrls?.previewUrl ? (
+                        <img
+                          src={activeHotspotUrls.previewUrl}
+                          alt={`Analyzed image with spatial AI hotspot overlay: ${activeHotspotResult.peak.description}`}
+                          className="visual-hotspot-base"
+                        />
+                      ) : (
+                        <div className="visual-hotspot-placeholder" aria-hidden="true">
+                          Preparing overlay…
+                        </div>
+                      )}
+                      {activeHotspotUrls?.heatmapUrl ? (
+                        <img
+                          src={activeHotspotUrls.heatmapUrl}
+                          alt=""
+                          aria-hidden="true"
+                          className="visual-hotspot-overlay"
+                          data-opacity={snapOpacityStep(hotspotOpacity)}
+                        />
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="visual-hotspot-controls">
+                    <label htmlFor={opacitySliderId} className="visual-hotspot-opacity-label">
+                      Overlay opacity
+                    </label>
+                    <input
+                      id={opacitySliderId}
+                      type="range"
+                      className="visual-hotspot-slider"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={hotspotOpacity}
+                      aria-valuetext={`${hotspotOpacity}%`}
+                      onChange={(event) => {
+                        const next = snapOpacityStep(Number(event.target.value));
+                        setHotspotState({
+                          targetKey,
+                          open: true,
+                          status: "ready",
+                          result: activeHotspotResult,
+                          progress: null,
+                          errorMessage: null,
+                          opacity: next,
+                        });
+                      }}
+                    />
+                    <span className="visual-hotspot-opacity-value">{hotspotOpacity}%</span>
+                  </div>
+
+                  <div className="visual-hotspot-legend">
+                    <div className="visual-hotspot-legend-bar" aria-hidden="true" />
+                    <div className="visual-hotspot-legend-labels">
+                      <span>Lower model response</span>
+                      <span className="visual-hotspot-legend-arrow" aria-hidden="true">
+                        ↔
+                      </span>
+                      <span>Higher model response</span>
+                    </div>
+                  </div>
+
+                  {!compact ? (
+                    <p className="visual-hotspot-stats">
+                      3×3 overlapping crops · score range{" "}
+                      <code>{activeHotspotResult.peak.minScore.toFixed(2)}</code>–
+                      <code>{activeHotspotResult.peak.maxScore.toFixed(2)}</code> ·{" "}
+                      {Math.round(activeHotspotResult.inferenceMs)} ms (
+                      {activeHotspotResult.backend.toUpperCase()})
+                    </p>
+                  ) : null}
+
+                  <p className="visual-hotspot-honesty">{HOTSPOT_HONESTY_NOTE}</p>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
 
           {compact && deepAvailable && !isDeepResult && status !== "running" ? (
             <div className="visual-compact-deep">

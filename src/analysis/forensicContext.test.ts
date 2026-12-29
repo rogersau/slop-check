@@ -309,7 +309,18 @@ describe("inspectForensicContext", () => {
       lens: "Summilux-M 35mm f/1.4",
       capturedAt: "2026-12-20 14:22",
       exposure: "ISO 200",
+      focalLengthMm: null,
+      focalLength35mm: null,
+      apertureFNumber: null,
+      shutterSeconds: null,
+      iso: 200,
+      flash: null,
+      whiteBalance: null,
+      exposureBias: null,
+      meteringMode: null,
+      modifiedAt: null,
     });
+    expect(ctx.hasEmbeddedThumbnail).toBe(false);
     expect(ctx.privacy.hasGps).toBe(true);
     expect(ctx.deliveryClues).toEqual([]);
   });
@@ -611,7 +622,18 @@ describe("inspectForensicContext", () => {
         lens: "iPhone 16 Pro back camera 6.765mm f/1.78",
         capturedAt: "2026-12-20 14:22",
         exposure: "ISO 200",
+        focalLengthMm: null,
+        focalLength35mm: null,
+        apertureFNumber: null,
+        shutterSeconds: null,
+        iso: 200,
+        flash: null,
+        whiteBalance: null,
+        exposureBias: null,
+        meteringMode: null,
+        modifiedAt: null,
       });
+      expect(ctx.hasEmbeddedThumbnail).toBe(false);
       expect(ctx.software).toContain("iOS 19.1");
       expect(ctx.privacy.hasGps).toBe(true);
       expect(ctx.privacy.piiFieldCount).toBe(2);
@@ -862,6 +884,210 @@ describe("inspectForensicContext", () => {
         redacted: true,
         value: REDACTED_VALUE,
       });
+    });
+  });
+
+  describe("extended safe camera EXIF and IFD1 thumbnail presence", () => {
+    function buildExtendedCameraTiff(
+      options: {
+        littleEndian?: boolean;
+        dateTime?: string;
+        dateTimeOriginal?: string;
+        withThumbnail?: boolean;
+        thumbnailLengthOverride?: number;
+        cyclicIfd1?: boolean;
+      } = {},
+    ): Uint8Array {
+      const le = options.littleEndian ?? false;
+      const makeBytes = enc.encode("Apple\0");
+      const modelBytes = enc.encode("iPhone 16 Pro\0");
+      const lensBytes = enc.encode("iPhone 16 Pro back triple camera 6.765mm f/1.78\0");
+      const origDateBytes = enc.encode(`${options.dateTimeOriginal ?? "2026:12:20 14:22:00"}\0`);
+      const modDateBytes = enc.encode(`${options.dateTime ?? "2026:12:20 15:10:00"}\0`);
+      const fakeThumbBytes = Uint8Array.of(0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, 0xff, 0xd9);
+
+      const ifd0Count = 4; // Make, Model, DateTime, ExifIFD
+      const ifd0Start = 8;
+      const ifd0Size = 2 + ifd0Count * 12 + 4;
+      const exifStart = ifd0Start + ifd0Size;
+      const exifCount = 11;
+      const exifSize = 2 + exifCount * 12 + 4;
+      const ifd1Start = exifStart + exifSize;
+      const ifd1Size = options.withThumbnail ? 2 + 2 * 12 + 4 : 0;
+      let dataCursor = ifd1Start + ifd1Size;
+
+      const alloc = (len: number) => {
+        const off = dataCursor;
+        dataCursor += len;
+        return off;
+      };
+
+      const makeOff = alloc(makeBytes.byteLength);
+      const modelOff = alloc(modelBytes.byteLength);
+      const modDateOff = alloc(modDateBytes.byteLength);
+      const origDateOff = alloc(origDateBytes.byteLength);
+      const lensOff = alloc(lensBytes.byteLength);
+      const shutterOff = alloc(8);
+      const fnumOff = alloc(8);
+      const focalOff = alloc(8);
+      const biasOff = alloc(8);
+      const thumbOff = options.withThumbnail ? alloc(fakeThumbBytes.byteLength) : 0;
+
+      const tiff = new Uint8Array(dataCursor);
+      const view = new DataView(tiff.buffer);
+      tiff.set(enc.encode(le ? "II" : "MM"), 0);
+      view.setUint16(2, 42, le);
+      view.setUint32(4, ifd0Start, le);
+
+      let pos = ifd0Start;
+      view.setUint16(pos, ifd0Count, le);
+      pos += 2;
+      const writeEntry = (tag: number, type: number, count: number, valOrOff: number) => {
+        view.setUint16(pos, tag, le);
+        view.setUint16(pos + 2, type, le);
+        view.setUint32(pos + 4, count, le);
+        if (type === 3 && count === 1) view.setUint16(pos + 8, valOrOff, le);
+        else view.setUint32(pos + 8, valOrOff, le);
+        pos += 12;
+      };
+
+      writeEntry(0x010f, 2, makeBytes.byteLength, makeOff);
+      writeEntry(0x0110, 2, modelBytes.byteLength, modelOff);
+      writeEntry(0x0132, 2, modDateBytes.byteLength, modDateOff);
+      writeEntry(0x8769, 4, 1, exifStart);
+      // IFD0 next-IFD pointer -> IFD1 (or cycle / 0)
+      view.setUint32(
+        pos,
+        options.cyclicIfd1 ? ifd0Start : options.withThumbnail ? ifd1Start : 0,
+        le,
+      );
+
+      pos = exifStart;
+      view.setUint16(pos, exifCount, le);
+      pos += 2;
+      writeEntry(0x9003, 2, origDateBytes.byteLength, origDateOff);
+      writeEntry(0xa434, 2, lensBytes.byteLength, lensOff);
+      writeEntry(0x829a, 5, 1, shutterOff); // ExposureTime 1/1000
+      writeEntry(0x829d, 5, 1, fnumOff); // FNumber 178/100 = f/1.78
+      writeEntry(0x8827, 3, 1, 80); // ISO 80
+      writeEntry(0x920a, 5, 1, focalOff); // FocalLength 6765/1000 = 6.77 mm
+      writeEntry(0xa405, 3, 1, 24); // FocalLengthIn35mmFilm = 24
+      writeEntry(0x9209, 3, 1, 0x18); // Flash: Did not fire (auto)
+      writeEntry(0xa403, 3, 1, 0); // WhiteBalance: Auto
+      writeEntry(0x9204, 10, 1, biasOff); // ExposureBiasValue: -7/10 = -0.7 EV
+      writeEntry(0x9207, 3, 1, 5); // MeteringMode: Multi-segment (pattern)
+      view.setUint32(pos, 0, le);
+
+      if (options.withThumbnail) {
+        pos = ifd1Start;
+        view.setUint16(pos, 2, le);
+        pos += 2;
+        writeEntry(0x0201, 4, 1, thumbOff);
+        writeEntry(0x0202, 4, 1, options.thumbnailLengthOverride ?? fakeThumbBytes.byteLength);
+        view.setUint32(pos, 0, le);
+        tiff.set(fakeThumbBytes, thumbOff);
+      }
+
+      tiff.set(makeBytes, makeOff);
+      tiff.set(modelBytes, modelOff);
+      tiff.set(modDateBytes, modDateOff);
+      tiff.set(origDateBytes, origDateOff);
+      tiff.set(lensBytes, lensOff);
+      view.setUint32(shutterOff, 1, le);
+      view.setUint32(shutterOff + 4, 1000, le);
+      view.setUint32(fnumOff, 178, le);
+      view.setUint32(fnumOff + 4, 100, le);
+      view.setUint32(focalOff, 6765, le);
+      view.setUint32(focalOff + 4, 1000, le);
+      view.setInt32(biasOff, -7, le);
+      view.setInt32(biasOff + 4, 10, le);
+
+      return tiff;
+    }
+
+    it("extracts extended safe camera fields and IFD1 thumbnail presence without decoding bytes", () => {
+      const tiff = buildExtendedCameraTiff({ littleEndian: true, withThumbnail: true });
+      const exifPayload = join(enc.encode("Exif\0\0"), tiff);
+      const jpg = join(
+        Uint8Array.of(0xff, 0xd8, 0xff, 0xe1),
+        u16be(exifPayload.byteLength + 2),
+        exifPayload,
+        Uint8Array.of(0xff, 0xd9),
+      );
+
+      const ctx = inspectForensicContext(jpg.buffer as ArrayBuffer, {
+        format: "image/jpeg",
+        width: 4032,
+        height: 3024,
+        metadata: { entries: [], limitsHit: [], skippedReason: null },
+        c2pa: null,
+      });
+
+      expect(ctx.camera).toEqual({
+        make: "Apple",
+        model: "iPhone 16 Pro",
+        lens: "iPhone 16 Pro back triple camera 6.765mm f/1.78",
+        capturedAt: "2026-12-20 14:22",
+        exposure: "1/1000 s · f/1.8 · ISO 80 · 7 mm",
+        focalLengthMm: 6.77,
+        focalLength35mm: 24,
+        apertureFNumber: 1.78,
+        shutterSeconds: 0.001,
+        iso: 80,
+        flash: "Did not fire (auto)",
+        whiteBalance: "Auto",
+        exposureBias: "-0.7 EV",
+        meteringMode: "Multi-segment (pattern)",
+        modifiedAt: "2026-12-20 15:10",
+      });
+      expect(ctx.hasEmbeddedThumbnail).toBe(true);
+      expect(
+        ctx.metadataInventory?.some(
+          (entry) =>
+            entry.key === "EXIF:EmbeddedThumbnail" &&
+            entry.value === "Present (hidden until revealed)",
+        ),
+      ).toBe(true);
+      // Never stores raw thumbnail bytes inside ForensicContext
+      expect(JSON.stringify(ctx)).not.toContain("255,216,255");
+    });
+
+    it("ignores cyclic IFD1 pointers, zero-length thumbnails, and non-date DateTime payloads safely", () => {
+      const zeroThumbTiff = buildExtendedCameraTiff({
+        withThumbnail: true,
+        thumbnailLengthOverride: 0,
+        dateTime: "SECRET_NOT_A_DATE_9911",
+      });
+      const png = join(
+        PNG_SIG,
+        pngChunk("eXIf", zeroThumbTiff),
+        pngChunk("IEND", new Uint8Array()),
+      );
+      const ctx = inspectForensicContext(png.buffer as ArrayBuffer, {
+        format: "image/png",
+        width: 800,
+        height: 600,
+        metadata: { entries: [], limitsHit: [], skippedReason: null },
+        c2pa: null,
+      });
+      expect(ctx.hasEmbeddedThumbnail).toBe(false);
+      expect(ctx.camera?.modifiedAt).toBeNull();
+      expect(JSON.stringify(ctx)).not.toContain("SECRET_NOT_A_DATE_9911");
+
+      const cyclicTiff = buildExtendedCameraTiff({ cyclicIfd1: true });
+      const cyclicPng = join(
+        PNG_SIG,
+        pngChunk("eXIf", cyclicTiff),
+        pngChunk("IEND", new Uint8Array()),
+      );
+      const cyclicCtx = inspectForensicContext(cyclicPng.buffer as ArrayBuffer, {
+        format: "image/png",
+        width: 800,
+        height: 600,
+        metadata: { entries: [], limitsHit: [], skippedReason: null },
+        c2pa: null,
+      });
+      expect(cyclicCtx.hasEmbeddedThumbnail).toBe(false);
     });
   });
 });

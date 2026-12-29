@@ -1,0 +1,255 @@
+/* ==========================================================================
+   GeneratorAttributionCard — Honest Generator & Tool Attribution
+   Honors src/index.css light & dark tokens, >=44px mobile touch targets,
+   and zero horizontal overflow at 320px. Zero inline styles (CSP style-src 'self').
+   ========================================================================== */
+
+.generator-attribution-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px 18px;
+  border-radius: var(--radius-md);
+  background: var(--bubble);
+  border: 1.5px solid var(--line-strong);
+  box-shadow: var(--shadow-soft);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.generator-attribution-card-compact {
+  padding: 14px 15px;
+  gap: 10px;
+}
+
+.generator-attribution-card[data-status="attributed-verified"] {
+  border-color: var(--v-ai-bd);
+}
+
+.generator-attribution-card[data-status="attributed-clue"] {
+  border-color: var(--v-caution-bd);
+}
+
+.generator-attribution-card[data-status="unknown-unmarked"] {
+  border-color: var(--v-unk-bd);
+}
+
+.generator-attribution-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.generator-attribution-title-group {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 13rem;
+}
+
+.generator-attribution-eyebrow {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.generator-attribution-heading {
+  font-family: var(--font-serif);
+  font-size: 1.1rem;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.generator-attribution-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 0.75rem;
+  font-weight: 700;
+  line-height: 1.2;
+  background: var(--surface);
+  color: var(--muted);
+  border: 1px solid var(--line-strong);
+  max-width: 100%;
+}
+
+.generator-attribution-status-pill[data-status="attributed-verified"] {
+  background: var(--v-ai-bg);
+  color: var(--v-ai-fg);
+  border-color: var(--v-ai-bd);
+}
+
+.generator-attribution-status-pill[data-status="attributed-clue"] {
+  background: var(--v-caution-bg);
+  color: var(--v-caution-fg);
+  border-color: var(--v-caution-bd);
+}
+
+.generator-attribution-status-pill[data-status="unknown-unmarked"] {
+  background: var(--v-unk-bg);
+  color: var(--v-unk-fg);
+  border-color: var(--v-unk-bd);
+}
+
+.generator-attribution-symbol {
+  font-weight: 800;
+}
+
+.generator-attribution-summary {
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--ink);
+}
+
+.generator-attribution-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.generator-attribution-item {
+  display: grid;
+  gap: 7px;
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+
+.generator-attribution-item[data-trust="verified"] {
+  border-color: var(--v-ai-bd);
+}
+
+.generator-attribution-item[data-trust="clue"] {
+  border-color: var(--v-caution-bd);
+}
+
+.generator-attribution-item-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.generator-attribution-tool {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px 8px;
+  min-width: 0;
+}
+
+.generator-attribution-tool-name {
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.generator-attribution-family {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.generator-attribution-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.generator-attribution-trust-pill,
+.generator-attribution-evidence-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.25;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  max-width: 100%;
+}
+
+.generator-attribution-trust-pill[data-trust="verified"] {
+  background: var(--v-ai-bg);
+  color: var(--v-ai-fg);
+  border-color: var(--v-ai-bd);
+}
+
+.generator-attribution-trust-pill[data-trust="clue"] {
+  background: var(--v-caution-bg);
+  color: var(--v-caution-fg);
+  border-color: var(--v-caution-bd);
+}
+
+.generator-attribution-evidence-pill {
+  color: var(--muted);
+  border-color: var(--line-strong);
+}
+
+.generator-attribution-detail {
+  font-size: 0.83rem;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.generator-attribution-explain {
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+}
+
+.generator-attribution-explain > summary {
+  cursor: pointer;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.generator-attribution-explain > p {
+  margin-top: 6px;
+  font-size: 0.83rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.generator-attribution-caveat {
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--muted);
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 600px) {
+  .generator-attribution-card {
+    padding: 14px 13px;
+  }
+
+  .generator-attribution-item {
+    padding: 10px 11px;
+  }
+}

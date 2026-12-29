@@ -741,6 +741,176 @@ export function computeSobelEdges(
 }
 
 /* ==========================================================================
+   4b. Luminance Gradient Direction & Coherence Map
+   ========================================================================== */
+
+function hsvToRgb(hDeg: number, s: number, v: number): readonly [number, number, number] {
+  const h = ((hDeg % 360) + 360) % 360;
+  const c = v * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = v - c;
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+  if (h < 60) {
+    r1 = c;
+    g1 = x;
+  } else if (h < 120) {
+    r1 = x;
+    g1 = c;
+  } else if (h < 180) {
+    g1 = c;
+    b1 = x;
+  } else if (h < 240) {
+    g1 = x;
+    b1 = c;
+  } else if (h < 300) {
+    r1 = x;
+    b1 = c;
+  } else {
+    r1 = c;
+    b1 = x;
+  }
+  return [clampByte((r1 + m) * 255), clampByte((g1 + m) * 255), clampByte((b1 + m) * 255)];
+}
+
+/**
+ * Computes a hue-coded luminance gradient direction + local directional
+ * coherence map.
+ *
+ * Maps `atan2(gy, gx)` to a 360° rainbow hue (0° Red = brightens right,
+ * 90° Yellow-Green = brightens down, 180° Cyan = brightens left, 270° Violet =
+ * brightens up), weighted by adaptive gradient magnitude and 3×3 directional
+ * coherence so mismatched lighting directions stand out while flat areas stay
+ * black and chaotic noise is attenuated.
+ */
+export function computeLuminanceGradient(raster: RasterBuffer): RasterBuffer {
+  if (!isValidRaster(raster)) {
+    return makeEmptyRaster(1, 1);
+  }
+
+  const { width, height, data } = raster;
+  const totalPixels = width * height;
+  const out = new Uint8ClampedArray(totalPixels * 4);
+
+  if (width < 3 || height < 3) {
+    for (let i = 0; i < totalPixels; i += 1) {
+      out[i * 4 + 3] = 255;
+    }
+    return { width, height, data: out };
+  }
+
+  const luma = new Float32Array(totalPixels);
+  for (let i = 0; i < totalPixels; i += 1) {
+    const p = i * 4;
+    luma[i] = 0.299 * (data[p] ?? 0) + 0.587 * (data[p + 1] ?? 0) + 0.114 * (data[p + 2] ?? 0);
+  }
+
+  const gxArr = new Float32Array(totalPixels);
+  const gyArr = new Float32Array(totalPixels);
+  const magArr = new Float32Array(totalPixels);
+  const magHist = new Uint32Array(1446);
+
+  for (let y = 0; y < height; y += 1) {
+    const ym = y > 0 ? y - 1 : 0;
+    const yp = y + 1 < height ? y + 1 : height - 1;
+    const prevRow = ym * width;
+    const row = y * width;
+    const nextRow = yp * width;
+
+    for (let x = 0; x < width; x += 1) {
+      const xm = x > 0 ? x - 1 : 0;
+      const xp = x + 1 < width ? x + 1 : width - 1;
+
+      const tl = luma[prevRow + xm] ?? 0;
+      const tc = luma[prevRow + x] ?? 0;
+      const tr = luma[prevRow + xp] ?? 0;
+      const ml = luma[row + xm] ?? 0;
+      const mr = luma[row + xp] ?? 0;
+      const bl = luma[nextRow + xm] ?? 0;
+      const bc = luma[nextRow + x] ?? 0;
+      const br = luma[nextRow + xp] ?? 0;
+
+      const gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
+      const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+      const mag = Math.hypot(gx, gy);
+
+      const idx = row + x;
+      gxArr[idx] = gx;
+      gyArr[idx] = gy;
+      magArr[idx] = mag;
+
+      const bin = Math.min(1445, Math.round(mag));
+      magHist[bin] = (magHist[bin] ?? 0) + 1;
+    }
+  }
+
+  const target = Math.floor(totalPixels * 0.98);
+  let acc = 0;
+  let p98 = 24;
+  for (let b = 0; b < magHist.length; b += 1) {
+    acc += magHist[b] ?? 0;
+    if (acc >= target) {
+      p98 = b;
+      break;
+    }
+  }
+  const effectiveCeil = Math.max(24, p98);
+
+  for (let y = 0; y < height; y += 1) {
+    const y0 = y > 0 ? y - 1 : 0;
+    const y1 = y + 1 < height ? y + 1 : height - 1;
+    const row = y * width;
+
+    for (let x = 0; x < width; x += 1) {
+      const idx = row + x;
+      const p = idx * 4;
+      const mag = magArr[idx] ?? 0;
+
+      if (mag < 1.5) {
+        out[p] = 0;
+        out[p + 1] = 0;
+        out[p + 2] = 0;
+        out[p + 3] = 255;
+        continue;
+      }
+
+      const x0 = x > 0 ? x - 1 : 0;
+      const x1 = x + 1 < width ? x + 1 : width - 1;
+      let sumGx = 0;
+      let sumGy = 0;
+      let sumMag = 0;
+
+      for (let ny = y0; ny <= y1; ny += 1) {
+        const nRow = ny * width;
+        for (let nx = x0; nx <= x1; nx += 1) {
+          const nIdx = nRow + nx;
+          sumGx += gxArr[nIdx] ?? 0;
+          sumGy += gyArr[nIdx] ?? 0;
+          sumMag += magArr[nIdx] ?? 0;
+        }
+      }
+
+      const coherence = sumMag > 1e-6 ? clamp(Math.hypot(sumGx, sumGy) / sumMag, 0, 1) : 0;
+      const gx = gxArr[idx] ?? 0;
+      const gy = gyArr[idx] ?? 0;
+      const hueDeg = ((Math.atan2(gy, gx) * 180) / Math.PI + 360) % 360;
+      const normMag = clamp(mag / effectiveCeil, 0, 1);
+      const val = clamp(Math.pow(normMag, 0.75) * (0.25 + 0.75 * coherence), 0, 1);
+      const sat = clamp(0.35 + 0.65 * coherence, 0, 1);
+
+      const [r, g, b] = hsvToRgb(hueDeg, sat, val);
+      out[p] = r;
+      out[p + 1] = g;
+      out[p + 2] = b;
+      out[p + 3] = 255;
+    }
+  }
+
+  return { width, height, data: out };
+}
+
+/* ==========================================================================
    5. Browser Helpers: Lazy Bounded Decode & CSP-Safe Object URL Export
    ========================================================================== */
 

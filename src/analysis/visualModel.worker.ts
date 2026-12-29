@@ -10,6 +10,7 @@ import {
 import type { RasterBuffer } from "./pixelForensics";
 import { cropRasterBuffer, validateCropRect, type NormalizedCropRect } from "./screenshotCrop";
 import {
+  ACTIVE_VISUAL_PROFILE,
   buildModelUrls,
   combineEnsembleLogOdds,
   combineEnsembleScores,
@@ -33,6 +34,15 @@ import {
   type VisualScanProgress,
   type VisualScanTier,
 } from "./visualModel";
+import {
+  buildHotspotGrid,
+  HOTSPOT_GRID_COLS,
+  HOTSPOT_GRID_ROWS,
+  sliceHotspotTile,
+  summarizeHotspotPeak,
+  type HotspotTileScore,
+  type VisualHotspotResult,
+} from "./visualHotspots";
 import {
   aggregateMultiViewScores,
   combinePosterMultiViewScores,
@@ -59,11 +69,21 @@ export type VisualWorkerRequest =
       cropRect?: NormalizedCropRect;
       cropSource?: VisualCropSource;
     }
+  | {
+      type: "hotspot";
+      requestId: number;
+      blob: Blob;
+      /** Optional normalized [0, 1] crop rect sliced from a full-resolution decoded copy. */
+      cropRect?: NormalizedCropRect;
+      cropSource?: VisualCropSource;
+    }
+  | { type: "cancel"; requestId: number }
   | { type: "dispose" };
 
 export type VisualWorkerResponse =
   | { type: "progress"; requestId: number; progress: VisualScanProgress }
   | { type: "result"; requestId: number; result: VisualModelResult }
+  | { type: "hotspot-result"; requestId: number; result: VisualHotspotResult }
   | { type: "error"; requestId: number; code: string; message: string }
   | { type: "disposed" };
 
@@ -87,6 +107,12 @@ type TransformersModule = typeof import("@huggingface/transformers");
 
 let transformersPromise: Promise<TransformersModule> | null = null;
 const loadedRuntimes = new Map<string, LoadedModelRuntime>();
+const cancelledRequestIds = new Set<number>();
+let taskQueue: Promise<void> = Promise.resolve();
+
+function enqueueTask(task: () => Promise<void>): void {
+  taskQueue = taskQueue.then(task, task);
+}
 
 function post(message: VisualWorkerResponse): void {
   self.postMessage(message);
@@ -542,6 +568,25 @@ async function decodeOriginalRgba(
 }
 
 type VisualScanRequest = Extract<VisualWorkerRequest, { type: "scan" }>;
+type VisualHotspotRequest = Extract<VisualWorkerRequest, { type: "hotspot" }>;
+
+async function runSingleView(
+  transformers: TransformersModule,
+  runtime: LoadedModelRuntime,
+  viewRgba: Uint8ClampedArray,
+  viewW: number,
+  viewH: number,
+): Promise<{ score: number; rawLogit: number | null }> {
+  const preprocessed = preprocessRgbaToNchw(viewRgba, viewW, viewH, runtime.spec.preprocess);
+  const inputTensor = new transformers.Tensor("float32", preprocessed.data, preprocessed.dims);
+  const ortTensor = (inputTensor as unknown as { ort_tensor: unknown }).ort_tensor;
+  const outputs = await runtime.session.run({ [runtime.inputName]: ortTensor });
+  const outTensor = outputs[runtime.outputName] ?? Object.values(outputs)[0];
+  if (!outTensor) {
+    throw new Error(`Model ${runtime.spec.id} produced no output tensor.`);
+  }
+  return scoreFromLogits(outTensor.data, runtime.spec.output);
+}
 
 function isValidDerivedBuffer(buffer: RasterBuffer): boolean {
   return (
@@ -781,30 +826,13 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
       ? extractPosterInteriorTiles(workingRaster)
       : [];
 
-  const runSingleView = async (
-    runtime: LoadedModelRuntime,
-    viewRgba: Uint8ClampedArray,
-    viewW: number,
-    viewH: number,
-  ): Promise<{ score: number; rawLogit: number | null }> => {
-    const preprocessed = preprocessRgbaToNchw(viewRgba, viewW, viewH, runtime.spec.preprocess);
-    const inputTensor = new transformers.Tensor("float32", preprocessed.data, preprocessed.dims);
-    const ortTensor = (inputTensor as unknown as { ort_tensor: unknown }).ort_tensor;
-    const outputs = await runtime.session.run({ [runtime.inputName]: ortTensor });
-    const outTensor = outputs[runtime.outputName] ?? Object.values(outputs)[0];
-    if (!outTensor) {
-      throw new Error(`Model ${runtime.spec.id} produced no output tensor.`);
-    }
-    return scoreFromLogits(outTensor.data, runtime.spec.output);
-  };
-
   const perModel: PerModelScore[] = [];
   let primaryMultiCrop: VisualMultiCropSummary | undefined;
 
   for (let i = 0; i < runtimes.length; i++) {
     const runtime = runtimes[i]!;
     const modelStart = performance.now();
-    const globalOut = await runSingleView(runtime, rgba, width, height);
+    const globalOut = await runSingleView(transformers, runtime, rgba, width, height);
     const patchLimit =
       scanMode === "standard" ? Math.max(0, runtime.spec.multiCropMaxPatches ?? 0) : 0;
     const patchesForModel = patchLimit > 0 ? nativePatches.slice(0, patchLimit) : [];
@@ -822,6 +850,7 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
         detail: `Scanning poster interior center view (${runtime.spec.label})…`,
       });
       const centerOut = await runSingleView(
+        transformers,
         runtime,
         posterCenterCrop.data,
         posterCenterCrop.width,
@@ -839,7 +868,13 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
           bytesTotal: profile.totalSizeBytes,
           detail: `Scanning poster interior tile ${tIdx + 1}/${posterInteriorTiles.length} (${runtime.spec.label})…`,
         });
-        const tileOut = await runSingleView(runtime, tile.data, tile.width, tile.height);
+        const tileOut = await runSingleView(
+          transformers,
+          runtime,
+          tile.data,
+          tile.width,
+          tile.height,
+        );
         tileScores.push(tileOut.score);
       }
       const posterAgg = combinePosterMultiViewScores(globalOut.score, centerOut.score, tileScores);
@@ -859,6 +894,7 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
           detail: `Scanning native 1:1 patch ${pIdx + 1}/${patchesForModel.length} (${runtime.spec.label})…`,
         });
         const pOut = await runSingleView(
+          transformers,
           runtime,
           patch.buffer.data,
           patch.buffer.width,
@@ -944,7 +980,170 @@ async function handleScan(request: VisualScanRequest): Promise<void> {
   post({ type: "result", requestId, result });
 }
 
+async function handleHotspot(request: VisualHotspotRequest): Promise<void> {
+  const { requestId, blob, cropRect, cropSource } = request;
+  const emitProgress = (progress: VisualScanProgress) => {
+    if (!cancelledRequestIds.has(requestId)) {
+      post({ type: "progress", requestId, progress });
+    }
+  };
+
+  try {
+    if (cancelledRequestIds.has(requestId)) return;
+
+    if (!(blob instanceof Blob) || blob.size === 0) {
+      post({
+        type: "error",
+        requestId,
+        code: "invalid_image",
+        message: "No image data was provided.",
+      });
+      return;
+    }
+    if (blob.size > MAX_VISUAL_SCAN_BYTES) {
+      post({
+        type: "error",
+        requestId,
+        code: "too_large",
+        message: "Spatial AI hotspot map supports images up to 10 MB.",
+      });
+      return;
+    }
+    if (cropRect !== undefined) {
+      const cropCheck = validateCropRect(cropRect);
+      if (!cropCheck.valid) {
+        post({
+          type: "error",
+          requestId,
+          code: "invalid_crop_rect",
+          message: cropCheck.reason,
+        });
+        return;
+      }
+    }
+
+    const bytes = await blob.arrayBuffer();
+    if (cancelledRequestIds.has(requestId)) return;
+
+    const validation = validateImageBytes(bytes, blob.type);
+    if (!validation.ok) {
+      post({
+        type: "error",
+        requestId,
+        code: validation.error.code,
+        message: validation.error.message,
+      });
+      return;
+    }
+    if (validation.info.width * validation.info.height > MAX_VISUAL_SCAN_PIXELS) {
+      post({
+        type: "error",
+        requestId,
+        code: "dimensions",
+        message: "Image exceeds the 40-megapixel safety limit.",
+      });
+      return;
+    }
+
+    const inputSha256 = await sha256Hex(bytes);
+    if (cancelledRequestIds.has(requestId)) return;
+
+    // Reuse the ALREADY-LOADED ViT-384 ONNX session (zero extra downloads when warm).
+    const profile = ACTIVE_VISUAL_PROFILE;
+    const { runtimes, backend, loadMs } = await ensureLoaded(profile, emitProgress);
+    const runtime = runtimes[0];
+    if (!runtime) {
+      throw new Error("Primary ViT-384 ONNX runtime is unavailable.");
+    }
+    if (cancelledRequestIds.has(requestId)) return;
+
+    const transformers = await loadTransformers();
+    if (cancelledRequestIds.has(requestId)) return;
+
+    const inferStart = performance.now();
+    const decoded = await decodeOriginalRgba(bytes, validation.info.mime);
+    if (cancelledRequestIds.has(requestId)) return;
+
+    let workingRaster: RasterBuffer = {
+      width: decoded.width,
+      height: decoded.height,
+      data: decoded.rgba,
+    };
+    let croppedRegion: VisualCroppedRegion | undefined;
+    if (cropRect) {
+      const cropped = cropRasterBuffer(workingRaster, cropRect);
+      workingRaster = cropped;
+      croppedRegion = {
+        rect: { ...cropRect },
+        source: cropSource ?? "auto-screenshot",
+        croppedWidth: cropped.width,
+        croppedHeight: cropped.height,
+        originalWidth: decoded.width,
+        originalHeight: decoded.height,
+      };
+    }
+
+    const gridTiles = buildHotspotGrid(workingRaster.width, workingRaster.height, {
+      rows: HOTSPOT_GRID_ROWS,
+      cols: HOTSPOT_GRID_COLS,
+    });
+    const scoredTiles: HotspotTileScore[] = [];
+
+    for (let i = 0; i < gridTiles.length; i += 1) {
+      if (cancelledRequestIds.has(requestId)) return;
+      const tile = gridTiles[i]!;
+      emitProgress({
+        phase: "inferring",
+        percent: Math.round((i / gridTiles.length) * 100),
+        bytesLoaded: 0,
+        bytesTotal: 0,
+        detail: `Mapping region ${i + 1}/${gridTiles.length} (${tile.regionLabel})…`,
+      });
+      const crop = sliceHotspotTile(workingRaster, tile);
+      const out = await runSingleView(transformers, runtime, crop.data, crop.width, crop.height);
+      if (cancelledRequestIds.has(requestId)) return;
+      scoredTiles.push({
+        ...tile,
+        score: Number(out.score.toFixed(4)),
+        rawLogit: out.rawLogit,
+      });
+    }
+
+    emitProgress({
+      phase: "inferring",
+      percent: 100,
+      bytesLoaded: 0,
+      bytesTotal: 0,
+      detail: "Rendering spatial hotspot map…",
+    });
+
+    const peak = summarizeHotspotPeak(scoredTiles);
+    const result: VisualHotspotResult = {
+      modelId: runtime.spec.id,
+      modelLabel: runtime.spec.label,
+      backend,
+      rows: HOTSPOT_GRID_ROWS,
+      cols: HOTSPOT_GRID_COLS,
+      imageWidth: workingRaster.width,
+      imageHeight: workingRaster.height,
+      tiles: scoredTiles,
+      peak,
+      inferenceMs: Number((performance.now() - inferStart).toFixed(1)),
+      loadMs: Number(loadMs.toFixed(1)),
+      ...(croppedRegion ? { croppedRegion } : {}),
+      inputSha256,
+    };
+
+    if (!cancelledRequestIds.has(requestId)) {
+      post({ type: "hotspot-result", requestId, result });
+    }
+  } finally {
+    cancelledRequestIds.delete(requestId);
+  }
+}
+
 async function disposeAll(): Promise<void> {
+  cancelledRequestIds.clear();
   if (loadedRuntimes.size > 0) {
     for (const runtime of loadedRuntimes.values()) {
       await runtime.dispose().catch(() => {});
@@ -957,18 +1156,45 @@ async function disposeAll(): Promise<void> {
 if (typeof self !== "undefined" && typeof self.addEventListener === "function") {
   self.addEventListener("message", (event: MessageEvent<VisualWorkerRequest>) => {
     const msg = event.data;
+    if (msg.type === "cancel") {
+      cancelledRequestIds.add(msg.requestId);
+      return;
+    }
     if (msg.type === "dispose") {
-      void disposeAll();
+      enqueueTask(() => disposeAll());
       return;
     }
     if (msg.type === "scan") {
-      void handleScan(msg).catch((error: unknown) => {
-        const message =
-          error instanceof Error && error.message
-            ? error.message
-            : "The local visual AI scan could not complete.";
-        post({ type: "error", requestId: msg.requestId, code: "visual_scan_failed", message });
-      });
+      enqueueTask(() =>
+        handleScan(msg).catch((error: unknown) => {
+          const message =
+            error instanceof Error && error.message
+              ? error.message
+              : "The local visual AI scan could not complete.";
+          post({ type: "error", requestId: msg.requestId, code: "visual_scan_failed", message });
+        }),
+      );
+      return;
+    }
+    if (msg.type === "hotspot") {
+      enqueueTask(() =>
+        handleHotspot(msg).catch((error: unknown) => {
+          if (cancelledRequestIds.has(msg.requestId)) {
+            cancelledRequestIds.delete(msg.requestId);
+            return;
+          }
+          const message =
+            error instanceof Error && error.message
+              ? error.message
+              : "The spatial AI hotspot scan could not complete.";
+          post({
+            type: "error",
+            requestId: msg.requestId,
+            code: "visual_hotspot_failed",
+            message,
+          });
+        }),
+      );
     }
   });
 }

@@ -14,6 +14,7 @@ import {
   COLOR_CHANNELS,
   computeBitPlaneStats,
   computeChannelHistogram,
+  computeLuminanceGradient,
   computeSobelEdges,
   decodeBlobToBoundedRaster,
   extractBitPlane,
@@ -33,6 +34,15 @@ import type {
   PixelSignalStatus,
   RasterBuffer,
 } from "../analysis/pixelForensics";
+import {
+  computeJpegGhostSweep,
+  DEFAULT_JPEG_GHOST_QUALITIES,
+  detectCloneRegions,
+  renderLevelSweep,
+  type CloneDetectionResult,
+  type CloneSensitivity,
+  type JpegGhostSweepResult,
+} from "../analysis/proForensics";
 import { ForensicLoupe, type LoupePoint, type LoupeZoom } from "./ForensicLoupe";
 import { HistogramChart } from "./HistogramChart";
 import { AlertIcon, CompareIcon, InfoIcon, RefreshIcon } from "./icons";
@@ -50,8 +60,53 @@ export type ForensicLabProps = {
 };
 
 type PrimaryViewMode = "original" | "ela" | "noise" | "fft";
-type AdvancedViewMode = "channels" | "bitplane" | "edges";
+type AdvancedViewMode = "channels" | "bitplane" | "edges" | "clone" | "ghost" | "levels";
 type ViewMode = PrimaryViewMode | AdvancedViewMode;
+type EdgesSubMode = "magnitude" | "gradient";
+
+const CLONE_SENSITIVITIES: readonly { id: CloneSensitivity; label: string }[] = [
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
+];
+
+const LEVEL_SWEEP_PRESETS: readonly { label: string; position: number; width: number }[] = [
+  { label: "Shadows", position: 32, width: 48 },
+  { label: "Midtones", position: 128, width: 64 },
+  { label: "Highlights", position: 224, width: 48 },
+];
+
+type LensHonestNotes = {
+  whatThisShows: string;
+  whatFoolsIt: string;
+};
+
+const PRO_LENS_HONEST_NOTES: Record<"clone" | "ghost" | "levels" | "gradient", LensHonestNotes> = {
+  clone: {
+    whatThisShows:
+      "Finds near-identical 16×16 pixel blocks repeated at a consistent parallel offset (≥ 24 px apart) — source clusters are highlighted in orange and matching copies in cyan.",
+    whatFoolsIt:
+      "Natural repeating textures (bricks, tiles, windows, dense foliage, crowds) can trigger false positives. It also misses rotated, flipped, resized, or heavily re-compressed clones, and AI inpainting that invents new pixels rather than copying existing ones.",
+  },
+  ghost: {
+    whatThisShows:
+      "Re-saves a bounded local copy across JPEG qualities Q45–Q95 and measures pixel differences. A region previously compressed at a lower JPEG quality can dip darker ('ghost') near that quality while surrounding areas stay brighter.",
+    whatFoolsIt:
+      "Browser JPEG encoders use standard quantization tables that can differ from the camera, phone, or app that created the file. Re-saving the whole image through social media or messaging apps obscures earlier quality differences, and smooth vs. textured zones naturally differ.",
+  },
+  levels: {
+    whatThisShows:
+      "Stretches a narrow luminance slice ([Position − Width/2, Position + Width/2]) to full black-to-white contrast, surfacing faint compositing halos, cutout mattes, tonal seams, and uneven black-points.",
+    whatFoolsIt:
+      "Heavy 8-bit JPEG compression, smooth sky or fog gradients, low-light sensor noise, and HDR or colour-grading curves also create banding and brightness steps in genuine photos.",
+  },
+  gradient: {
+    whatThisShows:
+      "Maps local brightness gradient direction (atan2(gy, gx)) to a 360° colour wheel weighted by edge strength and 3×3 directional coherence — objects lit from the same direction tend to share matching edge hues.",
+    whatFoolsIt:
+      "Multiple light sources, reflections, curved glossy surfaces, surface colour/albedo boundaries (dark paint next to white paint), and heavy HDR sharpening all shift gradient hues without compositing.",
+  },
+};
 
 const MODE_OPTIONS: readonly {
   id: PrimaryViewMode;
@@ -144,14 +199,44 @@ const VIEW_GUIDANCE: Record<
     legendClass: "forensic-legend-binary",
   },
   edges: {
-    title: "How to read High-Contrast Edges (Sobel)",
+    title: "How to read High-Contrast Edges & Light Gradient",
     normal:
-      "Natural depth-of-field transitions where in-focus subjects have crisper lines than blurred backgrounds.",
+      "Natural depth-of-field transitions where in-focus subjects have crisper lines and consistent lighting hues across similar surfaces.",
     suspicious:
-      "Double halos around cutouts, razor-sharp edges next to waxy smooth areas, or mismatched edge density can signal compositing or AI rendering.",
+      "Double halos around cutouts, razor-sharp edges next to waxy smooth areas, or opposite gradient hues on identically lit surfaces can signal compositing.",
     legendLow: "Flat area",
     legendHigh: "Strong edge",
     legendClass: "forensic-legend-edges",
+  },
+  clone: {
+    title: "How to read Clone Detect (Copy-Move)",
+    normal:
+      "No highlighted orange/cyan clusters, or clusters that clearly match natural repeating architecture, tiles, or foliage.",
+    suspicious:
+      "Matching orange (source) and cyan (copy) clusters on organic subjects, skin, clouds, or objects that should not repeat identically.",
+    legendLow: "Source (orange)",
+    legendHigh: "Copy (cyan)",
+    legendClass: "forensic-legend-clone",
+  },
+  ghost: {
+    title: "How to read JPEG Ghost Quality Sweep",
+    normal:
+      "Brightness shifts evenly across the whole frame as you move the quality slider from Q45 to Q95.",
+    suspicious:
+      "A sharp-bordered patch turning distinctly darker than its surroundings at one specific quality can hint at a spliced region saved at a different quality.",
+    legendLow: "Matches quality (dark)",
+    legendHigh: "Higher diff (bright)",
+    legendClass: "forensic-legend-ghost",
+  },
+  levels: {
+    title: "How to read Level Sweep (Luminance Window)",
+    normal:
+      "Gradual tonal transitions across shadows, midtones, and highlights as you sweep Position and Width.",
+    suspicious:
+      "Abrupt rectangular boxes, mismatched shadow black-levels, or glowing cutout fringes around a subject can point to compositing or masking.",
+    legendLow: "Below window (0)",
+    legendHigh: "Above window (255)",
+    legendClass: "forensic-legend-levels",
   },
 };
 
@@ -190,6 +275,14 @@ function buildDynamicViewCue(
   selectedBit: BitPlaneIndex,
   bitStats: { onesFraction: number; transitionRate: number } | null,
   sobelStats: { meanMagnitude: number; strongEdgeFraction: number } | null,
+  edgesMode: EdgesSubMode,
+  cloneResult: CloneDetectionResult | null,
+  ghostSweep: JpegGhostSweepResult | null,
+  ghostQuality: number,
+  isJpeg: boolean,
+  imageFormatLabel: string,
+  levelPosition: number,
+  levelWidth: number,
 ): { tone: "flagged" | "ok" | "info"; title: string; text: string } {
   const byId = new Map(metrics.indicators.map((ind) => [ind.id, ind]));
 
@@ -229,6 +322,13 @@ function buildDynamicViewCue(
   }
 
   if (mode === "edges") {
+    if (edgesMode === "gradient") {
+      return {
+        tone: "info",
+        title: "What to look for (Light Gradient Direction)",
+        text: "Hue shows which way brightness rises (Red = right, Yellow-Green = down, Cyan = left, Violet = up). Compare lit edges on subjects vs. background for opposite lighting cues.",
+      };
+    }
     const edgePct = sobelStats
       ? ` (${(sobelStats.strongEdgeFraction * 100).toFixed(1)}% strong edge pixels)`
       : "";
@@ -236,6 +336,69 @@ function buildDynamicViewCue(
       tone: "info",
       title: "What to look for (Sobel edges)",
       text: `Highlights sharp brightness boundaries — check for cutout halos, unnaturally waxy zones next to razor-sharp outlines, or mismatched focus${edgePct}.`,
+    };
+  }
+
+  if (mode === "clone") {
+    if (!cloneResult) {
+      return {
+        tone: "info",
+        title: "Copy-Move / Clone Detector",
+        text: "Scanning bounded 16×16 blocks locally for repeated parallel clusters…",
+      };
+    }
+    if (cloneResult.clusterCount > 0) {
+      return {
+        tone: "flagged",
+        title: `${cloneResult.clusterCount} repeated ${cloneResult.clusterCount === 1 ? "cluster" : "clusters"} highlighted`,
+        text: cloneResult.summary,
+      };
+    }
+    return {
+      tone: "ok",
+      title: "No repeated block clusters",
+      text: cloneResult.summary,
+    };
+  }
+
+  if (mode === "ghost") {
+    if (!isJpeg) {
+      return {
+        tone: "info",
+        title: `JPEG Ghost unavailable (${imageFormatLabel})`,
+        text: `This file is ${imageFormatLabel}, not a JPEG. JPEG Ghost compares multi-quality JPEG recompression levels, so try Compression (ELA), Clone Detect, or Level Sweep instead.`,
+      };
+    }
+    if (!ghostSweep) {
+      return {
+        tone: "info",
+        title: "JPEG Ghost Quality Sweep",
+        text: "Re-encoding a bounded ≤512 px local copy across Q45–Q95 to check regional quality differences…",
+      };
+    }
+    const activeFrame =
+      ghostSweep.frames.find((f) => f.quality === ghostQuality) ?? ghostSweep.frames[0] ?? null;
+    const mostUnevenNote =
+      ghostSweep.mostUnevenQuality !== null
+        ? ` Most uneven: Q${ghostSweep.mostUnevenQuality}.`
+        : "";
+    const metricNote = activeFrame
+      ? ` At Q${activeFrame.quality}: mean Δ ${activeFrame.meanDiff.toFixed(2)}, unevenness ${activeFrame.regionalVariance.toFixed(3)}.`
+      : "";
+    return {
+      tone: "info",
+      title: `JPEG Ghost (Q${ghostQuality})`,
+      text: `Look for sharp-bordered dark patches ('ghosts') that dip below surrounding areas at a specific quality.${mostUnevenNote}${metricNote}`,
+    };
+  }
+
+  if (mode === "levels") {
+    const lo = Math.max(0, Math.round(levelPosition - levelWidth / 2));
+    const hi = Math.min(255, Math.round(levelPosition + levelWidth / 2));
+    return {
+      tone: "info",
+      title: `Level Sweep (window ${lo}–${hi})`,
+      text: "Stretching this narrow brightness slice to full contrast — sweep Position across shadows (0–64), midtones, and highlights (192–255) to spot matte cutouts, halos, or tonal seams.",
     };
   }
 
@@ -357,8 +520,13 @@ function ForensicLabSession({
 }: ForensicLabProps) {
   const headingId = useId();
   const sliderId = useId();
+  const ghostSliderId = useId();
+  const levelPosId = useId();
+  const levelWidthId = useId();
   const isLargeImage = info.width * info.height > PREVIEW_PIXEL_LIMIT;
   const megapixels = ((info.width * info.height) / 1_000_000).toFixed(1);
+  const isJpeg = info.format === "jpeg";
+  const imageFormatLabel = info.format.toUpperCase();
 
   const [localPhase, setLocalPhase] = useState<PixelLabPhase>(
     isLargeImage ? "deferred" : "running",
@@ -383,6 +551,23 @@ function ForensicLabSession({
   const [boostChroma, setBoostChroma] = useState<boolean>(true);
   const [selectedBit, setSelectedBit] = useState<BitPlaneIndex>(0);
   const [bitChannel, setBitChannel] = useState<BitPlaneChannel>("rgb");
+  const [edgesMode, setEdgesMode] = useState<EdgesSubMode>("magnitude");
+  const [cloneSensitivity, setCloneSensitivity] = useState<CloneSensitivity>("medium");
+  const [levelPosition, setLevelPosition] = useState<number>(128);
+  const [levelWidth, setLevelWidth] = useState<number>(64);
+
+  // JPEG Ghost sweep state (lazy — only computed for JPEG when user opens JPEG Ghost)
+  const [ghostSweep, setGhostSweep] = useState<JpegGhostSweepResult | null>(null);
+  const [ghostError, setGhostError] = useState<string | null>(null);
+  const [ghostQuality, setGhostQuality] = useState<number>(75);
+  const [ghostPlaying, setGhostPlaying] = useState<boolean>(false);
+  const [ghostFrameUrls, setGhostFrameUrls] = useState<Record<number, string>>({});
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      : false,
+  );
+
   const [showHistogram, setShowHistogram] = useState<boolean>(false);
   const [showLoupe, setShowLoupe] = useState<boolean>(false);
   const [loupePoint, setLoupePoint] = useState<LoupePoint>({ x: 0.5, y: 0.5 });
@@ -393,9 +578,41 @@ function ForensicLabSession({
   const [derivedRaster, setDerivedRaster] = useState<RasterBuffer | null>(null);
   const [derivedError, setDerivedError] = useState<string | null>(null);
   const [derivedMapEntry, setDerivedMapEntry] = useState<{
+    mode: ViewMode;
     spec: { key: string; raster: RasterBuffer };
     url: string;
   } | null>(null);
+  const derivedUrlRef = useRef<string | null>(null);
+
+  const selectViewMode = (nextMode: ViewMode) => {
+    setUserMode(nextMode);
+    if (nextMode !== "ghost") {
+      setGhostPlaying(false);
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const onChange = (event: MediaQueryListEvent) => {
+      setPrefersReducedMotion(event.matches);
+      if (event.matches) setGhostPlaying(false);
+    };
+    mql.addEventListener("change", onChange);
+    return () => {
+      mql.removeEventListener("change", onChange);
+    };
+  }, []);
+
+  // Ensure any active derived blob URL is strictly revoked on component unmount
+  useEffect(() => {
+    return () => {
+      if (derivedUrlRef.current) {
+        URL.revokeObjectURL(derivedUrlRef.current);
+        derivedUrlRef.current = null;
+      }
+    };
+  }, []);
 
   const onResultRef = useRef(onResult);
   useEffect(() => {
@@ -465,8 +682,20 @@ function ForensicLabSession({
     userMode ?? (result ? pickInitialMode(result) : isLargeImage ? "original" : "ela");
 
   const isAdvancedMode =
-    activeMode === "channels" || activeMode === "bitplane" || activeMode === "edges";
-  const needsDerivedRaster = isAdvancedMode || showHistogram || showLoupe;
+    activeMode === "channels" ||
+    activeMode === "bitplane" ||
+    activeMode === "edges" ||
+    activeMode === "clone" ||
+    activeMode === "ghost" ||
+    activeMode === "levels";
+  const needsDerivedRaster =
+    activeMode === "channels" ||
+    activeMode === "bitplane" ||
+    activeMode === "edges" ||
+    activeMode === "clone" ||
+    activeMode === "levels" ||
+    showHistogram ||
+    showLoupe;
 
   // Lazy bounded decode on first use of any advanced lens, histogram, or pixel loupe
   useEffect(() => {
@@ -496,6 +725,116 @@ function ForensicLabSession({
     };
   }, [blob, derivedRaster, needsDerivedRaster]);
 
+  // Lazy JPEG Ghost multi-quality sweep (JPEG only, bounded <= 512px)
+  useEffect(() => {
+    if (activeMode !== "ghost" || !isJpeg || ghostSweep !== null || ghostError !== null) return;
+
+    const controller = new AbortController();
+    let active = true;
+
+    void computeJpegGhostSweep(blob, {
+      qualities: DEFAULT_JPEG_GHOST_QUALITIES,
+      signal: controller.signal,
+    })
+      .then((sweep) => {
+        if (!active || controller.signal.aborted) return;
+        setGhostSweep(sweep);
+        setGhostError(null);
+        const initialQ = sweep.mostUnevenQuality ?? sweep.frames[0]?.quality ?? 75;
+        setGhostQuality(initialQ);
+      })
+      .catch((error: unknown) => {
+        if (!active || controller.signal.aborted) return;
+        setGhostError(
+          error instanceof Error && error.message
+            ? error.message
+            : "JPEG Ghost sweep could not complete in this browser.",
+        );
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [activeMode, blob, ghostError, ghostSweep, isJpeg]);
+
+  // Render JPEG Ghost frames to CSP-safe blob URLs ONLY while in ghost mode; revoke all on switch/unmount
+  useEffect(() => {
+    if (
+      activeMode !== "ghost" ||
+      !ghostSweep ||
+      !ghostSweep.isJpeg ||
+      ghostSweep.frames.length === 0
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const createdUrls: string[] = [];
+
+    void Promise.all(
+      ghostSweep.frames.map(async (frame) => {
+        const url = await rasterToObjectUrl(frame.diffRaster);
+        return [frame.quality, url] as const;
+      }),
+    )
+      .then((entries) => {
+        if (cancelled) {
+          for (const [, url] of entries) {
+            URL.revokeObjectURL(url);
+          }
+          return;
+        }
+        const map: Record<number, string> = {};
+        for (const [quality, url] of entries) {
+          createdUrls.push(url);
+          map[quality] = url;
+        }
+        setGhostFrameUrls(map);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        setGhostError(
+          error instanceof Error && error.message
+            ? error.message
+            : "Could not render JPEG Ghost frames.",
+        );
+      });
+
+    return () => {
+      cancelled = true;
+      for (const url of createdUrls) {
+        URL.revokeObjectURL(url);
+      }
+      setGhostFrameUrls({});
+    };
+  }, [activeMode, ghostSweep]);
+
+  // Play sweep animation timer (strictly respects prefers-reduced-motion)
+  useEffect(() => {
+    if (
+      activeMode !== "ghost" ||
+      !ghostPlaying ||
+      prefersReducedMotion ||
+      !ghostSweep ||
+      ghostSweep.frames.length < 2
+    ) {
+      return;
+    }
+
+    const qualities = ghostSweep.frames.map((frame) => frame.quality);
+    const timer = window.setInterval(() => {
+      setGhostQuality((current) => {
+        const idx = qualities.indexOf(current);
+        return qualities[(idx + 1) % qualities.length] ?? qualities[0]!;
+      });
+    }, 650);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [activeMode, ghostPlaying, ghostSweep, prefersReducedMotion]);
+
   const histogram = useMemo(() => {
     if (!showHistogram || !derivedRaster) return null;
     return computeChannelHistogram(derivedRaster);
@@ -507,9 +846,24 @@ function ForensicLabSession({
   }, [activeMode, bitChannel, derivedRaster, selectedBit]);
 
   const sobelOutput = useMemo(() => {
-    if (activeMode !== "edges" || !derivedRaster) return null;
+    if (activeMode !== "edges" || edgesMode !== "magnitude" || !derivedRaster) return null;
     return computeSobelEdges(derivedRaster);
-  }, [activeMode, derivedRaster]);
+  }, [activeMode, derivedRaster, edgesMode]);
+
+  const gradientRaster = useMemo(() => {
+    if (activeMode !== "edges" || edgesMode !== "gradient" || !derivedRaster) return null;
+    return computeLuminanceGradient(derivedRaster);
+  }, [activeMode, derivedRaster, edgesMode]);
+
+  const cloneOutput = useMemo(() => {
+    if (activeMode !== "clone" || !derivedRaster) return null;
+    return detectCloneRegions(derivedRaster, { sensitivity: cloneSensitivity });
+  }, [activeMode, cloneSensitivity, derivedRaster]);
+
+  const levelSweepRaster = useMemo(() => {
+    if (activeMode !== "levels" || !derivedRaster) return null;
+    return renderLevelSweep(derivedRaster, levelPosition, levelWidth);
+  }, [activeMode, derivedRaster, levelPosition, levelWidth]);
 
   const derivedViewSpec = useMemo<{ key: string; raster: RasterBuffer } | null>(() => {
     if (!derivedRaster) return null;
@@ -528,27 +882,51 @@ function ForensicLabSession({
       const raster = extractBitPlane(derivedRaster, selectedBit, bitChannel);
       return { key, raster };
     }
-    if (activeMode === "edges" && sobelOutput) {
-      return { key: "edges:sobel", raster: sobelOutput.raster };
+    if (activeMode === "edges") {
+      if (edgesMode === "gradient" && gradientRaster) {
+        return { key: "edges:gradient", raster: gradientRaster };
+      }
+      if (sobelOutput) {
+        return { key: "edges:sobel", raster: sobelOutput.raster };
+      }
+    }
+    if (activeMode === "clone" && cloneOutput) {
+      return { key: `clone:${cloneSensitivity}`, raster: cloneOutput.raster };
+    }
+    if (activeMode === "levels" && levelSweepRaster) {
+      return { key: `levels:${levelPosition}:${levelWidth}`, raster: levelSweepRaster };
     }
     return null;
   }, [
     activeMode,
     bitChannel,
     boostChroma,
+    cloneOutput,
+    cloneSensitivity,
     derivedRaster,
+    edgesMode,
+    gradientRaster,
+    levelPosition,
+    levelSweepRaster,
+    levelWidth,
     selectedBit,
     selectedChannel,
     sobelOutput,
   ]);
 
-  // Render active derived lens buffer to a CSP-safe PNG object URL with strict cleanup revocation
+  // Render active derived lens buffer to a CSP-safe PNG object URL with strict revocation on switch/replace/unmount
   useEffect(() => {
-    if (!derivedViewSpec) return;
+    if (!derivedViewSpec) {
+      if (derivedUrlRef.current) {
+        URL.revokeObjectURL(derivedUrlRef.current);
+        derivedUrlRef.current = null;
+      }
+      return;
+    }
 
     let cancelled = false;
-    let createdUrl: string | null = null;
     const spec = derivedViewSpec;
+    const modeForSpec = activeMode;
 
     void rasterToObjectUrl(spec.raster)
       .then((url) => {
@@ -556,8 +934,12 @@ function ForensicLabSession({
           URL.revokeObjectURL(url);
           return;
         }
-        createdUrl = url;
-        setDerivedMapEntry({ spec, url });
+        const prevUrl = derivedUrlRef.current;
+        derivedUrlRef.current = url;
+        setDerivedMapEntry({ mode: modeForSpec, spec, url });
+        if (prevUrl && prevUrl !== url) {
+          URL.revokeObjectURL(prevUrl);
+        }
       })
       .catch((error: unknown) => {
         if (cancelled) return;
@@ -570,20 +952,28 @@ function ForensicLabSession({
 
     return () => {
       cancelled = true;
-      if (createdUrl) {
-        URL.revokeObjectURL(createdUrl);
-        createdUrl = null;
-      }
     };
-  }, [derivedViewSpec]);
+  }, [activeMode, derivedViewSpec]);
 
   const activeDerivedUrl =
-    derivedViewSpec && derivedMapEntry && derivedMapEntry.spec === derivedViewSpec
+    derivedViewSpec && derivedMapEntry && derivedMapEntry.mode === activeMode
       ? derivedMapEntry.url
       : null;
 
+  const activeGhostUrl =
+    activeMode === "ghost" && isJpeg ? (ghostFrameUrls[ghostQuality] ?? null) : null;
+
   const activeMapUrl = useMemo(() => {
-    if (activeMode === "channels" || activeMode === "bitplane" || activeMode === "edges") {
+    if (activeMode === "ghost") {
+      return activeGhostUrl;
+    }
+    if (
+      activeMode === "channels" ||
+      activeMode === "bitplane" ||
+      activeMode === "edges" ||
+      activeMode === "clone" ||
+      activeMode === "levels"
+    ) {
       return activeDerivedUrl;
     }
     if (!result) return null;
@@ -591,7 +981,7 @@ function ForensicLabSession({
     if (activeMode === "noise") return result.maps.noiseUrl;
     if (activeMode === "fft") return result.maps.fftUrl;
     return null;
-  }, [activeDerivedUrl, activeMode, result]);
+  }, [activeDerivedUrl, activeGhostUrl, activeMode, result]);
 
   const canSplit =
     phase === "ready" &&
@@ -602,27 +992,36 @@ function ForensicLabSession({
       activeMode === "channels" ||
       activeMode === "bitplane" ||
       activeMode === "edges" ||
+      activeMode === "clone" ||
+      activeMode === "ghost" ||
+      activeMode === "levels" ||
       (activeMode === "fft" && fftCompareOriginal));
 
-  const updateSplitFromClientX = useCallback((clientX: number) => {
-    const el = stageRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const pct = Math.round(((clientX - rect.left) / rect.width) * 100);
-    setSplit(Math.max(0, Math.min(100, pct)));
-  }, []);
+  const updateSplitFromClientX = useCallback(
+    (clientX: number) => {
+      const el = stageRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const pct = Math.round(((clientX - rect.left) / rect.width) * 100);
+      setSplit(Math.max(0, Math.min(100, pct)));
+    },
+    [setSplit],
+  );
 
-  const updateLoupeFromClient = useCallback((clientX: number, clientY: number) => {
-    const el = stageRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    setLoupePoint({
-      x: clamp01((clientX - rect.left) / rect.width),
-      y: clamp01((clientY - rect.top) / rect.height),
-    });
-  }, []);
+  const updateLoupeFromClient = useCallback(
+    (clientX: number, clientY: number) => {
+      const el = stageRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      setLoupePoint({
+        x: clamp01((clientX - rect.left) / rect.width),
+        y: clamp01((clientY - rect.top) / rect.height),
+      });
+    },
+    [setLoupePoint],
+  );
 
   const handleStagePointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -671,7 +1070,10 @@ function ForensicLabSession({
   const activeModeShortLabel = (() => {
     if (activeMode === "channels") return `Channel ${selectedChannelMeta.shortLabel}`;
     if (activeMode === "bitplane") return `Bit ${selectedBit}`;
-    if (activeMode === "edges") return "Edges";
+    if (activeMode === "edges") return edgesMode === "gradient" ? "Light Gradient" : "Edges";
+    if (activeMode === "clone") return "Clone Detect";
+    if (activeMode === "ghost") return isJpeg ? `Ghost Q${ghostQuality}` : "JPEG Ghost";
+    if (activeMode === "levels") return `Levels ${levelPosition}`;
     return activeModeOption?.label ?? "Original";
   })();
 
@@ -681,7 +1083,12 @@ function ForensicLabSession({
       const bitTag = selectedBit === 0 ? " (LSB)" : selectedBit === 7 ? " (MSB)" : "";
       return `Bit-Plane ${selectedBit}${bitTag}`;
     }
-    if (activeMode === "edges") return "Sobel Edges";
+    if (activeMode === "edges") {
+      return edgesMode === "gradient" ? "Light Gradient Direction" : "Sobel Edges";
+    }
+    if (activeMode === "clone") return "Clone Detect";
+    if (activeMode === "ghost") return isJpeg ? `JPEG Ghost (Q${ghostQuality})` : "JPEG Ghost";
+    if (activeMode === "levels") return "Level Sweep";
     if (!activeModeOption) return "Original";
     return activeModeOption.tech
       ? `${activeModeOption.label} (${activeModeOption.tech})`
@@ -696,8 +1103,24 @@ function ForensicLabSession({
         selectedBit,
         bitStats,
         sobelOutput,
+        edgesMode,
+        cloneOutput,
+        ghostSweep,
+        ghostQuality,
+        isJpeg,
+        imageFormatLabel,
+        levelPosition,
+        levelWidth,
       )
     : null;
+
+  const activeHonestNotes: LensHonestNotes | null = (() => {
+    if (activeMode === "clone") return PRO_LENS_HONEST_NOTES.clone;
+    if (activeMode === "ghost") return PRO_LENS_HONEST_NOTES.ghost;
+    if (activeMode === "levels") return PRO_LENS_HONEST_NOTES.levels;
+    if (activeMode === "edges" && edgesMode === "gradient") return PRO_LENS_HONEST_NOTES.gradient;
+    return null;
+  })();
 
   const elevatedIds = useMemo(() => {
     const set = new Set<PixelSignalIndicator["id"]>();
@@ -718,20 +1141,44 @@ function ForensicLabSession({
     maxWidth: `min(100%, calc(min(62vh, 32rem) * ${stageRatioNum}))`,
   };
 
+  const levelLow = Math.max(0, Math.round(levelPosition - levelWidth / 2));
+  const levelHigh = Math.min(255, Math.round(levelPosition + levelWidth / 2));
+
   const legendLow =
     activeMode === "channels" && selectedChannel === "cb"
       ? "Yellow (−)"
       : activeMode === "channels" && selectedChannel === "cr"
         ? "Green (−)"
-        : guidance.legendLow;
+        : activeMode === "edges" && edgesMode === "gradient"
+          ? "0° Right · 90° Down"
+          : activeMode === "levels"
+            ? `≤ ${levelLow} (Black)`
+            : guidance.legendLow;
   const legendHigh =
     activeMode === "channels" && selectedChannel === "cb"
       ? "Blue (+)"
       : activeMode === "channels" && selectedChannel === "cr"
         ? "Red (+)"
-        : guidance.legendHigh;
+        : activeMode === "edges" && edgesMode === "gradient"
+          ? "180° Left · 270° Up"
+          : activeMode === "levels"
+            ? `≥ ${levelHigh} (White)`
+            : guidance.legendHigh;
+  const legendClass =
+    activeMode === "edges" && edgesMode === "gradient"
+      ? "forensic-legend-gradient"
+      : (guidance.legendClass ?? `forensic-legend-${activeMode}`);
 
-  const isLoadingDerived = isAdvancedMode && !activeMapUrl && !derivedError;
+  const activeAdvancedError = activeMode === "ghost" ? ghostError : derivedError;
+  const isGhostDisabled = activeMode === "ghost" && !isJpeg;
+  const isLoadingDerived =
+    isAdvancedMode && !isGhostDisabled && !activeMapUrl && !activeAdvancedError;
+
+  const ghostQualities = ghostSweep?.frames.map((frame) => frame.quality) ?? [
+    ...DEFAULT_JPEG_GHOST_QUALITIES,
+  ];
+  const ghostMinQ = ghostQualities[0] ?? 45;
+  const ghostMaxQ = ghostQualities[ghostQualities.length - 1] ?? 95;
 
   const loupePrimaryUrl =
     activeMode === "fft" && !fftCompareOriginal ? activeMapUrl : (originalUrl ?? activeMapUrl);
@@ -824,7 +1271,7 @@ function ForensicLabSession({
                   type="button"
                   className="forensic-mode-btn"
                   aria-pressed={isSelected}
-                  onClick={() => setUserMode(option.id)}
+                  onClick={() => selectViewMode(option.id)}
                 >
                   <span className="forensic-mode-label">
                     <span>{option.label}</span>
@@ -852,7 +1299,7 @@ function ForensicLabSession({
                 type="button"
                 className="forensic-pro-btn"
                 aria-pressed={activeMode === "channels"}
-                onClick={() => setUserMode("channels")}
+                onClick={() => selectViewMode("channels")}
               >
                 Channels
               </button>
@@ -860,7 +1307,7 @@ function ForensicLabSession({
                 type="button"
                 className="forensic-pro-btn"
                 aria-pressed={activeMode === "bitplane"}
-                onClick={() => setUserMode("bitplane")}
+                onClick={() => selectViewMode("bitplane")}
               >
                 Bit-Plane
               </button>
@@ -868,9 +1315,34 @@ function ForensicLabSession({
                 type="button"
                 className="forensic-pro-btn"
                 aria-pressed={activeMode === "edges"}
-                onClick={() => setUserMode("edges")}
+                onClick={() => selectViewMode("edges")}
               >
                 Edges
+              </button>
+              <button
+                type="button"
+                className="forensic-pro-btn"
+                aria-pressed={activeMode === "clone"}
+                onClick={() => selectViewMode("clone")}
+              >
+                Clone Detect
+              </button>
+              <button
+                type="button"
+                className="forensic-pro-btn"
+                data-unavailable={!isJpeg ? "true" : undefined}
+                aria-pressed={activeMode === "ghost"}
+                onClick={() => selectViewMode("ghost")}
+              >
+                JPEG Ghost
+              </button>
+              <button
+                type="button"
+                className="forensic-pro-btn"
+                aria-pressed={activeMode === "levels"}
+                onClick={() => selectViewMode("levels")}
+              >
+                Level Sweep
               </button>
               <button
                 type="button"
@@ -891,7 +1363,7 @@ function ForensicLabSession({
             </div>
           </div>
 
-          {/* Contextual sub-controls for Channels or Bit-Plane */}
+          {/* Contextual sub-controls for Channels, Bit-Plane, Edges, Clone Detect, JPEG Ghost, or Level Sweep */}
           {activeMode === "channels" ? (
             <div className="forensic-sub-bar" role="group" aria-label="Color and chroma channels">
               <div className="forensic-sub-group">
@@ -956,6 +1428,182 @@ function ForensicLabSession({
             </div>
           ) : null}
 
+          {activeMode === "edges" ? (
+            <div className="forensic-sub-bar" role="group" aria-label="Edge lens mode">
+              <div className="forensic-sub-group">
+                <button
+                  type="button"
+                  className="forensic-sub-btn forensic-sub-btn-text"
+                  aria-pressed={edgesMode === "magnitude"}
+                  onClick={() => setEdgesMode("magnitude")}
+                >
+                  Edge Magnitude
+                </button>
+                <button
+                  type="button"
+                  className="forensic-sub-btn forensic-sub-btn-text"
+                  aria-pressed={edgesMode === "gradient"}
+                  onClick={() => setEdgesMode("gradient")}
+                >
+                  Light Gradient Direction
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {activeMode === "clone" ? (
+            <div className="forensic-sub-bar" role="group" aria-label="Clone detection sensitivity">
+              <div className="forensic-sub-labeled-group">
+                <span className="forensic-sub-label">Sensitivity</span>
+                <div className="forensic-sub-group">
+                  {CLONE_SENSITIVITIES.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className="forensic-sub-btn forensic-sub-btn-text"
+                      aria-pressed={cloneSensitivity === opt.id}
+                      onClick={() => setCloneSensitivity(opt.id)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {cloneOutput ? (
+                <span className="forensic-sub-stat" role="status">
+                  {cloneOutput.clusterCount}{" "}
+                  {cloneOutput.clusterCount === 1 ? "cluster" : "clusters"} ·{" "}
+                  {cloneOutput.matchedBlockPairs} pairs
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
+          {activeMode === "ghost" ? (
+            isJpeg ? (
+              <div className="forensic-sub-bar forensic-sub-bar-stack">
+                <div className="forensic-sub-slider-row">
+                  <label htmlFor={ghostSliderId} className="forensic-sub-label">
+                    JPEG Quality
+                  </label>
+                  <input
+                    id={ghostSliderId}
+                    type="range"
+                    min={ghostMinQ}
+                    max={ghostMaxQ}
+                    step={10}
+                    value={ghostQuality}
+                    disabled={!ghostSweep}
+                    aria-valuetext={`JPEG quality ${ghostQuality}`}
+                    onChange={(event) => {
+                      setGhostPlaying(false);
+                      setGhostQuality(Number(event.target.value));
+                    }}
+                    className="forensic-sub-range"
+                  />
+                  <span className="forensic-sub-value">Q{ghostQuality}</span>
+                </div>
+                <div className="forensic-sub-actions">
+                  <button
+                    type="button"
+                    className="forensic-sub-btn forensic-sub-btn-text"
+                    disabled={!ghostSweep || ghostSweep.frames.length < 2 || prefersReducedMotion}
+                    aria-pressed={ghostPlaying}
+                    onClick={() => setGhostPlaying((playing) => !playing)}
+                  >
+                    {ghostPlaying ? "Pause sweep" : "Play sweep"}
+                  </button>
+                  {ghostSweep?.mostUnevenQuality !== null &&
+                  ghostSweep?.mostUnevenQuality !== undefined ? (
+                    <button
+                      type="button"
+                      className="forensic-sub-btn forensic-sub-btn-text forensic-ghost-uneven-btn"
+                      aria-pressed={ghostQuality === ghostSweep.mostUnevenQuality}
+                      onClick={() => {
+                        setGhostPlaying(false);
+                        setGhostQuality(ghostSweep.mostUnevenQuality!);
+                      }}
+                    >
+                      Most uneven: Q{ghostSweep.mostUnevenQuality}
+                    </button>
+                  ) : null}
+                  {prefersReducedMotion ? (
+                    <span className="forensic-sub-note">
+                      Reduced motion on — use slider to step manually.
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            ) : (
+              <div className="forensic-sub-bar forensic-ghost-disabled-note" role="status">
+                <strong>JPEG files only:</strong>{" "}
+                <span>
+                  JPEG Ghost sweep is disabled for {imageFormatLabel} images because it compares
+                  re-encoded JPEG compression tables.
+                </span>
+              </div>
+            )
+          ) : null}
+
+          {activeMode === "levels" ? (
+            <div
+              className="forensic-sub-bar forensic-sub-bar-stack"
+              role="group"
+              aria-label="Level sweep controls"
+            >
+              <div className="forensic-sub-slider-row">
+                <label htmlFor={levelPosId} className="forensic-sub-label">
+                  Position
+                </label>
+                <input
+                  id={levelPosId}
+                  type="range"
+                  min={0}
+                  max={255}
+                  step={1}
+                  value={levelPosition}
+                  aria-valuetext={`Center luminance ${levelPosition} (window ${levelLow} to ${levelHigh})`}
+                  onChange={(event) => setLevelPosition(Number(event.target.value))}
+                  className="forensic-sub-range"
+                />
+                <span className="forensic-sub-value">{levelPosition}</span>
+              </div>
+              <div className="forensic-sub-slider-row">
+                <label htmlFor={levelWidthId} className="forensic-sub-label">
+                  Width
+                </label>
+                <input
+                  id={levelWidthId}
+                  type="range"
+                  min={16}
+                  max={128}
+                  step={1}
+                  value={levelWidth}
+                  aria-valuetext={`Window width ${levelWidth} levels`}
+                  onChange={(event) => setLevelWidth(Number(event.target.value))}
+                  className="forensic-sub-range"
+                />
+                <span className="forensic-sub-value">{levelWidth}</span>
+              </div>
+              <div className="forensic-sub-group" role="group" aria-label="Level sweep presets">
+                {LEVEL_SWEEP_PRESETS.map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    className="forensic-sub-btn forensic-sub-btn-text forensic-sub-btn-alt"
+                    aria-pressed={levelPosition === preset.position && levelWidth === preset.width}
+                    onClick={() => {
+                      setLevelPosition(preset.position);
+                      setLevelWidth(preset.width);
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
           {/* Dynamic plain-English callout tied to THIS image & active heatmap/lens */}
           {dynamicCue ? (
             <div className="forensic-dynamic-cue" data-tone={dynamicCue.tone} role="status">
@@ -999,14 +1647,19 @@ function ForensicLabSession({
                   Grain, Grid, and Pro lenses.
                 </p>
               )
+            ) : isGhostDisabled ? (
+              <p className="forensic-stage-fallback" role="status">
+                JPEG Ghost quality sweep only runs on JPEG images ({imageFormatLabel} detected).
+                Switch to Compression (ELA), Clone Detect, or Level Sweep to inspect this image.
+              </p>
             ) : isLoadingDerived ? (
               <div className="forensic-lab-status" role="status" aria-live="polite">
                 <span className="spinner" aria-hidden="true" />
                 <span>Rendering {activeModeLabel} locally…</span>
               </div>
-            ) : isAdvancedMode && derivedError ? (
+            ) : isAdvancedMode && activeAdvancedError ? (
               <p className="forensic-stage-fallback" role="alert">
-                {derivedError}
+                {activeAdvancedError}
               </p>
             ) : activeMapUrl ? (
               <div
@@ -1078,12 +1731,10 @@ function ForensicLabSession({
             )}
 
             {/* Color scale legend (Low/High aligned left/right beneath bar on mobile) */}
-            {activeMode !== "original" && legendLow && legendHigh ? (
+            {activeMode !== "original" && !isGhostDisabled && legendLow && legendHigh ? (
               <div className="forensic-legend" aria-label={`${activeModeLabel} color scale`}>
                 <span className="forensic-legend-low">{legendLow}</span>
-                <span
-                  className={`forensic-legend-bar ${guidance.legendClass ?? `forensic-legend-${activeMode}`}`}
-                />
+                <span className={`forensic-legend-bar ${legendClass}`} />
                 <span className="forensic-legend-high">{legendHigh}</span>
               </div>
             ) : null}
@@ -1190,6 +1841,18 @@ function ForensicLabSession({
               )
             ) : null}
           </div>
+
+          {/* Crisp "What this shows" & "What fools it" honest microcopy for Pro lenses */}
+          {activeHonestNotes ? (
+            <div className="forensic-lens-notes">
+              <p>
+                <strong>What this shows:</strong> {activeHonestNotes.whatThisShows}
+              </p>
+              <p>
+                <strong>What fools it:</strong> {activeHonestNotes.whatFoolsIt}
+              </p>
+            </div>
+          ) : null}
 
           {/* Collapsible "How to read" guidance */}
           <details className="forensic-guide">

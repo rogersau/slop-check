@@ -1,0 +1,555 @@
+import {
+  FULL_LAB_URL,
+  MAX_BYTES,
+  NEGATIVE_CAVEAT,
+  quickInspect,
+  sanitizeResultForStorage,
+} from "./lib/quickInspect.js";
+
+const ext = globalThis.browser ?? globalThis.chrome;
+
+const CONTEXT_MENU_ID = "slop-check-inspect-image";
+const SESSION_RESULT_KEY = "lastQuickInspectResult";
+const FETCH_TIMEOUT_MS = 15_000;
+const MAX_URL_LENGTH = 2048;
+
+async function registerContextMenu() {
+  if (!ext?.contextMenus) return;
+  try {
+    await ext.contextMenus.removeAll();
+  } catch {
+    // Ignore benign cleanup error before recreating our single menu item.
+  }
+  try {
+    ext.contextMenus.create(
+      {
+        id: CONTEXT_MENU_ID,
+        title: "Check image with Slop Check",
+        contexts: ["image"],
+      },
+      () => {
+        void ext.runtime?.lastError;
+      },
+    );
+  } catch {
+    // Context menu API unavailable in non-extension test environments.
+  }
+}
+
+if (ext?.runtime?.onInstalled) {
+  ext.runtime.onInstalled.addListener(() => {
+    void registerContextMenu();
+  });
+}
+
+if (ext?.runtime?.onStartup) {
+  ext.runtime.onStartup.addListener(() => {
+    void registerContextMenu();
+  });
+}
+
+function isBlockedHostname(hostname) {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    host === "::"
+  ) {
+    return true;
+  }
+  // Reject IPv4 literals in loopback / private / link-local / CGNAT ranges.
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  // Reject IPv6 link-local (fe80::/10) and unique-local (fc00::/7) literals.
+  if (host.includes(":")) {
+    if (
+      /^(?:fe[89ab]|fc|fd|::ffff:127\.|::ffff:10\.|::ffff:192\.168\.|::ffff:169\.254\.)/i.test(host)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function decodeDataUrl(rawUrl) {
+  const comma = rawUrl.indexOf(",");
+  if (comma < 5) {
+    return {
+      ok: false,
+      reason: "malformed",
+      message: "That embedded data URL could not be decoded.",
+    };
+  }
+  const header = rawUrl.slice(5, comma);
+  const payload = rawUrl.slice(comma + 1);
+  const isBase64 = /;base64$/i.test(header);
+
+  if (isBase64) {
+    const approxBytes = Math.ceil((payload.length * 3) / 4);
+    if (approxBytes > MAX_BYTES + 64) {
+      return {
+        ok: false,
+        reason: "too_large",
+        message: "That embedded image exceeds the 10 MB quick-inspect limit.",
+      };
+    }
+    try {
+      const binary = atob(payload.replace(/\s+/g, ""));
+      if (binary.length > MAX_BYTES) {
+        return {
+          ok: false,
+          reason: "too_large",
+          message: "That embedded image exceeds the 10 MB quick-inspect limit.",
+        };
+      }
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return { ok: true, buffer: bytes.buffer, hostLabel: "Embedded data URL" };
+    } catch {
+      return {
+        ok: false,
+        reason: "malformed",
+        message: "That embedded data URL could not be decoded.",
+      };
+    }
+  }
+
+  try {
+    const decoded = decodeURIComponent(payload);
+    const bytes = new TextEncoder().encode(decoded);
+    if (bytes.byteLength > MAX_BYTES) {
+      return {
+        ok: false,
+        reason: "too_large",
+        message: "That embedded image exceeds the 10 MB quick-inspect limit.",
+      };
+    }
+    return { ok: true, buffer: bytes.buffer, hostLabel: "Embedded data URL" };
+  } catch {
+    return {
+      ok: false,
+      reason: "malformed",
+      message: "That embedded data URL could not be decoded.",
+    };
+  }
+}
+
+function decodeBase64ToArrayBuffer(base64) {
+  const binary = atob(base64);
+  if (binary.length > MAX_BYTES) {
+    throw new Error("too_large");
+  }
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out.buffer;
+}
+
+async function readBoundedResponse(response) {
+  const declaredLen = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_BYTES) {
+    return {
+      ok: false,
+      reason: "too_large",
+      message: "That image exceeds the 10 MB quick-inspect limit.",
+    };
+  }
+  if (!response.body) {
+    const buf = await response.arrayBuffer();
+    if (buf.byteLength > MAX_BYTES) {
+      return {
+        ok: false,
+        reason: "too_large",
+        message: "That image exceeds the 10 MB quick-inspect limit.",
+      };
+    }
+    return { ok: true, buffer: buf };
+  }
+
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      const chunk = next.value;
+      if (total + chunk.byteLength > MAX_BYTES) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancel errors.
+        }
+        return {
+          ok: false,
+          reason: "too_large",
+          message: "That image exceeds the 10 MB quick-inspect limit.",
+        };
+      }
+      chunks.push(chunk);
+      total += chunk.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, buffer: merged.buffer };
+}
+
+async function fetchDirectBytes(urlString) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetch(urlString, {
+      method: "GET",
+      mode: "cors",
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      return {
+        ok: false,
+        reason: "http_error",
+        message: `The image host responded with status ${response.status}. Save the image and drop it into the Slop Check popup instead.`,
+      };
+    }
+    return await readBoundedResponse(response);
+  } catch (err) {
+    if (err && typeof err === "object" && err.name === "AbortError") {
+      return {
+        ok: false,
+        reason: "timeout",
+        message:
+          "Reading the image timed out after 15 seconds. Save the image and drop it into the popup instead.",
+      };
+    }
+    return {
+      ok: false,
+      reason: "cors",
+      message:
+        "This site does not allow the extension to read the original image bytes (CORS restriction). Save the image and drop it into the Slop Check popup or full lab instead.",
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function trySameOriginTabFetch(tabId, srcUrl) {
+  if (typeof tabId !== "number" || !ext?.tabs?.sendMessage) {
+    return null;
+  }
+  try {
+    const reply = await ext.tabs.sendMessage(tabId, {
+      type: "SLOP_CHECK_FETCH_SAME_ORIGIN",
+      srcUrl,
+    });
+    if (reply?.ok && typeof reply.base64 === "string") {
+      return { ok: true, buffer: decodeBase64ToArrayBuffer(reply.base64) };
+    }
+    if (reply?.reason === "too_large") {
+      return {
+        ok: false,
+        reason: "too_large",
+        message: "That image exceeds the 10 MB quick-inspect limit.",
+      };
+    }
+  } catch {
+    // Content script unavailable or cross-origin image blocked.
+  }
+  return null;
+}
+
+function buildErrorSnapshot(headline, summary, sourceLabel, sourceKind) {
+  return sanitizeResultForStorage(
+    {
+      ok: false,
+      format: null,
+      width: null,
+      height: null,
+      bytes: 0,
+      verdict: {
+        kind: "error",
+        tone: "caution",
+        headline,
+        summary,
+      },
+      c2pa: { present: false, verified: false, container: null, label: null },
+      camera: null,
+      software: [],
+      privacy: { gpsPresent: false, redactedFieldCount: 0 },
+      clues: [],
+      limitations: [],
+      caveat: NEGATIVE_CAVEAT,
+    },
+    { sourceLabel, sourceKind, checkedAt: new Date().toISOString() },
+  );
+}
+
+async function saveSessionResult(sanitized) {
+  if (!ext?.storage?.session) return;
+  try {
+    await ext.storage.session.set({ [SESSION_RESULT_KEY]: sanitized });
+  } catch {
+    // Ignore transient session storage failures.
+  }
+}
+
+function updateActionBadge(sanitized) {
+  if (!ext?.action?.setBadgeText) return;
+  try {
+    let text = "";
+    let color = "#4f5d95";
+    if (sanitized.verdict.kind === "ai-clues") {
+      text = "AI";
+      color = "#ea580c";
+    } else if (sanitized.c2pa.present) {
+      text = "C2PA";
+      color = "#d97706";
+    } else if (!sanitized.ok) {
+      text = "!";
+      color = "#d97706";
+    }
+    ext.action.setBadgeText({ text });
+    if (text && ext.action.setBadgeBackgroundColor) {
+      ext.action.setBadgeBackgroundColor({ color });
+    }
+  } catch {
+    // Ignore badge API unavailability.
+  }
+}
+
+async function inspectImageUrl(srcUrl, tabId, sourceKind) {
+  if (typeof srcUrl !== "string" || srcUrl.trim().length === 0) {
+    const snap = buildErrorSnapshot(
+      "No image URL available",
+      "Could not find a readable image source for that element. Save the image and drop it into the Slop Check popup instead.",
+      "Web image",
+      sourceKind,
+    );
+    await saveSessionResult(snap);
+    updateActionBadge(snap);
+    return snap;
+  }
+
+  // Handle data: URLs completely offline with zero network fetch.
+  if (srcUrl.startsWith("data:")) {
+    const decoded = decodeDataUrl(srcUrl);
+    if (!decoded.ok) {
+      const snap = buildErrorSnapshot(
+        "Could not inspect embedded image",
+        decoded.message,
+        "Embedded data URL",
+        sourceKind,
+      );
+      await saveSessionResult(snap);
+      updateActionBadge(snap);
+      return snap;
+    }
+    const rawResult = await quickInspect(decoded.buffer);
+    const snap = sanitizeResultForStorage(rawResult, {
+      sourceLabel: decoded.hostLabel,
+      sourceKind,
+      checkedAt: new Date().toISOString(),
+    });
+    await saveSessionResult(snap);
+    updateActionBadge(snap);
+    return snap;
+  }
+
+  // Handle blob: URLs via same-tab memory fetch (never canvas re-encoding).
+  if (srcUrl.startsWith("blob:")) {
+    const tabBytes = await trySameOriginTabFetch(tabId, srcUrl);
+    if (!tabBytes || !tabBytes.ok) {
+      const snap = buildErrorSnapshot(
+        "Could not read temporary blob image",
+        tabBytes?.message ??
+          "This temporary page image could not be read directly. Save the image and drop it into the Slop Check popup instead.",
+        "Page blob image",
+        sourceKind,
+      );
+      await saveSessionResult(snap);
+      updateActionBadge(snap);
+      return snap;
+    }
+    const rawResult = await quickInspect(tabBytes.buffer);
+    const snap = sanitizeResultForStorage(rawResult, {
+      sourceLabel: "Page blob image",
+      sourceKind,
+      checkedAt: new Date().toISOString(),
+    });
+    await saveSessionResult(snap);
+    updateActionBadge(snap);
+    return snap;
+  }
+
+  // Validate http/https URL strictly.
+  if (srcUrl.length > MAX_URL_LENGTH) {
+    const snap = buildErrorSnapshot(
+      "Image URL too long",
+      "The image link exceeds the 2,048-character safety limit. Save the image and drop it into the Slop Check popup instead.",
+      "Web image",
+      sourceKind,
+    );
+    await saveSessionResult(snap);
+    updateActionBadge(snap);
+    return snap;
+  }
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(srcUrl);
+  } catch {
+    const snap = buildErrorSnapshot(
+      "Invalid image URL",
+      "That image link could not be parsed. Save the image and drop it into the Slop Check popup instead.",
+      "Web image",
+      sourceKind,
+    );
+    await saveSessionResult(snap);
+    updateActionBadge(snap);
+    return snap;
+  }
+
+  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+    const snap = buildErrorSnapshot(
+      "Unsupported link scheme",
+      "Only HTTPS/HTTP web images and local files dropped into the popup can be inspected.",
+      "Unsupported link",
+      sourceKind,
+    );
+    await saveSessionResult(snap);
+    updateActionBadge(snap);
+    return snap;
+  }
+
+  if (parsedUrl.username || parsedUrl.password || isBlockedHostname(parsedUrl.hostname)) {
+    const snap = buildErrorSnapshot(
+      "Private or credentialed URL blocked",
+      "For safety, the extension does not fetch local/private network addresses or links with embedded credentials. Drop the local file into the popup instead.",
+      "Blocked host",
+      sourceKind,
+    );
+    await saveSessionResult(snap);
+    updateActionBadge(snap);
+    return snap;
+  }
+
+  const hostLabel = parsedUrl.hostname;
+  let fetched = await fetchDirectBytes(parsedUrl.href);
+
+  // If extension-origin CORS blocked a same-origin page image, ask the tab's content script
+  // to fetch exact original bytes (never canvas redraw!).
+  if (!fetched.ok && fetched.reason === "cors") {
+    const tabAttempt = await trySameOriginTabFetch(tabId, parsedUrl.href);
+    if (tabAttempt) {
+      fetched = tabAttempt;
+    }
+  }
+
+  if (!fetched.ok) {
+    const headline =
+      fetched.reason === "too_large"
+        ? "Image exceeds 10 MB limit"
+        : fetched.reason === "cors"
+          ? "Site blocked reading original bytes"
+          : "Could not read image bytes";
+    const snap = buildErrorSnapshot(headline, fetched.message, hostLabel, sourceKind);
+    await saveSessionResult(snap);
+    updateActionBadge(snap);
+    return snap;
+  }
+
+  const rawResult = await quickInspect(fetched.buffer);
+  const snap = sanitizeResultForStorage(rawResult, {
+    sourceLabel: hostLabel,
+    sourceKind,
+    checkedAt: new Date().toISOString(),
+  });
+  await saveSessionResult(snap);
+  updateActionBadge(snap);
+  return snap;
+}
+
+async function notifyTab(tabId, message) {
+  if (typeof tabId !== "number" || !ext?.tabs?.sendMessage) return false;
+  try {
+    await ext.tabs.sendMessage(tabId, message);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+if (ext?.contextMenus?.onClicked) {
+  ext.contextMenus.onClicked.addListener((info, tab) => {
+    if (info.menuItemId !== CONTEXT_MENU_ID) return;
+    const tabId = tab?.id;
+    const srcUrl = info.srcUrl ?? "";
+
+    void (async () => {
+      const showedLoading = await notifyTab(tabId, {
+        type: "SLOP_CHECK_SHOW_LOADING",
+      });
+      const sanitized = await inspectImageUrl(srcUrl, tabId, "context-menu");
+      const showedResult = await notifyTab(tabId, {
+        type: "SLOP_CHECK_SHOW_RESULT",
+        result: sanitized,
+      });
+      if (!showedLoading && !showedResult && ext?.action?.openPopup) {
+        try {
+          await ext.action.openPopup();
+        } catch {
+          // Badge indicator remains visible if popup cannot be opened programmatically.
+        }
+      }
+    })();
+  });
+}
+
+if (ext?.runtime?.onMessage) {
+  ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!message || typeof message !== "object") return undefined;
+
+    if (message.type === "SLOP_CHECK_INSPECT_URL") {
+      const tabId = sender?.tab?.id;
+      void inspectImageUrl(message.srcUrl, tabId, "hover-badge").then((result) => {
+        sendResponse({ ok: true, result });
+      });
+      return true;
+    }
+
+    if (message.type === "SLOP_CHECK_OPEN_LAB") {
+      if (ext?.tabs?.create) {
+        void ext.tabs.create({ url: FULL_LAB_URL });
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    return undefined;
+  });
+}

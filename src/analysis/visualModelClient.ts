@@ -1,6 +1,7 @@
 import type { PosterQuad } from "./perspectiveRectify";
 import type { RasterBuffer } from "./pixelForensics";
 import type { NormalizedCropRect } from "./screenshotCrop";
+import type { VisualHotspotResult } from "./visualHotspots";
 import type {
   VisualCropSource,
   VisualModelResult,
@@ -32,6 +33,16 @@ export type VisualModelScanOptions = {
   timeoutMs?: number;
 };
 
+export type VisualHotspotOptions = {
+  /** Optional normalized [0, 1] crop rect sliced from a full-resolution decoded copy. */
+  cropRect?: NormalizedCropRect;
+  /** Provenance label for `cropRect` ("auto-screenshot" or "manual-screenshot"). */
+  cropSource?: VisualCropSource;
+  onProgress?: (progress: VisualScanProgress) => void;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+};
+
 type WorkerLike = {
   postMessage: {
     (message: VisualWorkerRequest): void;
@@ -45,15 +56,27 @@ type WorkerLike = {
   terminate: () => void;
 };
 
-type PendingScan = {
-  requestId: number;
-  onProgress?: (progress: VisualScanProgress) => void;
-  resolve: (result: VisualModelResult) => void;
-  reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-  signal?: AbortSignal;
-  onAbort?: () => void;
-};
+type PendingRequest =
+  | {
+      kind: "scan";
+      requestId: number;
+      onProgress?: (progress: VisualScanProgress) => void;
+      resolve: (result: VisualModelResult) => void;
+      reject: (error: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+      signal?: AbortSignal;
+      onAbort?: () => void;
+    }
+  | {
+      kind: "hotspot";
+      requestId: number;
+      onProgress?: (progress: VisualScanProgress) => void;
+      resolve: (result: VisualHotspotResult) => void;
+      reject: (error: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+      signal?: AbortSignal;
+      onAbort?: () => void;
+    };
 
 const DEFAULT_TIMEOUT_MS = 180_000;
 
@@ -67,7 +90,7 @@ export class VisualModelCancelledError extends Error {
 
 export class VisualModelClient {
   #worker: WorkerLike | null = null;
-  #pending: PendingScan | null = null;
+  #pending: PendingRequest | null = null;
   #nextRequestId = 1;
   readonly #createWorker: () => WorkerLike;
 
@@ -102,7 +125,7 @@ export class VisualModelClient {
     return worker;
   }
 
-  #clearPending(): PendingScan | null {
+  #clearPending(): PendingRequest | null {
     const pending = this.#pending;
     if (!pending) return null;
     this.#pending = null;
@@ -116,6 +139,18 @@ export class VisualModelClient {
   #rejectPending(error: Error): void {
     const pending = this.#clearPending();
     pending?.reject(error);
+  }
+
+  #softCancelHotspot(): void {
+    const pending = this.#pending;
+    if (!pending || pending.kind !== "hotspot") return;
+    this.#clearPending();
+    try {
+      this.#worker?.postMessage({ type: "cancel", requestId: pending.requestId });
+    } catch {
+      // Ignore worker postMessage errors if already closing.
+    }
+    pending.reject(new VisualModelCancelledError("Spatial AI hotspot scan cancelled."));
   }
 
   #resetWorker(): void {
@@ -137,10 +172,18 @@ export class VisualModelClient {
     }
 
     this.#clearPending();
-    if (message.type === "result") {
+    if (message.type === "result" && pending.kind === "scan") {
       pending.resolve(message.result);
+    } else if (message.type === "hotspot-result" && pending.kind === "hotspot") {
+      pending.resolve(message.result);
+    } else if (message.type === "error") {
+      pending.reject(
+        message.code === "cancelled"
+          ? new VisualModelCancelledError(message.message)
+          : new Error(message.message),
+      );
     } else {
-      pending.reject(new Error(message.message));
+      pending.reject(new Error("Unexpected response from the local visual AI worker."));
     }
   }
 
@@ -149,7 +192,11 @@ export class VisualModelClient {
       return Promise.reject(new VisualModelCancelledError());
     }
     if (this.#pending) {
-      this.cancel();
+      if (this.#pending.kind === "hotspot") {
+        this.#softCancelHotspot();
+      } else {
+        this.cancel();
+      }
     }
 
     let worker: WorkerLike;
@@ -177,6 +224,7 @@ export class VisualModelClient {
       };
 
       this.#pending = {
+        kind: "scan",
         requestId,
         onProgress: options.onProgress,
         resolve,
@@ -242,6 +290,78 @@ export class VisualModelClient {
     });
   }
 
+  /**
+   * Scores a 3×3 overlapping crop grid using the already-loaded ViT-384 ONNX
+   * session in the warm worker (zero extra downloads). Cancellable via
+   * AbortSignal without destroying the loaded ONNX runtime.
+   */
+  hotspotMap(blob: Blob, options: VisualHotspotOptions = {}): Promise<VisualHotspotResult> {
+    if (options.signal?.aborted) {
+      return Promise.reject(new VisualModelCancelledError("Spatial AI hotspot scan cancelled."));
+    }
+    if (this.#pending) {
+      if (this.#pending.kind === "hotspot") {
+        this.#softCancelHotspot();
+      } else {
+        this.cancel();
+      }
+    }
+
+    let worker: WorkerLike;
+    try {
+      worker = this.#getWorker();
+    } catch {
+      return Promise.reject(new Error("Your browser could not start the local visual AI worker."));
+    }
+
+    const requestId = this.#nextRequestId++;
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+    return new Promise<VisualHotspotResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.#pending?.requestId !== requestId) return;
+        this.#rejectPending(
+          new Error("The spatial AI hotspot map timed out. Try again or use a smaller image."),
+        );
+        this.#resetWorker();
+      }, timeoutMs);
+
+      const onAbort = () => {
+        if (this.#pending?.requestId !== requestId) return;
+        this.#softCancelHotspot();
+      };
+
+      this.#pending = {
+        kind: "hotspot",
+        requestId,
+        onProgress: options.onProgress,
+        resolve,
+        reject,
+        timer,
+        signal: options.signal,
+        onAbort,
+      };
+
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+
+      try {
+        const request: VisualWorkerRequest = {
+          type: "hotspot",
+          requestId,
+          blob,
+          ...(options.cropRect !== undefined ? { cropRect: { ...options.cropRect } } : {}),
+          ...(options.cropSource !== undefined ? { cropSource: options.cropSource } : {}),
+        };
+        worker.postMessage(request);
+      } catch {
+        this.#rejectPending(
+          new Error("Could not transfer the image to the local visual AI worker."),
+        );
+        this.#resetWorker();
+      }
+    });
+  }
+
   cancel(): void {
     this.#rejectPending(new VisualModelCancelledError());
     this.#resetWorker();
@@ -265,6 +385,19 @@ export function runVisualModelScan(
 ): Promise<VisualModelResult> {
   sharedClient ??= new VisualModelClient();
   return sharedClient.scan(blob, options);
+}
+
+/**
+ * Runs an opt-in 3×3 spatial AI hotspot map on the exact untouched image Blob,
+ * reusing the already-loaded ViT-384 ONNX session in the shared warm worker
+ * with zero extra model downloads.
+ */
+export function runVisualHotspotMap(
+  blob: Blob,
+  options: VisualHotspotOptions = {},
+): Promise<VisualHotspotResult> {
+  sharedClient ??= new VisualModelClient();
+  return sharedClient.hotspotMap(blob, options);
 }
 
 export function disposeVisualModelWorker(): void {

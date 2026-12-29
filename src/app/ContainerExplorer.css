@@ -1,0 +1,601 @@
+/* ==========================================================================
+   ContainerExplorer — Lazy Structural Container & Opt-In Strings Inspector
+   Uses Slop Check "Sunny" design tokens (light & dark themes in src/index.css)
+   CSP-safe: zero inline styles, zero 320px overflow, >=44px mobile touch targets
+   ========================================================================== */
+
+.container-explorer {
+  border-radius: var(--radius-md);
+  background: var(--bubble);
+  border: 1.5px solid var(--line-strong);
+  box-shadow: var(--shadow-soft);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.sunny-accordions > details.container-explorer {
+  margin-block: 10px;
+  border-bottom: 1.5px solid var(--line-strong);
+}
+
+details.container-explorer > summary.container-explorer-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-height: 44px;
+  padding: 12px 16px;
+  font-weight: 700;
+  font-size: 0.94rem;
+  color: var(--ink);
+  transition: background-color 0.14s ease;
+}
+
+details.container-explorer > summary.container-explorer-summary::-webkit-details-marker {
+  display: none;
+}
+
+details.container-explorer > summary.container-explorer-summary::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-top: -2px;
+  border-right: 1.8px solid currentColor;
+  border-bottom: 1.8px solid currentColor;
+  rotate: -45deg;
+  transition: rotate 0.15s ease;
+}
+
+details.container-explorer[open] > summary.container-explorer-summary::before {
+  rotate: 45deg;
+}
+
+details.container-explorer > summary.container-explorer-summary:hover {
+  background: var(--surface);
+  color: var(--coral);
+}
+
+.container-explorer-summary-label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.container-explorer-summary-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.container-explorer-body {
+  display: grid;
+  gap: 14px;
+  padding: 14px 16px 16px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+/* ---------- Overview Pills ---------- */
+.container-overview-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.container-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 0.75rem;
+  font-weight: 700;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  max-width: 100%;
+}
+
+.container-pill-caution {
+  background: var(--v-caution-bg);
+  color: var(--v-caution-fg);
+  border-color: var(--v-caution-bd);
+}
+
+.container-inline-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+/* ---------- Amber Trailing-Bytes Callout ---------- */
+.container-trailing-callout {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--v-caution-bg);
+  color: var(--v-caution-fg);
+  border: 1.5px solid var(--v-caution-bd);
+  border-left: 4px solid var(--v-caution-bar);
+  min-width: 0;
+}
+
+.container-trailing-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+}
+
+.container-trailing-icon {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  margin-top: 2px;
+  color: var(--v-caution-bar);
+}
+
+.container-trailing-title {
+  font-size: 0.86rem;
+  font-weight: 700;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.container-trailing-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding-left: 27px;
+  font-size: 0.8rem;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.container-trailing-meta code {
+  font-size: 0.78rem;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--paper) 65%, transparent);
+}
+
+/* ---------- Status & Notes ---------- */
+.container-status-note,
+.container-empty-note,
+.container-truncated-note {
+  font-size: 0.84rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.container-error-note {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--v-warn-bg);
+  color: var(--v-warn-fg);
+  border: 1px solid var(--v-warn-bd);
+  font-size: 0.84rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.container-notes-list {
+  margin: 0;
+  padding-left: 1.2rem;
+  display: grid;
+  gap: 4px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+/* ---------- Structural Segment Table ---------- */
+.container-table-wrap {
+  width: 100%;
+  min-width: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--paper);
+  overflow: hidden;
+}
+
+.container-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 0.83rem;
+}
+
+.container-table thead th {
+  text-align: left;
+  padding: 9px 11px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+
+.container-col-offset {
+  width: 6.8rem;
+}
+
+.container-col-type {
+  width: 28%;
+}
+
+.container-col-size {
+  width: 5.8rem;
+}
+
+.container-col-role {
+  width: auto;
+}
+
+.container-table tbody tr {
+  border-bottom: 1px solid var(--line);
+}
+
+.container-table tbody tr:last-child {
+  border-bottom: 0;
+}
+
+.container-table tbody tr[data-kind="credentials"] {
+  background: color-mix(in srgb, var(--v-ok-bg) 35%, var(--paper));
+}
+
+.container-table tbody th,
+.container-table tbody td {
+  padding: 8px 11px;
+  vertical-align: top;
+  text-align: left;
+  overflow-wrap: anywhere;
+  font-weight: 400;
+}
+
+.container-offset-code {
+  font-size: 0.76rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.container-type-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.container-depth-0 {
+  padding-left: 0;
+}
+
+.container-depth-1 {
+  padding-left: 10px;
+}
+
+.container-depth-2 {
+  padding-left: 20px;
+}
+
+.container-depth-3 {
+  padding-left: 28px;
+}
+
+.container-depth-glyph {
+  color: var(--muted);
+  font-size: 0.78rem;
+  flex: none;
+}
+
+.container-type-code {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--ink);
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.container-subtype-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-size: 0.7rem;
+  font-weight: 700;
+  background: var(--v-unk-bg);
+  color: var(--v-unk-fg);
+  border: 1px solid var(--v-unk-bd);
+}
+
+.container-subtype-badge[data-kind="credentials"] {
+  background: var(--v-ok-bg);
+  color: var(--v-ok-fg);
+  border-color: var(--v-ok-bd);
+}
+
+.container-subtype-badge[data-kind="metadata"] {
+  background: var(--v-ai-bg);
+  color: var(--v-ai-fg);
+  border-color: var(--v-ai-bd);
+}
+
+.container-size-value {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.container-cell-role {
+  color: var(--ink);
+  line-height: 1.4;
+}
+
+/* ---------- Opt-In Printable Strings Section ---------- */
+.container-strings-section {
+  display: grid;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.container-strings-head {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.container-strings-title {
+  font-family: var(--font-serif);
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.container-privacy-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 0.8rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.container-privacy-note .container-inline-icon {
+  margin-top: 2px;
+}
+
+.container-strings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.container-scan-btn {
+  min-height: 44px;
+  max-width: 100%;
+  white-space: normal;
+  text-align: center;
+  padding: 8px 16px;
+}
+
+.container-strings-results {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.container-strings-meta {
+  font-size: 0.79rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.container-strings-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.container-strings-input {
+  flex: 1 1 12rem;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 13px;
+  border-radius: 12px;
+  border: 1.5px solid var(--line-strong);
+  background: var(--paper);
+  color: var(--ink);
+  font: 400 0.88rem / 1.2 var(--font-sans);
+}
+
+.container-clear-btn {
+  min-height: 44px;
+  padding: 0 14px;
+  font-size: 0.84rem;
+}
+
+.container-strings-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+  max-height: 24rem;
+  overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
+}
+
+.container-string-item {
+  display: grid;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+
+.container-string-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.container-offset-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+}
+
+.container-encoding-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-size: 0.68rem;
+  font-weight: 700;
+  background: var(--v-unk-bg);
+  color: var(--v-unk-fg);
+  border: 1px solid var(--v-unk-bd);
+}
+
+.container-length-badge {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.container-string-pre {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.77rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.container-empty-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 0.84rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Mobile Stacked Table (320px zero overflow, >=44px touch targets) ---------- */
+@media (max-width: 40rem) {
+  details.container-explorer > summary.container-explorer-summary {
+    padding: 12px 13px;
+  }
+
+  .container-explorer-body {
+    padding: 12px 13px 14px;
+  }
+
+  .container-trailing-meta {
+    padding-left: 0;
+  }
+
+  .container-table-wrap {
+    border: 0;
+    background: transparent;
+  }
+
+  .container-table,
+  .container-table tbody {
+    display: grid;
+    gap: 8px;
+    width: 100%;
+  }
+
+  .container-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  .container-table tbody tr {
+    display: grid;
+    gap: 6px;
+    padding: 10px 11px;
+    border-radius: var(--radius-sm);
+    background: var(--paper);
+    border: 1px solid var(--line);
+  }
+
+  .container-table tbody tr:last-child {
+    border-bottom: 1px solid var(--line);
+  }
+
+  .container-table tbody th,
+  .container-table tbody td {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    width: 100%;
+    padding: 0;
+    text-align: left;
+  }
+
+  .container-table tbody td::before,
+  .container-table tbody th::before {
+    content: attr(data-label);
+    font-size: 0.69rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    min-width: 3.6rem;
+    flex: none;
+  }
+
+  .container-scan-btn {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  details.container-explorer > summary.container-explorer-summary,
+  details.container-explorer > summary.container-explorer-summary::before {
+    transition: none;
+  }
+}

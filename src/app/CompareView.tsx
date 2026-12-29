@@ -8,6 +8,13 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
+  classifyPerceptualSimilarity,
+  computePerceptualHashesFromUrl,
+  hammingDistanceHex,
+  type PerceptualHashes,
+  type PerceptualSimilarityClassification,
+} from "../analysis/perceptualHash";
+import {
   generatePixelDiff,
   PIXEL_DIFF_SENSITIVITIES,
   summarizePixelDiff,
@@ -155,6 +162,16 @@ type DiffState = {
   errorMessage: string | null;
 };
 
+type PerceptualCompareState = {
+  key: string;
+  phase: "idle" | "ready" | "unavailable";
+  hashA: PerceptualHashes | null;
+  hashB: PerceptualHashes | null;
+  pHashDist: number | null;
+  dHashDist: number | null;
+  classification: PerceptualSimilarityClassification | null;
+};
+
 export function CompareView({ a, b, allItems, onPick, onSwap, layerSummaries }: CompareViewProps) {
   const sliderId = useId();
   const [visualMode, setVisualMode] = useState<CompareVisualMode>("side-by-side");
@@ -173,8 +190,18 @@ export function CompareView({ a, b, allItems, onPick, onSwap, layerSummaries }: 
     diffUrl: null,
     errorMessage: null,
   });
+  const [perceptualState, setPerceptualState] = useState<PerceptualCompareState>({
+    key: "",
+    phase: "idle",
+    hashA: null,
+    hashB: null,
+    pHashDist: null,
+    dHashDist: null,
+    classification: null,
+  });
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const hashCacheRef = useRef<Map<string, PerceptualHashes>>(new Map());
 
   const comparison = useMemo(
     () => buildComparison(a, b, { layerSummaries }),
@@ -279,6 +306,85 @@ export function CompareView({ a, b, allItems, onPick, onSwap, layerSummaries }: 
     },
     [showLoupe, bothHavePreviews],
   );
+
+  const perceptualRequestKey =
+    a.previewUrl && b.previewUrl ? `${a.id}|${a.previewUrl}|${b.id}|${b.previewUrl}` : "";
+
+  useEffect(() => {
+    if (!a.previewUrl || !b.previewUrl || !perceptualRequestKey) {
+      return;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+    const urlA = a.previewUrl;
+    const urlB = b.previewUrl;
+    const cache = hashCacheRef.current;
+
+    const getOrCompute = async (url: string): Promise<PerceptualHashes | null> => {
+      const cached = cache.get(url);
+      if (cached) return cached;
+      const computed = await computePerceptualHashesFromUrl(url, { signal: controller.signal });
+      if (computed) {
+        if (cache.size >= 32) {
+          const firstKey = cache.keys().next().value;
+          if (firstKey !== undefined) cache.delete(firstKey);
+        }
+        cache.set(url, computed);
+      }
+      return computed;
+    };
+
+    void Promise.all([getOrCompute(urlA), getOrCompute(urlB)]).then(([resA, resB]) => {
+      if (!active || controller.signal.aborted) return;
+      if (!resA || !resB) {
+        setPerceptualState({
+          key: perceptualRequestKey,
+          phase: "unavailable",
+          hashA: null,
+          hashB: null,
+          pHashDist: null,
+          dHashDist: null,
+          classification: null,
+        });
+        return;
+      }
+      const pHashDist = hammingDistanceHex(resA.pHash, resB.pHash);
+      const dHashDist = hammingDistanceHex(resA.dHash, resB.dHash);
+      const classification = classifyPerceptualSimilarity(pHashDist, dHashDist);
+      setPerceptualState({
+        key: perceptualRequestKey,
+        phase: "ready",
+        hashA: resA,
+        hashB: resB,
+        pHashDist,
+        dHashDist,
+        classification,
+      });
+    });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [a.previewUrl, b.previewUrl, perceptualRequestKey]);
+
+  const activePerceptual =
+    perceptualRequestKey && perceptualState.key === perceptualRequestKey
+      ? perceptualState
+      : {
+          key: perceptualRequestKey,
+          phase: (perceptualRequestKey ? "running" : "idle") as
+            | "idle"
+            | "running"
+            | "ready"
+            | "unavailable",
+          hashA: null,
+          hashB: null,
+          pHashDist: null,
+          dHashDist: null,
+          classification: null,
+        };
 
   const diffRequestKey = `${a.id}|${a.previewUrl ?? ""}|${b.id}|${b.previewUrl ?? ""}|${sensitivity}|${diffNonce}`;
 
@@ -735,6 +841,51 @@ export function CompareView({ a, b, allItems, onPick, onSwap, layerSummaries }: 
             onLockedChange={setLoupeLocked}
             onClose={() => setShowLoupe(false)}
           />
+        </div>
+      ) : null}
+
+      {bothHavePreviews && activePerceptual.phase === "running" ? (
+        <div className="compare-phash-banner" data-band="loading" role="status" aria-live="polite">
+          <span className="compare-phash-eyebrow">Visual similarity (pHash)</span>
+          <span className="compare-phash-loading">Computing perceptual hashes locally…</span>
+        </div>
+      ) : activePerceptual.phase === "ready" &&
+        activePerceptual.classification &&
+        activePerceptual.hashA &&
+        activePerceptual.hashB &&
+        activePerceptual.pHashDist !== null &&
+        activePerceptual.dHashDist !== null ? (
+        <div
+          className="compare-phash-banner"
+          data-band={activePerceptual.classification.band}
+          role="region"
+          aria-label="Visual similarity (pHash)"
+        >
+          <div className="compare-phash-head">
+            <div className="compare-phash-title-group">
+              <span className="compare-phash-eyebrow">Visual similarity (pHash)</span>
+              <strong className="compare-phash-band">
+                {activePerceptual.classification.label}
+              </strong>
+            </div>
+            <div className="compare-phash-chips">
+              <span className="compare-phash-dist-chip">
+                {activePerceptual.pHashDist} / 64 bits different
+              </span>
+              <span className="compare-phash-sub-chip">
+                dHash: {activePerceptual.dHashDist} / 64
+              </span>
+            </div>
+          </div>
+          <p className="compare-phash-detail">{activePerceptual.classification.detail}</p>
+          <div className="compare-phash-codes">
+            <span>
+              A: <kbd>{activePerceptual.hashA.pHash}</kbd>
+            </span>
+            <span>
+              B: <kbd>{activePerceptual.hashB.pHash}</kbd>
+            </span>
+          </div>
         </div>
       ) : null}
 

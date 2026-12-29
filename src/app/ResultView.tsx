@@ -7,6 +7,7 @@ import type { RemoteCapabilities } from "../../shared/remote";
 import type { CredentialValidation, Detection, Finding, FindingScope } from "../domain/analysis";
 import { deriveCredentialChecks } from "../domain/credentialChecks";
 import { deriveEvidenceGuide } from "../domain/evidenceGuide";
+import { deriveGeneratorAttribution } from "../domain/generatorAttribution";
 import {
   deriveHeadline,
   getHeadlineVerdictTone,
@@ -31,10 +32,14 @@ import { fuseDetectionSignals, type FusionLayerId } from "../domain/signalFusion
 import { formatTechnicalDetails } from "../domain/technicalDetails";
 import { ActionCards } from "./ActionCards";
 import { AiSpotterChecklist } from "./AiSpotterChecklist";
+import { CameraStoryCard } from "./CameraStoryCard";
+import { ContainerExplorer } from "./ContainerExplorer";
 import { CredentialChecks } from "./CredentialChecks";
+import { EmbeddedThumbnailCard } from "./EmbeddedThumbnailCard";
 import { EmptyDiagnostic } from "./EmptyDiagnostic";
 import { ForensicLab } from "./ForensicLab";
 import { ForensicLedger, toForensicSummaryView } from "./ForensicLedger";
+import { GeneratorAttributionCard } from "./GeneratorAttributionCard";
 import { ImageFingerprint } from "./ImageFingerprint";
 import { ImageJourney } from "./ImageJourney";
 import { ImagePreview } from "./ImagePreview";
@@ -498,6 +503,25 @@ export function ResultView({
   );
   const history = useMemo(() => (local?.c2pa ? deriveRecordedHistory(local.c2pa) : null), [local]);
   const forensicView = useMemo(() => toForensicSummaryView(local?.forensics), [local?.forensics]);
+  const generatorAttribution = useMemo(
+    () =>
+      deriveGeneratorAttribution({
+        c2pa: local?.c2pa,
+        watermarks: local?.watermarks,
+        metadata: local?.metadata,
+        forensics: local?.forensics,
+        remoteFindings: state.remote.findings,
+        visualResult: visualController.result,
+      }),
+    [
+      local?.c2pa,
+      local?.watermarks,
+      local?.metadata,
+      local?.forensics,
+      state.remote.findings,
+      visualController.result,
+    ],
+  );
   const evidence = useMemo(
     () =>
       local
@@ -1547,6 +1571,18 @@ export function ResultView({
               />
             ) : null}
 
+            <GeneratorAttributionCard attribution={generatorAttribution} compact />
+
+            {!checking && local?.forensics?.camera ? (
+              <CameraStoryCard
+                forensics={local.forensics}
+                metadata={local?.metadata}
+                c2pa={local?.c2pa}
+                compact
+                onOpenPrivacy={() => selectTab("privacy")}
+              />
+            ) : null}
+
             {overviewActionCards.length > 0 ? (
               <ActionCards
                 cards={overviewActionCards}
@@ -1684,7 +1720,7 @@ export function ResultView({
                 className="tech-jump-pill"
                 onClick={() => scrollToElement(reportsAnchorRef.current)}
               >
-                JSON &amp; Raw
+                Structure &amp; Raw
               </button>
             </nav>
 
@@ -1730,6 +1766,8 @@ export function ResultView({
                 />
               </div>
             ) : null}
+
+            <GeneratorAttributionCard attribution={generatorAttribution} />
 
             {evidence ? (
               <section className="evidence-section" aria-labelledby="evidence-heading">
@@ -1901,6 +1939,7 @@ export function ResultView({
                       <ImageFingerprint
                         hash={state.hashSha256}
                         unavailable={state.hashError !== null}
+                        blob={state.bytes}
                       />
                     </dd>
                   </div>
@@ -1908,7 +1947,15 @@ export function ResultView({
               </section>
             ) : null}
 
-            <div ref={metadataAnchorRef} className="detection-layer-anchor">
+            <div ref={metadataAnchorRef} className="detection-layer-anchor workbench-section-stack">
+              {!checking && local?.forensics?.camera ? (
+                <CameraStoryCard
+                  forensics={local.forensics}
+                  metadata={local?.metadata}
+                  c2pa={local?.c2pa}
+                  onOpenPrivacy={() => selectTab("privacy")}
+                />
+              ) : null}
               {!checking && (local?.c2pa || local?.forensics || local?.metadata) ? (
                 <ImageJourney
                   c2pa={local?.c2pa}
@@ -1926,11 +1973,19 @@ export function ResultView({
               />
             ) : null}
 
+            {!checking && state.bytes && local?.forensics?.hasEmbeddedThumbnail ? (
+              <EmbeddedThumbnailCard
+                blob={state.bytes}
+                hasEmbeddedThumbnail={local.forensics.hasEmbeddedThumbnail}
+              />
+            ) : null}
+
             {remoteCheckSection}
 
             <div ref={reportsAnchorRef} className="sunny-accordions detection-layer-anchor">
               {local?.c2pa?.manifestPresent ? <CredentialChecks report={local.c2pa} /> : null}
               {history ? <RecordedHistory history={history} /> : null}
+              {!checking && state.bytes ? <ContainerExplorer blob={state.bytes} /> : null}
               {local || localCheck?.status !== "completed" ? (
                 <details className="technical-details">
                   <summary>Technical details</summary>
