@@ -2551,79 +2551,81 @@ export function renderResultView(container, ctx, item) {
       : null;
 
     labelSheet.append(
-      h(
-        "div",
-        { class: "pf-lbl-head" },
-        h("h2", { class: "pf-lbl-h" }, "Image Facts"),
-        h("div", { class: "pf-density", role: "group", "aria-label": "Label detail" }, plainBtn, fullBtn),
-      ),
-      h(
-        "div",
-        { class: "pf-lbl-serving" },
-        h("b", {}, "Serving"),
-        " ",
-        h("span", { class: "source-label" }, sourceKindLabel(item.sourceKind)),
-        ` · ${fileTypeLabel(info)} · ${formatDimensions(info.width, info.height)} · ${formatBytes(info.bytes || item.bytes.length)}`,
-      ),
-      h("div", { class: "pf-rule-xl", "aria-hidden": "true" }),
-      h(
-        "div",
-        { class: "pf-answer" },
+      ...[
         h(
           "div",
-          { class: "speech-meta pf-answer-k" },
-          h("i", { class: "pf-tone-sq", "aria-hidden": "true" }),
-          h("span", { class: "pf-answer-kicker" }, "The answer"),
-          h(
-            "span",
-            { class: "verdict-pill", dataset: { kind: meta.kindKebab, tone: meta.tone } },
-            pillIcon,
-            h("span", {}, meta.pillLabel),
-          ),
+          { class: "pf-lbl-head" },
+          h("h2", { class: "pf-lbl-h" }, "Image Facts"),
+          h("div", { class: "pf-density", role: "group", "aria-label": "Label detail" }, plainBtn, fullBtn),
         ),
-        h("h3", {}, h("mark", {}, meta.title)),
-        h("p", { class: "speech-answer" }, meta.detail),
-      ),
-      h("div", { class: "pf-rule-m", "aria-hidden": "true" }),
-      h(
-        "div",
-        {
-          class: "evidence-guide evidence-guide-inline pf-todo",
-          "aria-label": "Understanding this result",
-          dataset: { strength: meta.strength },
-        },
-        h("span", { class: "evidence-strength visually-hidden" }, meta.pillLabel),
-        h("b", {}, "Do this"),
-        h("p", { class: "evidence-next" }, meta.nextStep),
-      ),
-      renderForensicLedger(report),
-      smartCtaBlock,
-      h("div", { class: "pf-rule-xl", "aria-hidden": "true" }),
-      h(
-        "section",
-        {
-          class: "signal-breakdown signal-breakdown-nutrition",
-          "aria-label": "4-layer check overview",
-          dataset: { tier: String(report.signal_fusion?.tier || "").toLowerCase(), mode: "simple" },
-        },
-        h("div", { class: "pf-tbl-head" }, h("span", {}, "Checked on this device"), h("span", {}, "Strength*")),
-        h("ul", { class: "signal-simple-list pf-facts-list", role: "list" }, layerItems),
-        extraRows,
-        fullBlock,
-        afterListHost,
         h(
-          "aside",
-          { class: "signal-trust-ladder pf-foot", "aria-label": "How much to trust each check" },
-          h(
-            "p",
-            { class: "pf-foot-lead" },
-            "* ",
-            h("b", {}, "Strength is a kind of evidence, not a probability."),
-            " Proof = a signed record we could verify. Record = signed, but the signer isn't trusted. Clue = easy to fake, or a model's guess.",
-          ),
-          h("p", { class: "caveat" }, NEGATIVE_CAVEAT),
+          "div",
+          { class: "pf-lbl-serving" },
+          h("b", {}, "Serving"),
+          " ",
+          h("span", { class: "source-label" }, sourceKindLabel(item.sourceKind)),
+          ` · ${fileTypeLabel(info)} · ${formatDimensions(info.width, info.height)} · ${formatBytes(info.bytes || item.bytes.length)}`,
         ),
-      ),
+        h("div", { class: "pf-rule-xl", "aria-hidden": "true" }),
+        h(
+          "div",
+          { class: "pf-answer" },
+          h(
+            "div",
+            { class: "speech-meta pf-answer-k" },
+            h("i", { class: "pf-tone-sq", "aria-hidden": "true" }),
+            h("span", { class: "pf-answer-kicker" }, "The answer"),
+            h(
+              "span",
+              { class: "verdict-pill", dataset: { kind: meta.kindKebab, tone: meta.tone } },
+              pillIcon,
+              h("span", {}, meta.pillLabel),
+            ),
+          ),
+          h("h3", {}, h("mark", {}, meta.title)),
+          h("p", { class: "speech-answer" }, meta.detail),
+        ),
+        h("div", { class: "pf-rule-m", "aria-hidden": "true" }),
+        h(
+          "div",
+          {
+            class: "evidence-guide evidence-guide-inline pf-todo",
+            "aria-label": "Understanding this result",
+            dataset: { strength: meta.strength },
+          },
+          h("span", { class: "evidence-strength visually-hidden" }, meta.pillLabel),
+          h("b", {}, "Do this"),
+          h("p", { class: "evidence-next" }, meta.nextStep),
+        ),
+        renderForensicLedger(report),
+        smartCtaBlock,
+        h("div", { class: "pf-rule-xl", "aria-hidden": "true" }),
+        h(
+          "section",
+          {
+            class: "signal-breakdown signal-breakdown-nutrition",
+            "aria-label": "4-layer check overview",
+            dataset: { tier: String(report.signal_fusion?.tier || "").toLowerCase(), mode: "simple" },
+          },
+          h("div", { class: "pf-tbl-head" }, h("span", {}, "Checked on this device"), h("span", {}, "Strength*")),
+          h("ul", { class: "signal-simple-list pf-facts-list", role: "list" }, layerItems),
+          extraRows,
+          fullBlock,
+          afterListHost,
+          h(
+            "aside",
+            { class: "signal-trust-ladder pf-foot", "aria-label": "How much to trust each check" },
+            h(
+              "p",
+              { class: "pf-foot-lead" },
+              "* ",
+              h("b", {}, "Strength is a kind of evidence, not a probability."),
+              " Proof = a signed record we could verify. Record = signed, but the signer isn't trusted. Clue = easy to fake, or a model's guess.",
+            ),
+            h("p", { class: "caveat" }, NEGATIVE_CAVEAT),
+          ),
+        ),
+      ].filter(Boolean),
     );
 
     if (showCompactVisual) {
@@ -2917,7 +2919,7 @@ export function renderResultView(container, ctx, item) {
       ].filter(Boolean),
     );
     fingerprintAnchor.append(renderFingerprintCard(report));
-    metadataAnchor.append(renderCameraStory(report), renderMetadataCard(item));
+    metadataAnchor.append(...[renderCameraStory(report), renderMetadataCard(item)].filter(Boolean));
     rawAnchor.append(renderContainerAndExportsCard(ctx, item));
 
     const layout = h(

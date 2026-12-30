@@ -79,8 +79,8 @@ export function renderSpotterChecklist(container, scanId, { defaultOpen = true }
       h(
         "span",
         { class: "spotter-toggle-meta" },
-        count > 0 ? h("span", { class: "spotter-count" }, `${count} spotted`) : null,
-        h("span", { class: "spotter-chevron", "aria-hidden": "true" }, open ? "Hide" : "Show"),
+        count > 0 ? h("span", { class: "spotter-count spotter-count-pill" }, `${count} spotted`) : null,
+        h("span", { class: "spotter-chevron", "aria-hidden": "true" }),
       ),
     );
     root.appendChild(toggleBtn);
@@ -94,12 +94,13 @@ export function renderSpotterChecklist(container, scanId, { defaultOpen = true }
         const isChecked = checked.has(item.id);
         return h(
           "li",
-          { class: "spotter-item", dataset: { checked: isChecked ? "true" : "false" } },
+          { class: "spotter-list-item" },
           h(
             "label",
-            { class: "spotter-label" },
+            { class: "spotter-item", dataset: { checked: isChecked ? "true" : "false" } },
             h("input", {
               type: "checkbox",
+              class: "spotter-checkbox",
               checked: isChecked,
               onChange: () => {
                 if (checked.has(item.id)) checked.delete(item.id);
@@ -109,9 +110,9 @@ export function renderSpotterChecklist(container, scanId, { defaultOpen = true }
             }),
             h(
               "span",
-              { class: "spotter-text" },
-              h("strong", {}, item.title),
-              h("span", {}, item.hint),
+              { class: "spotter-item-text" },
+              h("span", { class: "spotter-item-title" }, item.title),
+              h("span", { class: "spotter-item-hint" }, item.hint),
             ),
           ),
         );
@@ -121,7 +122,7 @@ export function renderSpotterChecklist(container, scanId, { defaultOpen = true }
     root.appendChild(
       h(
         "div",
-        { class: "spotter-body" },
+        { class: "spotter-panel" },
         list,
         h(
           "div",

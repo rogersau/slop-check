@@ -548,12 +548,58 @@ async function run() {
       const cardCount = await page.locator(".forensic-map-card").count();
       assert.ok(cardCount >= 20, `Expected >= 20 map cards, got ${cardCount}`);
 
-      // Select SRM Noise map and confirm stage label updates
+      // Select SRM Noise map and confirm stage label updates, split curtain clips right half, and no broken images/giant SVGs
       await page.locator('.forensic-map-card[data-map-id="noise"]').click();
       assert.equal(
         (await page.locator(".forensic-stage-map-label").textContent() || "").trim(),
         "SRM Noise (3×3)",
       );
+      await page.locator("#split-curtain").evaluate((el) => {
+        el.value = "30";
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      const stageCheck = await page.evaluate(() => {
+        const st = document.getElementById("forensic-stage");
+        const mapImg = st?.querySelector(".forensic-stage-map");
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        const nullTexts = [];
+        let node;
+        while ((node = walker.nextNode())) {
+          const t = node.textContent.trim();
+          if (t === "null" || t === "undefined") nullTexts.push(t);
+        }
+        const giantIcons = Array.from(document.querySelectorAll("svg.icon")).filter((s) => {
+          const r = s.getBoundingClientRect();
+          return r.width > 64 || r.height > 64;
+        }).length;
+        const brokenVisibleImgs = Array.from(document.querySelectorAll("img")).filter(
+          (i) => !i.hidden && getComputedStyle(i).display !== "none" && (!i.complete || i.naturalWidth === 0),
+        ).length;
+        return {
+          mode: st?.dataset.stageMode,
+          mapClip: mapImg ? getComputedStyle(mapImg).clipPath : "",
+          nullTexts: nullTexts.length,
+          giantIcons,
+          brokenVisibleImgs,
+        };
+      });
+      assert.equal(stageCheck.mode, "split");
+      assert.equal(stageCheck.mapClip, "inset(0px 0px 0px 30%)");
+      assert.equal(stageCheck.nullTexts, 0, "Unexpected literal null/undefined text in DOM");
+      assert.equal(stageCheck.giantIcons, 0, "Unconstrained SVG icon exceeded 64px");
+      assert.equal(stageCheck.brokenVisibleImgs, 0, "Visible broken <img> found");
+
+      // Non-spatial 2D FFT spectrum switches to standalone mode without split overlay
+      await page.locator('.forensic-map-card[data-map-id="fft"]').click();
+      const fftCheck = await page.evaluate(() => ({
+        mode: document.getElementById("forensic-stage")?.dataset.stageMode,
+        origHidden: Boolean(document.querySelector(".forensic-stage-original")?.hidden),
+        sliderDisabled: Boolean(document.getElementById("split-curtain")?.disabled),
+      }));
+      assert.equal(fftCheck.mode, "standalone");
+      assert.equal(fftCheck.origHidden, true);
+      assert.equal(fftCheck.sliderDisabled, true);
+      await page.locator('.forensic-map-card[data-map-id="ela"]').click();
 
       // Verify histogram canvas rendered non-uniform pixels
       const histStats = await page.evaluate(() => {

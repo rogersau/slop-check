@@ -369,19 +369,66 @@ export function mountForensics(container, item, ctx) {
   const statusEl = h("p", { class: "inline-status", role: "status", "aria-live": "polite" }, "Preparing forensic visual maps…");
   const galleryGrid = h("div", { class: "forensic-map-grid" });
   const mapCountEl = h("span", { class: "small muted" }, "");
-  const stageMapImg = h("img", { class: "forensic-stage-img forensic-stage-map", alt: "Active forensic map" });
-  const stageOrigImg = h("img", { class: "forensic-stage-img forensic-stage-original", alt: "Original image", src: item.previewUrl || "" });
+  const stageMapImg = h("img", { class: "forensic-stage-img forensic-stage-map", alt: "Active forensic map", draggable: "false" });
+  const stageOrigImg = h("img", { class: "forensic-stage-img forensic-stage-original", alt: "Original image", src: item.previewUrl || "", draggable: "false" });
   const splitValue = h("span", { class: "mono" }, "50%");
   const stageLabel = h("span", { class: "forensic-stage-map-label" }, "ELA");
+  const stageOrigTag = h("span", { class: "forensic-stage-tag forensic-stage-tag-left" }, "Original");
+  const stageMapTag = h("span", { class: "forensic-stage-tag forensic-stage-tag-right" }, stageLabel);
+  const stageSplitLine = h(
+    "span",
+    { class: "forensic-split-line", "aria-hidden": "true" },
+    h("span", { class: "forensic-split-grip" }, "⇔"),
+  );
   const stageWrap = h(
     "div",
-    { class: "forensic-stage", id: "forensic-stage" },
+    { class: "forensic-stage", id: "forensic-stage", dataset: { stageMode: "split" } },
     stageOrigImg,
     stageMapImg,
-    h("span", { class: "forensic-stage-tag forensic-stage-tag-left" }, "Original"),
-    h("span", { class: "forensic-stage-tag forensic-stage-tag-right" }, stageLabel),
+    stageSplitLine,
+    stageOrigTag,
+    stageMapTag,
   );
+  let splitPct = 50;
   stageWrap.style.setProperty("--split", "50%");
+
+  function setSplitPct(v) {
+    splitPct = clamp(Math.round(Number(v)), 0, 100);
+    splitSlider.value = String(splitPct);
+    if (stageWrap.dataset.stageMode === "split") {
+      splitValue.textContent = `${splitPct}%`;
+    }
+    stageWrap.style.setProperty("--split", `${splitPct}%`);
+  }
+
+  let stageDragging = false;
+  function updateSplitFromPointer(event) {
+    if (stageWrap.dataset.stageMode !== "split") return;
+    const rect = stageWrap.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    setSplitPct(((event.clientX - rect.left) / rect.width) * 100);
+  }
+  stageWrap.addEventListener("pointerdown", (event) => {
+    if (stageWrap.dataset.stageMode !== "split") return;
+    if (event.button !== undefined && event.button !== 0) return;
+    stageDragging = true;
+    stageWrap.classList.add("is-dragging");
+    try {
+      stageWrap.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events without pointer capture.
+    }
+    updateSplitFromPointer(event);
+  });
+  stageWrap.addEventListener("pointermove", (event) => {
+    if (stageDragging) updateSplitFromPointer(event);
+  });
+  const endStageDrag = () => {
+    stageDragging = false;
+    stageWrap.classList.remove("is-dragging");
+  };
+  stageWrap.addEventListener("pointerup", endStageDrag);
+  stageWrap.addEventListener("pointercancel", endStageDrag);
 
   const splitSlider = h("input", {
     id: "split-curtain",
@@ -391,12 +438,37 @@ export function mountForensics(container, item, ctx) {
     step: "1",
     value: "50",
     "aria-label": "Split curtain between original image and active forensic map",
-    onInput: (event) => {
-      const v = clamp(Number(event.target.value), 0, 100);
-      splitValue.textContent = `${v}%`;
-      stageWrap.style.setProperty("--split", `${v}%`);
-    },
+    onInput: (event) => setSplitPct(event.target.value),
   });
+  const splitPresetButtons = [
+    [0, "Map 100%"],
+    [50, "50 / 50"],
+    [100, "Original"],
+  ].map(([pctVal, label]) =>
+    h(
+      "button",
+      {
+        type: "button",
+        class: "forensic-sub-btn forensic-sub-btn-text",
+        onClick: () => setSplitPct(pctVal),
+      },
+      label,
+    ),
+  );
+
+  function syncStageMode(mode, isFft = false) {
+    stageWrap.dataset.stageMode = mode;
+    stageMapImg.classList.toggle("forensic-stage-fft", Boolean(isFft));
+    const isSplit = mode === "split";
+    stageOrigImg.hidden = mode === "standalone";
+    stageMapImg.hidden = mode === "original";
+    stageOrigTag.hidden = mode === "standalone";
+    stageMapTag.hidden = mode === "original";
+    stageSplitLine.hidden = !isSplit;
+    splitSlider.disabled = !isSplit;
+    for (const btn of splitPresetButtons) btn.disabled = !isSplit;
+    splitValue.textContent = isSplit ? `${splitPct}%` : mode === "standalone" ? "Standalone" : "Original";
+  }
 
   const elaValue = h("span", { id: "ela-quality-value", class: "mono" }, String(elaQuality));
   const elaStatus = h("span", { class: "small muted", id: "ela-live-status" }, "Live ELA preview");
@@ -469,6 +541,7 @@ export function mountForensics(container, item, ctx) {
     class: "forensic-live-preview",
     id: "level-sweep-preview",
     alt: "Live level sweep preview",
+    hidden: true,
   });
   const levelPresetBar = h(
     "div",
@@ -588,6 +661,7 @@ export function mountForensics(container, item, ctx) {
       { class: "forensic-control-row" },
       h("label", { for: "split-curtain", class: "control-label" }, "Split curtain", splitValue),
       splitSlider,
+      h("div", { class: "forensic-sub-group", role: "group", "aria-label": "Split curtain presets" }, ...splitPresetButtons),
     ),
     h(
       "div",
@@ -852,10 +926,12 @@ export function mountForensics(container, item, ctx) {
       if (destroyed) return;
       levelLiveUrl = setBlobUrl(levelLiveUrl, png, (url) => {
         levelPreview.src = url;
+        levelPreview.hidden = false;
         if (options.activateStage || activeMapId === "level-sweep-live") {
           activeMapId = "level-sweep-live";
           stageMapImg.src = url;
           stageLabel.textContent = `Level Sweep ${lo}%–${hi}% (L ${lumaLo}–${lumaHi})`;
+          syncStageMode("split", false);
           for (const btn of galleryGrid.querySelectorAll(".forensic-map-card")) {
             btn.setAttribute("aria-pressed", "false");
           }
@@ -983,12 +1059,16 @@ export function mountForensics(container, item, ctx) {
     }
   }
 
+  const NON_SPATIAL_MAPS = new Set(["fft", "exif_thumb"]);
+
   function setActiveMap(id) {
     if (!mapState.has(id)) return;
     activeMapId = id;
     const entry = mapState.get(id);
     stageMapImg.src = entry.dataUrl || "";
     stageLabel.textContent = entry.label;
+    const isStandalone = NON_SPATIAL_MAPS.has(id);
+    syncStageMode(isStandalone ? "standalone" : "split", id === "fft");
     for (const btn of galleryGrid.querySelectorAll(".forensic-map-card")) {
       btn.setAttribute("aria-pressed", btn.dataset.mapId === id ? "true" : "false");
     }
@@ -1011,8 +1091,8 @@ export function mountForensics(container, item, ctx) {
         "aria-pressed": "false",
         onClick: () => {
           activeMapId = "original";
-          stageMapImg.src = "";
           stageLabel.textContent = "Original";
+          syncStageMode("original", false);
           for (const btn of galleryGrid.querySelectorAll(".forensic-map-card")) {
             btn.setAttribute("aria-pressed", btn === originalCard ? "true" : "false");
           }
@@ -1025,7 +1105,7 @@ export function mountForensics(container, item, ctx) {
     galleryGrid.appendChild(originalCard);
     for (const entry of mapState.values()) {
       const thumb = entry.dataUrl
-        ? h("img", { src: entry.dataUrl, alt: "", loading: "lazy", decoding: "async" })
+        ? h("img", { src: entry.dataUrl, alt: "", decoding: "async" })
         : h("span", { class: "forensic-map-missing" }, entry.missingText || "Not available for this file.");
       const cardDataset = { mapId: entry.id };
       if (Number.isInteger(entry.bitIndex)) {
@@ -1057,6 +1137,14 @@ export function mountForensics(container, item, ctx) {
     usedBrowserRgbaFallback = Boolean(bundle._browserDecodedAvif);
     if (!width && bundle.width) width = bundle.width;
     if (!height && bundle.height) height = bundle.height;
+    if (width > 0 && height > 0) {
+      const ar = clamp(width / height, 0.55, 2.4);
+      stageWrap.style.setProperty("--stage-ar", ar.toFixed(4));
+    }
+    if (bundle.level_midtones && bundle.level_midtones.data_url && !levelLiveUrl) {
+      levelPreview.src = bundle.level_midtones.data_url;
+      levelPreview.hidden = false;
+    }
     if (bundle.ela_quality) {
       elaQuality = clamp(bundle.ela_quality, 45, 98);
       elaSlider.value = String(elaQuality);

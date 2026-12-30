@@ -250,6 +250,9 @@ export function renderCompareView(container, ctx) {
   );
 
   function renderControls() {
+    for (const btn of modeButtons) {
+      btn.setAttribute("aria-pressed", btn.dataset.compareMode === mode ? "true" : "false");
+    }
     clear(headerSlot);
     headerSlot.appendChild(
       h(
@@ -325,7 +328,7 @@ export function renderCompareView(container, ctx) {
         : null,
       h("span", { class: "compare-split-tag compare-split-tag-a" }, "A"),
       h("span", { class: "compare-split-tag compare-split-tag-b" }, "B"),
-      h("span", { class: "compare-split-line", "aria-hidden": "true" }),
+      h("span", { class: "compare-split-line", "aria-hidden": "true" }, h("span", { class: "compare-split-grip" }, "⇔")),
     );
     stage.style.setProperty("--split", "50%");
     const valueEl = h("span", { class: "mono" }, "50%");

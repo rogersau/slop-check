@@ -63,7 +63,7 @@ function openDialog(options) {
   if (typeof dialog.showModal === "function") dialog.showModal();
   else dialog.setAttribute("open", "");
   setTimeout(() => closeBtn.focus(), 0);
-  return { dialog, body, head, close, setBody: (...nodes) => { clear(body); body.append(...nodes); } };
+  return { dialog, body, head, close, setBody: (...nodes) => { clear(body); body.append(...nodes.filter(Boolean)); } };
 }
 
 export function closeActiveDialog() {
@@ -108,7 +108,7 @@ function fitCanvasSize(width, height) {
   return { cw, ch };
 }
 
-function makeHandle(label, className, onKeyDown) {
+function makeHandle(label, badgeText, className, onKeyDown) {
   return h(
     "button",
     {
@@ -119,7 +119,7 @@ function makeHandle(label, className, onKeyDown) {
       tabindex: "0",
       onKeyDown,
     },
-    h("span", { "aria-hidden": "true" }, label.slice(0, 2).toUpperCase()),
+    h("span", { "aria-hidden": "true" }, badgeText),
   );
 }
 
@@ -274,7 +274,15 @@ export function openPosterDrawer(ctx, item) {
   stage = h("div", { class: "drawer-stage", id: "poster-stage" }, canvas);
 
   for (const corner of corners) {
-    const handle = makeHandle(`${corner === "tl" ? "Top-left" : corner === "tr" ? "Top-right" : corner === "br" ? "Bottom-right" : "Bottom-left"} poster corner (arrow keys nudge)`, `quad-handle handle-${corner}`, (event) => {
+    const cornerLabel =
+      corner === "tl"
+        ? "Top-left"
+        : corner === "tr"
+          ? "Top-right"
+          : corner === "br"
+            ? "Bottom-right"
+            : "Bottom-left";
+    const handle = makeHandle(`${cornerLabel} poster corner (arrow keys nudge)`, corner.toUpperCase(), `quad-handle handle-${corner}`, (event) => {
       const step = event.shiftKey ? 0.05 : 0.01;
       let dx = 0;
       let dy = 0;
@@ -628,7 +636,7 @@ export function openScreenshotDrawer(ctx, item) {
 
   for (const edge of edges) {
     const label = `${edge[0].toUpperCase()}${edge.slice(1)} crop edge (arrow keys nudge)`;
-    const handle = makeHandle(label, `crop-handle crop-handle-${edge}`, (event) => {
+    const handle = makeHandle(label, edge[0].toUpperCase(), `crop-handle crop-handle-${edge}`, (event) => {
       const step = event.shiftKey ? 0.05 : 0.01;
       let dx = 0;
       let dy = 0;

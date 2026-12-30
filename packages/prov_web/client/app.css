@@ -15277,18 +15277,26 @@ table.meta-table th, table.meta-table td,
 
 .forensic-stage {
   --split: 50%;
+  --stage-ar: 1.5;
   position: relative;
   width: 100%;
-  height: min(58vh, 520px);
-  min-height: 240px;
-  background:
-    linear-gradient(45deg, var(--checker-a) 25%, transparent 25%) 0 0 / 16px 16px,
-    linear-gradient(-45deg, var(--checker-a) 25%, transparent 25%) 0 0 / 16px 16px,
-    linear-gradient(45deg, transparent 75%, var(--checker-a) 75%) 0 0 / 16px 16px,
-    linear-gradient(-45deg, transparent 75%, var(--checker-a) 75%) 0 0 / 16px 16px,
-    var(--checker-b);
+  aspect-ratio: var(--stage-ar, 1.5);
+  height: auto;
+  max-height: min(62vh, 520px);
+  min-height: 220px;
+  background: #14110f;
   border: 2px solid var(--line-strong);
   overflow: hidden;
+  user-select: none;
+}
+
+.forensic-stage[data-stage-mode="split"] {
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.forensic-stage[data-stage-mode="split"].is-dragging {
+  cursor: grabbing;
 }
 
 .forensic-stage-img {
@@ -15298,30 +15306,88 @@ table.meta-table th, table.meta-table td,
   height: 100%;
   object-fit: contain;
   display: block;
+  pointer-events: none;
+}
+
+.forensic-stage-img[hidden] {
+  display: none;
 }
 
 .forensic-stage-map {
-  clip-path: inset(0 calc(100% - var(--split, 50%)) 0 0);
+  clip-path: inset(0 0 0 var(--split, 50%));
+}
+
+.forensic-stage[data-stage-mode="standalone"] .forensic-stage-map {
+  clip-path: inset(0 0 0 0);
+}
+
+.forensic-stage-fft {
+  image-rendering: pixelated;
+}
+
+.forensic-split-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--split, 50%);
+  width: 2px;
+  margin-left: -1px;
+  background: #fff;
+  box-shadow: 0 0 0 1px rgb(14 14 12 / 70%);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.forensic-split-line[hidden] {
+  display: none;
+}
+
+.forensic-split-grip,
+.compare-split-grip {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: #fff;
+  color: #14110f;
+  border: 2px solid #14110f;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 45%);
+  display: grid;
+  place-items: center;
+  font: 800 0.85rem / 1 var(--font-sans);
 }
 
 .forensic-stage-tag {
   position: absolute;
-  top: 7px;
-  padding: 3px 7px;
-  background: rgb(14 14 12 / 82%);
+  top: 8px;
+  padding: 3px 8px;
+  background: rgb(14 14 12 / 84%);
   color: #fff;
+  border: 1px solid rgb(255 255 255 / 22%);
   font: 700 0.68rem / 1.2 var(--font-mono);
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  z-index: 1;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.forensic-stage-tag[hidden] {
+  display: none;
 }
 
 .forensic-stage-tag-left {
-  left: 7px;
+  left: 8px;
 }
 
 .forensic-stage-tag-right {
-  right: 7px;
+  right: 8px;
+}
+
+.forensic-live-preview[hidden] {
+  display: none;
 }
 
 .forensic-controls {
@@ -16020,11 +16086,12 @@ dialog::backdrop {
   width: 100%;
   height: min(56vh, 480px);
   min-height: 240px;
-  background: var(--paper);
+  background: #14110f;
   border: 2px solid var(--line-strong);
   overflow: hidden;
   touch-action: none;
   cursor: ew-resize;
+  user-select: none;
 }
 
 .compare-split-img {
@@ -16034,6 +16101,7 @@ dialog::backdrop {
   height: 100%;
   object-fit: contain;
   display: block;
+  pointer-events: none;
 }
 
 .compare-split-overlay {
@@ -16549,5 +16617,84 @@ dialog::backdrop {
     width: 100%;
   }
 }
+
+/* ---------- Icon Safety, Badges & Table Polish ---------- */
+svg.icon {
+  width: 1em;
+  height: 1em;
+  flex: none;
+  vertical-align: -0.14em;
+}
+
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pf-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1.5px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font: 700 0.7rem / 1.2 var(--font-mono);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.pf-badge[data-tone="ok"] {
+  background: var(--v-ok-bg);
+  color: var(--v-ok-fg);
+  border-color: var(--v-ok-bd);
+}
+
+.pf-badge[data-tone="warn"],
+.pf-badge[data-tone="ai"] {
+  background: var(--v-warn-bg);
+  color: var(--v-warn-fg);
+  border-color: var(--v-warn-bd);
+}
+
+.pf-badge[data-tone="caution"] {
+  background: var(--v-caution-bg);
+  color: var(--v-caution-fg);
+  border-color: var(--v-caution-bd);
+}
+
+.pf-badge[data-tone="unk"],
+.pf-badge[data-tone="neutral"] {
+  background: var(--surface);
+  color: var(--muted);
+  border-color: var(--line);
+}
+
+.compare-hash-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-top: 6px;
+}
+
+.data-table thead th,
+.batch-table thead th {
+  white-space: nowrap;
+}
+
+.privacy-remote-table td:nth-child(1),
+.privacy-remote-table td:nth-child(2) {
+  white-space: nowrap;
+}
+
+.privacy-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 
 

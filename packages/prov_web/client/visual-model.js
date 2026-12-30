@@ -1928,8 +1928,8 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
               class: "button button-small",
               onClick: () => {
                 st.hotspotResult = null;
-                if (st.result) st.result.hotspot = null;
                 renderHotspotViewer();
+                renderResult();
               },
             },
             "Hide",
@@ -2111,7 +2111,7 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
               ),
             )
           : null,
-        result.hotspot && result.hotspot.heatmapDataUrl
+        result.hotspot && result.hotspot.heatmapDataUrl && !st.hotspotResult
           ? h(
               "div",
               { class: "visual-hotspot-cta-row" },
@@ -2123,6 +2123,7 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
                   onClick: () => {
                     st.hotspotResult = result.hotspot;
                     renderHotspotViewer();
+                    renderResult();
                   },
                 },
                 "Show 3×3 Hotspot Heatmap",
