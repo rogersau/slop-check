@@ -1076,6 +1076,7 @@ pub fn serve_web(
         provide {
             std.sys.Dns.Live,
             std.sys.TlsRoots.Live,
+            tls.Unaudited,
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig.default()),
             ProvWebApp(move state),

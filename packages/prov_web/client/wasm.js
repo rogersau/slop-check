@@ -251,7 +251,10 @@ async function instantiateWasm(url) {
   if (result.module && WebAssembly.Module.imports(result.module).length !== 0) {
     throw new Error("Wasm module unexpectedly requires host imports");
   }
-  return result.instance || result;
+  return {
+    instance: result.instance || result,
+    module: result.module || null,
+  };
 }
 
 async function fetchBytes(url, optional = false) {
@@ -268,10 +271,13 @@ function encodeText(text) {
 }
 
 export class ProvWasm {
-  constructor(instance, trustPem, options = {}) {
+  constructor(loaded, trustPem, options = {}) {
+    const instance = loaded && loaded.instance ? loaded.instance : loaded;
+    this.module = loaded && loaded.module ? loaded.module : null;
     this.instance = instance;
     this.exports = instance.exports;
     this.memory = this.exports.memory;
+    this.retired = false;
     this.trustPem = trustPem;
     this.weightsUrl = options.weightsUrl || "/app/poster-quad-v1.bin";
     this._posterWeightsPromise = null;
@@ -281,7 +287,29 @@ export class ProvWasm {
     }
   }
 
+  _retireInstance() {
+    this.retired = true;
+    if (this.module) {
+      try {
+        const fresh = new WebAssembly.Instance(this.module, {});
+        this.instance = fresh;
+        this.exports = fresh.exports;
+        this.memory = fresh.exports.memory;
+        this.retired = false;
+      } catch {
+        // Leave retired if synchronous re-instantiation is disallowed.
+      }
+    }
+  }
+
+  _ensureActive() {
+    if (this.retired) {
+      throw new Error("Blood Wasm instance retired after a trap; reload the page to re-initialize.");
+    }
+  }
+
   _alloc(len) {
+    this._ensureActive();
     const size = Math.max(1, Number(len) || 0);
     const ptr = this.exports.prov_wasm_alloc(size) >>> 0;
     if (ptr === 0) throw new Error("Wasm allocation failed");
@@ -289,11 +317,13 @@ export class ProvWasm {
   }
 
   _free(ptr, size) {
-    if (ptr) this.exports.prov_wasm_free(ptr, size);
+    if (ptr && !this.retired) this.exports.prov_wasm_free(ptr, size);
   }
 
   _readLastError() {
+    if (this.retired) return "";
     let outSlot = 0;
+    let trapped = false;
     try {
       outSlot = this._alloc(4).ptr;
       new DataView(this.memory.buffer).setUint32(outSlot, 0, true);
@@ -303,20 +333,26 @@ export class ProvWasm {
       const msg = decoder.decode(new Uint8Array(this.memory.buffer, ptr, len).slice());
       this._free(ptr, len);
       return msg;
-    } catch {
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        trapped = true;
+        this._retireInstance();
+      }
       return "";
     } finally {
-      if (outSlot) this._free(outSlot, 4);
+      if (outSlot && !trapped) this._free(outSlot, 4);
     }
   }
 
   _callRaw(exportName, inputArrays, extraArgs = []) {
+    this._ensureActive();
     if (typeof this.exports.prov_wasm_set_clock_epoch === "function") {
       this.exports.prov_wasm_set_clock_epoch(Math.floor(Date.now() / 1000) >>> 0);
     }
     const allocs = [];
     let outSlot = 0;
     let resPtr = 0;
+    let trapped = false;
     try {
       for (const arr of inputArrays) {
         const alloc = this._alloc(arr.length);
@@ -345,6 +381,11 @@ export class ProvWasm {
         resPtr = fn(...args) >>> 0;
       } catch (err) {
         callError = err;
+        trapped = true;
+        // Blood 0.0.27 retires a wasm32 instance on trap and rejects re-entry
+        // (including alloc/free). Skip _readLastError/_free and recreate cleanly.
+        this._retireInstance();
+        throw new Error(err instanceof Error ? err.message : String(err));
       }
       const outLen = new DataView(this.memory.buffer).getUint32(outSlot, true);
       if (!resPtr || callError) {
@@ -357,16 +398,18 @@ export class ProvWasm {
       resPtr = 0;
       return copy;
     } finally {
-      if (resPtr) {
-        try {
-          const len = new DataView(this.memory.buffer).getUint32(outSlot, true);
-          this._free(resPtr, len);
-        } catch {
-          // Ignore cleanup failure after a trap.
+      if (!trapped) {
+        if (resPtr) {
+          try {
+            const len = new DataView(this.memory.buffer).getUint32(outSlot, true);
+            this._free(resPtr, len);
+          } catch {
+            // Ignore cleanup failure after a trap.
+          }
         }
+        for (const item of allocs) this._free(item.ptr, item.size);
+        if (outSlot) this._free(outSlot, 4);
       }
-      for (const item of allocs) this._free(item.ptr, item.size);
-      if (outSlot) this._free(outSlot, 4);
     }
   }
 
@@ -388,13 +431,21 @@ export class ProvWasm {
   }
 
   probeBytes(bytes) {
+    this._ensureActive();
     const alloc = this._alloc(bytes.length);
+    let trapped = false;
     try {
       const view = new Uint8Array(this.memory.buffer);
       if (bytes.length > 0) view.set(bytes, alloc.ptr);
       return this.exports.prov_wasm_probe_bytes(alloc.ptr, bytes.length) >>> 0;
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        trapped = true;
+        this._retireInstance();
+      }
+      throw err;
     } finally {
-      this._free(alloc.ptr, alloc.size);
+      if (!trapped) this._free(alloc.ptr, alloc.size);
     }
   }
 

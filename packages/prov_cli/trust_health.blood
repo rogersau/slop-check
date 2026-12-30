@@ -290,6 +290,7 @@ priv fn cmd_check_trust_list(
         let up_res = provide {
             std.sys.Dns.Live,
             std.sys.TlsRoots.Live,
+            tls.Unaudited,
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig.default()),
         } {

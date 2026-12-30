@@ -260,6 +260,7 @@ async function instantiateRuntime(options) {
 
   const pemBytes = await loadTrustPem(options);
   return {
+    module,
     instance,
     exports,
     wasmMemory: exports.memory,
@@ -366,6 +367,24 @@ function readLastError(rt) {
   }
 }
 
+function retireRuntimeOnTrap(rt) {
+  if (rt && rt.module) {
+    try {
+      const fresh = new WebAssembly.Instance(rt.module, {});
+      rt.instance = fresh;
+      rt.exports = fresh.exports;
+      rt.wasmMemory = fresh.exports.memory;
+      return;
+    } catch {
+      // Fall through to full re-init on next call.
+    }
+  }
+  if (runtime === rt) {
+    runtime = null;
+    initPromise = null;
+  }
+}
+
 function callBytesExport(rt, { inputBytes, pemBytes = null, flags = null, exportName }) {
   if (typeof rt.exports.prov_wasm_set_clock_epoch === "function") {
     rt.exports.prov_wasm_set_clock_epoch(Math.floor(Date.now() / 1000) >>> 0);
@@ -375,6 +394,7 @@ function callBytesExport(rt, { inputBytes, pemBytes = null, flags = null, export
   let outLenAlloc = null;
   let outPtr = 0;
   let outLen = 0;
+  let trapped = false;
 
   try {
     if (inputBytes.byteLength === 0) {
@@ -434,17 +454,25 @@ function callBytesExport(rt, { inputBytes, pemBytes = null, flags = null, export
       throw new WasmCallError("Blood Wasm returned an empty output buffer");
     }
     return new Uint8Array(rt.exports.memory.buffer, outPtr, outLen).slice();
-  } finally {
-    if (outPtr) {
-      try {
-        rt.exports.prov_wasm_free(outPtr, outLen);
-      } catch {
-        // Ignore cleanup failure.
-      }
+  } catch (err) {
+    if (err instanceof WebAssembly.RuntimeError) {
+      trapped = true;
+      retireRuntimeOnTrap(rt);
     }
-    freeBytes(rt, outLenAlloc);
-    freeBytes(rt, pemAlloc);
-    freeBytes(rt, inputAlloc);
+    throw err;
+  } finally {
+    if (!trapped) {
+      if (outPtr) {
+        try {
+          rt.exports.prov_wasm_free(outPtr, outLen);
+        } catch {
+          // Ignore cleanup failure.
+        }
+      }
+      freeBytes(rt, outLenAlloc);
+      freeBytes(rt, pemAlloc);
+      freeBytes(rt, inputAlloc);
+    }
   }
 }
 
