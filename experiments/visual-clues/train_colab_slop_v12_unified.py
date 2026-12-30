@@ -2898,6 +2898,84 @@ if HAS_TORCH:
         acc_stats = {k: torch.zeros((), device=backend.device) for k in ("bce", "auc", "dense", "dist", "cons")}
         acc_n = 0
 
+        hard_real_keys_hc = {
+            "pre2021_photo_hq",
+            "art_engravings",
+            "vector_cartoon_cgi",
+            "real_posters_ads",
+            "real_street_prints",
+            "curated_hard_real_dig",
+        }
+        local_capped_keys_hc = {"real_street_prints", "curated_hard_real_dig", "helium_nb3", "printed_ai_real"}
+        real_keys_hc = list(pool.real_queues.keys())
+        fake_keys_hc = list(pool.fake_queues.keys())
+
+        def _pil_to_u8_384_hc(im: Any) -> torch.Tensor:
+            im = im.convert("RGB")
+            w, h = im.size
+            if w <= h:
+                rw, rh = 440, max(384, int(round(h * 440.0 / max(1, w))))
+            else:
+                rh, rw = 440, max(384, int(round(w * 440.0 / max(1, h))))
+            im = im.resize((rw, rh), Image.Resampling.BICUBIC)
+            l0 = max(0, (rw - 384) // 2)
+            t0 = max(0, (rh - 384) // 2)
+            im = im.crop((l0, t0, l0 + 384, t0 + 384))
+            return torch.from_numpy(np.asarray(im, dtype=np.uint8).transpose(2, 0, 1).copy())
+
+        def _adaptive_stream_batch_32(rng: random.Random) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            import queue as _qmod
+
+            def _pull(qdict: dict[str, Any], keys: list[str], n_want: int) -> list[tuple[Any, str]]:
+                out: list[tuple[Any, str]] = []
+                loc = 0
+                while len(out) < n_want:
+                    order = list(keys)
+                    rng.shuffle(order)
+                    progressed = False
+                    for k in order:
+                        if len(out) >= n_want:
+                            break
+                        if k in local_capped_keys_hc and loc >= 3:
+                            continue
+                        try:
+                            im = qdict[k].get_nowait()
+                        except _qmod.Empty:
+                            continue
+                        out.append((im, k))
+                        if k in local_capped_keys_hc:
+                            loc += 1
+                        progressed = True
+                    if not progressed:
+                        time.sleep(0.1)
+                return out
+
+            r_items = _pull(pool.real_queues, real_keys_hc, 16)
+            f_items = _pull(pool.fake_queues, fake_keys_hc, 16)
+            n_pr = max(2, min(14, int(round(16 * PRINT_FRAC))))
+            n_so = max(1, min(16 - n_pr - 1, int(round(16 * SOCIAL_FRAC))))
+            n_cl = 16 - n_pr - n_so
+            r_modes = [2] * n_pr + [1] * n_so + [0] * n_cl
+            f_modes = list(r_modes)
+            rng.shuffle(r_modes)
+            rng.shuffle(f_modes)
+
+            imgs_l, y_l, hn_l = [], [], []
+            for im, k in r_items:
+                imgs_l.append(_pil_to_u8_384_hc(im))
+                y_l.append(0.0)
+                hn_l.append(k in hard_real_keys_hc)
+            for im, _k in f_items:
+                imgs_l.append(_pil_to_u8_384_hc(im))
+                y_l.append(1.0)
+                hn_l.append(False)
+
+            x_u8 = torch.stack(imgs_l, dim=0)
+            m_t = torch.tensor(r_modes + f_modes, dtype=torch.long)
+            y_t = torch.tensor(y_l, dtype=torch.float32)
+            hn_t = torch.tensor(hn_l, dtype=torch.bool)
+            return x_u8, x_u8, m_t, y_t, hn_t
+
         try:
             for step in range(1, TOTAL_STEPS + 1):
                 if (not qat_activated) and step >= qat_start_step:
@@ -2918,9 +2996,7 @@ if HAS_TORCH:
                 for _ in range(grad_accum):
                     in_l, cl_l, m_l, y_l, hn_l = [], [], [], [], []
                     for _ in range(sub_chunks):
-                        c_in, c_cl, c_m, c_y, c_hn = pool.next_exact_balanced_batch(
-                            32, train_rng, print_frac=PRINT_FRAC, social_frac=SOCIAL_FRAC
-                        )
+                        c_in, c_cl, c_m, c_y, c_hn = _adaptive_stream_batch_32(train_rng)
                         in_l.append(c_in)
                         cl_l.append(c_cl)
                         m_l.append(c_m)
