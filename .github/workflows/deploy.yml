@@ -66,7 +66,7 @@ jobs:
           region: ${{ env.GCP_REGION }}
           image: ${{ steps.image.outputs.uri }}
           env_vars: ${{ vars.PROV_MODELS_BASE_URL != '' && format('PROV_MODELS_BASE_URL={0}', vars.PROV_MODELS_BASE_URL) || '' }}
-          flags: --port=8080
+          flags: --port=8080 --allow-unauthenticated --memory=1Gi --cpu=1
 
       - name: Report Cloud Run service URL
         env:
