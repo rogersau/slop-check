@@ -1,6 +1,6 @@
 (() => {
   const ext = globalThis.browser ?? globalThis.chrome;
-  const DEFAULT_APP_URL = "https://slop-check-blood.azurewebsites.net/app";
+  const DEFAULT_APP_URL = "https://slop.maybalco.com";
   const APP_URL_STORAGE_KEY = "slopCheckAppUrl";
   const NEGATIVE_CAVEAT =
     "No detection does not prove an image is human-made. Images may be unmarked, altered, or made with unsupported tools.";

@@ -9,7 +9,7 @@
  */
 
 export const MAX_BYTES = 10 * 1024 * 1024;
-export const DEFAULT_APP_URL = "https://slop-check-blood.azurewebsites.net/app";
+export const DEFAULT_APP_URL = "https://slop.maybalco.com";
 export const APP_URL_STORAGE_KEY = "slopCheckAppUrl";
 
 export const NEGATIVE_CAVEAT =

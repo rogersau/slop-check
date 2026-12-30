@@ -37,7 +37,7 @@ The extension checks the exported ABI version (`prov_wasm_abi_version() === 2`) 
 - **Right-click any web image → "Inspect image provenance with Slop Check"**: reads exact image bytes locally (`credentials: "omit"`, no canvas re-encoding), runs `wasmEngine.quickInspect(bytes)` in Blood Wasm, and shows an inline editorial toast card with C2PA status/signer, AI/metadata signals, SHA-256, and the mandatory caveat.
 - **Extension popup**: click the toolbar icon to view the latest check, drag/drop/paste/choose a local image file, or toggle the opt-in hover pill. Local files are read as exact bytes via `File.arrayBuffer()`; pasted images show the metadata-loss warning.
 - **Optional Hover Check pill (OFF by default)**: enable **Hover Check pill on images** to show a small `Slop Check` pill when hovering images ≥ 180×180px. Clicking opens a dismissible Shadow DOM verdict popover beside the image.
-- **Open in Slop Check** links point to the configurable app URL (default `https://slop-check-blood.azurewebsites.net/app`). Opening the link never sends image bytes, metadata, hashes, or embedded references to the service. The URL can be overridden for local development by setting the `slopCheckAppUrl` key in `chrome.storage.local` (HTTPS only).
+- **Open in Slop Check** links point to the configurable app URL (default `https://slop.maybalco.com`). Opening the link never sends image bytes, metadata, hashes, or embedded references to the service. The URL can be overridden for local development by setting the `slopCheckAppUrl` key in `chrome.storage.local` (HTTPS only).
 
 ## What Quick Inspect Checks (and Its Honest Limits)
 
@@ -61,7 +61,7 @@ Every input/output buffer is allocated with `prov_wasm_alloc` and released with 
 ## Privacy & Security Architecture
 
 - **Minimal permissions**: `contextMenus`, `storage`, and `activeTab` only. No host permissions, no `<all_urls>`, no `tabs`, no `webRequest`, and no page scraping.
-- **Strict MV3 CSP**: `"script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"`. No `'unsafe-eval'`, no `'unsafe-inline'`, no remote scripts, and no inline event handlers.
+- **Strict MV3 CSP**: `"script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'; form-action 'none'; style-src 'self'"`. No `'unsafe-eval'`, no `'unsafe-inline'`, no remote scripts, and no inline event handlers.
 - **Safe DOM rendering**: all dynamic text is inserted with `textContent` / `createElement` (zero HTML-string injection); in-page overlays use an isolated Shadow DOM.
 - **Session-only state**: `chrome.storage.session` stores only the sanitized text snapshot of the latest check; `chrome.storage.local` stores only `hoverBadgeEnabled` (default `false`) and the optional `slopCheckAppUrl` override.
 - **Unavailable/error states stay honest**: unsupported formats, empty/corrupt files, CORS blocks, timeouts, and missing Wasm builds are reported as errors/unsupported, never mapped to "no provenance signals".
