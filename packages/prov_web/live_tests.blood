@@ -269,7 +269,7 @@ test "prov_web static SLOP model allowlist: immutable headers, MIME, traversal b
             // Unstaged ConvNeXt model returns clean 404
             let missing = http.call(
                 http.Method.Get,
-                "/models/slop-check-convnext-v11-q8.slop",
+                "/models/${prov_visual.SLOP_CONVNEXT_NANO_V11_FILENAME}",
             )
             assert missing.status == 404u16
 

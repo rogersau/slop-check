@@ -281,6 +281,7 @@ export class ProvWasm {
     this.trustPem = trustPem;
     this.weightsUrl = options.weightsUrl || "/app/poster-quad-v1.bin";
     this._posterWeightsPromise = null;
+    this._slopHandles = new Map();
     const abi = this.exports.prov_wasm_abi_version();
     if (abi !== ABI_VERSION) {
       throw new Error(`Unsupported prov_wasm ABI version ${abi} (expected ${ABI_VERSION})`);
@@ -289,6 +290,7 @@ export class ProvWasm {
 
   _retireInstance() {
     this.retired = true;
+    if (this._slopHandles) this._slopHandles.clear();
     if (this.module) {
       try {
         const fresh = new WebAssembly.Instance(this.module, {});
@@ -698,6 +700,86 @@ export class ProvWasm {
     const payload =
       typeof scoreRequest === "string" ? scoreRequest : JSON.stringify(scoreRequest || {});
     return this._callJson("prov_wasm_visual_score_json", [encodeText(payload)]);
+  }
+
+  getLoadedVisualSlopHandle(sha256) {
+    if (!sha256 || !this._slopHandles) return null;
+    return this._slopHandles.get(sha256) || null;
+  }
+
+  loadVisualSlopModel(slopModelBytes, expectedSha256 = "") {
+    if (!this.hasVisualExport("prov_wasm_visual_slop_load")) return null;
+    if (expectedSha256 && this._slopHandles && this._slopHandles.has(expectedSha256)) {
+      return this._slopHandles.get(expectedSha256);
+    }
+    const shaBytes = expectedSha256 ? encodeText(expectedSha256) : new Uint8Array(0);
+    const meta = this._callJson("prov_wasm_visual_slop_load", [slopModelBytes, shaBytes]);
+    if (meta && meta.handle && meta.sha256 && this._slopHandles) {
+      this._slopHandles.set(meta.sha256, meta);
+    }
+    return meta;
+  }
+
+  releaseVisualSlopModel(handle) {
+    if (!this.hasVisualExport("prov_wasm_visual_slop_release") || !handle) return false;
+    this._ensureActive();
+    const released = this.exports.prov_wasm_visual_slop_release(handle >>> 0) >>> 0;
+    if (this._slopHandles) {
+      for (const [k, v] of this._slopHandles.entries()) {
+        if (v && v.handle === handle) this._slopHandles.delete(k);
+      }
+    }
+    return released !== 0;
+  }
+
+  visualInferSlopHandleJson(handle, imgBytes, flags = 0) {
+    if (!this.hasVisualExport("prov_wasm_visual_slop_infer_handle_json")) return null;
+    return this._callJson(
+      "prov_wasm_visual_slop_infer_handle_json",
+      [imgBytes],
+      [handle >>> 0, flags >>> 0],
+    );
+  }
+
+  visualInferSlopHandleRgbaJson(handle, rgbaBytes, width, height, flags = 0) {
+    if (!this.hasVisualExport("prov_wasm_visual_slop_infer_handle_rgba_json")) return null;
+    const valid = validateRgbaBuffer(rgbaBytes, width, height);
+    return this._callJson(
+      "prov_wasm_visual_slop_infer_handle_rgba_json",
+      [valid.rgba],
+      [valid.width >>> 0, valid.height >>> 0, handle >>> 0, flags >>> 0],
+    );
+  }
+
+  fuseVisualJson(report, visualResult, captureCtx = null) {
+    if (!this.hasExport("prov_wasm_fuse_visual_json") || !report || !visualResult) return null;
+    const payload = {
+      model_id: (visualResult.models && visualResult.models[0] && visualResult.models[0].modelId) || "",
+      model_label: visualResult.modelLabel || "",
+      band_key: visualResult.bandKey || "",
+      verdict_label: visualResult.verdictLabel || "",
+      score: Number(visualResult.score || 0),
+      summary: visualResult.summary || "",
+      scan_mode:
+        visualResult.scanMode === "printed-poster" || visualResult.mode === "poster"
+          ? "printed-poster"
+          : "standard",
+      is_deep_scan: visualResult.tier === "deep",
+      descreened: Boolean(visualResult.descreened),
+      recapture_likelihood:
+        captureCtx && captureCtx.recaptureTier ? String(captureCtx.recaptureTier) : "",
+      recapture_surface:
+        captureCtx && captureCtx.recaptureSurface ? String(captureCtx.recaptureSurface) : "",
+      recapture_summary:
+        captureCtx && captureCtx.recaptureSummary ? String(captureCtx.recaptureSummary) : "",
+      screenshot_detected: Boolean(captureCtx && captureCtx.isScreenshot),
+      screenshot_summary:
+        captureCtx && captureCtx.screenshotSummary ? String(captureCtx.screenshotSummary) : "",
+    };
+    return this._callJson("prov_wasm_fuse_visual_json", [
+      encodeText(JSON.stringify(report)),
+      encodeText(JSON.stringify(payload)),
+    ]);
   }
 
   visualInferSlopJson(imgBytes, slopModelBytes, flags = 0) {

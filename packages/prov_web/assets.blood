@@ -107,12 +107,12 @@ pub fn register_asset_routes(mut b: http.RouterBuilder) fails { http.RouteConfli
     b.add(http.Method.Get, "/app/visual-model.js", ROUTE_VISUAL_MODEL_JS)?
     b.add(
         http.Method.Get,
-        "/models/slop-check-vit384-v10-q8.slop",
+        "/models/${prov_visual.DEFAULT_SLOP_MODEL_FILENAME}",
         ROUTE_MODEL_SLOP_VIT_Q8,
     )?
     b.add(
         http.Method.Get,
-        "/models/slop-check-convnext-v11-q8.slop",
+        "/models/${prov_visual.SLOP_CONVNEXT_NANO_V11_FILENAME}",
         ROUTE_MODEL_SLOP_CONVNEXT_Q8,
     )?
 }
@@ -217,7 +217,7 @@ pub fn handle_asset_route(req: http.Request, route_id: u32, state: WebState) -> 
         return handle_slop_model_asset(state, prov_visual.DEFAULT_SLOP_MODEL_FILENAME)
     }
     if route_id == ROUTE_MODEL_SLOP_CONVNEXT_Q8 {
-        return handle_slop_model_asset(state, "slop-check-convnext-v11-q8.slop")
+        return handle_slop_model_asset(state, prov_visual.SLOP_CONVNEXT_NANO_V11_FILENAME)
     }
     asset_error(404u16, "Asset not found.")
 }

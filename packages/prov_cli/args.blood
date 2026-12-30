@@ -41,7 +41,7 @@ pub fn bench_mode_to_pipeline(mode: BenchMode) -> PipelineMode {
     }
 }
 
-/// Default directory containing SHA-256 pinned, sharded ONNX visual models.
+/// Default directory containing SHA-256 pinned pure-Blood `.slop` visual models.
 pub const DEFAULT_ONNX_MODELS_DIR: str = "public/models"
 
 @derive(Eq, Show)
@@ -58,6 +58,7 @@ pub struct InspectArgs {
     pub poster_visual: bool = false
     pub models_dir: str = DEFAULT_ONNX_MODELS_DIR
     pub onnx_lib: Option<str> = .None
+    pub slop_sha256: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -129,6 +130,7 @@ pub struct DoctorArgs {
     pub json: bool = false
     pub trust_pem: Option<str> = .None
     pub weights: Option<str> = .None
+    pub models_dir: str = DEFAULT_ONNX_MODELS_DIR
 }
 
 @derive(Eq, Show)
@@ -175,7 +177,7 @@ image-provenance (${prov_types.APP_VERSION}) — local-first, zero-JS image prov
 
 Usage:
   image-provenance inspect <file> [--json | --md | --html | --text] [--deep] [--reveal-sensitive] [--trust-pem <path>] [--verdict-card <out.svg>] [--maps-dir <dir>]
-                        [--visual-ai] [--deep-visual] [--poster-visual] [--models-dir <dir>] [--onnx-lib <path>]
+                        [--visual-ai] [--deep-visual] [--poster-visual] [--models-dir <dir>] [--slop-model <path>] [--slop-sha256 <hex>]
   image-provenance batch <file1> [file2 ...] [--csv | --json] [--deep] [--trust-pem <path>]
   image-provenance compare <fileA> <fileB> [--json] [--deep] [--trust-pem <path>] [--diff-png <out.png>] [--gain 1|5|15]
   image-provenance scrub <input> <output> [--mode lossless|reencode] [--keep-color-profile] [--format png|jpeg] [--quality <50-100>]
@@ -184,7 +186,7 @@ Usage:
   image-provenance url <url> [--json]
   image-provenance bench [--runs N] [--mode parity|c2pa|deep] [--trust-pem <path>] [--json] [files...]
   image-provenance tui <file> [--trust-pem <path>] [--weights <path>]
-  image-provenance doctor [--json] [--trust-pem <path>] [--weights <path>]
+  image-provenance doctor [--json] [--trust-pem <path>] [--weights <path>] [--models-dir <dir>]
   image-provenance check-trust-list [--pem <path>] [--json] [--out <path>] [--check-upstream]
   image-provenance serve [--host 127.0.0.1] [--port 8080] [--trust-pem <path>] [--examples-dir <path>]
   image-provenance --help | -h
@@ -194,13 +196,15 @@ Notes:
   - Exact received bytes are preserved unmodified; local checks make zero network requests.
   - Default output, --json, --html, and --verdict-card strictly redact GPS coordinates, prompts, and personal metadata.
   - Use --reveal-sensitive with --text or --md for explicit opt-in local-only reveal.
-  - Layer 4 visual clues are strictly opt-in: --visual-ai runs the local Standard ViT-384 model,
-    --deep-visual runs the ViT-384 + SigLIP2-SRM ensemble (implies --visual-ai), and
+  - Layer 4 visual clues are strictly opt-in and run on the pure-Blood SIMD SLOP engine (zero ONNX Runtime):
+    --visual-ai runs the pinned local single-file `.slop` model,
+    --deep-visual enables native 1:1 multi-view detail patches on the same model (implies --visual-ai), and
     --poster-visual uses printed-poster multi-view crops and wider abstention thresholds (implies --visual-ai).
-    --models-dir defaults to public/models; --onnx-lib overrides PROV_ONNX_LIB / standard library names.
+    --models-dir defaults to public/models; --slop-model (legacy alias: --onnx-lib) selects an explicit `.slop` file
+    (pin its digest with --slop-sha256 <64-hex> to enforce fail-closed verification).
   - Layer 4 visual scores are experimental learned pattern indicators, NOT calibrated probabilities,
     never prove authorship, and NEVER override cryptographic C2PA provenance.
-  - Without --visual-ai / --deep-visual / --poster-visual, no ONNX Runtime library is loaded and no visual model runs.
+  - Without --visual-ai / --deep-visual / --poster-visual, no visual model is loaded or executed.
 """
 }
 
@@ -264,6 +268,7 @@ priv fn parse_inspect_args(args: [str]) -> Result<CliCommand, str> {
     let poster_visual = false
     let models_dir = DEFAULT_ONNX_MODELS_DIR
     let onnx_lib: Option<str> = .None
+    let slop_sha256: Option<str> = .None
     let after_dd = false
 
     let i = 1u64
@@ -321,10 +326,17 @@ priv fn parse_inspect_args(args: [str]) -> Result<CliCommand, str> {
                 let v = take_flag_value(args, flag, inline_val, mut i)?
                 if v.trim().is_empty() { return .Err("--models-dir requires a non-empty directory path") }
                 models_dir = move v
-            } else if flag == "--onnx-lib" {
+            } else if flag == "--onnx-lib" || flag == "--slop-model" {
                 let v = take_flag_value(args, flag, inline_val, mut i)?
-                if v.trim().is_empty() { return .Err("--onnx-lib requires a non-empty library path") }
+                if v.trim().is_empty() { return .Err("$flag requires a non-empty SLOP model path") }
                 onnx_lib = .Some(move v)
+            } else if flag == "--slop-sha256" {
+                let v = take_flag_value(args, flag, inline_val, mut i)?
+                let trimmed = v.trim()
+                if trimmed.len() != 64u64 {
+                    return .Err("--slop-sha256 requires a 64-character lowercase hex SHA-256 digest")
+                }
+                slop_sha256 = .Some(trimmed.clone())
             } else {
                 return .Err("unknown inspect option '$raw'")
             }
@@ -353,6 +365,7 @@ priv fn parse_inspect_args(args: [str]) -> Result<CliCommand, str> {
         poster_visual
         models_dir: move models_dir
         onnx_lib: move onnx_lib
+        slop_sha256: move slop_sha256
     }))
 }
 
@@ -773,6 +786,7 @@ priv fn parse_doctor_args(args: [str]) -> Result<CliCommand, str> {
     let json = false
     let trust_pem: Option<str> = .None
     let weights: Option<str> = .None
+    let models_dir = DEFAULT_ONNX_MODELS_DIR
 
     let i = 1u64
     while i < args.len() {
@@ -791,6 +805,10 @@ priv fn parse_doctor_args(args: [str]) -> Result<CliCommand, str> {
             let v = take_flag_value(args, flag, inline_val, mut i)?
             if v.trim().is_empty() { return .Err("--weights requires a non-empty path") }
             weights = .Some(move v)
+        } else if flag == "--models-dir" {
+            let v = take_flag_value(args, flag, inline_val, mut i)?
+            if v.trim().is_empty() { return .Err("--models-dir requires a non-empty directory path") }
+            models_dir = move v
         } else {
             return .Err("unknown doctor option '$raw'")
         }
@@ -801,6 +819,7 @@ priv fn parse_doctor_args(args: [str]) -> Result<CliCommand, str> {
         json
         trust_pem: move trust_pem
         weights: move weights
+        models_dir: move models_dir
     }))
 }
 

@@ -265,7 +265,7 @@ function trustTone(status) {
   return "neutral";
 }
 
-function deriveEvidenceMeta(report, visualResult) {
+function deriveEvidenceMeta(report, visualResult, fusedFusion = null) {
   const hl = report.headline || {};
   const kind = hl.kind || "NoSignals";
   const kindKebab = headlineKindKebab(kind);
@@ -348,7 +348,7 @@ function deriveEvidenceMeta(report, visualResult) {
       pillLabel = isPoster ? "Inconclusive · Poster scan" : "Inconclusive visual scan";
       strength = "none";
       tone = "neutral";
-      nextStep = "Try Deep Scan (2 models) for a second opinion or use the 6-point Spot AI Guide below.";
+      nextStep = "Try Detail Multi-View Scan (1:1 patches) for a closer look or use the 6-point Spot AI Guide below.";
     } else {
       title = "No AI labels or strong visual clues found";
       detail = isPoster
@@ -358,6 +358,26 @@ function deriveEvidenceMeta(report, visualResult) {
       strength = "none";
       tone = "neutral";
       nextStep = "Treat as unknown, not proof of human authorship. Verify the original source if it matters.";
+    }
+  }
+
+  // Surface camera-vs-visual conflict or multi-layer corroboration from canonical Blood signal fusion
+  if (visualResult && fusedFusion && kind !== "NoSignals") {
+    const fTier = String(fusedFusion.tier || "");
+    if (fTier === "Conflicting") {
+      title = fusedFusion.title || "Findings conflict — review both signals";
+      detail = fusedFusion.subtitle || detail;
+      pillLabel = "Conflicting signals";
+      strength = "conflicting";
+      tone = "conflict";
+      nextStep = "Verified credentials and on-device visual patterns disagree — inspect both layers and the original source.";
+    } else if (fTier === "StrongAiSignals" && kind === "AiRelatedInfo") {
+      title = fusedFusion.title || "Multiple AI clues found";
+      detail = fusedFusion.subtitle || detail;
+      pillLabel = "Corroborating AI clues";
+      strength = "limited";
+      tone = "ai";
+      nextStep = "File metadata and on-device visual patterns both lean synthetic — still heuristic clues, not cryptographic proof.";
     }
   }
 
@@ -2243,7 +2263,7 @@ export function renderResultView(container, ctx, item) {
     destroyCompactVisual();
     clear(labelSheet);
     const vState = getVisualScanState(item);
-    const meta = deriveEvidenceMeta(report, vState.result);
+    const meta = deriveEvidenceMeta(report, vState.result, item.fusedSignalFusion || null);
     labelSheet.className = `sunny-speech pf-label-sheet headline headline-${meta.kindKebab}`;
     labelSheet.dataset.tone = meta.tone;
 
@@ -2666,11 +2686,11 @@ export function renderResultView(container, ctx, item) {
       followUpCards.push({
         id: "run-deep-scan",
         emphasis: vResult.bandKey === "inconclusive" ? "primary" : "secondary",
-        badge: "Second opinion",
-        title: "Run Deep Scan (2 models) for a second opinion",
+        badge: "Closer inspection",
+        title: "Run Detail Multi-View Scan (1:1 patches)",
         description:
-          "Combines ViT-384 and SigLIP2-SRM locally on your device to double-check borderline pictures. Stays completely private.",
-        ctaLabel: "Run Deep Scan (2 models)",
+          "Re-checks high-detail native 1:1 image patches using the same verified on-device model to inspect borderline regions privately.",
+        ctaLabel: "Run Detail Multi-View Scan",
         onClick: () => runSmartVisualScan("deep"),
       });
     }
@@ -2905,7 +2925,7 @@ export function renderResultView(container, ctx, item) {
       onRun: () => runSmartVisualScan("standard"),
       onRunDeep: () => runSmartVisualScan("deep"),
     });
-    signalsAnchor.append(renderSignalFusionCard(report.signal_fusion || {}, vState));
+    signalsAnchor.append(renderSignalFusionCard(item.fusedSignalFusion || report.signal_fusion || {}, vState));
     const fullGenCard = renderGeneratorAttributionCard(report, { compact: false });
     const recordedHistoryBlock = renderRecordedHistory(report);
     evidenceAnchor.append(
@@ -2959,7 +2979,7 @@ export function renderResultView(container, ctx, item) {
     else if (tabId === "technical") renderTechnicalTabPanel(technicalSection || "pixels");
   }
 
-  // Subscribe to visual scan state updates so the Nutrition Label updates live
+  // Subscribe to visual scan state updates so the Nutrition Label and 4-Layer Signal Matrix update live
   let lastVisualStatus = getVisualScanState(item).status;
   let lastVisualResult = getVisualScanState(item).result;
   let lastVisualPct = getVisualScanState(item).progress ? getVisualScanState(item).progress.percent : -1;
@@ -2969,13 +2989,31 @@ export function renderResultView(container, ctx, item) {
     // Update Nutrition Label when status/result changes or running percent ticks
     if (st.status !== lastVisualStatus || st.result !== lastVisualResult || (st.status === "running" && pct !== lastVisualPct)) {
       const statusOrResultChanged = st.status !== lastVisualStatus || st.result !== lastVisualResult;
+      const resultChanged = st.result !== lastVisualResult;
       lastVisualStatus = st.status;
       lastVisualResult = st.result;
       lastVisualPct = pct;
+      if (resultChanged) {
+        if (st.result && ctx && ctx.wasm && typeof ctx.wasm.fuseVisualJson === "function") {
+          try {
+            item.fusedSignalFusion = ctx.wasm.fuseVisualJson(report, st.result, captureCtx);
+          } catch {
+            item.fusedSignalFusion = null;
+          }
+        } else {
+          item.fusedSignalFusion = null;
+        }
+      }
       if (statusOrResultChanged) {
         renderNutritionLabel();
         if (activeTab === "overview") {
           renderOverviewTabPanel();
+        } else if (activeTab === "technical") {
+          const sigEl = tabPanelHost.querySelector("#lab-signals");
+          if (sigEl) {
+            clear(sigEl);
+            sigEl.append(renderSignalFusionCard(item.fusedSignalFusion || report.signal_fusion || {}, st));
+          }
         }
       } else {
         const runningSpan = labelSheet.querySelector(".signal-layer-running");

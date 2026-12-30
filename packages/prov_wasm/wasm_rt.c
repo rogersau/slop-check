@@ -63,6 +63,151 @@ static pw_u8 g_err_buf[PW_ERR_CAP];
 static pw_u32 g_err_len = 0;
 static pw_u32 g_clock_epoch = 0;
 
+/* Bounded stateful SLOP model handle cache (eliminates per-scan 23.7 MB JS->Wasm copies
+ * and repeated SHA-256 verification). Works identically in wasm32-unknown-unknown and native. */
+#define PW_SLOP_MAX_SLOTS 4U
+#define PW_SLOP_MAX_BYTES (128U * 1024U * 1024U)
+
+typedef struct {
+    pw_u32 handle;
+    pw_u8 *bytes;
+    pw_usize len;
+    pw_u8 sha256[64];
+    pw_u32 sha_len;
+} pw_slop_slot_t;
+
+static pw_slop_slot_t g_slop_slots[PW_SLOP_MAX_SLOTS];
+static pw_u32 g_slop_next_handle = 1U;
+static pw_u32 g_slop_evict_cursor = 0U;
+
+static int pw_slop_memeq(const pw_u8 *a, const pw_u8 *b, pw_usize n) {
+    for (pw_usize i = 0; i < n; i++) {
+        if (a[i] != b[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+pw_u32 pw_slop_store(const pw_u8 *bytes, pw_usize len, const pw_u8 *sha, pw_usize sha_len) {
+    if (bytes == 0 || len == 0 || len > PW_SLOP_MAX_BYTES || sha == 0 || sha_len != 64U) {
+        return 0U;
+    }
+    /* Idempotent reuse if an identical SHA-256 + length is already loaded */
+    for (pw_u32 i = 0; i < PW_SLOP_MAX_SLOTS; i++) {
+        if (g_slop_slots[i].handle != 0U
+            && g_slop_slots[i].len == len
+            && g_slop_slots[i].sha_len == 64U
+            && pw_slop_memeq(g_slop_slots[i].sha256, sha, 64U)) {
+            return g_slop_slots[i].handle;
+        }
+    }
+    /* Find an empty slot, or evict oldest slot round-robin */
+    pw_u32 slot_idx = PW_SLOP_MAX_SLOTS;
+    for (pw_u32 i = 0; i < PW_SLOP_MAX_SLOTS; i++) {
+        if (g_slop_slots[i].handle == 0U) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx == PW_SLOP_MAX_SLOTS) {
+        slot_idx = g_slop_evict_cursor % PW_SLOP_MAX_SLOTS;
+        g_slop_evict_cursor++;
+        if (g_slop_slots[slot_idx].bytes != 0) {
+            pw_raw_free(g_slop_slots[slot_idx].bytes, g_slop_slots[slot_idx].len);
+            g_slop_slots[slot_idx].bytes = 0;
+            g_slop_slots[slot_idx].len = 0;
+            g_slop_slots[slot_idx].handle = 0U;
+            g_slop_slots[slot_idx].sha_len = 0U;
+        }
+    }
+    pw_u8 *copy = (pw_u8 *)pw_raw_alloc(len);
+    if (copy == 0) {
+        return 0U;
+    }
+    for (pw_usize i = 0; i < len; i++) {
+        copy[i] = bytes[i];
+    }
+    pw_u32 handle = g_slop_next_handle++;
+    if (handle == 0U) {
+        handle = g_slop_next_handle++;
+    }
+    g_slop_slots[slot_idx].handle = handle;
+    g_slop_slots[slot_idx].bytes = copy;
+    g_slop_slots[slot_idx].len = len;
+    for (pw_u32 i = 0; i < 64U; i++) {
+        g_slop_slots[slot_idx].sha256[i] = sha[i];
+    }
+    g_slop_slots[slot_idx].sha_len = 64U;
+    return handle;
+}
+
+pw_u32 pw_slop_len(pw_u32 handle) {
+    if (handle == 0U) {
+        return 0U;
+    }
+    for (pw_u32 i = 0; i < PW_SLOP_MAX_SLOTS; i++) {
+        if (g_slop_slots[i].handle == handle) {
+            return (pw_u32)g_slop_slots[i].len;
+        }
+    }
+    return 0U;
+}
+
+pw_u32 pw_slop_read(pw_u32 handle, pw_u8 *out, pw_usize cap) {
+    if (handle == 0U || out == 0) {
+        return 0U;
+    }
+    for (pw_u32 i = 0; i < PW_SLOP_MAX_SLOTS; i++) {
+        if (g_slop_slots[i].handle == handle) {
+            pw_usize n = g_slop_slots[i].len;
+            if (cap < n) {
+                return 0U;
+            }
+            const pw_u8 *src = g_slop_slots[i].bytes;
+            for (pw_usize j = 0; j < n; j++) {
+                out[j] = src[j];
+            }
+            return (pw_u32)n;
+        }
+    }
+    return 0U;
+}
+
+pw_u32 pw_slop_sha(pw_u32 handle, pw_u8 *out, pw_usize cap) {
+    if (handle == 0U || out == 0 || cap < 64U) {
+        return 0U;
+    }
+    for (pw_u32 i = 0; i < PW_SLOP_MAX_SLOTS; i++) {
+        if (g_slop_slots[i].handle == handle && g_slop_slots[i].sha_len == 64U) {
+            for (pw_u32 j = 0; j < 64U; j++) {
+                out[j] = g_slop_slots[i].sha256[j];
+            }
+            return 64U;
+        }
+    }
+    return 0U;
+}
+
+pw_u32 pw_slop_release(pw_u32 handle) {
+    if (handle == 0U) {
+        return 0U;
+    }
+    for (pw_u32 i = 0; i < PW_SLOP_MAX_SLOTS; i++) {
+        if (g_slop_slots[i].handle == handle) {
+            if (g_slop_slots[i].bytes != 0) {
+                pw_raw_free(g_slop_slots[i].bytes, g_slop_slots[i].len);
+            }
+            g_slop_slots[i].handle = 0U;
+            g_slop_slots[i].bytes = 0;
+            g_slop_slots[i].len = 0;
+            g_slop_slots[i].sha_len = 0U;
+            return 1U;
+        }
+    }
+    return 0U;
+}
+
 void pw_clock_set(pw_u32 epoch_secs) {
     g_clock_epoch = epoch_secs;
 }

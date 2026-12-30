@@ -42,6 +42,7 @@ function getState(item) {
       controller: null,
       hotspotOpacity: 65,
       hotspotResult: null,
+      hotspotHidden: false,
       hotspotsRunning: false,
       canUseServerFallback: false,
       lastWantHotspots: false,
@@ -139,6 +140,7 @@ export async function triggerServerVisualScan(
     st.error = null;
     if (wantHotspots && result.hotspot && result.hotspot.heatmapDataUrl) {
       st.hotspotResult = result.hotspot;
+      st.hotspotHidden = false;
     }
     st.controller = null;
     notifyState(item);
@@ -225,6 +227,7 @@ export async function triggerVisualScan(
     st.error = null;
     if (wantHotspots && result.hotspot && result.hotspot.heatmapDataUrl) {
       st.hotspotResult = result.hotspot;
+      st.hotspotHidden = false;
     }
     st.controller = null;
     notifyState(item);
@@ -323,7 +326,8 @@ let cachedModelsBaseUrl = undefined;
 async function resolveModelsBaseUrl() {
   if (cachedModelsBaseUrl !== undefined) return cachedModelsBaseUrl;
   const health = await fetchHealth();
-  const raw = health && typeof health.models_base_url === "string" ? health.models_base_url.trim() : "";
+  if (!health) return null; // Do not permanently cache transient /health failures.
+  const raw = typeof health.models_base_url === "string" ? health.models_base_url.trim() : "";
   if (raw.startsWith("https://")) {
     cachedModelsBaseUrl = raw.replace(/\/+$/, "");
   } else {
@@ -700,13 +704,55 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, scanOpts, signal, o
 
   onProgress({ phase: "initializing", percent: 0, detail: "Preparing on-device pure-Blood scan…" });
 
-  const slopBytes = await downloadVerifiedModel(MODEL_VIT, signal, (p) => {
-    onProgress({
-      phase: p.phase,
-      percent: Math.min(82, Math.round((p.percent / 100) * 82)),
-      detail: p.detail,
+  // Prefer stateful Wasm handle cache: verifies & loads the 23 MB model ONCE per session
+  // (zero per-scan Cache API read, WebCrypto hash, JS->Wasm byte copy, or Wasm SHA-256).
+  const canUseHandle =
+    typeof ctx.wasm.loadVisualSlopModel === "function" &&
+    typeof ctx.wasm.visualInferSlopHandleJson === "function" &&
+    typeof ctx.wasm.visualInferSlopHandleRgbaJson === "function" &&
+    typeof ctx.wasm.hasVisualExport === "function" &&
+    ctx.wasm.hasVisualExport("prov_wasm_visual_slop_load");
+
+  let slopHandle = null;
+  let slopBytes = null;
+  if (canUseHandle) {
+    const existing =
+      typeof ctx.wasm.getLoadedVisualSlopHandle === "function"
+        ? ctx.wasm.getLoadedVisualSlopHandle(MODEL_VIT.sha256)
+        : null;
+    if (existing && existing.handle) {
+      slopHandle = existing.handle;
+      onProgress({
+        phase: "downloading",
+        percent: 82,
+        detail: `${MODEL_VIT.label}: verified model ready in memory`,
+      });
+    } else {
+      const downloaded = await downloadVerifiedModel(MODEL_VIT, signal, (p) => {
+        onProgress({
+          phase: p.phase,
+          percent: Math.min(80, Math.round((p.percent / 100) * 80)),
+          detail: p.detail,
+        });
+      });
+      if (signal.aborted) throw abortError();
+      onProgress({ phase: "loading", percent: 82, detail: "Loading verified SLOP model into Wasm…" });
+      const loaded = ctx.wasm.loadVisualSlopModel(downloaded, MODEL_VIT.sha256);
+      if (loaded && loaded.handle) {
+        slopHandle = loaded.handle;
+      } else {
+        slopBytes = downloaded;
+      }
+    }
+  } else {
+    slopBytes = await downloadVerifiedModel(MODEL_VIT, signal, (p) => {
+      onProgress({
+        phase: p.phase,
+        percent: Math.min(82, Math.round((p.percent / 100) * 82)),
+        detail: p.detail,
+      });
     });
-  });
+  }
   if (signal.aborted) throw abortError();
 
   // Never mutate item.bytes — rectifiedBytes is a separate PNG copy when provided.
@@ -716,6 +762,15 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, scanOpts, signal, o
   // SLOP Wasm flags: bit 0 = poster mode, bit 1 = multi-crop/poster multi-view, bit 2 = hotspots.
   const useMulticrop = tier === "deep" || posterMode;
   const flags = (posterMode ? 1 : 0) | (useMulticrop ? 2 : 0) | (wantHotspots ? 4 : 0);
+
+  const inferBytes = (bytesIn) =>
+    slopHandle
+      ? ctx.wasm.visualInferSlopHandleJson(slopHandle, bytesIn, flags)
+      : ctx.wasm.visualInferSlopJson(bytesIn, slopBytes, flags);
+  const inferRgba = (rgbaIn, w, h) =>
+    slopHandle
+      ? ctx.wasm.visualInferSlopHandleRgbaJson(slopHandle, rgbaIn, w, h, flags)
+      : ctx.wasm.visualInferSlopRgbaJson(rgbaIn, w, h, slopBytes, flags);
 
   let pixelCrop = null;
   let scored = null;
@@ -730,21 +785,9 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, scanOpts, signal, o
     pixelCrop = toPixelCropRect(normCrop, decodedFull.width, decodedFull.height);
     if (pixelCrop) {
       const subRgba = extractSubRectRgba(decodedFull, pixelCrop);
-      scored = ctx.wasm.visualInferSlopRgbaJson(
-        subRgba,
-        pixelCrop.width,
-        pixelCrop.height,
-        slopBytes,
-        flags,
-      );
+      scored = inferRgba(subRgba, pixelCrop.width, pixelCrop.height);
     } else {
-      scored = ctx.wasm.visualInferSlopRgbaJson(
-        decodedFull.rgba,
-        decodedFull.width,
-        decodedFull.height,
-        slopBytes,
-        flags,
-      );
+      scored = inferRgba(decodedFull.rgba, decodedFull.width, decodedFull.height);
     }
   } else {
     onProgress({
@@ -757,18 +800,12 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, scanOpts, signal, o
           : "Running pure-Blood SLOP inference locally…",
     });
     try {
-      scored = ctx.wasm.visualInferSlopJson(effectiveBytes, slopBytes, flags);
+      scored = inferBytes(effectiveBytes);
     } catch {
       // Fallback for browser-decoded formats (e.g. AVIF) via Canvas RGBA -> Blood Wasm SLOP.
       const decodedFull = await decodeImageRgba(effectiveBytes, effectiveMime);
       if (signal.aborted) throw abortError();
-      scored = ctx.wasm.visualInferSlopRgbaJson(
-        decodedFull.rgba,
-        decodedFull.width,
-        decodedFull.height,
-        slopBytes,
-        flags,
-      );
+      scored = inferRgba(decodedFull.rgba, decodedFull.width, decodedFull.height);
     }
   }
   if (signal.aborted) throw abortError();
@@ -797,6 +834,8 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, scanOpts, signal, o
     ? {
         description: (hsRaw.peak && hsRaw.peak.description) || "Spatial hotspot heatmap",
         peakRegions: (hsRaw.peak && hsRaw.peak.peak_regions) || [],
+        rows: Number(hsRaw.rows || 3),
+        cols: Number(hsRaw.cols || 3),
         minScore: Number((hsRaw.peak && hsRaw.peak.min_score) || 0),
         maxScore: Number((hsRaw.peak && hsRaw.peak.max_score) || 0),
         meanScore: Number((hsRaw.peak && hsRaw.peak.mean_score) || 0),
@@ -953,11 +992,10 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
       class: "button button-small",
       id: compact ? "visual-compact-hotspot-btn" : "visual-hotspot-btn",
       onClick: () => {
-        const mode = modeSelect.value === "deep" ? "standard" : modeSelect.value;
-        void triggerVisualScan(ctx, item, mode, true, st.lastScanOpts);
+        void triggerVisualScan(ctx, item, modeSelect.value || "standard", true, st.lastScanOpts);
       },
     },
-    "3×3 Hotspot Heatmap",
+    "Spatial Hotspot Map",
   );
 
   const caveatsList = h(
@@ -1050,8 +1088,15 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
 
   function renderHotspotViewer() {
     clear(hotspotHost);
+    if (st.hotspotHidden) return;
     const hs = st.hotspotResult || (st.result && st.result.hotspot) || null;
     if (!hs || !hs.heatmapDataUrl) return;
+    const gridLabel =
+      hs.rows && hs.cols
+        ? hs.rows === 3 && hs.cols === 3
+          ? "3×3 overlapping crops"
+          : `${hs.rows}×${hs.cols} dense spatial grid`
+        : "spatial grid";
     const overlay = h("img", {
       src: hs.heatmapDataUrl,
       alt: "",
@@ -1091,7 +1136,7 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
           h(
             "div",
             {},
-            h("strong", {}, "Spatial AI Hotspot Map (3×3 overlapping crops)"),
+            h("strong", {}, `Spatial AI Hotspot Map (${gridLabel})`),
             h("p", { class: "small muted" }, hs.description || ""),
           ),
           h(
@@ -1100,7 +1145,7 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
               type: "button",
               class: "button button-small",
               onClick: () => {
-                st.hotspotResult = null;
+                st.hotspotHidden = true;
                 renderHotspotViewer();
                 renderResult();
               },
@@ -1120,13 +1165,13 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
           ? h(
               "p",
               { class: "small muted" },
-              `3×3 overlapping crops · ${hs.width} × ${hs.height} px · score range ${Number(hs.minScore).toFixed(2)}–${Number(hs.maxScore).toFixed(2)} · mean ${Number(hs.meanScore).toFixed(2)}`,
+              `${gridLabel} · ${hs.width} × ${hs.height} px · score range ${Number(hs.minScore).toFixed(2)}–${Number(hs.maxScore).toFixed(2)} · mean ${Number(hs.meanScore).toFixed(2)}`,
             )
           : null,
         h(
           "p",
           { class: "small muted" },
-          `${hs.honestyNote || HOTSPOT_HONESTY_NOTE} Hotspot maps are screening clues — never proof of tampering.`,
+          `${hs.honestyNote || HOTSPOT_HONESTY_NOTE} Attention map, not a tampering mask.`,
         ),
       ),
     );
@@ -1171,7 +1216,7 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
             "div",
             { class: "visual-result-badges" },
             h("span", { class: "visual-verdict-badge", dataset: { tone: result.bandKey } }, result.verdictLabel),
-            isDeep ? h("span", { class: "visual-mode-badge" }, "Deep Scan (2 models)") : null,
+            isDeep ? h("span", { class: "visual-mode-badge" }, "Detail multi-view (1:1 patches)") : null,
             posterMode ? h("span", { class: "visual-mode-badge" }, "Printed poster scan") : null,
             posterMode && result.descreened
               ? h("span", { class: "visual-mode-badge visual-mode-badge-subtle" }, "Halftone de-screened")
@@ -1199,7 +1244,7 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
           h(
             "span",
             { class: "visual-timing-meta small muted" },
-            `${String(result.backend || "wasm").toUpperCase()} · local`,
+            result.backend === "server-blood-simd" ? "Server Blood SIMD" : "Runs on your device",
           ),
         ),
         h("p", { class: "visual-result-summary" }, result.summary),
@@ -1210,81 +1255,68 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
               compact
                 ? "Part of this picture looks much more AI-like than the rest — it could be a collage, pasted cutout, or partial edit. Take a closer look."
                 : [
-                    "Localized AI-like region detected in a native 1:1 patch (index ",
+                    "Localized AI-like region detected in a native 1:1 patch (raw score index ",
                     h("code", {}, Number(localizedPeak.score).toFixed(2)),
                     ") — possible collage, pasted inset, or partial edit. Inspect closely.",
                   ],
             )
           : null,
         h(
-          "p",
-          { class: "small muted" },
-          "Pattern index: ",
-          h("code", {}, Number(result.score).toFixed(3)),
-          ` (${pct} / 100, higher = more AI-like visual patterns; not a calibrated probability) · band `,
-          h("code", {}, result.bandKey),
-        ),
-        h(
-          "progress",
-          {
-            class: "visual-meter-bar",
-            max: "100",
-            value: String(pct),
-            "aria-label": "Visual AI pattern index (qualitative, not calibrated)",
-          },
-        ),
-        (result.limitations || []).length
-          ? h(
-              "details",
-              { class: "visual-details" },
-              h("summary", {}, "Model & benchmark details"),
-              h(
-                "dl",
-                { class: "kv-grid compact-kv" },
-                h("dt", {}, "Model"),
-                h("dd", {}, result.modelLabel || ""),
-                h("dt", {}, "Runtime & pinned revision"),
+          "details",
+          { class: "visual-details" },
+          h("summary", {}, "Model & technical details"),
+          h(
+            "dl",
+            { class: "kv-grid compact-kv" },
+            h("dt", {}, "Qualitative band"),
+            h("dd", {}, h("code", {}, result.bandKey)),
+            h("dt", {}, "Raw score index (not a probability)"),
+            h("dd", {}, h("code", {}, Number(result.score).toFixed(3))),
+            h("dt", {}, "Model"),
+            h("dd", {}, result.modelLabel || ""),
+            h("dt", {}, "Runtime & format"),
+            h(
+              "dd",
+              {},
+              `${String(result.backend || "wasm").toUpperCase()} · `,
+              h("code", {}, String(result.revision || "").slice(0, 12)),
+              " (SHA-256 verified)",
+            ),
+            h("dt", {}, "License"),
+            h("dd", {}, result.license || "CC-BY-NC-4.0"),
+            h("dt", {}, "Benchmark"),
+            h("dd", {}, benchText),
+          ),
+          (result.models || []).length > 0
+            ? h(
+                "div",
+                { class: "visual-ensemble-breakdown" },
+                h("h5", {}, "Model breakdown"),
                 h(
-                  "dd",
-                  {},
-                  `${String(result.backend || "wasm").toUpperCase()} · `,
-                  h("code", {}, String(result.revision || "").slice(0, 12)),
-                  " (SHA-256 verified)",
+                  "div",
+                  { class: "table-wrap" },
+                  h(
+                    "table",
+                    { class: "data-table" },
+                    h(
+                      "thead",
+                      {},
+                      h("tr", {}, h("th", {}, "Model"), h("th", {}, "Weight"), h("th", {}, "Score index"), h("th", {}, "Raw logit")),
+                    ),
+                    h("tbody", {}, modelRows),
+                  ),
                 ),
-                h("dt", {}, "License"),
-                h("dd", {}, result.license || "CC-BY-NC-4.0"),
-                h("dt", {}, "Benchmark"),
-                h("dd", {}, benchText),
-              ),
-              h(
+              )
+            : null,
+          (result.limitations || []).length
+            ? h(
                 "ul",
                 { class: "small muted visual-limitations" },
                 (result.limitations || []).map((l) => h("li", {}, l)),
-              ),
-            )
-          : null,
-        (result.models || []).length > 0
-          ? h(
-              "div",
-              { class: "visual-ensemble-breakdown" },
-              h("h5", {}, isDeep ? "Per-model ensemble breakdown" : "Model score"),
-              h(
-                "div",
-                { class: "table-wrap" },
-                h(
-                  "table",
-                  { class: "data-table" },
-                  h(
-                    "thead",
-                    {},
-                    h("tr", {}, h("th", {}, "Model"), h("th", {}, "Weight"), h("th", {}, "Score index"), h("th", {}, "Raw logit")),
-                  ),
-                  h("tbody", {}, modelRows),
-                ),
-              ),
-            )
-          : null,
-        result.hotspot && result.hotspot.heatmapDataUrl && !st.hotspotResult
+              )
+            : null,
+        ),
+        result.hotspot && result.hotspot.heatmapDataUrl && st.hotspotHidden
           ? h(
               "div",
               { class: "visual-hotspot-cta-row" },
@@ -1294,18 +1326,19 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
                   type: "button",
                   class: "button button-small",
                   onClick: () => {
+                    st.hotspotHidden = false;
                     st.hotspotResult = result.hotspot;
                     renderHotspotViewer();
                     renderResult();
                   },
                 },
-                "Show 3×3 Hotspot Heatmap",
+                "Show Hotspot Heatmap",
               ),
             )
           : null,
       ),
     );
-    if (result.hotspot && result.hotspot.heatmapDataUrl && !st.hotspotResult) {
+    if (result.hotspot && result.hotspot.heatmapDataUrl && !st.hotspotHidden) {
       st.hotspotResult = result.hotspot;
     }
     renderHotspotViewer();
@@ -1325,8 +1358,28 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
       errorBox.hidden = false;
       clear(errorBox);
       errorBox.append(h("p", {}, st.error));
+      const errActions = h("div", { class: "visual-model-actions-row" });
+      errActions.append(
+        h(
+          "button",
+          {
+            type: "button",
+            class: "button button-small",
+            id: "visual-retry-btn",
+            onClick: () =>
+              void triggerVisualScan(
+                ctx,
+                item,
+                st.selectedMode || "standard",
+                Boolean(st.lastWantHotspots),
+                st.lastScanOpts,
+              ),
+          },
+          "Retry on device",
+        ),
+      );
       if (st.canUseServerFallback) {
-        errorBox.append(
+        errActions.append(
           h(
             "button",
             {
@@ -1342,10 +1395,11 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
                   st.lastScanOpts,
                 ),
             },
-            "Upload image to server Blood SIMD instead",
+            "Run on server instead (uploads image)",
           ),
         );
       }
+      errorBox.append(errActions);
       setStatus(statusNote, "", "neutral");
       statusNote.hidden = true;
     } else {

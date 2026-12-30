@@ -81,7 +81,8 @@ pub struct VisualClueRequest {
     pub deep: bool = false
     pub poster: bool = false
     pub models_dir: str = DEFAULT_ONNX_MODELS_DIR
-    pub onnx_lib: Option<str> = .None // legacy CLI flag alias (optional custom .slop path)
+    pub onnx_lib: Option<str> = .None // --slop-model (legacy alias --onnx-lib)
+    pub expected_sha256: Option<str> = .None
 }
 
 priv fn default_slop_model_path(models_dir: str) -> str {
@@ -100,15 +101,21 @@ pub fn slop_model_present(models_dir: str) -> bool needs { std.sys.Fs } {
 
 priv fn load_slop_model_from_request(
     request: view VisualClueRequest,
-) -> Result<prov_visual.SlopModel, str> needs { std.sys.Fs } {
-    let (path, verify_pinned): (str, bool) = match request.onnx_lib {
+) -> Result<(prov_visual.SlopModel, bool), str> needs { std.sys.Fs } {
+    let (path, expected_sha_opt): (str, Option<str>) = match request.onnx_lib {
         .Some(explicit) => {
             if explicit.trim().is_empty() {
                 return .Err("explicit SLOP model path is empty")
             }
-            (explicit.clone(), false)
+            (explicit.clone(), request.expected_sha256.clone())
         }
-        .None => (default_slop_model_path(request.models_dir), true)
+        .None => {
+            let pin = match request.expected_sha256 {
+                .Some(s) => s.clone()
+                .None => prov_visual.DEFAULT_SLOP_MODEL_SHA256
+            }
+            (default_slop_model_path(request.models_dir), .Some(move pin))
+        }
     }
     let exists = try {
         std.sys.Fs.exists(path)?
@@ -127,10 +134,15 @@ priv fn load_slop_model_from_request(
             return .Err("failed to read SLOP model '$ep' ($kind)")
         }
     }
-    if verify_pinned {
-        prov_visual.parse_slop_model_verified(bytes.view_of(), prov_visual.DEFAULT_SLOP_MODEL_SHA256)
-    } else {
-        prov_visual.parse_slop_model(bytes.view_of())
+    match expected_sha_opt {
+        .Some(expected) => {
+            let model = prov_visual.parse_slop_model_verified(bytes.view_of(), expected)?
+            .Ok((move model, true))
+        }
+        .None => {
+            let model = prov_visual.parse_slop_model(bytes.view_of())?
+            .Ok((move model, false))
+        }
     }
 }
 
@@ -173,8 +185,8 @@ pub fn evaluate_visual_clue(
     let tier_str = if request.deep { "deep" } else { "standard" }
     let mode_str = if request.poster { "printed-poster" } else { "standard" }
 
-    let model = match load_slop_model_from_request(request) {
-        .Ok(m) => move m
+    let (model, sha_pinned): (prov_visual.SlopModel, bool) = match load_slop_model_from_request(request) {
+        .Ok(pair) => move pair
         .Err(msg) => {
             return unavailable_visual_clue(request, msg)
         }
@@ -251,6 +263,11 @@ pub fn evaluate_visual_clue(
         tpr_at_5_fpr: res.benchmark_summary.tpr_at_5_fpr
     })
 
+    let caveats_out = res.caveats
+    if !sha_pinned {
+        caveats_out.push("Custom SLOP model loaded without a pinned SHA-256 (--slop-sha256); actual digest ${res.model_sha256}.")
+    }
+
     VisualClueReport {
         status: .Computed
         requested_tier: tier_str
@@ -267,7 +284,7 @@ pub fn evaluate_visual_clue(
         multi_crop: move multi_crop_opt
         poster_multi_view: move poster_opt
         limitations: res.limitations
-        caveats: res.caveats
+        caveats: move caveats_out
         honesty_note: res.honesty_note
         benchmark_summary: move bench_opt
         calibrated_probability: false

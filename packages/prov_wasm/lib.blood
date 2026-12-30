@@ -82,6 +82,11 @@ pub shareable extern service WasmBufSys {
     priv fn err_get(mut out: [u8]) -> u32 = "pw_err_get"
     priv fn clock_set(epoch_secs: u32) = "pw_clock_set"
     priv fn clock_get() -> u32 = "pw_clock_get"
+    priv fn slop_store(bytes: [u8], sha: [u8]) -> u32 = "pw_slop_store"
+    priv fn slop_len(handle: u32) -> u32 = "pw_slop_len"
+    priv fn slop_read(handle: u32, mut out: [u8]) -> u32 = "pw_slop_read"
+    priv fn slop_sha(handle: u32, mut out: [u8]) -> u32 = "pw_slop_sha"
+    priv fn slop_release(handle: u32) -> u32 = "pw_slop_release"
 }
 
 priv fn set_last_error(msg: str) needs { WasmBufSys } {
@@ -2916,6 +2921,7 @@ pub fn visual_score_to_json(input_json: [u8]) -> Result<str, str> {
 priv fn slop_visual_result_to_json(
     res: view prov_visual.SlopVisualClueResult,
     mode: u32,
+    requested_tier: str,
     width: u32,
     height: u32,
 ) -> Result<str, str> {
@@ -2979,11 +2985,10 @@ priv fn slop_visual_result_to_json(
                 spread: hs.peak.spread
                 uniform: hs.peak.uniform
             }
-            let png_b64 = b64(hs.png_bytes.view_of())
-            let png_url = "data:image/png;base64,$png_b64"
+            // Emit a single canonical PNG data URL at top level (avoid duplicating base64 5x).
+            let png_url = png_data_url(hs.png_bytes.view_of())
             hotspot_peak = .Some(peak_json.clone())
-            hotspot_png_base64 = .Some(png_b64.clone())
-            hotspot_png_data_url = .Some(png_url.clone())
+            hotspot_png_data_url = .Some(move png_url)
             hotspot_honesty_note = .Some(hs.honesty_note.clone())
             hotspot_opt = .Some(VisualHotspotMapJson {
                 model_id: res.model_id.clone()
@@ -2996,9 +3001,9 @@ priv fn slop_visual_result_to_json(
                 heatmap_height: hs.height
                 tiles: move tiles_json
                 peak: peak_json
-                heatmap_png_base64: png_b64.clone()
-                hotspot_png_base64: png_b64
-                hotspot_png_data_url: png_url
+                heatmap_png_base64: ""
+                hotspot_png_base64: ""
+                hotspot_png_data_url: ""
                 honesty_note: hs.honesty_note.clone()
             })
         }
@@ -3012,7 +3017,7 @@ priv fn slop_visual_result_to_json(
     let out = VisualScoreResultJson {
         mode
         mode_key: scan_mode_key.clone()
-        requested_tier: "standard"
+        requested_tier: requested_tier.clone()
         scan_mode: scan_mode_key
         width
         height
@@ -3043,6 +3048,139 @@ priv fn slop_visual_result_to_json(
     .Ok(std.json.encode(out))
 }
 
+@derive(std.Json)
+pub struct SlopLoadedModelJson {
+    pub handle: u32
+    pub model_id: str
+    pub model_label: str
+    pub arch_id: u32
+    pub input_size: u32
+    pub input_channels: u32
+    pub flags: u32
+    pub size_bytes: u64
+    pub sha256: str
+}
+
+/// Validates (and optionally SHA-256-verifies) a `.slop` model once and retains it in a
+/// stateful Wasm handle slot so subsequent scans skip JS->Wasm byte copies and re-hashing.
+pub fn visual_slop_load_to_json(
+    slop_model_bytes: [u8],
+    expected_sha_bytes: [u8],
+) -> Result<str, str> needs { WasmBufSys } {
+    let expected_sha = if expected_sha_bytes.len() == 0u64 {
+        ""
+    } else {
+        try {
+            std.text.from_utf8_slice(expected_sha_bytes)?.trim().clone()
+        } catch {
+            std.Malformed { .. } => return .Err("expected_sha256 is not valid UTF-8")
+        }
+    }
+    let model = if expected_sha.is_empty() {
+        prov_visual.parse_slop_model(slop_model_bytes)?
+    } else {
+        prov_visual.parse_slop_model_verified(slop_model_bytes, expected_sha)?
+    }
+    let sha_raw = std.bytes.of_str(model.sha256)
+    let handle = WasmBufSys.slop_store(slop_model_bytes, sha_raw.view_of())
+    if handle == 0u32 {
+        return .Err("failed to cache verified SLOP model in Wasm memory")
+    }
+    let out = SlopLoadedModelJson {
+        handle
+        model_id: model.header.model_id.clone()
+        model_label: model.header.model_label.clone()
+        arch_id: model.header.arch_id
+        input_size: model.header.input_size
+        input_channels: model.header.input_channels
+        flags: model.header.flags
+        size_bytes: slop_model_bytes.len()
+        sha256: model.sha256.clone()
+    }
+    .Ok(std.json.encode(out))
+}
+
+priv fn load_cached_slop_model_from_handle(handle: u32) -> Result<prov_visual.SlopModel, str> needs { WasmBufSys } {
+    let n = WasmBufSys.slop_len(handle)
+    if n == 0u32 {
+        return .Err("invalid or released SLOP model handle $handle")
+    }
+    let buf: Vec<u8> = std.Vec.zeroed_u8(n.to_u64())
+    let got = WasmBufSys.slop_read(handle, mut buf)
+    if got != n {
+        return .Err("failed to read cached SLOP model handle $handle")
+    }
+    let sha_buf: Vec<u8> = std.Vec.zeroed_u8(64u64)
+    let sha_got = WasmBufSys.slop_sha(handle, mut sha_buf)
+    if sha_got != 64u32 {
+        return .Err("missing verified SHA-256 for SLOP model handle $handle")
+    }
+    let digest = try {
+        std.text.from_utf8_slice(sha_buf.view_of())?
+    } catch {
+        std.Malformed { .. } => return .Err("corrupt cached SLOP SHA-256 digest")
+    }
+    prov_visual.parse_slop_model_with_digest(buf.view_of(), digest)
+}
+
+priv fn run_slop_with_flags(
+    model: view prov_visual.SlopModel,
+    img: view image.Image,
+    flags: u32,
+) -> Result<str, str> {
+    let scan_mode: prov_visual.VisualScanMode = if (flags & 1u32) != 0u32 {
+        .PrintedPoster
+    } else {
+        .Standard
+    }
+    let use_multicrop = (flags & 2u32) != 0u32
+    let want_hotspots = (flags & 4u32) != 0u32
+    let opts = prov_visual.SlopRunOptions {
+        scan_mode
+        use_multicrop
+        want_hotspots
+    }
+    let res = prov_visual.run_slop_visual_clue(model, img, opts)?
+    let mode = if scan_mode == .PrintedPoster {
+        2u32
+    } else if use_multicrop {
+        1u32
+    } else {
+        0u32
+    }
+    let tier = if use_multicrop && scan_mode != .PrintedPoster {
+        "deep"
+    } else {
+        "standard"
+    }
+    slop_visual_result_to_json(res, mode, tier, img.w, img.h)
+}
+
+/// Runs pure-Blood SIMD `SLOP` v1 neural inference directly on encoded image bytes
+/// using a cached verified model handle (zero per-scan JS->Wasm model copy or re-hashing).
+pub fn visual_infer_slop_handle_to_json(
+    handle: u32,
+    img_bytes: [u8],
+    flags: u32,
+) -> Result<str, str> needs { WasmBufSys } {
+    let model = load_cached_slop_model_from_handle(handle)?
+    let img = decode_visual_image(img_bytes)?
+    run_slop_with_flags(model, img, flags)
+}
+
+/// Runs pure-Blood SIMD `SLOP` v1 neural inference on RGBA8 pixels using a cached model handle.
+pub fn visual_infer_slop_handle_rgba_to_json(
+    handle: u32,
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    flags: u32,
+) -> Result<str, str> needs { WasmBufSys } {
+    let model = load_cached_slop_model_from_handle(handle)?
+    let img = image_from_rgba_visual(rgba, width, height)?
+    run_slop_with_flags(model, img, flags)
+}
+
 /// Runs pure-Blood SIMD `SLOP` v1 neural inference directly on encoded image bytes
 /// (zero ONNX Runtime, zero host imports). `flags`: bit 0 = poster mode,
 /// bit 1 = multi-crop/poster multi-view, bit 2 = hotspots.
@@ -3051,21 +3189,9 @@ pub fn visual_infer_slop_to_json(
     slop_model_bytes: [u8],
     flags: u32,
 ) -> Result<str, str> {
-    let img = decode_visual_image(img_bytes)?
     let model = prov_visual.parse_slop_model(slop_model_bytes)?
-    let scan_mode: prov_visual.VisualScanMode = if (flags & 1u32) != 0u32 {
-        .PrintedPoster
-    } else {
-        .Standard
-    }
-    let opts = prov_visual.SlopRunOptions {
-        scan_mode
-        use_multicrop: (flags & 2u32) != 0u32
-        want_hotspots: (flags & 4u32) != 0u32
-    }
-    let res = prov_visual.run_slop_visual_clue(model, img, opts)?
-    let mode = if scan_mode == .PrintedPoster { 2u32 } else { 0u32 }
-    slop_visual_result_to_json(res, mode, img.w, img.h)
+    let img = decode_visual_image(img_bytes)?
+    run_slop_with_flags(model, img, flags)
 }
 
 /// Runs pure-Blood SIMD `SLOP` v1 neural inference directly on validated raw RGBA8 pixels
@@ -3077,21 +3203,141 @@ pub fn visual_infer_slop_rgba_to_json(
     slop_model_bytes: [u8],
     flags: u32,
 ) -> Result<str, str> {
-    let img = image_from_rgba_visual(rgba, width, height)?
     let model = prov_visual.parse_slop_model(slop_model_bytes)?
-    let scan_mode: prov_visual.VisualScanMode = if (flags & 1u32) != 0u32 {
+    let img = image_from_rgba_visual(rgba, width, height)?
+    run_slop_with_flags(model, img, flags)
+}
+
+@derive(std.Json)
+pub struct VisualFuseRequestJson {
+    pub model_id: str = ""
+    pub model_label: str = ""
+    pub band_key: str = ""
+    pub verdict_label: str = ""
+    pub score: f64 = 0.0
+    pub summary: str = ""
+    pub scan_mode: str = "standard"
+    pub is_deep_scan: bool = false
+    pub descreened: bool = false
+    pub recapture_likelihood: str = ""
+    pub recapture_surface: str = ""
+    pub recapture_summary: str = ""
+    pub screenshot_detected: bool = false
+    pub screenshot_summary: str = ""
+}
+
+/// Re-runs the canonical pure-Blood 4-layer `fuse_detection_signals` engine combining an
+/// existing `FullAnalysisReport` JSON with a completed Layer 4 visual model result.
+/// Preserves C2PA primacy, surfaces trusted-camera vs visual conflicts, and corroborates
+/// multi-layer non-cryptographic clues without fabricating authorship probabilities.
+pub fn fuse_visual_to_json(
+    report_json: [u8],
+    visual_json: [u8],
+) -> Result<str, str> {
+    let rep_text = try {
+        std.text.from_utf8_slice(report_json)?
+    } catch {
+        std.Malformed { .. } => return .Err("report_json is not valid UTF-8")
+    }
+    let vis_text = try {
+        std.text.from_utf8_slice(visual_json)?
+    } catch {
+        std.Malformed { .. } => return .Err("visual_json is not valid UTF-8")
+    }
+    let report: prov_types.FullAnalysisReport = try {
+        std.json.decode<prov_types.FullAnalysisReport>(rep_text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("report_json is not a valid FullAnalysisReport")
+    }
+    let req: VisualFuseRequestJson = try {
+        std.json.decode<VisualFuseRequestJson>(vis_text)?
+    } catch {
+        std.json.Bad { .. } => return .Err("visual_json is not a valid VisualFuseRequestJson")
+    }
+    if !std.f64.is_finite(req.score) {
+        return .Err("visual score must be finite")
+    }
+    let verdict: prov_domain.VisualVerdict = if req.band_key == "strong_ai_clue" {
+        .StrongAiVisual
+    } else if req.band_key == "moderate_ai_clue" {
+        .ModerateAiVisual
+    } else if req.band_key == "inconclusive" {
+        .Inconclusive
+    } else {
+        .NoStrongAiVisual
+    }
+    let scan_mode: prov_domain.VisualScanMode = if req.scan_mode == "printed-poster" || req.scan_mode == "poster" {
         .PrintedPoster
     } else {
         .Standard
     }
-    let opts = prov_visual.SlopRunOptions {
-        scan_mode
-        use_multicrop: (flags & 2u32) != 0u32
-        want_hotspots: (flags & 4u32) != 0u32
+    let recapture_opt: Option<prov_domain.RecaptureContext> = if req.recapture_likelihood == "likely-print-recapture" {
+        let surf: prov_domain.RecaptureSurface = if req.recapture_surface == "likely-screen" {
+            .LikelyScreen
+        } else if req.recapture_surface == "likely-print" {
+            .LikelyPrint
+        } else if req.recapture_surface == "ambiguous-print-or-screen" {
+            .AmbiguousPrintOrScreen
+        } else {
+            .None
+        }
+        .Some(prov_domain.RecaptureContext {
+            likelihood: .LikelyPrintRecapture
+            surface: surf
+            summary: req.recapture_summary.clone()
+            screen_vs_print_note: ""
+        })
+    } else if req.recapture_likelihood == "possible-print-or-screen" {
+        let surf: prov_domain.RecaptureSurface = if req.recapture_surface == "likely-screen" {
+            .LikelyScreen
+        } else if req.recapture_surface == "likely-print" {
+            .LikelyPrint
+        } else if req.recapture_surface == "ambiguous-print-or-screen" {
+            .AmbiguousPrintOrScreen
+        } else {
+            .None
+        }
+        .Some(prov_domain.RecaptureContext {
+            likelihood: .PossiblePrintOrScreen
+            surface: surf
+            summary: req.recapture_summary.clone()
+            screen_vs_print_note: ""
+        })
+    } else {
+        .None
     }
-    let res = prov_visual.run_slop_visual_clue(model, img, opts)?
-    let mode = if scan_mode == .PrintedPoster { 2u32 } else { 0u32 }
-    slop_visual_result_to_json(res, mode, width, height)
+    let screenshot_opt: Option<prov_domain.ScreenshotContext> = if req.screenshot_detected {
+        .Some(prov_domain.ScreenshotContext {
+            detected: true
+            layout_kind: .MixedChrome
+            removed_area_fraction: 0.0
+            summary: req.screenshot_summary.clone()
+        })
+    } else {
+        .None
+    }
+    let vis_sig = prov_domain.VisualModelSignal {
+        model_id: req.model_id.clone()
+        model_label: req.model_label.clone()
+        verdict
+        verdict_label: req.verdict_label.clone()
+        ai_score: req.score
+        summary: req.summary.clone()
+        scan_mode
+        is_deep_scan: req.is_deep_scan
+        descreened: req.descreened
+    }
+    let fusion = prov_domain.fuse_detection_signals(prov_domain.FusionInput {
+        checks: report.checks
+        watermarks: report.watermark_report
+        jpeg_fingerprint: report.jpeg_fingerprint
+        pixel_forensics: report.pixel_forensics
+        recapture: move recapture_opt
+        screenshot_context: move screenshot_opt
+        visual_model: .Some(move vis_sig)
+        visual_scan_mode: .Some(scan_mode)
+    })
+    .Ok(std.json.encode(fusion))
 }
 
 // ============================================================================
@@ -3476,6 +3722,64 @@ pub fn prov_wasm_visual_score_json(
 ) -> Option<std.ffi.Ptr<u8>> {
     provide { WasmBufSys } {
         export_result_str(visual_score_to_json(input_json), mut out_len)
+    }
+}
+
+@export("prov_wasm_visual_slop_load")
+pub fn prov_wasm_visual_slop_load(
+    slop_model: [u8],
+    expected_sha256: [u8],
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(visual_slop_load_to_json(slop_model, expected_sha256), mut out_len)
+    }
+}
+
+@export("prov_wasm_visual_slop_release")
+pub fn prov_wasm_visual_slop_release(handle: u32) -> u32 {
+    provide { WasmBufSys } {
+        WasmBufSys.slop_release(handle)
+    }
+}
+
+@export("prov_wasm_visual_slop_infer_handle_json")
+pub fn prov_wasm_visual_slop_infer_handle_json(
+    img: [u8],
+    handle: u32,
+    flags: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(visual_infer_slop_handle_to_json(handle, img, flags), mut out_len)
+    }
+}
+
+@export("prov_wasm_visual_slop_infer_handle_rgba_json")
+pub fn prov_wasm_visual_slop_infer_handle_rgba_json(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    handle: u32,
+    flags: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(
+            visual_infer_slop_handle_rgba_to_json(handle, rgba, width, height, flags),
+            mut out_len,
+        )
+    }
+}
+
+@export("prov_wasm_fuse_visual_json")
+pub fn prov_wasm_fuse_visual_json(
+    report_json: [u8],
+    visual_json: [u8],
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(fuse_visual_to_json(report_json, visual_json), mut out_len)
     }
 }
 

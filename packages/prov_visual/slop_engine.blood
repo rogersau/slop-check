@@ -120,9 +120,37 @@ priv fn quantize_row_i8_blocks(
     blk
 }
 
+/// Reusable scratch workspace for `linear_q8_rows` — allocated once per inference pass
+/// instead of allocating 8 fresh `Vec`s per linear layer (384 allocs/ViT forward).
+priv struct SlopQ8Scratch {
+    q0: Vec<i8>
+    q1: Vec<i8>
+    q2: Vec<i8>
+    q3: Vec<i8>
+    bs0: Vec<f32>
+    bs1: Vec<f32>
+    bs2: Vec<f32>
+    bs3: Vec<f32>
+}
+
+priv fn new_q8_scratch(max_in_dim: u64) -> SlopQ8Scratch {
+    let n_blocks = (max_in_dim + 63u64) / 64u64
+    SlopQ8Scratch {
+        q0: vec_zeroed_i8(max_in_dim)
+        q1: vec_zeroed_i8(max_in_dim)
+        q2: vec_zeroed_i8(max_in_dim)
+        q3: vec_zeroed_i8(max_in_dim)
+        bs0: vec_zeroed_f32(n_blocks)
+        bs1: vec_zeroed_f32(n_blocks)
+        bs2: vec_zeroed_f32(n_blocks)
+        bs3: vec_zeroed_f32(n_blocks)
+    }
+}
+
 /// Computes `out[m, n] = dot(x[m], W[n]) + bias[n]` for `m in 0..rows`, `n in 0..out_dim`
 /// using 64-element block-quantized activations + 4x4 register-tiled `std.simd.i8x16.sdot`.
-/// Tiling 4 input rows per weight load cuts L2/L3 weight bandwidth by 4x.
+/// Tiling 4 input rows per weight load cuts L2/L3 weight bandwidth by 4x and reuses `scratch`
+/// with zero per-call heap allocations.
 priv fn linear_q8_rows(
     x: [f32],
     rows: u64,
@@ -130,36 +158,34 @@ priv fn linear_q8_rows(
     w: view SlopQ8Tensor,
     bias: [f32],
     mut out: [f32],
-    mut x_q8_4: [i8],
+    mut scratch: SlopQ8Scratch,
 ) -> Result<(), str> {
     let out_dim = w.rows.to_u64()
     if w.cols.to_u64() != in_dim || bias.len() != out_dim {
         return .Err("Q8 linear dimension mismatch.")
     }
+    let n_blocks = (in_dim + 63u64) / 64u64
+    if scratch.q0.len() < in_dim || scratch.bs0.len() < n_blocks {
+        return .Err("Q8 scratch workspace is smaller than input dimension.")
+    }
     let w_data = w.data.view_of()
     let w_scales = w.scales.view_of()
     let zero_acc = std.simd.i32x4.splat(0i32)
-    let n_blocks = (in_dim + 63u64) / 64u64
-    let bs0: Vec<f32> = vec_zeroed_f32(n_blocks)
-    let bs1: Vec<f32> = vec_zeroed_f32(n_blocks)
-    let bs2: Vec<f32> = vec_zeroed_f32(n_blocks)
-    let bs3: Vec<f32> = vec_zeroed_f32(n_blocks)
-    let q0: Vec<i8> = vec_zeroed_i8(in_dim)
-    let q1: Vec<i8> = vec_zeroed_i8(in_dim)
-    let q2: Vec<i8> = vec_zeroed_i8(in_dim)
-    let q3: Vec<i8> = vec_zeroed_i8(in_dim)
-    let _unused = x_q8_4.len()
 
     let m = 0u64
     while m + 4u64 <= rows {
-        let _b0 = quantize_row_i8_blocks(x, m * in_dim, in_dim, mut q0, mut bs0)
-        let _b1 = quantize_row_i8_blocks(x, (m + 1u64) * in_dim, in_dim, mut q1, mut bs1)
-        let _b2 = quantize_row_i8_blocks(x, (m + 2u64) * in_dim, in_dim, mut q2, mut bs2)
-        let _b3 = quantize_row_i8_blocks(x, (m + 3u64) * in_dim, in_dim, mut q3, mut bs3)
-        let q0v = q0.view_of()
-        let q1v = q1.view_of()
-        let q2v = q2.view_of()
-        let q3v = q3.view_of()
+        let _b0 = quantize_row_i8_blocks(x, m * in_dim, in_dim, mut scratch.q0, mut scratch.bs0)
+        let _b1 = quantize_row_i8_blocks(x, (m + 1u64) * in_dim, in_dim, mut scratch.q1, mut scratch.bs1)
+        let _b2 = quantize_row_i8_blocks(x, (m + 2u64) * in_dim, in_dim, mut scratch.q2, mut scratch.bs2)
+        let _b3 = quantize_row_i8_blocks(x, (m + 3u64) * in_dim, in_dim, mut scratch.q3, mut scratch.bs3)
+        let q0v = scratch.q0.view_of()
+        let q1v = scratch.q1.view_of()
+        let q2v = scratch.q2.view_of()
+        let q3v = scratch.q3.view_of()
+        let bs0 = scratch.bs0.view_of()
+        let bs1 = scratch.bs1.view_of()
+        let bs2 = scratch.bs2.view_of()
+        let bs3 = scratch.bs3.view_of()
         let o0 = m * out_dim
         let o1 = (m + 1u64) * out_dim
         let o2 = (m + 2u64) * out_dim
@@ -240,8 +266,9 @@ priv fn linear_q8_rows(
     }
 
     while m < rows {
-        let _b0 = quantize_row_i8_blocks(x, m * in_dim, in_dim, mut q0, mut bs0)
-        let q0v = q0.view_of()
+        let _b0 = quantize_row_i8_blocks(x, m * in_dim, in_dim, mut scratch.q0, mut scratch.bs0)
+        let q0v = scratch.q0.view_of()
+        let bs0 = scratch.bs0.view_of()
         let out_off = m * out_dim
         let n = 0u64
         while n < out_dim {
@@ -599,7 +626,7 @@ pub fn run_slop_vit_cls(
     let v_head: Vec<f32> = vec_zeroed_f32(seq_len * head_dim)
     let scores: Vec<f32> = vec_zeroed_f32(seq_len)
     let max_in = if mlp_dim > dim { mlp_dim } else { dim }
-    let x_q8: Vec<i8> = vec_zeroed_i8(max_in)
+    let q8_scratch = new_q8_scratch(max_in)
 
     let attn_scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
 
@@ -636,7 +663,7 @@ pub fn run_slop_vit_cls(
             model.q8_tensors[qkv_w_i],
             model.f32_tensors[qkv_b_i].data.view_of(),
             mut qkv,
-            mut x_q8,
+            mut q8_scratch,
         )?
 
         // Multi-head self-attention (contiguous per-head Q, K, V layout for fast SIMD)
@@ -705,7 +732,7 @@ pub fn run_slop_vit_cls(
             model.q8_tensors[proj_w_i],
             model.f32_tensors[proj_b_i].data.view_of(),
             mut proj_out,
-            mut x_q8,
+            mut q8_scratch,
         )?
         add_inplace_f32(mut x, proj_out.view_of())
 
@@ -726,7 +753,7 @@ pub fn run_slop_vit_cls(
             model.q8_tensors[fc1_w_i],
             model.f32_tensors[fc1_b_i].data.view_of(),
             mut mlp_hid,
-            mut x_q8,
+            mut q8_scratch,
         )?
         gelu_exact_inplace(mut mlp_hid)
         linear_q8_rows(
@@ -736,7 +763,7 @@ pub fn run_slop_vit_cls(
             model.q8_tensors[fc2_w_i],
             model.f32_tensors[fc2_b_i].data.view_of(),
             mut proj_out,
-            mut x_q8,
+            mut q8_scratch,
         )?
         add_inplace_f32(mut x, proj_out.view_of())
 
@@ -825,6 +852,8 @@ priv fn conv2d_strided_nchw_to_nhwc(
 }
 
 /// Strided 2D convolution `NHWC -> NHWC` for ConvNeXt `2x2` stride-2 stage downsampling.
+/// Transposes `weight` from `[out_ch, in_ch, k, k]` -> `[out_ch, k*k, in_ch]` once per stage
+/// so every spatial tap executes as contiguous `dot_f32` (`f32x8.fma`) across `in_ch`.
 priv fn conv2d_strided_nhwc(
     src: [f32],
     in_h: u64,
@@ -841,6 +870,26 @@ priv fn conv2d_strided_nhwc(
     let out: Vec<f32> = vec_zeroed_f32(out_h * out_w * out_ch)
     let k_area = k * k
     let w_stride_oc = in_ch * k_area
+    // Repack `[out_ch, in_ch, k_area]` -> `[out_ch, k_area, in_ch]` once per downsample stage
+    // for contiguous `f32x8.fma` dots along `in_ch`.
+    let wt: Vec<f32> = vec_zeroed_f32(out_ch * w_stride_oc)
+    let oc_t = 0u64
+    while oc_t < out_ch {
+        let base_src = oc_t * w_stride_oc
+        let base_dst = oc_t * w_stride_oc
+        let ic = 0u64
+        while ic < in_ch {
+            let src_ic = base_src + ic * k_area
+            let ki = 0u64
+            while ki < k_area {
+                wt[base_dst + ki * in_ch + ic] = weight[src_ic + ki]
+                ki = ki + 1u64
+            }
+            ic = ic + 1u64
+        }
+        oc_t = oc_t + 1u64
+    }
+    let wtv = wt.view_of()
 
     let oy = 0u64
     while oy < out_h {
@@ -858,12 +907,8 @@ priv fn conv2d_strided_nhwc(
                     while kx < k {
                         let ix = ox * stride + kx
                         let src_base = (iy * in_w + ix) * in_ch
-                        let k_idx = ky * k + kx
-                        let ic = 0u64
-                        while ic < in_ch {
-                            sum = sum + src[src_base + ic] * weight[w_oc + ic * k_area + k_idx]
-                            ic = ic + 1u64
-                        }
+                        let w_off = w_oc + (ky * k + kx) * in_ch
+                        sum = sum + dot_f32(src, src_base, wtv, w_off, in_ch)
                         kx = kx + 1u64
                     }
                     ky = ky + 1u64
@@ -879,6 +924,9 @@ priv fn conv2d_strided_nhwc(
 }
 
 /// Depthwise `k x k` same-padded convolution on `NHWC` tensor (`weight: [ch, k*k]`, `bias: [ch]`).
+/// Transposes `weight` to `[k*k, ch]` once per block so the inner channel loop executes as
+/// contiguous `f32x8.fma` register-accumulated SIMD with a single store per pixel (eliminating
+/// `k*k` scalar read-modify-writes to `dst` per pixel).
 priv fn dwconv_nhwc(
     src: [f32],
     h: u64,
@@ -891,39 +939,117 @@ priv fn dwconv_nhwc(
 ) {
     let pad = k / 2u64
     let k_area = k * k
+    // Transpose `[ch, k_area]` -> `[k_area, ch]` once per block for contiguous SIMD channel loads.
+    let wt: Vec<f32> = vec_zeroed_f32(k_area * ch)
+    let c_t = 0u64
+    while c_t < ch {
+        let w_base = c_t * k_area
+        let t_idx = 0u64
+        while t_idx < k_area {
+            wt[t_idx * ch + c_t] = weight[w_base + t_idx]
+            t_idx = t_idx + 1u64
+        }
+        c_t = c_t + 1u64
+    }
+    let wtv = wt.view_of()
+
     let y = 0u64
     while y < h {
+        let y_interior = y >= pad && y + pad < h
         let x = 0u64
         while x < w {
             let out_base = (y * w + x) * ch
-            let c = 0u64
-            while c < ch {
-                dst[out_base + c] = bias[c]
-                c = c + 1u64
-            }
-            let ky = 0u64
-            while ky < k {
-                let iy_s = y.to_i64() + ky.to_i64() - pad.to_i64()
-                if iy_s >= 0i64 && iy_s < h.to_i64() {
-                    let iy = iy_s.to_u64()
-                    let kx = 0u64
-                    while kx < k {
-                        let ix_s = x.to_i64() + kx.to_i64() - pad.to_i64()
-                        if ix_s >= 0i64 && ix_s < w.to_i64() {
-                            let ix = ix_s.to_u64()
-                            let src_base = (iy * w + ix) * ch
-                            let k_off = ky * k + kx
-                            let cc = 0u64
-                            while cc < ch {
-                                dst[out_base + cc] =
-                                    dst[out_base + cc] + src[src_base + cc] * weight[cc * k_area + k_off]
-                                cc = cc + 1u64
-                            }
+            let interior = y_interior && x >= pad && x + pad < w
+
+            if interior {
+                // Fast interior path: zero per-tap bounds checks, register-accumulated f32x8.fma.
+                let cc = 0u64
+                while cc + 8u64 <= ch {
+                    let acc = std.simd.f32x8.load_slice(bias, cc)
+                    let ky = 0u64
+                    while ky < k {
+                        let iy = y + ky - pad
+                        let row_off = iy * w
+                        let k_row = ky * k
+                        let kx = 0u64
+                        while kx < k {
+                            let ix = x + kx - pad
+                            let src_base = (row_off + ix) * ch + cc
+                            let w_off = (k_row + kx) * ch + cc
+                            let sv = std.simd.f32x8.load_slice(src, src_base)
+                            let wv = std.simd.f32x8.load_slice(wtv, w_off)
+                            acc = std.simd.f32x8.fma(sv, wv, acc)
+                            kx = kx + 1u64
                         }
-                        kx = kx + 1u64
+                        ky = ky + 1u64
                     }
+                    std.simd.f32x8.store_slice(acc, mut dst, out_base + cc)
+                    cc = cc + 8u64
                 }
-                ky = ky + 1u64
+                while cc < ch {
+                    let acc_s = bias[cc]
+                    let ky = 0u64
+                    while ky < k {
+                        let iy = y + ky - pad
+                        let row_off = iy * w
+                        let k_row = ky * k
+                        let kx = 0u64
+                        while kx < k {
+                            let ix = x + kx - pad
+                            acc_s = acc_s + src[(row_off + ix) * ch + cc] * wtv[(k_row + kx) * ch + cc]
+                            kx = kx + 1u64
+                        }
+                        ky = ky + 1u64
+                    }
+                    dst[out_base + cc] = acc_s
+                    cc = cc + 1u64
+                }
+            } else {
+                // Border path: same-padded with hoisted valid y/x ranges, still SIMD across channels.
+                let ky_start = if y < pad { pad - y } else { 0u64 }
+                let ky_end = if y + k - pad > h { h + pad - y } else { k }
+                let kx_start = if x < pad { pad - x } else { 0u64 }
+                let kx_end = if x + k - pad > w { w + pad - x } else { k }
+
+                let cc = 0u64
+                while cc + 8u64 <= ch {
+                    let acc = std.simd.f32x8.load_slice(bias, cc)
+                    let ky = ky_start
+                    while ky < ky_end {
+                        let iy = y + ky - pad
+                        let row_off = iy * w
+                        let k_row = ky * k
+                        let kx = kx_start
+                        while kx < kx_end {
+                            let ix = x + kx - pad
+                            let sv = std.simd.f32x8.load_slice(src, (row_off + ix) * ch + cc)
+                            let wv = std.simd.f32x8.load_slice(wtv, (k_row + kx) * ch + cc)
+                            acc = std.simd.f32x8.fma(sv, wv, acc)
+                            kx = kx + 1u64
+                        }
+                        ky = ky + 1u64
+                    }
+                    std.simd.f32x8.store_slice(acc, mut dst, out_base + cc)
+                    cc = cc + 8u64
+                }
+                while cc < ch {
+                    let acc_s = bias[cc]
+                    let ky = ky_start
+                    while ky < ky_end {
+                        let iy = y + ky - pad
+                        let row_off = iy * w
+                        let k_row = ky * k
+                        let kx = kx_start
+                        while kx < kx_end {
+                            let ix = x + kx - pad
+                            acc_s = acc_s + src[(row_off + ix) * ch + cc] * wtv[(k_row + kx) * ch + cc]
+                            kx = kx + 1u64
+                        }
+                        ky = ky + 1u64
+                    }
+                    dst[out_base + cc] = acc_s
+                    cc = cc + 1u64
+                }
             }
             x = x + 1u64
         }
@@ -1015,7 +1141,7 @@ pub fn run_slop_convnext_dense(
     ]
 
     let max_ch = c0 * 8u64 * exp_ratio
-    let x_q8: Vec<i8> = vec_zeroed_i8(max_ch)
+    let q8_scratch = new_q8_scratch(max_ch)
 
     let s = 0u64
     while s < 4u64 {
@@ -1098,7 +1224,7 @@ pub fn run_slop_convnext_dense(
                 model.q8_tensors[pw1_w_i],
                 model.f32_tensors[pw1_b_i].data.view_of(),
                 mut pw1_buf,
-                mut x_q8,
+                mut q8_scratch,
             )?
             gelu_exact_inplace(mut pw1_buf)
             linear_q8_rows(
@@ -1108,15 +1234,23 @@ pub fn run_slop_convnext_dense(
                 model.q8_tensors[pw2_w_i],
                 model.f32_tensors[pw2_b_i].data.view_of(),
                 mut pw2_buf,
-                mut x_q8,
+                mut q8_scratch,
             )?
             let gamma = model.f32_tensors[gam_i].data.view_of()
+            let pw2v = pw2_buf.view_of()
             let p = 0u64
             while p < hw {
                 let base = p * cur_c
                 let c = 0u64
+                while c + 8u64 <= cur_c {
+                    let xv = std.simd.f32x8.load_slice(x.view_of(), base + c)
+                    let pv = std.simd.f32x8.load_slice(pw2v, base + c)
+                    let gv = std.simd.f32x8.load_slice(gamma, c)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.fma(pv, gv, xv), mut x, base + c)
+                    c = c + 8u64
+                }
                 while c < cur_c {
-                    x[base + c] = x[base + c] + pw2_buf[base + c] * gamma[c]
+                    x[base + c] = x[base + c] + pw2v[base + c] * gamma[c]
                     c = c + 1u64
                 }
                 p = p + 1u64
@@ -1131,17 +1265,30 @@ pub fn run_slop_convnext_dense(
     let hw_final = cur_h * cur_w
     let pooled: Vec<f32> = vec_zeroed_f32(cur_c)
     let inv_hw = 1.0f32 / hw_final.to_f32()
+    let xv_final = x.view_of()
     let p = 0u64
     while p < hw_final {
         let base = p * cur_c
         let c = 0u64
+        while c + 8u64 <= cur_c {
+            let acc = std.simd.f32x8.load_slice(pooled.view_of(), c)
+            let v = std.simd.f32x8.load_slice(xv_final, base + c)
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(acc, v), mut pooled, c)
+            c = c + 8u64
+        }
         while c < cur_c {
-            pooled[c] = pooled[c] + x[base + c]
+            pooled[c] = pooled[c] + xv_final[base + c]
             c = c + 1u64
         }
         p = p + 1u64
     }
+    let inv_hw_v = std.simd.f32x8.splat(inv_hw)
     let c = 0u64
+    while c + 8u64 <= cur_c {
+        let v = std.simd.f32x8.load_slice(pooled.view_of(), c)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, inv_hw_v), mut pooled, c)
+        c = c + 8u64
+    }
     while c < cur_c {
         pooled[c] = pooled[c] * inv_hw
         c = c + 1u64

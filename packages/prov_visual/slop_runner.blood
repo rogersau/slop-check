@@ -14,6 +14,9 @@ pub const DEFAULT_SLOP_MODEL_ID: str = "slop-check-vit384-v10-q8"
 pub const DEFAULT_SLOP_MODEL_SIZE_BYTES: u64 = 23_722_756u64
 pub const DEFAULT_SLOP_MODEL_SHA256: str = "771df1725ab6bb3108377960b84adb6571a54a94ba040c6a2d42f5b5b8800c89"
 
+/// Staged ConvNeXt-Dense+SRM single-pass model filename (canonical constant shared across web/assets).
+pub const SLOP_CONVNEXT_NANO_V11_FILENAME: str = "slop-check-convnext-nano256-v11-q8.slop"
+
 @derive(Copy)
 pub struct SlopRunOptions {
     pub scan_mode: VisualScanMode

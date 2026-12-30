@@ -263,9 +263,9 @@ pub fn render_home_page() -> Vec<u8> {
                 </section>
 
                 <details class="pf-details">
-                  <summary><span class="pf-sum-left">Visual AI Scan (Layer 4 · Native ONNX)</span><span class="pf-badge pf-badge-neutral">ViT-384 v10 · Printed Poster · 3×3 Hotspot</span></summary>
+                  <summary><span class="pf-sum-left">Visual AI Scan (Layer 4 · Pure-Blood SLOP)</span><span class="pf-badge pf-badge-neutral">ViT-384 v10 · Detail Multi-View · Printed Poster</span></summary>
                   <div class="pf-details-body">
-                    <p class="small muted">Optional opt-in neural visual screening using verified CC-BY-NC-4.0 model shards and native ONNX Runtime on this server. Scores are learned pattern indicators — not calibrated probabilities — and never override C2PA provenance. If ONNX Runtime or model shards are not staged, this reports an honest unavailable card.</p>
+                    <p class="small muted">Optional opt-in neural visual screening using a single SHA-256-verified `.slop` model and the pure-Blood SIMD engine on this server. Scores are learned pattern indicators — not calibrated probabilities — and never override C2PA provenance. If `.slop` weights are not staged, this reports an honest unavailable card.</p>
                     <form method="post" action="/visual-check" enctype="multipart/form-data" class="pf-upload-zone">
                       <div class="pf-field">
                         <label for="visual-file">Image for Layer 4 visual scan</label>
@@ -274,14 +274,14 @@ pub fn render_home_page() -> Vec<u8> {
                       <div class="pf-field">
                         <label for="visual-mode">Visual scan mode</label>
                         <select id="visual-mode" name="mode">
-                          <option value="standard" selected>Standard (ViT-384 v10)</option>
-                          <option value="deep">Deep Ensemble (ViT-384 + SigLIP2-SRM v7)</option>
-                          <option value="poster">Printed Poster</option>
+                          <option value="standard" selected>Standard (ViT-384 v10 · single pass)</option>
+                          <option value="deep">Detail Multi-View (same ViT-384 model · native 1:1 patches)</option>
+                          <option value="poster">Printed Poster (wide abstention band)</option>
                         </select>
                       </div>
                       <label class="pf-check-row">
                         <input type="checkbox" name="hotspots" value="1">
-                        <span>Include 3×3 spatial hotspot heatmap PNG</span>
+                        <span>Include spatial hotspot heatmap PNG</span>
                       </label>
                       <div class="pf-cta-row">
                         <button type="submit" class="button-primary">Run Visual AI scan</button>
@@ -1421,7 +1421,7 @@ pub fn render_visual_check_result_page(result: VisualCheckPayload) -> Vec<u8> {
         .None => html.Html.empty()
     }
 
-    let tier_label = if result.requested_tier == "deep" { "Deep Ensemble (2 models)" } else { "Standard (ViT-384 v10)" }
+    let tier_label = if result.requested_tier == "deep" { "Detail Multi-View (same ViT-384 model, 1:1 patches)" } else { "Standard (ViT-384 v10)" }
     let mode_label = if result.scan_mode == "printed-poster" { "Printed Poster" } else { "Standard" }
 
     let body = try {
@@ -1432,11 +1432,11 @@ pub fn render_visual_check_result_page(result: VisualCheckPayload) -> Vec<u8> {
                   <h2 id="visual-result-heading" class="pf-lbl-h">Layer 4 Visual AI Scan</h2>
                   <span class="pf-badge pf-badge-caution">${result.verdict_label}</span>
                 </div>
-                <div class="pf-lbl-serving"><b>Profile</b> $tier_label · $mode_label · ${result.license} · revision <span class="mono">${result.revision}</span></div>
+                <div class="pf-lbl-serving"><b>Profile</b> $tier_label · $mode_label · ${result.license} · format <span class="mono">${result.revision}</span></div>
                 <div class="pf-rule-xl" aria-hidden="true"></div>
                 <div class="pf-answer">
                   <h3><mark>${result.summary}</mark></h3>
-                  <p class="speech-answer">Pattern index: <code>${std.text.fmt_f64_fixed(result.score, 3u64)}</code> ($pct / 100, higher = more AI-like visual patterns; <strong>not a calibrated probability</strong>). Band: <code>${result.band_key}</code>.</p>
+                  <p class="speech-answer">Qualitative band: <code>${result.band_key}</code> (raw model score index <code>${std.text.fmt_f64_fixed(result.score, 3u64)}</code>; <strong>not a calibrated probability</strong>).</p>
                   <p class="pf-headline-sub"><strong>Model:</strong> ${result.model_label}</p>
                 </div>
                 <div class="pf-caveat-band"><strong>Mandatory caveats:</strong> Learned pattern indicator — NOT a calibrated probability. Never overrides C2PA. No strong signal does not prove human authorship. ${result.license}.</div>
@@ -1472,7 +1472,7 @@ pub fn render_visual_check_result_page(result: VisualCheckPayload) -> Vec<u8> {
     render_page_shell("Visual AI Scan", body)
 }
 
-/// Renders an honest zero-JS Layer 4 unavailable card when native ONNX Runtime or model shards are absent.
+/// Renders an honest zero-JS Layer 4 unavailable card when `.slop` model weights are absent.
 pub fn render_visual_check_unavailable_page(message: str) -> Vec<u8> {
     render_page_shell_view("Visual AI Scan Unavailable") { v =>
         v.section(class: "pf-label-sheet") { v =>
@@ -1484,7 +1484,7 @@ pub fn render_visual_check_unavailable_page(message: str) -> Vec<u8> {
             }
             v.div(class: "pf-rule-xl", decorative: true) { _ => () }
             v.div(class: "pf-answer") { v =>
-                v.h3 { v => v.el("mark") { v => v.text("Native ONNX Runtime visual scanning is not available") } }
+                v.h3 { v => v.el("mark") { v => v.text("Visual AI scanning is not available on this server") } }
                 v.p(class: "speech-answer") { v => v.text(message) }
                 v.p(class: "pf-headline-sub") { v =>
                     v.text("No mocked score was fabricated. Local C2PA, metadata, watermark, hash, and forensic checks remain fully available on the uploaded image.")
@@ -1496,11 +1496,9 @@ pub fn render_visual_check_unavailable_page(message: str) -> Vec<u8> {
             }
             v.ul(class: "small muted") { v =>
                 v.li { v =>
-                    v.text("Server mode requires a compatible native ")
-                    v.code { v => v.text("libonnxruntime.so") }
-                    v.text(" (set ")
-                    v.code { v => v.text("PROV_ONNX_LIB") }
-                    v.text(") and verified model shards under ")
+                    v.text("Server mode runs the pure-Blood SIMD SLOP engine and requires a verified ")
+                    v.code { v => v.text(prov_visual.DEFAULT_SLOP_MODEL_FILENAME) }
+                    v.text(" file under ")
                     v.code { v => v.text("public/models/") }
                     v.text(" (or ")
                     v.code { v => v.text("PROV_MODELS_DIR") }
@@ -1509,8 +1507,8 @@ pub fn render_visual_check_unavailable_page(message: str) -> Vec<u8> {
                 v.li { v =>
                     v.text("The interactive ")
                     v.code { v => v.text("/app") }
-                    v.text(" page can run the same model locally in your browser when ONNX Runtime Web is staged with ")
-                    v.code { v => v.text("scripts/stage-ort-web.sh") }
+                    v.text(" page can run the same single-file `.slop` model locally inside your browser's zero-import WebAssembly core when staged locally or served via ")
+                    v.code { v => v.text("PROV_MODELS_BASE_URL") }
                     v.text(".")
                 }
             }

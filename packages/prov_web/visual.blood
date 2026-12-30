@@ -103,7 +103,7 @@ pub fn visual_models_staged_in_dir(models_dir: str) -> bool needs { std.sys.Fs }
 pub fn visual_slop_asset_bytes(models_dir: str, relative: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let allowed: [str; 2] = [
         prov_visual.DEFAULT_SLOP_MODEL_FILENAME
-        "slop-check-convnext-v11-q8.slop"
+        prov_visual.SLOP_CONVNEXT_NANO_V11_FILENAME
     ]
     let matched = for a in allowed {
         if a == relative {

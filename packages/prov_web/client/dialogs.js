@@ -63,7 +63,7 @@ export function createCoverageDialogButton() {
         "li",
         {},
         h("strong", {}, "Optional visual AI scan: "),
-        "An on-device AI helper (ViT-384 & SigLIP2-SRM) that inspects the picture itself — only downloaded (SHA-256 verified) and run when you click it.",
+        "An on-device pure-Blood SLOP visual helper that inspects the picture itself — only downloaded (SHA-256 verified) and run when you click it.",
       ),
     ),
     h(

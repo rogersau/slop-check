@@ -1197,3 +1197,96 @@ test "prov_wasm_visual_infer_slop_json and RGBA: single-pass ConvNeXt-Dense+SRM 
         }
     }
 }
+
+test "prov_wasm stateful SLOP handle cache and Layer 4 visual signal re-fusion" {
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let slop = build_tiny_convnext_dense_slop()
+                let sha = prov_formats.sha256_hex(slop.view_of())
+                let sha_bytes = std.bytes.of_str(sha)
+                let bad_sha = std.bytes.of_str("0000000000000000000000000000000000000000000000000000000000000000")
+                let signed = read_fixture("public/examples/signed-photo.jpg")
+                let pem = read_fixture("assets/trust/c2pa-trust-list.pem")
+
+                // 1. Fail-closed on SHA-256 mismatch
+                let bad_len = 99u32
+                let bad_ptr = prov_wasm_visual_slop_load(slop.view_of(), bad_sha.view_of(), mut bad_len)
+                assert bad_ptr.is_none() && bad_len == 0u32
+
+                // 2. Verified load returns handle + metadata; second load with same SHA reuses handle
+                let load1_len = 0u32
+                let load1_ptr = prov_wasm_visual_slop_load(slop.view_of(), sha_bytes.view_of(), mut load1_len)
+                assert load1_ptr.is_some() && load1_len > 30u32
+                let load1_json = read_exported_str(load1_ptr, load1_len)
+                let loaded1 = try {
+                    std.json.decode<SlopLoadedModelJson>(load1_json)?
+                } catch {
+                    std.json.Bad { .. } => { assert false; return }
+                }
+                assert loaded1.handle > 0u32
+                assert loaded1.model_id == "slop-wasm-test-convnext-dense"
+                assert loaded1.sha256 == sha
+
+                let load2_len = 0u32
+                let load2_ptr = prov_wasm_visual_slop_load(slop.view_of(), sha_bytes.view_of(), mut load2_len)
+                let load2_json = read_exported_str(load2_ptr, load2_len)
+                let loaded2 = try {
+                    std.json.decode<SlopLoadedModelJson>(load2_json)?
+                } catch {
+                    std.json.Bad { .. } => { assert false; return }
+                }
+                assert loaded2.handle == loaded1.handle
+
+                // 3. Handle-based inference matches stateless inference and deduplicates hotspot base64
+                let h_len = 0u32
+                let h_ptr = prov_wasm_visual_slop_infer_handle_json(
+                    signed.view_of(),
+                    loaded1.handle,
+                    4u32,
+                    mut h_len,
+                )
+                assert h_ptr.is_some() && h_len > 200u32
+                let h_json = read_exported_str(h_ptr, h_len)
+                let s_len = 0u32
+                let s_ptr = prov_wasm_visual_infer_slop_json(
+                    signed.view_of(),
+                    slop.view_of(),
+                    4u32,
+                    mut s_len,
+                )
+                let s_json = read_exported_str(s_ptr, s_len)
+                assert h_json == s_json
+                assert h_json.contains("\"hotspot_png_data_url\":\"data:image/png;base64,") || h_json.contains("\"hotspot_png_data_url\": \"data:image/png;base64,")
+
+                // 4. Release invalidates handle (subsequent infer fails closed)
+                assert prov_wasm_visual_slop_release(loaded1.handle) == 1u32
+                assert prov_wasm_visual_slop_release(loaded1.handle) == 0u32
+                let gone_len = 99u32
+                let gone_ptr = prov_wasm_visual_slop_infer_handle_json(
+                    signed.view_of(),
+                    loaded1.handle,
+                    0u32,
+                    mut gone_len,
+                )
+                assert gone_ptr.is_none() && gone_len == 0u32
+
+                // 5. Layer 4 visual re-fusion via prov_wasm_fuse_visual_json updates fusion tier & visual layer
+                let rep_len = 0u32
+                let rep_ptr = prov_wasm_inspect_json(signed.view_of(), pem.view_of(), 0u32, mut rep_len)
+                let rep_json = read_exported_str(rep_ptr, rep_len)
+                let vis_req = "{\"model_id\":\"slop-check-vit384-v10-q8\",\"model_label\":\"Slop Check ViT-384 v10\",\"band_key\":\"strong_ai_clue\",\"verdict_label\":\"Strong visual AI pattern\",\"score\":0.92,\"summary\":\"Visual patterns strongly match AI-generated images.\",\"scan_mode\":\"standard\",\"is_deep_scan\":false,\"descreened\":false}"
+                let f_len = 0u32
+                let f_ptr = prov_wasm_fuse_visual_json(
+                    std.bytes.of_str(rep_json).view_of(),
+                    std.bytes.of_str(vis_req).view_of(),
+                    mut f_len,
+                )
+                assert f_ptr.is_some() && f_len > 100u32
+                let f_json = read_exported_str(f_ptr, f_len)
+                assert f_json.contains("PossibleAiSignals") || f_json.contains("Conflicting")
+                assert f_json.contains("Strong visual AI pattern")
+            }
+        }
+    }
+}

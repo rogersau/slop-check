@@ -197,10 +197,9 @@ priv fn checked_elem_count(ndims: u32, dims: [u32; 4]) -> Result<u64, str> {
     .Ok(total)
 }
 
-/// Parses and strictly validates a single-file `SLOP` v1 binary weight pack.
-/// Verifies magic, version, finite calibration/threshold metadata, and exact
-/// bounds of every tensor before allocating or exposing weights.
-pub fn parse_slop_model(bytes: [u8]) -> Result<SlopModel, str> {
+/// Parses and strictly validates a single-file `SLOP` v1 binary weight pack,
+/// attaching a caller-supplied verified SHA-256 hex digest (avoiding double hashing).
+pub fn parse_slop_model_with_digest(bytes: [u8], digest: str) -> Result<SlopModel, str> {
     if bytes.len() < SLOP_HEADER_BYTES || bytes.len() > MAX_MODEL_BYTES {
         return .Err("SLOP model byte length is outside the valid range.")
     }
@@ -372,7 +371,6 @@ pub fn parse_slop_model(bytes: [u8]) -> Result<SlopModel, str> {
         ti = ti + 1u64
     }
 
-    let digest = sha256_hex(bytes)
     .Ok(SlopModel {
         header: SlopHeader {
             version
@@ -402,14 +400,23 @@ pub fn parse_slop_model(bytes: [u8]) -> Result<SlopModel, str> {
             model_id: move model_id
             model_label: move model_label
         }
-        sha256: move digest
+        sha256: digest.clone()
         entries: move entries
         f32_tensors: move f32_tensors
         q8_tensors: move q8_tensors
     })
 }
 
+/// Parses and strictly validates a single-file `SLOP` v1 binary weight pack.
+/// Verifies magic, version, finite calibration/threshold metadata, and exact
+/// bounds of every tensor before allocating or exposing weights.
+pub fn parse_slop_model(bytes: [u8]) -> Result<SlopModel, str> {
+    let digest = sha256_hex(bytes)
+    parse_slop_model_with_digest(bytes, digest)
+}
+
 /// Parses a `SLOP` v1 model only if its SHA-256 matches `expected_sha256` (fail-closed).
+/// Computes SHA-256 exactly once and passes the verified digest into the parser.
 pub fn parse_slop_model_verified(
     bytes: [u8],
     expected_sha256: str,
@@ -421,7 +428,7 @@ pub fn parse_slop_model_verified(
     if actual != expected_sha256 {
         return .Err("SLOP model SHA-256 mismatch (expected $expected_sha256, got $actual).")
     }
-    parse_slop_model(bytes)
+    parse_slop_model_with_digest(bytes, actual)
 }
 
 /// Looks up an F32 tensor by exact name inside `model`.

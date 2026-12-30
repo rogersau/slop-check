@@ -479,6 +479,7 @@ priv fn cmd_inspect(
             poster: args.poster_visual
             models_dir: args.models_dir.clone()
             onnx_lib: args.onnx_lib.clone()
+            expected_sha256: args.slop_sha256.clone()
         }
         res.visual_clue = .Some(evaluate_visual_clue(img_bytes.view_of(), visual_request))
     }
@@ -1068,12 +1069,10 @@ pub struct DoctorReport {
     pub visual_models_dir: str = DEFAULT_ONNX_MODELS_DIR
 }
 
-/// Runs runtime diagnostics checking pure-Blood C2PA (all 10 algs incl. ES512/P-521),
-/// native libheif AVIF decode, bundled C2PA trust store, PosterQuadNet INT8 weights,
-/// and pure-Blood SLOP v1 visual model staging under `public/models`.
-pub fn evaluate_doctor(
+pub fn evaluate_doctor_in(
     trust_pem_opt: Option<str>,
     weights_opt: Option<str>,
+    models_dir: str,
 ) -> DoctorReport needs {
     std.sys.Fs,
     prov_avif.AvifSys,
@@ -1100,7 +1099,12 @@ pub fn evaluate_doctor(
         .None => false
     }
 
-    let slop_present = slop_model_present(DEFAULT_ONNX_MODELS_DIR)
+    let eff_models_dir = if models_dir.trim().is_empty() {
+        DEFAULT_ONNX_MODELS_DIR
+    } else {
+        models_dir.clone()
+    }
+    let slop_present = slop_model_present(eff_models_dir)
 
     let all_ok = es512_ok && avif_ok && trust_ok && weights_ok
     DoctorReport {
@@ -1115,8 +1119,21 @@ pub fn evaluate_doctor(
         poster_quad_weights_path: move weights_path
         slop_engine: "blood-pure-simd"
         visual_models_available: slop_present
-        visual_models_dir: DEFAULT_ONNX_MODELS_DIR
+        visual_models_dir: move eff_models_dir
     }
+}
+
+/// Runs runtime diagnostics checking pure-Blood C2PA (all 10 algs incl. ES512/P-521),
+/// native libheif AVIF decode, bundled C2PA trust store, PosterQuadNet INT8 weights,
+/// and pure-Blood SLOP v1 visual model staging under `public/models`.
+pub fn evaluate_doctor(
+    trust_pem_opt: Option<str>,
+    weights_opt: Option<str>,
+) -> DoctorReport needs {
+    std.sys.Fs,
+    prov_avif.AvifSys,
+} {
+    evaluate_doctor_in(trust_pem_opt, weights_opt, DEFAULT_ONNX_MODELS_DIR)
 }
 
 pub fn format_doctor_text(r: DoctorReport) -> str {
@@ -1142,7 +1159,7 @@ pub fn format_doctor_text(r: DoctorReport) -> str {
 priv fn cmd_doctor(
     args: DoctorArgs,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, prov_avif.AvifSys } {
-    let rep = evaluate_doctor(args.trust_pem, args.weights)
+    let rep = evaluate_doctor_in(args.trust_pem, args.weights, args.models_dir)
     let rendered = if args.json {
         "${std.json.encode_pretty(rep)}\n"
     } else {
