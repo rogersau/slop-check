@@ -1,6 +1,8 @@
 namespace prov_web
 
-// Strict allowlisted static asset routes for the interactive SPA shell at `/app`.
+// Strict allowlisted static asset routes for the interactive SPA shell at `/` & `/app`.
+// Uses `blood-web` (`web.http`) for `Accept-Encoding` negotiation (precompressed `.br`/`.gz`
+// siblings + on-the-fly gzip for text assets), MIME detection, and filename safety checks.
 // Every route maps to an exact known filename or server-held asset bytes — no
 // caller-supplied filesystem path is ever accepted, so path traversal is impossible.
 
@@ -42,6 +44,9 @@ pub const APP_WASM_BUILD_HINT: str = "Interactive app Wasm is not staged on this
 
 pub fn resolve_client_asset_name(raw: str) -> Option<str> {
     let name = raw.trim()
+    if !web.http.is_safe_asset_name(name) {
+        return .None
+    }
     if name == "app.css" { return .Some("app.css") }
     if name == "app.js" { return .Some("app.js") }
     if name == "wasm.js" { return .Some("wasm.js") }
@@ -65,10 +70,7 @@ pub fn resolve_client_asset_name(raw: str) -> Option<str> {
 }
 
 pub fn client_asset_mime(safe_name: str) -> str {
-    if safe_name == "app.css" {
-        return "text/css; charset=utf-8"
-    }
-    "text/javascript; charset=utf-8"
+    web.http.mime_for(safe_name)
 }
 
 pub fn register_asset_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -120,66 +122,66 @@ pub fn is_asset_route(route_id: u32) -> bool {
         || (route_id >= ROUTE_MODEL_SLOP_VIT_Q8 && route_id <= ROUTE_DIALOGS_JS)
 }
 
-pub fn handle_asset_route(route_id: u32, state: WebState) -> http.Response needs { std.sys.Fs } {
+pub fn handle_asset_route(req: http.Request, route_id: u32, state: WebState) -> http.Response needs { std.sys.Fs } {
     if route_id == ROUTE_APP || route_id == ROUTE_APP_ROOT {
-        return handle_app_page(state)
+        return handle_app_page(req, state)
     }
     if route_id == ROUTE_SPOTTER_JS {
-        return handle_client_asset(state, "spotter.js")
+        return handle_client_asset(req, state, "spotter.js")
     }
     if route_id == ROUTE_DIALOGS_JS {
-        return handle_client_asset(state, "dialogs.js")
+        return handle_client_asset(req, state, "dialogs.js")
     }
     if route_id == ROUTE_APP_CSS {
-        return handle_client_asset(state, "app.css")
+        return handle_client_asset(req, state, "app.css")
     }
     if route_id == ROUTE_APP_JS {
-        return handle_client_asset(state, "app.js")
+        return handle_client_asset(req, state, "app.js")
     }
     if route_id == ROUTE_WASM_JS {
-        return handle_client_asset(state, "wasm.js")
+        return handle_client_asset(req, state, "wasm.js")
     }
     if route_id == ROUTE_THEME_JS {
-        return handle_client_asset(state, "theme.js")
+        return handle_client_asset(req, state, "theme.js")
     }
     if route_id == ROUTE_DOM_JS {
-        return handle_client_asset(state, "dom.js")
+        return handle_client_asset(req, state, "dom.js")
     }
     if route_id == ROUTE_ICONS_JS {
-        return handle_client_asset(state, "icons.js")
+        return handle_client_asset(req, state, "icons.js")
     }
     if route_id == ROUTE_INTAKE_JS {
-        return handle_client_asset(state, "intake.js")
+        return handle_client_asset(req, state, "intake.js")
     }
     if route_id == ROUTE_SESSION_JS {
-        return handle_client_asset(state, "session.js")
+        return handle_client_asset(req, state, "session.js")
     }
     if route_id == ROUTE_RESULT_JS {
-        return handle_client_asset(state, "result.js")
+        return handle_client_asset(req, state, "result.js")
     }
     if route_id == ROUTE_FORENSICS_JS {
-        return handle_client_asset(state, "forensics.js")
+        return handle_client_asset(req, state, "forensics.js")
     }
     if route_id == ROUTE_LOUPE_JS {
-        return handle_client_asset(state, "loupe.js")
+        return handle_client_asset(req, state, "loupe.js")
     }
     if route_id == ROUTE_COMPARE_JS {
-        return handle_client_asset(state, "compare.js")
+        return handle_client_asset(req, state, "compare.js")
     }
     if route_id == ROUTE_DRAWERS_JS {
-        return handle_client_asset(state, "drawers.js")
+        return handle_client_asset(req, state, "drawers.js")
     }
     if route_id == ROUTE_PRIVACY_JS {
-        return handle_client_asset(state, "privacy.js")
+        return handle_client_asset(req, state, "privacy.js")
     }
     if route_id == ROUTE_KEYBOARD_JS {
-        return handle_client_asset(state, "keyboard.js")
+        return handle_client_asset(req, state, "keyboard.js")
     }
     if route_id == ROUTE_PWA_JS {
-        return handle_client_asset(state, "pwa.js")
+        return handle_client_asset(req, state, "pwa.js")
     }
     if route_id == ROUTE_APP_WASM {
-        return handle_app_wasm(state)
+        return handle_app_wasm(req, state)
     }
     if route_id == ROUTE_APP_TRUST_PEM {
         return handle_app_trust_pem(state)
@@ -188,28 +190,28 @@ pub fn handle_asset_route(route_id: u32, state: WebState) -> http.Response needs
         return handle_app_poster_weights(state)
     }
     if route_id == ROUTE_MANIFEST {
-        return handle_public_asset(state, "manifest.webmanifest", "application/manifest+json", "no-cache")
+        return handle_public_asset(req, state, "manifest.webmanifest", "application/manifest+json", "no-cache")
     }
     if route_id == ROUTE_SW {
-        return handle_service_worker_asset(state)
+        return handle_service_worker_asset(req, state)
     }
     if route_id == ROUTE_FAVICON {
-        return handle_public_asset(state, "favicon.svg", "image/svg+xml", "public, max-age=3600")
+        return handle_public_asset(req, state, "favicon.svg", "image/svg+xml", "public, max-age=3600")
     }
     if route_id == ROUTE_ICON_192 {
-        return handle_public_asset(state, "icons/icon-192.png", "image/png", "public, max-age=3600")
+        return handle_public_asset(req, state, "icons/icon-192.png", "image/png", "public, max-age=3600")
     }
     if route_id == ROUTE_ICON_512 {
-        return handle_public_asset(state, "icons/icon-512.png", "image/png", "public, max-age=3600")
+        return handle_public_asset(req, state, "icons/icon-512.png", "image/png", "public, max-age=3600")
     }
     if route_id == ROUTE_ICON_MASKABLE {
-        return handle_public_asset(state, "icons/maskable-512.png", "image/png", "public, max-age=3600")
+        return handle_public_asset(req, state, "icons/maskable-512.png", "image/png", "public, max-age=3600")
     }
     if route_id == ROUTE_ICON_APPLE {
-        return handle_public_asset(state, "icons/apple-touch-icon.png", "image/png", "public, max-age=3600")
+        return handle_public_asset(req, state, "icons/apple-touch-icon.png", "image/png", "public, max-age=3600")
     }
     if route_id == ROUTE_VISUAL_MODEL_JS {
-        return handle_client_asset(state, "visual-model.js")
+        return handle_client_asset(req, state, "visual-model.js")
     }
     if route_id == ROUTE_MODEL_SLOP_VIT_Q8 {
         return handle_slop_model_asset(state, prov_visual.DEFAULT_SLOP_MODEL_FILENAME)
@@ -243,30 +245,79 @@ priv fn asset_bytes(status: u16, move body: Vec<u8>, content_type: str, cache_co
     apply_security_headers_with_cache(move res, APP_CSP, cache_control)
 }
 
-pub fn handle_app_page(state: WebState) -> http.Response {
-    let csp = app_csp_for_state(state)
-    let page = render_app_page()
-    let res = http.Response.html(200u16, move page)
-    apply_security_headers(move res, csp)
+priv fn is_compressible_asset_mime(content_type: str) -> bool {
+    content_type.starts_with("text/")
+        || content_type.starts_with("image/svg+xml")
+        || content_type.starts_with("application/manifest+json")
+        || content_type.starts_with("application/json")
 }
 
-pub fn handle_client_asset(state: WebState, raw_name: str) -> http.Response needs { std.sys.Fs } {
+/// Serves a static file using `web.http`'s `Accept-Encoding` helpers: prefers precompressed
+/// `<path>.br` or `<path>.gz` siblings when present and accepted, falls back to on-the-fly
+/// gzip for text assets > 1 KiB, and always enforces `APP_CSP` + `Vary: Accept-Encoding`.
+priv fn serve_asset_file(
+    req: http.Request,
+    path: str,
+    content_type: str,
+    cache_control: str,
+) -> Option<http.Response> needs { std.sys.Fs } {
+    if web.http.accepts_br(req) {
+        let br_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read("${path}.br")? }
+        if br_res is .Ok(data) {
+            let res = http.Response.bytes(200u16, move data)
+                .with_content_type(content_type)
+                .with_header("Content-Encoding", "br")
+                .with_header("Vary", "Accept-Encoding")
+            return .Some(apply_security_headers_with_cache(move res, APP_CSP, cache_control))
+        }
+    }
+    if web.http.accepts_gzip(req) {
+        let gz_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read("${path}.gz")? }
+        if gz_res is .Ok(data) {
+            let res = http.Response.bytes(200u16, move data)
+                .with_content_type(content_type)
+                .with_header("Content-Encoding", "gzip")
+                .with_header("Vary", "Accept-Encoding")
+            return .Some(apply_security_headers_with_cache(move res, APP_CSP, cache_control))
+        }
+    }
+    let file_bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if web.http.accepts_gzip(req) && is_compressible_asset_mime(content_type) && file_bytes.len() > 1024u64 {
+        let gz = std.compress.gzip.compress_level(file_bytes, 4u8)
+        let res = http.Response.bytes(200u16, move gz)
+            .with_content_type(content_type)
+            .with_header("Content-Encoding", "gzip")
+            .with_header("Vary", "Accept-Encoding")
+        return .Some(apply_security_headers_with_cache(move res, APP_CSP, cache_control))
+    }
+    let res = http.Response.bytes(200u16, move file_bytes)
+        .with_content_type(content_type)
+        .with_header("Vary", "Accept-Encoding")
+    .Some(apply_security_headers_with_cache(move res, APP_CSP, cache_control))
+}
+
+pub fn handle_app_page(req: http.Request, state: WebState) -> http.Response {
+    let csp = app_csp_for_state(state)
+    html_bytes_response_for(req, 200u16, render_app_page_bytes(), csp)
+}
+
+pub fn handle_client_asset(req: http.Request, state: WebState, raw_name: str) -> http.Response needs { std.sys.Fs } {
     let .Some(safe_name) = resolve_client_asset_name(raw_name) else {
         return asset_error(404u16, "Client asset not found.")
     }
     let full_path = std.path.join(state.client_dir, safe_name)
-    let file_bytes: Vec<u8> = try {
-        std.sys.Fs.read(full_path)?
-    } catch {
-        std.sys.IoError { .. } => {
-            return asset_error(404u16, "Client asset is not available on this server.")
-        }
-    }
     let mime = client_asset_mime(safe_name)
-    asset_bytes(200u16, move file_bytes, mime, "no-cache")
+    match serve_asset_file(req, full_path, mime, "no-cache") {
+        .Some(res) => move res
+        .None => asset_error(404u16, "Client asset is not available on this server.")
+    }
 }
 
-pub fn handle_app_wasm(state: WebState) -> http.Response needs { std.sys.Fs } {
+pub fn handle_app_wasm(req: http.Request, state: WebState) -> http.Response needs { std.sys.Fs } {
     let candidates: Vec<str> = []
     match state.wasm_path {
         .Some(configured) => {
@@ -285,14 +336,8 @@ pub fn handle_app_wasm(state: WebState) -> http.Response needs { std.sys.Fs } {
         candidates.push("/tmp/prov_wasm.wasm")
     }
     for candidate_path in candidates {
-        let bytes_res: Result<Vec<u8>, str> = try {
-            let raw = std.sys.Fs.read(candidate_path)?
-            .Ok(raw)
-        } catch {
-            std.sys.IoError { .. } => .Err("unavailable")
-        }
-        if bytes_res is .Ok(bytes) {
-            return asset_bytes(200u16, move bytes, "application/wasm", "no-cache")
+        if serve_asset_file(req, candidate_path, "application/wasm", "no-cache") is .Some(res) {
+            return move res
         }
     }
     let res = http.Response.text(503u16, APP_WASM_BUILD_HINT.clone())
@@ -322,24 +367,21 @@ pub fn handle_app_poster_weights(state: WebState) -> http.Response {
     }
 }
 
-pub fn handle_service_worker_asset(state: WebState) -> http.Response needs { std.sys.Fs } {
-    let res = handle_public_asset(state, "sw.js", "text/javascript; charset=utf-8", "no-cache")
+pub fn handle_service_worker_asset(req: http.Request, state: WebState) -> http.Response needs { std.sys.Fs } {
+    let res = handle_public_asset(req, state, "sw.js", "text/javascript; charset=utf-8", "no-cache")
     res.with_header("Service-Worker-Allowed", "/")
 }
 
 pub fn handle_public_asset(
+    req: http.Request,
     state: WebState,
     relative_name: str,
     content_type: str,
     cache_control: str,
 ) -> http.Response needs { std.sys.Fs } {
     let full_path = std.path.join(state.public_dir, relative_name)
-    let file_bytes: Vec<u8> = try {
-        std.sys.Fs.read(full_path)?
-    } catch {
-        std.sys.IoError { .. } => {
-            return asset_error(404u16, "Static asset is unavailable.")
-        }
+    match serve_asset_file(req, full_path, content_type, cache_control) {
+        .Some(res) => move res
+        .None => asset_error(404u16, "Static asset is unavailable.")
     }
-    asset_bytes(200u16, move file_bytes, content_type, cache_control)
 }

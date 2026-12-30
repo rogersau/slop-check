@@ -103,8 +103,32 @@ pub fn build_router() -> http.Router fails { http.RouteConflict } {
     b.compile()?
 }
 
-priv fn html_response(status: u16, move page: html.Html) -> http.Response {
-    apply_security_headers(http.Response.html(status, move page), HTML_CSP)
+/// Wraps `blood-web` SSR UTF-8 bytes into an `http.Response` with strict security headers,
+/// `Vary: Accept-Encoding`, and optional gzip compression (level 4) when accepted by `req`.
+pub fn html_bytes_response_for(
+    req: http.Request,
+    status: u16,
+    move markup: Vec<u8>,
+    csp: str,
+) -> http.Response {
+    let base = if web.http.accepts_gzip(req) && markup.len() > 1024u64 {
+        let gz = std.compress.gzip.compress_level(markup, 4u8)
+        http.Response.bytes(status, move gz)
+            .with_header("Content-Encoding", "gzip")
+    } else {
+        http.Response.bytes(status, move markup)
+    }
+    let res = base
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("Vary", "Accept-Encoding")
+    apply_security_headers(move res, csp)
+}
+
+priv fn html_response(status: u16, move page: Vec<u8>) -> http.Response {
+    let res = http.Response.bytes(status, move page)
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("Vary", "Accept-Encoding")
+    apply_security_headers(move res, HTML_CSP)
 }
 
 priv fn html_error(status: u16, title: str, badge: str, message: str, tip: Option<str> = .None) -> http.Response {
@@ -164,7 +188,7 @@ priv fn handle_inspect(
             let t1 = std.sys.Clock.now()
             let elapsed_ms = if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
             bundle.scan_duration_ms = elapsed_ms
-            html_response(200u16, render_inspection_page(bundle))
+            html_bytes_response_for(req, 200u16, render_inspection_page(bundle), HTML_CSP)
         }
         .Err(ve) => {
             let st = match ve.code {
@@ -240,7 +264,7 @@ priv fn handle_sample(
             let elapsed_ms = if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
             bundle.scan_duration_ms = elapsed_ms
             bundle.sample_name = .Some(safe_name)
-            html_response(200u16, render_inspection_page(bundle))
+            html_bytes_response_for(req, 200u16, render_inspection_page(bundle), HTML_CSP)
         }
         .Err(ve) => html_error(422u16, "Sample inspection failed", "Error", ve.message, ve.tip)
     }
@@ -315,7 +339,7 @@ priv fn handle_compare(
         eval_epoch_secs,
         state_poster_weights(state),
     ) {
-        .Ok(bundle) => html_response(200u16, render_compare_page(bundle))
+        .Ok(bundle) => html_bytes_response_for(req, 200u16, render_compare_page(bundle), HTML_CSP)
         .Err(ve) => html_error(422u16, "Could not compare images", "Validation Error", ve.message, ve.tip)
     }
 }
@@ -409,7 +433,7 @@ priv fn handle_scrub(req: http.Request, state: WebState) -> http.Response needs 
     }
 
     if show_summary {
-        return html_response(200u16, render_scrub_summary_page(mode_label, out))
+        return html_bytes_response_for(req, 200u16, render_scrub_summary_page(mode_label, out), HTML_CSP)
     }
 
     let fmt = out.result.format ?? .Jpeg
@@ -480,7 +504,7 @@ priv fn handle_batch(
             .with_header("Content-Disposition", "attachment; filename=\"batch-summary.json\"")
         return apply_security_headers(move res, API_CSP)
     }
-    html_response(200u16, render_batch_page(bundle))
+    html_bytes_response_for(req, 200u16, render_batch_page(bundle), HTML_CSP)
 }
 
 @derive(Copy, Eq)
@@ -665,7 +689,7 @@ priv fn handle_url_check(
             http_status: _,
             guidance
         } = move fetch_res
-        return html_response(200u16, render_url_fetch_error_page(raw_url, message, error_code, guidance))
+        return html_bytes_response_for(req, 200u16, render_url_fetch_error_page(raw_url, message, error_code, guidance), HTML_CSP)
     }
     let UrlImageFetchResult {
         ok: _,
@@ -701,7 +725,7 @@ priv fn handle_url_check(
             bundle.scan_duration_ms = elapsed_ms
             let _ = mime
             let _ = final_host
-            html_response(200u16, render_inspection_page(bundle))
+            html_bytes_response_for(req, 200u16, render_inspection_page(bundle), HTML_CSP)
         }
         .Err(ve) => html_error(
             422u16,
@@ -768,10 +792,10 @@ priv fn handle_visual_check_form(
             .None => false
         }
     match run_visual_check(img_part.data.view_of(), deep, poster, hotspots, state.models_dir) {
-        .Ok(payload) => html_response(200u16, render_visual_check_result_page(payload)),
+        .Ok(payload) => html_bytes_response_for(req, 200u16, render_visual_check_result_page(payload), HTML_CSP),
         .Err(failure) => {
             if failure.status == 503u16 {
-                html_response(200u16, render_visual_check_unavailable_page(failure.message))
+                html_bytes_response_for(req, 200u16, render_visual_check_unavailable_page(failure.message), HTML_CSP)
             } else {
                 html_error(failure.status, "Visual AI scan failed", "Layer 4", failure.message)
             }
@@ -814,14 +838,23 @@ pub layer ProvWebApp(move state: WebState): http.App needs {
 
         let route_id = req.route_id()
         if is_asset_route(route_id) {
-            return handle_asset_route(route_id, state)
+            return handle_asset_route(req, route_id, state)
         }
 
         match route_id {
-            ROUTE_HOME => html_response(200u16, render_home_page())
+            ROUTE_HOME => html_bytes_response_for(req, 200u16, render_home_page(), HTML_CSP)
             ROUTE_STYLES => {
-                let res = http.Response.text(200u16, stylesheet_css())
+                let css = stylesheet_css()
+                let base = if web.http.accepts_gzip(req) && css.len() > 1024u64 {
+                    let gz = std.compress.gzip.compress_level(std.bytes.of_str(css), 4u8)
+                    http.Response.bytes(200u16, move gz)
+                        .with_header("Content-Encoding", "gzip")
+                } else {
+                    http.Response.text(200u16, move css)
+                }
+                let res = base
                     .with_content_type("text/css; charset=utf-8")
+                    .with_header("Vary", "Accept-Encoding")
                 apply_security_headers(move res, API_CSP)
             }
             ROUTE_HEALTH => handle_health_payload(HealthPayload {

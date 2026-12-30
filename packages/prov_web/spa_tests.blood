@@ -221,3 +221,97 @@ test "prov_web SPA: allowlisted static routes, MIME types, honest wasm 503, trav
         }
     }
 }
+
+test "prov_web blood-web Stage 1: SSR HTML gzip negotiation and precompressed .br/.gz static serving" {
+    provide { std.sys.SystemFs, FixedTestClock(4_300_000u64) } {
+        let base = "/tmp/opencode/prov-web-stage1-compression-test"
+        std.sys.Fs.remove_tree(base)?
+        std.sys.Fs.make_dir_all(base)?
+        let raw_js = "export const hello = \"blood-web stage 1 compression test payload\";\n"
+        let fake_br = std.bytes.of_str("BR-PRECOMPRESSED-PAYLOAD")
+        let fake_gz = std.compress.gzip.compress_level(std.bytes.of_str(raw_js), 9u8)
+        std.sys.Fs.write("$base/app.js", std.bytes.of_str(raw_js))?
+        std.sys.Fs.write("$base/app.js.br", fake_br)?
+        std.sys.Fs.write("$base/app.js.gz", fake_gz)?
+
+        let state = spa_load_state()
+        state.client_dir = base.clone()
+        let cfg = http.Config { max_body: prov_types.MAX_MULTIPART_BODY_BYTES }
+
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+            // `/` SSR HTML compresses with gzip when requested and decompresses to the full Image Facts shell.
+            let gz_root = http.call_req(
+                http.TestReq.get("/").header("Accept-Encoding", "gzip, deflate"),
+                cfg,
+            )
+            assert gz_root.status == 200u16
+            assert gz_root.header("content-encoding") == .Some("gzip")
+            assert gz_root.header("vary") == .Some("Accept-Encoding")
+            assert gz_root.header("content-security-policy") == .Some(APP_CSP)
+            let decompressed = std.compress.gzip.decompress(gz_root.body.view_of(), 1_048_576u64)?
+            let root_html = std.bytes.to_str(decompressed.view_of())?
+            assert root_html.contains("Image Facts")
+            assert root_html.contains("Was AI involved?")
+            assert root_html.contains("/app/app.js")
+            assert root_html.contains("href=\"/zero-js\"")
+
+            // Explicit `gzip;q=0` must NOT gzip-compress.
+            let no_gz_root = http.call_req(
+                http.TestReq.get("/zero-js").header("Accept-Encoding", "gzip;q=0"),
+                cfg,
+            )
+            assert no_gz_root.status == 200u16
+            assert no_gz_root.header("content-encoding").is_none()
+            assert no_gz_root.header("vary") == .Some("Accept-Encoding")
+            assert no_gz_root.header("content-security-policy") == .Some(HTML_CSP)
+            let zero_html = no_gz_root.body_text()?
+            assert zero_html.contains("Provenance Facts")
+            assert !zero_html.contains("<script")
+
+            // `/zero-js` with gzip returns valid gzipped zero-JS HTML.
+            let gz_zero = http.call_req(
+                http.TestReq.get("/zero-js").header("Accept-Encoding", "gzip"),
+                cfg,
+            )
+            assert gz_zero.status == 200u16
+            assert gz_zero.header("content-encoding") == .Some("gzip")
+            let zero_dec = std.compress.gzip.decompress(gz_zero.body.view_of(), 1_048_576u64)?
+            let zero_dec_str = std.bytes.to_str(zero_dec.view_of())?
+            assert zero_dec_str.contains("Provenance Facts")
+            assert !zero_dec_str.contains("<script")
+
+            // Precompressed `.br` sibling preferred over `.gz` when client accepts both.
+            let br_js = http.call_req(
+                http.TestReq.get("/app/app.js").header("Accept-Encoding", "gzip, br"),
+                cfg,
+            )
+            assert br_js.status == 200u16
+            assert br_js.header("content-encoding") == .Some("br")
+            assert br_js.header("vary") == .Some("Accept-Encoding")
+            assert br_js.header("content-security-policy") == .Some(APP_CSP)
+            assert (br_js.header("content-type") ?? "").contains("text/javascript")
+            assert std.bytes.eq(br_js.body.view_of(), fake_br.view_of())
+
+            // Precompressed `.gz` sibling served when client accepts gzip only.
+            let gz_js = http.call_req(
+                http.TestReq.get("/app/app.js").header("Accept-Encoding", "gzip"),
+                cfg,
+            )
+            assert gz_js.status == 200u16
+            assert gz_js.header("content-encoding") == .Some("gzip")
+            let gz_js_dec = std.compress.gzip.decompress(gz_js.body.view_of(), 65_536u64)?
+            assert std.bytes.to_str(gz_js_dec.view_of())? == raw_js
+
+            // `/styles.css` also negotiates gzip cleanly.
+            let gz_css = http.call_req(
+                http.TestReq.get("/styles.css").header("Accept-Encoding", "gzip"),
+                cfg,
+            )
+            assert gz_css.status == 200u16
+            assert gz_css.header("content-encoding") == .Some("gzip")
+            assert (gz_css.header("content-type") ?? "").contains("text/css")
+        }
+
+        std.sys.Fs.remove_tree(base)?
+    }
+}

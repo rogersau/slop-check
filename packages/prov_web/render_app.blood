@@ -1,60 +1,115 @@
 namespace prov_web
 
-// Exact Slop Check · Image Facts HTML5 shell served at `/` and `/app`.
+// Exact Slop Check · Image Facts HTML5 shell served at `/` and `/app`, rendered
+// directly to UTF-8 bytes through `blood-web` (`web.page_bytes` / `web.View`).
 // Zero inline scripts, zero inline styles, zero `style="..."` attributes.
-// All behavior loads from same-origin `/app/app.js` backed by pure-Blood `prov_wasm`.
-// The 100% pure-Blood zero-JS workbench remains live at `/zero-js` (and in `<noscript>`).
+// All interactive behavior loads from same-origin `/app/app.js` backed by pure-Blood
+// `prov_wasm`. The 100% pure-Blood zero-JS workbench remains live at `/zero-js`
+// (and in `<noscript>`).
 
-pub fn render_app_page() -> html.Html {
-    let page = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0e0e0c">
-  <meta name="description" content="Check an image for signed Content Credentials, AI tool tags, pixel clues, and optional on-device Visual AI patterns. Powered by Blood WebAssembly.">
-  <title>Slop Check · Image Facts</title>
-  <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
-  <link rel="stylesheet" href="/app/app.css">
-  <script type="module" src="/app/app.js"></script>
-</head>
-<body>
-  <div class="app">
-    <header class="site-header-bar">
-      <div class="site-header">
-        <button type="button" class="brand brand-btn" id="brand-reset-btn" aria-label="Slop Check">
-          <span class="pf-mark">Slop<br>Check<small>Image facts</small></span>
-        </button>
-        <span class="pf-stamp" id="app-status-stamp" role="status"><i aria-hidden="true"></i>On this device · 0 bytes sent</span>
-        <nav class="header-actions" id="app-header-nav" aria-label="About this tool"></nav>
-        <span id="app-header-theme"></span>
-      </div>
-    </header>
-    <main id="app">
-      <section class="status-bar" aria-live="polite">
-        <span class="spinner" aria-hidden="true"></span>
-        <div>
-          <strong>Loading Image Facts…</strong>
-          <p>Starting the local Blood WebAssembly engine.</p>
-        </div>
-        <noscript>
-          <div class="noscript-banner">
-            <strong>JavaScript is off.</strong>
-            <p>Use <a href="/zero-js">the pure-Blood zero-JavaScript workbench</a> to inspect images with server-rendered forms.</p>
-          </div>
-        </noscript>
-      </section>
-    </main>
-    <footer class="page-footer">
-      <span class="privacy-line" id="footer-privacy-line">Checked locally · never uploaded</span>
-      <a class="colophon" href="https://maybalco.com">A Maybal Co. tool</a>
-    </footer>
-  </div>
-</body>
-</html>
-"""
-    html.Html.raw_trusted(page)
+priv fn draw_app_shell(mut v: web.View<web.Empty>) {
+    v.div(class: "app") { v =>
+        v.header(class: "site-header-bar") { v =>
+            v.div(class: "site-header") { v =>
+                v.el("button", id: "brand-reset-btn", class: "brand brand-btn", label: "Slop Check") { v =>
+                    v.attr("type", "button")
+                    v.span(class: "pf-mark") { v =>
+                        v.text("Slop")
+                        v.leaf("br")
+                        v.text("Check")
+                        v.el("small") { v => v.text("Image facts") }
+                    }
+                }
+                v.span(id: "app-status-stamp", class: "pf-stamp", role: "status") { v =>
+                    v.el("i", decorative: true) { _ => () }
+                    v.text("On this device · 0 bytes sent")
+                }
+                v.nav(id: "app-header-nav", class: "header-actions", label: "About this tool") { _ => () }
+                v.span(id: "app-header-theme") { _ => () }
+            }
+        }
+        v.main_el(id: "app") { v =>
+            v.section(class: "intake", label: "Image Facts preview") { v =>
+                v.div(class: "pf-drop-grid") { v =>
+                    v.div(class: "intake-card pf-label-blank") { v =>
+                        v.div(class: "drop-zone") { v =>
+                            v.div(class: "pf-blank-label") { v =>
+                                v.h1(id: "hero-title", class: "pf-lbl-h") { v => v.text("Image Facts") }
+                                v.div(class: "pf-lbl-serving") { v =>
+                                    v.el("b") { v => v.text("Serving size") }
+                                    v.text(" 1 image (yours) · stays on this device")
+                                }
+                                v.div(class: "pf-rule-xl", decorative: true) { _ => () }
+                                v.div(class: "pf-blank-q") { v =>
+                                    v.el("strong") { v => v.text("Was AI involved?") }
+                                    v.span { v =>
+                                        v.text("Drop a photo, screenshot or poster on this label and we'll fill it in — in plain words.")
+                                    }
+                                }
+                                v.div(class: "pf-rule-m", decorative: true) { _ => () }
+                                v.ul(class: "pf-blank-rows", decorative: true) { v =>
+                                    let rows: [str; 5] = [
+                                        "Digital signature",
+                                        "File tags",
+                                        "Pixel check",
+                                        "Visual AI scan",
+                                        "Location tag",
+                                    ]
+                                    for name in rows {
+                                        v.li(class: "pf-row") { v =>
+                                            v.span(class: "pf-row-name") { v => v.text(name) }
+                                            v.span(class: "pf-blank-line") { _ => () }
+                                        }
+                                    }
+                                }
+                                v.div(class: "pf-rule-xl", decorative: true) { _ => () }
+                            }
+                        }
+                    }
+                }
+            }
+            v.section(class: "status-bar") { v =>
+                v.aria(.Live(.Polite))
+                v.span(class: "spinner", decorative: true) { _ => () }
+                v.div { v =>
+                    v.el("strong") { v => v.text("Loading Image Facts…") }
+                    v.p { v => v.text("Starting the local Blood WebAssembly engine.") }
+                }
+                v.el("noscript") { v =>
+                    v.div(class: "noscript-banner") { v =>
+                        v.el("strong") { v => v.text("JavaScript is off.") }
+                        v.p { v =>
+                            v.text("Use ")
+                            v.link("/zero-js") { v => v.text("the pure-Blood zero-JavaScript workbench") }
+                            v.text(" to inspect images with server-rendered forms.")
+                        }
+                    }
+                }
+            }
+        }
+        v.footer(class: "page-footer") { v =>
+            v.span(id: "footer-privacy-line", class: "privacy-line") { v =>
+                v.text("Checked locally · never uploaded")
+            }
+            v.link("https://maybalco.com", class: "colophon") { v =>
+                v.text("A Maybal Co. tool")
+            }
+        }
+    }
+}
+
+pub fn render_app_page_bytes() -> Vec<u8> {
+    let head = web.Head {
+        title: "Slop Check · Image Facts"
+        description: "Check an image for signed Content Credentials, AI tool tags, pixel clues, and optional on-device Visual AI patterns. Powered by Blood WebAssembly."
+        theme_color: "#0e0e0c"
+        styles: "/app/app.css"
+        more: [
+            web.Tag.link("manifest", "/manifest.webmanifest"),
+            web.Tag.link("icon", "/favicon.svg").attr("type", "image/svg+xml"),
+            web.Tag.link("apple-touch-icon", "/icons/apple-touch-icon.png"),
+            web.Tag.script("/app/app.js", true),
+        ]
+    }
+    web.page_bytes(head) { v => draw_app_shell(mut v) }
 }
