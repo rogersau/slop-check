@@ -2456,12 +2456,33 @@ if HAS_TORCH:
             cache_rng = random.Random(SEED + 31415 + r_idx * 99991)
             n_batches = cache_size // 32
 
+            filled_batches = 0
             try:
+                import queue as _qmod
                 with torch.no_grad():
                     for bi in range(n_batches):
-                        _, c_cl, _, c_y, c_hn = pool.next_exact_balanced_batch(
-                            32, cache_rng, print_frac=0.0, social_frac=0.0
-                        )
+                        got_batch = None
+                        for _attempt in range(3):
+                            try:
+                                got_batch = pool.next_exact_balanced_batch(
+                                    32, cache_rng, print_frac=0.0, social_frac=0.0
+                                )
+                                break
+                            except _qmod.Empty:
+                                print(
+                                    f"[round {r_idx + 1} cache] queue timeout at batch {bi}/{n_batches} (retry {_attempt + 1}/3)...",
+                                    flush=True,
+                                )
+                                time.sleep(5.0)
+                        if got_batch is None:
+                            if filled_batches >= 128:
+                                print(
+                                    f"[round {r_idx + 1} cache] HF stream stalled after {filled_batches * 32} images; proceeding to Phase 2!",
+                                    flush=True,
+                                )
+                                break
+                            raise RuntimeError("HF stream timed out before minimum 4,096 cached images.")
+                        _, c_cl, _, c_y, c_hn = got_batch
                         x384_u8 = c_cl.to(backend.device, non_blocking=backend.is_cuda)
                         if has_teachers:
                             t_lo_dev = teachers.predict(norm384.normalize(x384_u8))
@@ -2490,21 +2511,29 @@ if HAS_TORCH:
                                 .to(torch.uint8)
                             )
 
-                        s0 = bi * 32
+                        s0 = filled_batches * 32
                         imgs_u8[s0 : s0 + 32] = x_small
                         labels_f32[s0 : s0 + 32] = c_y
                         hard_neg_b[s0 : s0 + 32] = c_hn
                         teacher_lo_f32[s0 : s0 + 32] = t_lo
-                        if (bi + 1) % 50 == 0 or bi == 0 or (bi + 1) == n_batches:
+                        filled_batches += 1
+                        if filled_batches % 50 == 0 or filled_batches == 1 or filled_batches == n_batches:
                             dt = time.time() - t_p1
-                            rate = (bi + 1) * 32 / max(1e-3, dt)
+                            rate = filled_batches * 32 / max(1e-3, dt)
                             print(
-                                f"[round {r_idx + 1} cache] {(bi + 1) * 32:5d}/{cache_size} "
+                                f"[round {r_idx + 1} cache] {filled_batches * 32:5d}/{cache_size} "
                                 f"({rate:.1f} img/s, {dt:.0f}s)",
                                 flush=True,
                             )
             finally:
                 pool.stop()
+
+            actual_n = filled_batches * 32
+            if actual_n < cache_size:
+                imgs_u8 = imgs_u8[:actual_n]
+                labels_f32 = labels_f32[:actual_n]
+                hard_neg_b = hard_neg_b[:actual_n]
+                teacher_lo_f32 = teacher_lo_f32[:actual_n]
 
             teachers.release()
             release_native_memory()
