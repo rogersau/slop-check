@@ -1,7 +1,6 @@
 namespace prov_c2pa
 
-/// Supported C2PA COSE_Sign1 / X.509 signature algorithms.
-/// Variant order and names mirror `prov_openssl.OpenSslSigAlg` for a 1:1 adapter.
+/// Supported C2PA COSE_Sign1 / X.509 signature algorithms (all 10 verified natively in pure Blood).
 @derive(Copy, Eq, Show)
 pub enum C2paSigAlg {
     Es256

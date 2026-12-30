@@ -139,7 +139,7 @@ pub fn run_benchmark(
     trust_source_label: str,
     mode: BenchMode,
     runs: u32,
-) -> Result<BenchReport, str> needs { std.sys.Fs, std.sys.Clock, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> Result<BenchReport, str> needs { std.sys.Fs, std.sys.Clock, prov_avif.AvifSys } {
     if file_paths.is_empty() {
         return .Err("benchmark requires at least one image file")
     }

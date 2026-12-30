@@ -1,0 +1,337 @@
+namespace prov_cli
+
+// Pure-Blood offline C2PA production trust-list health checker (replaces scripts/check-trust-list.mjs).
+// Verifies `assets/trust/c2pa-trust-list.pem` against the pinned `prov_types.TRUST_SNAPSHOT_*`
+// metadata constants using pure-Blood SHA-256 and X.509 parsing (`prov_c2pa.inspect_pem_trust_bundle`).
+// Default execution is 100% offline; `--check-upstream` explicitly fetches the upstream C2PA list.
+
+const TRUST_MIN_CERT_COUNT: u32 = 20u32
+const TRUST_EXPIRY_WARNING_DAYS: i64 = 90i64
+const TRUST_SECS_PER_DAY: i64 = 86_400i64
+const UPSTREAM_TRUST_LIST_URL: str =
+    "https://raw.githubusercontent.com/c2pa-org/conformance-public/main/trust-list/C2PA-TRUST-LIST.pem"
+
+@derive(std.Json, Eq, Show)
+pub struct TrustCertHealthEntry {
+    pub subject: str
+    pub issuer: str
+    pub valid_from: str
+    pub valid_to: str
+    pub expired: bool
+    pub days_remaining: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TrustUpstreamSummary {
+    pub url: str
+    pub sha256: str
+    pub certificate_count: u32
+    pub matches_local_sha256: bool
+    pub count_diff: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TrustHealthReport {
+    pub checked_at: str
+    pub snapshot_date: str
+    pub min_certificate_count: u32
+    pub meets_minimum_count: bool
+    pub expected_sha256: str
+    pub actual_sha256: str
+    pub sha256_match: bool
+    pub expected_count: u32
+    pub actual_count: u32
+    pub block_count: u32
+    pub count_match: bool
+    pub parse_errors: u32
+    pub expired_count: u32
+    pub expiring_within_90_days: u32
+    pub soonest_expiry: Option<str> = .None
+    pub contains_test_root: bool
+    pub certificates: Vec<TrustCertHealthEntry> = []
+    pub upstream: Option<TrustUpstreamSummary> = .None
+    pub ok: bool
+}
+
+priv fn format_dn(cn: Option<str>, org: Option<str>) -> str {
+    match (cn, org) {
+        (.Some(c), .Some(o)) => "CN=$c, O=$o"
+        (.Some(c), .None) => "CN=$c"
+        (.None, .Some(o)) => "O=$o"
+        (.None, .None) => "(unnamed)"
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw.view_of() {
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? s.clone()
+}
+
+priv fn ascii_lower_contains(hay: str, needle_lower: str) -> bool {
+    let lower = ascii_lower_str(hay)
+    std.text.contains(lower, needle_lower)
+}
+
+priv fn text_looks_like_test_root(text: str) -> bool {
+    ascii_lower_contains(text, "testing_only")
+        || ascii_lower_contains(text, "for testing_only")
+        || ascii_lower_contains(text, "c2pa test root")
+        || ascii_lower_contains(text, "c2pa test signing")
+}
+
+priv fn epoch_secs_to_iso_utc(epoch_secs: i64) -> str {
+    let ts = std.time.Timestamp { ns: epoch_secs * 1_000_000_000i64 }
+    std.time.format_rfc3339(ts)
+}
+
+/// Evaluates the health of a C2PA trust PEM bundle at `now_epoch_secs` (100% pure, offline).
+pub fn evaluate_trust_list_bytes(
+    pem_bytes: [u8],
+    now_epoch_secs: i64,
+    expected_sha256: str = prov_types.TRUST_SNAPSHOT_SHA256,
+    expected_count: u32 = prov_types.TRUST_SNAPSHOT_CERT_COUNT,
+    snapshot_date: str = prov_types.TRUST_SNAPSHOT_DATE,
+) -> TrustHealthReport {
+    let actual_sha256 = prov_formats.sha256_hex(pem_bytes)
+    let pem_text = std.bytes.to_str(pem_bytes) ?? ""
+    let bundle = prov_c2pa.inspect_pem_trust_bundle(pem_bytes)
+
+    let contains_test_root = text_looks_like_test_root(pem_text)
+    let expired_count = 0u32
+    let expiring_within_90_days = 0u32
+    let has_soonest = false
+    let soonest_epoch = 0i64
+    let entries: Vec<TrustCertHealthEntry> = Vec.with_capacity(bundle.certificates.len())
+
+    for cert in bundle.certificates {
+        let subject = format_dn(cert.subject_cn, cert.subject_o)
+        let issuer = format_dn(cert.issuer_cn, cert.issuer_o)
+        let valid_from = epoch_secs_to_iso_utc(cert.not_before_epoch)
+        let valid_to = epoch_secs_to_iso_utc(cert.not_after_epoch)
+        let expired = cert.not_after_epoch <= now_epoch_secs
+        let diff_secs = cert.not_after_epoch - now_epoch_secs
+        let days_remaining = if diff_secs >= 0i64 {
+            diff_secs / TRUST_SECS_PER_DAY
+        } else {
+            (diff_secs - TRUST_SECS_PER_DAY + 1i64) / TRUST_SECS_PER_DAY
+        }
+
+        if expired {
+            expired_count = expired_count + 1u32
+        } else if days_remaining <= TRUST_EXPIRY_WARNING_DAYS {
+            expiring_within_90_days = expiring_within_90_days + 1u32
+        }
+
+        if !has_soonest || cert.not_after_epoch < soonest_epoch {
+            has_soonest = true
+            soonest_epoch = cert.not_after_epoch
+        }
+
+        if text_looks_like_test_root(subject) || text_looks_like_test_root(issuer) {
+            contains_test_root = true
+        }
+
+        entries.push(TrustCertHealthEntry {
+            subject: move subject
+            issuer: move issuer
+            valid_from: move valid_from
+            valid_to: move valid_to
+            expired
+            days_remaining
+        })
+    }
+
+    let actual_count = entries.len().to_u32()
+    let expected_lower = ascii_lower_str(expected_sha256)
+    let sha256_match = actual_sha256 == expected_lower
+    let count_match = actual_count == expected_count && bundle.block_count == expected_count
+    let meets_minimum_count = actual_count >= TRUST_MIN_CERT_COUNT
+    let soonest_expiry: Option<str> = if has_soonest {
+        .Some(epoch_secs_to_iso_utc(soonest_epoch))
+    } else {
+        .None
+    }
+
+    let ok = !pem_bytes.is_empty()
+        && meets_minimum_count
+        && sha256_match
+        && count_match
+        && !contains_test_root
+        && expired_count == 0u32
+        && bundle.parse_errors == 0u32
+
+    TrustHealthReport {
+        checked_at: epoch_secs_to_iso_utc(now_epoch_secs)
+        snapshot_date: snapshot_date.clone()
+        min_certificate_count: TRUST_MIN_CERT_COUNT
+        meets_minimum_count
+        expected_sha256: move expected_lower
+        actual_sha256: move actual_sha256
+        sha256_match
+        expected_count
+        actual_count
+        block_count: bundle.block_count
+        count_match
+        parse_errors: bundle.parse_errors
+        expired_count
+        expiring_within_90_days
+        soonest_expiry: move soonest_expiry
+        contains_test_root
+        certificates: move entries
+        upstream: .None
+        ok
+    }
+}
+
+priv fn fetch_upstream_trust_summary(
+    local_sha256: str,
+    local_count: u32,
+) -> Result<TrustUpstreamSummary, str> needs { http.Client } {
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r = http.ClientRequest.get(UPSTREAM_TRUST_LIST_URL)
+            .with_header("Accept", "text/plain")?
+            .with_header("User-Agent", "SlopCheck/0.1 (trust-list-health)")?
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 10_000u64
+                headers_ms: 15_000u64
+                total_ms: 15_000u64
+                idle_ms: 15_000u64
+            })
+            .with_max_response_bytes(2_097_152u64)
+        .Ok(move r)
+    } catch {
+        err => .Err(err)
+    }
+    let .Ok(req) = req_res else {
+        return .Err("could not build upstream trust-list HTTP request")
+    }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return .Err("upstream trust-list fetch failed: $err")
+    }
+    if resp.status != 200u16 {
+        return .Err("upstream trust-list fetch returned HTTP ${resp.status}")
+    }
+    let up_bytes = resp.body.view_of()
+    let up_sha = prov_formats.sha256_hex(up_bytes)
+    let up_bundle = prov_c2pa.inspect_pem_trust_bundle(up_bytes)
+    let up_count = up_bundle.certificates.len().to_u32()
+    let matches_local = up_sha == local_sha256
+    let count_diff = up_count.to_i64() - local_count.to_i64()
+    .Ok(TrustUpstreamSummary {
+        url: UPSTREAM_TRUST_LIST_URL
+        sha256: move up_sha
+        certificate_count: up_count
+        matches_local_sha256: matches_local
+        count_diff
+    })
+}
+
+pub fn format_trust_health_text(r: TrustHealthReport) -> str {
+    let status = if r.ok { "OK" } else { "FAILED" }
+    let soonest = match r.soonest_expiry {
+        .Some(s) => s
+        .None => "none"
+    }
+    let lines: Vec<str> = [
+        "Trust-list health: $status (${r.actual_count}/${r.expected_count} certs, min=${r.min_certificate_count}, sha256Match=${r.sha256_match}, parseErrors=${r.parse_errors}, expired=${r.expired_count}, expiring<=90d=${r.expiring_within_90_days}, testRoot=${r.contains_test_root}, soonestExpiry=$soonest)"
+    ]
+    if r.expiring_within_90_days > 0u32 {
+        lines.push("Warning: ${r.expiring_within_90_days} trust-list certificate(s) expire within 90 days (soonest: $soonest).")
+    }
+    match r.upstream {
+        .Some(up) => {
+            lines.push("Upstream comparison: matchesLocalSha256=${up.matches_local_sha256}, countDiff=${up.count_diff} (upstream=${up.certificate_count})")
+        }
+        .None => {}
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn cmd_check_trust_list(
+    args: CheckTrustListArgs,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    let pem_path = match args.pem {
+        .Some(p) => p.clone()
+        .None => DEFAULT_TRUST_PEM_PATH
+    }
+    let pem_bytes = match load_file_bytes(pem_path) {
+        .Ok(b) => move b
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2u8
+        }
+    }
+    if pem_bytes.is_empty() {
+        std.sys.Stdio.eprintln("error: trust-list PEM file is empty: $pem_path")
+        return 2u8
+    }
+
+    let now_epoch_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let report = evaluate_trust_list_bytes(pem_bytes.view_of(), now_epoch_secs)
+
+    if args.check_upstream {
+        let up_res = provide {
+            std.sys.Dns.Live,
+            std.sys.TlsRoots.Live,
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig.default()),
+        } {
+            fetch_upstream_trust_summary(report.actual_sha256, report.actual_count)
+        }
+        match up_res {
+            .Ok(up) => {
+                report.upstream = .Some(move up)
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 2u8
+            }
+        }
+    }
+
+    let pretty_json = "${std.json.encode_pretty(report)}\n"
+    match args.out_path {
+        .Some(out_p) => {
+            let out_bytes = std.bytes.of_str(pretty_json)
+            try {
+                std.sys.Fs.write(out_p, out_bytes)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("error: failed to write '$path' ($kind)")
+                    return 2u8
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let rendered = if args.json {
+        move pretty_json
+    } else {
+        format_trust_health_text(report)
+    }
+    match write_stdout(rendered) {
+        .Ok(()) => if report.ok { 0u8 } else { 1u8 }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            2u8
+        }
+    }
+}

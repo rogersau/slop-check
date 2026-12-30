@@ -107,8 +107,8 @@ test "p521 pure Blood verifies real production vivo P-521 Root CA self-signature
 
 test "p521 pure Blood E2E verifies real OpenSSL-signed ES512 C2PA JPEG (trusted, untrusted, tampered)" {
     provide { std.sys.SystemFs } {
-        let fixture = read_fixture_bytes("packages/prov_openssl/fixtures/p521-es512-c2pa.jpg")?
-        let root_pem = read_fixture_bytes("packages/prov_openssl/fixtures/p521-root.pem")?
+        let fixture = read_fixture_bytes("tests/fixtures/images/p521-es512-c2pa.jpg")?
+        let root_pem = read_fixture_bytes("tests/fixtures/trust/p521-root.pem")?
         let prod_pem = read_fixture_bytes("assets/trust/c2pa-trust-list.pem")?
         let eval_epoch: i64 = 1_800_000_000i64
 

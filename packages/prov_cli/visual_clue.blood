@@ -1,13 +1,13 @@
 namespace prov_cli
 
-// Opt-in Layer 4 native ONNX visual-clue inference and honest CLI rendering.
+// Opt-in Layer 4 pure-Blood SIMD `SLOP` v1 visual-clue inference and honest CLI rendering.
 //
 // Strictly opt-in: nothing in this module runs unless the user passes
-// `--visual-ai`, `--deep-visual`, or `--poster-visual`. Model shards are read
-// from `models_dir` and verified for exact byte length + SHA-256 before any
-// ONNX Runtime session is created. Every visual score is an experimental
-// learned pattern indicator, never a calibrated probability, and never
-// overrides C2PA provenance or `trust_status`.
+// `--visual-ai`, `--deep-visual`, or `--poster-visual`. Single-file `.slop`
+// weights are verified before inference (`prov_visual.parse_slop_model_verified`
+// for the pinned default model). Zero ONNX Runtime, zero C FFI, zero `std.Unsafe`.
+// Every visual score is an experimental learned pattern indicator, never a
+// calibrated probability, and never overrides C2PA provenance or `trust_status`.
 
 @derive(std.Json, Copy, Eq, Show)
 pub enum VisualClueStatus {
@@ -57,8 +57,7 @@ pub struct VisualClueReport {
     pub requested_tier: str
     pub scan_mode: str
     pub models_dir: str
-    pub onnx_runtime_available: bool
-    pub onnx_version: str
+    pub engine_backend: str = "blood-pure-simd"
     pub error: Option<str> = .None
     pub score: Option<f64> = .None
     pub band: Option<str> = .None
@@ -82,192 +81,75 @@ pub struct VisualClueRequest {
     pub deep: bool = false
     pub poster: bool = false
     pub models_dir: str = DEFAULT_ONNX_MODELS_DIR
-    pub onnx_lib: Option<str> = .None
+    pub onnx_lib: Option<str> = .None // legacy CLI flag alias (optional custom .slop path)
 }
 
-pub struct OnnxRuntimeStatus {
-    pub available: bool
-    pub version: str
-    pub error: Option<str> = .None
+priv fn default_slop_model_path(models_dir: str) -> str {
+    std.path.join(models_dir, prov_visual.DEFAULT_SLOP_MODEL_FILENAME)
 }
 
-priv fn onnx_error_str(err: prov_onnx.OnnxError) -> str {
-    match err {
-        .Unavailable => "unavailable"
-        .InvalidArgument => "invalid-argument"
-        .ModelLengthMismatch => "model-length-mismatch"
-        .ModelHashMismatch => "model-hash-mismatch"
-        .PreprocessFailed => "preprocess-failed"
-        .InvalidInput => "invalid-input"
-        .InvalidHandle => "invalid-handle"
-        .SessionCreateFailed => "session-create-failed"
-        .InferenceFailed => "inference-failed"
-        .NonFinite => "non-finite-output"
+/// Returns true when the pinned single-file `.slop` model exists in `models_dir`.
+pub fn slop_model_present(models_dir: str) -> bool needs { std.sys.Fs } {
+    let p = default_slop_model_path(models_dir)
+    try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        std.sys.IoError { .. } => false
     }
 }
 
-/// Probes the local ONNX Runtime library without making any inference call.
-/// An explicit `onnx_lib` path is validated first; otherwise `PROV_ONNX_LIB`
-/// and standard library names are consulted. Never panics when absent.
-pub fn probe_onnx_runtime(onnx_lib: Option<str>) -> OnnxRuntimeStatus needs { prov_onnx.OnnxSys } {
-    match onnx_lib {
-        .Some(path) => {
-            if path.trim().is_empty() {
-                return OnnxRuntimeStatus {
-                    available: false
-                    version: ""
-                    error: .Some("explicit ONNX Runtime library path is empty")
-                }
+priv fn load_slop_model_from_request(
+    request: view VisualClueRequest,
+) -> Result<prov_visual.SlopModel, str> needs { std.sys.Fs } {
+    let (path, verify_pinned): (str, bool) = match request.onnx_lib {
+        .Some(explicit) => {
+            if explicit.trim().is_empty() {
+                return .Err("explicit SLOP model path is empty")
             }
-            match prov_onnx.onnx_check_library_path(path) {
-                .Ok(()) => {
-                    if prov_onnx.onnx_configure_library_path(path) {
-                        let ver = prov_onnx.onnx_version_string()
-                        OnnxRuntimeStatus {
-                            available: true
-                            version: move ver
-                            error: .None
-                        }
-                    } else {
-                        let detail = prov_onnx.onnx_last_error()
-                        let msg = if detail.is_empty() {
-                            "ONNX Runtime library could not be loaded from the explicit path"
-                        } else {
-                            detail.clone()
-                        }
-                        OnnxRuntimeStatus {
-                            available: false
-                            version: ""
-                            error: .Some(move msg)
-                        }
-                    }
-                }
-                .Err(err) => {
-                    let detail = prov_onnx.onnx_last_error()
-                    let base = "ONNX Runtime library not loaded from '$path' (${onnx_error_str(err)})"
-                    let msg = if detail.is_empty() {
-                        base.clone()
-                    } else {
-                        "$base: $detail"
-                    }
-                    OnnxRuntimeStatus {
-                        available: false
-                        version: ""
-                        error: .Some(move msg)
-                    }
-                }
-            }
+            (explicit.clone(), false)
         }
-        .None => {
-            if prov_onnx.onnx_available() {
-                let ver = prov_onnx.onnx_version_string()
-                OnnxRuntimeStatus {
-                    available: true
-                    version: move ver
-                    error: .None
-                }
-            } else {
-                let detail = prov_onnx.onnx_last_error()
-                let base = "ONNX Runtime library not loaded (set PROV_ONNX_LIB, pass --onnx-lib <path>, or install libonnxruntime.so.1)"
-                let msg = if detail.is_empty() {
-                    base.clone()
-                } else {
-                    "$base: $detail"
-                }
-                OnnxRuntimeStatus {
-                    available: false
-                    version: ""
-                    error: .Some(move msg)
-                }
-            }
+        .None => (default_slop_model_path(request.models_dir), true)
+    }
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("failed to inspect SLOP model '$ep' ($kind)")
         }
     }
-}
-
-priv fn shard_path(models_dir: str, spec: prov_visual.VisualModelSpec, index: u32) -> str {
-    let dir = std.path.join(models_dir, spec.local_slug)
-    let name = "${spec.onnx_path}.part${index}"
-    std.path.join(dir, name)
-}
-
-/// Returns true only when every declared shard for `spec` exists on disk.
-/// Does not read, hash, or execute model bytes (safe for `doctor` diagnostics).
-pub fn visual_model_shards_present(
-    models_dir: str,
-    spec: prov_visual.VisualModelSpec,
-) -> bool needs { std.sys.Fs } {
-    let i = 0u32
-    while i < spec.shard_count {
-        let p = shard_path(models_dir, spec, i)
-        let present = try {
-            std.sys.Fs.exists(p)?
-        } catch {
-            std.sys.IoError { .. } => false
-        }
-        if !present {
-            return false
-        }
-        i = i + 1u32
+    if !exists {
+        return .Err("SLOP model file missing: $path (stage ${prov_visual.DEFAULT_SLOP_MODEL_FILENAME} under ${request.models_dir})")
     }
-    true
-}
-
-priv fn load_model_session(
-    models_dir: str,
-    spec: prov_visual.VisualModelSpec,
-) -> Result<u64, str> needs { std.sys.Fs, prov_onnx.OnnxSys } {
-    let shards: Vec<Vec<u8>> = Vec.with_capacity(spec.shard_count.to_u64())
-    let i = 0u32
-    while i < spec.shard_count {
-        let p = shard_path(models_dir, spec, i)
-        let present = try {
-            std.sys.Fs.exists(p)?
-        } catch {
-            std.sys.IoError { kind, path } => {
-                return .Err("failed to inspect model shard '$path' ($kind)")
-            }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            return .Err("failed to read SLOP model '$ep' ($kind)")
         }
-        if !present {
-            return .Err("model shard missing: $p")
-        }
-        let shard_bytes = try {
-            std.sys.Fs.read(p)?
-        } catch {
-            std.sys.IoError { kind, path } => {
-                return .Err("failed to read model shard '$path' ($kind)")
-            }
-        }
-        shards.push(move shard_bytes)
-        i = i + 1u32
     }
-    let merged = match prov_visual.assemble_sharded_model_verified(shards.view_of(), spec) {
-        .Ok(bytes) => bytes
-        .Err(msg) => return .Err(msg)
-    }
-    match prov_onnx.load_session_from_bytes(merged.view_of(), spec.sha256, spec.size_bytes) {
-        .Ok(handle) => .Ok(handle)
-        .Err(err) => .Err("ONNX session creation failed for '${spec.model_file_name}' (${onnx_error_str(err)})")
+    if verify_pinned {
+        prov_visual.parse_slop_model_verified(bytes.view_of(), prov_visual.DEFAULT_SLOP_MODEL_SHA256)
+    } else {
+        prov_visual.parse_slop_model(bytes.view_of())
     }
 }
 
 priv fn unavailable_visual_clue(
-    tier_str: str,
-    mode_str: str,
-    models_dir: str,
-    runtime: OnnxRuntimeStatus,
+    request: VisualClueRequest,
     reason: str,
 ) -> VisualClueReport {
+    let tier_str = if request.deep { "deep" } else { "standard" }
+    let mode_str = if request.poster { "printed-poster" } else { "standard" }
     let caveats: Vec<str> = Vec.with_capacity(3u64)
     caveats.push(prov_visual.VISUAL_HONESTY_NOTE.clone())
     caveats.push(prov_visual.NEVER_OVERRIDES_C2PA_CAVEAT.clone())
     caveats.push(prov_visual.NO_STRONG_SIGNAL_CAVEAT.clone())
     VisualClueReport {
         status: .Unavailable
-        requested_tier: tier_str.clone()
-        scan_mode: mode_str.clone()
-        models_dir: models_dir.clone()
-        onnx_runtime_available: runtime.available
-        onnx_version: runtime.version.clone()
+        requested_tier: tier_str
+        scan_mode: mode_str
+        models_dir: request.models_dir.clone()
+        engine_backend: "blood-pure-simd"
         error: .Some(reason.clone())
         caveats: move caveats
         honesty_note: prov_visual.VISUAL_HONESTY_NOTE.clone()
@@ -278,29 +160,62 @@ priv fn unavailable_visual_clue(
     }
 }
 
-priv struct VisualClueLabels {
-    tier: str
-    scan_mode: str
-    models_dir: str
-    onnx_version: str
-}
+/// Runs opt-in Layer 4 pure-Blood SIMD `SLOP` v1 visual-clue inference on exact received bytes.
+/// Any missing/corrupt model file, decode failure, or inference error yields an honest structured
+/// `.Unavailable` report rather than panicking or altering provenance verdicts.
+pub fn evaluate_visual_clue(
+    bytes: [u8],
+    request: VisualClueRequest,
+) -> VisualClueReport needs {
+    std.sys.Fs,
+    prov_avif.AvifSys,
+} {
+    let tier_str = if request.deep { "deep" } else { "standard" }
+    let mode_str = if request.poster { "printed-poster" } else { "standard" }
 
-priv fn map_visual_result(
-    move result: prov_onnx.VisualInferenceResult,
-    move labels: VisualClueLabels,
-) -> VisualClueReport {
-    let model_outputs: Vec<VisualClueModelOutput> = Vec.with_capacity(result.models.len())
-    for model in result.models {
+    let model = match load_slop_model_from_request(request) {
+        .Ok(m) => move m
+        .Err(msg) => {
+            return unavailable_visual_clue(request, msg)
+        }
+    }
+
+    let .Some(decoded) = prov_avif.decode_any_image_with_avif(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else {
+        return unavailable_visual_clue(
+            request,
+            "image pixels could not be decoded within safety bounds for visual-clue inference",
+        )
+    }
+
+    let scan_mode: prov_visual.VisualScanMode = if request.poster {
+        .PrintedPoster
+    } else {
+        .Standard
+    }
+    let opts = prov_visual.SlopRunOptions {
+        scan_mode
+        use_multicrop: request.deep || request.poster
+        want_hotspots: false
+    }
+    let res = match prov_visual.run_slop_visual_clue(model, decoded, opts) {
+        .Ok(r) => move r
+        .Err(msg) => {
+            return unavailable_visual_clue(request, msg)
+        }
+    }
+
+    let model_outputs: Vec<VisualClueModelOutput> = Vec.with_capacity(res.models.len())
+    for m in res.models {
         model_outputs.push(VisualClueModelOutput {
-            model_id: model.model_id.clone()
-            model_label: model.model_label.clone()
-            weight: model.weight
-            score: model.score
-            raw_logit: model.raw_logit
+            model_id: m.model_id.clone()
+            model_label: m.model_label.clone()
+            weight: m.weight
+            score: m.score
+            raw_logit: m.raw_logit
         })
     }
 
-    let multi_crop_opt: Option<VisualClueMultiCropOutput> = match result.multi_crop {
+    let multi_crop_opt: Option<VisualClueMultiCropOutput> = match res.multi_crop {
         .Some(mc) => {
             let peak_score: Option<f64> = match mc.localized_peak {
                 .Some(peak) => .Some(peak.score)
@@ -318,7 +233,7 @@ priv fn map_visual_result(
         .None => .None
     }
 
-    let poster_opt: Option<VisualCluePosterViewOutput> = match result.poster_multi_view {
+    let poster_opt: Option<VisualCluePosterViewOutput> = match res.poster_multi_view {
         .Some(pv) => .Some(VisualCluePosterViewOutput {
             view_count: pv.view_count
             c75_score: pv.c75_score
@@ -328,162 +243,37 @@ priv fn map_visual_result(
     }
 
     let bench_opt: Option<VisualClueBenchmarkOutput> = .Some(VisualClueBenchmarkOutput {
-        corpus_size: result.benchmark_summary.corpus_size
-        ai_recall: result.benchmark_summary.ai_recall
-        non_ai_fpr: result.benchmark_summary.non_ai_fpr
-        evaluated_at: result.benchmark_summary.evaluated_at.clone()
-        roc_auc: result.benchmark_summary.roc_auc
-        tpr_at_5_fpr: result.benchmark_summary.tpr_at_5_fpr
+        corpus_size: res.benchmark_summary.corpus_size
+        ai_recall: res.benchmark_summary.ai_recall
+        non_ai_fpr: res.benchmark_summary.non_ai_fpr
+        evaluated_at: res.benchmark_summary.evaluated_at.clone()
+        roc_auc: res.benchmark_summary.roc_auc
+        tpr_at_5_fpr: res.benchmark_summary.tpr_at_5_fpr
     })
 
     VisualClueReport {
         status: .Computed
-        requested_tier: labels.tier
-        scan_mode: labels.scan_mode
-        models_dir: labels.models_dir
-        onnx_runtime_available: true
-        onnx_version: labels.onnx_version
+        requested_tier: tier_str
+        scan_mode: mode_str
+        models_dir: request.models_dir.clone()
+        engine_backend: "blood-pure-simd"
         error: .None
-        score: .Some(result.score)
-        band: .Some(prov_visual.VisualBand.as_str(result.band))
-        band_key: .Some(result.band_key.clone())
-        verdict_label: .Some(result.verdict_label.clone())
-        summary: .Some(result.summary.clone())
+        score: .Some(res.score)
+        band: .Some(prov_visual.VisualBand.as_str(res.band))
+        band_key: .Some(res.band_key)
+        verdict_label: .Some(res.verdict_label)
+        summary: .Some(res.summary)
         models: move model_outputs
         multi_crop: move multi_crop_opt
         poster_multi_view: move poster_opt
-        limitations: result.limitations
-        caveats: result.caveats
-        honesty_note: result.honesty_note.clone()
+        limitations: res.limitations
+        caveats: res.caveats
+        honesty_note: res.honesty_note
         benchmark_summary: move bench_opt
         calibrated_probability: false
         overrides_c2pa: false
         proves_authorship: false
         c2pa_primacy_note: prov_visual.NEVER_OVERRIDES_C2PA_CAVEAT.clone()
-    }
-}
-
-/// Runs opt-in Layer 4 ONNX visual-clue inference on the exact received image
-/// bytes. Any missing runtime library, missing/corrupt model shard, decode
-/// failure, or inference error yields an honest structured `.Unavailable`
-/// report rather than panicking or failing the provenance inspection.
-pub fn evaluate_visual_clue(
-    bytes: [u8],
-    request: VisualClueRequest,
-) -> VisualClueReport needs {
-    std.sys.Fs,
-    prov_avif.AvifSys,
-    prov_onnx.OnnxSys,
-} {
-    let tier_str = if request.deep { "deep" } else { "standard" }
-    let mode_str = if request.poster { "printed-poster" } else { "standard" }
-    let runtime = probe_onnx_runtime(request.onnx_lib)
-    if !runtime.available {
-        let reason = match runtime.error {
-            .Some(msg) => msg.clone()
-            .None => "ONNX Runtime library is unavailable"
-        }
-        return unavailable_visual_clue(
-            tier_str,
-            mode_str,
-            request.models_dir,
-            runtime,
-            reason,
-        )
-    }
-
-    let .Some(decoded) = prov_avif.decode_any_image_with_avif(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else {
-        return unavailable_visual_clue(
-            tier_str,
-            mode_str,
-            request.models_dir,
-            runtime,
-            "image pixels could not be decoded within safety bounds for visual-clue inference",
-        )
-    }
-
-    let vit_spec = if request.deep {
-        prov_visual.DEEP_VIT384_V10
-    } else {
-        prov_visual.ACTIVE_VIT384_V10
-    }
-    let primary_handle = match load_model_session(request.models_dir, vit_spec) {
-        .Ok(handle) => handle
-        .Err(msg) => {
-            return unavailable_visual_clue(
-                tier_str,
-                mode_str,
-                request.models_dir,
-                runtime,
-                msg,
-            )
-        }
-    }
-
-    let secondary_opt: Option<u64> = .None
-    if request.deep {
-        let sig_spec = prov_visual.DEEP_SIGLIP2_SRM_V7
-        match load_model_session(request.models_dir, sig_spec) {
-            .Ok(handle) => secondary_opt = .Some(handle)
-            .Err(msg) => {
-                let _released = prov_onnx.release_session(primary_handle)
-                return unavailable_visual_clue(
-                    tier_str,
-                    mode_str,
-                    request.models_dir,
-                    runtime,
-                    msg,
-                )
-            }
-        }
-    }
-
-    let handles = prov_onnx.VisualModelHandles {
-        primary: primary_handle
-        secondary: secondary_opt
-    }
-    let options = prov_onnx.VisualInferenceOptions {
-        tier: if request.deep { .Deep } else { .Standard }
-        scan_mode: if request.poster { .PrintedPoster } else { .Standard }
-    }
-    let inference = prov_onnx.run_visual_inference_on_image(decoded, handles, options)
-
-    let _released_primary = prov_onnx.release_session(primary_handle)
-    if secondary_opt is .Some(secondary_handle) {
-        let _released_secondary = prov_onnx.release_session(secondary_handle)
-    }
-
-    match inference {
-        .Ok(result) => map_visual_result(
-            move result,
-            move VisualClueLabels {
-                tier: tier_str
-                scan_mode: mode_str
-                models_dir: request.models_dir.clone()
-                onnx_version: runtime.version
-            },
-        ),
-        .Err(err) => {
-            let reason = match err {
-                .Unavailable => "ONNX Runtime became unavailable during inference",
-                .PreprocessFailed => "image preprocessing failed for visual-clue inference",
-                .InferenceFailed => "ONNX visual-clue inference failed",
-                .NonFinite => "ONNX visual-clue inference produced a non-finite output",
-                .SessionCreateFailed => "ONNX session creation failed",
-                .InvalidInput => "ONNX visual-clue inference rejected the input tensor",
-                .InvalidHandle => "ONNX visual-clue session handle became invalid",
-                .ModelLengthMismatch => "model byte length did not match the pinned specification",
-                .ModelHashMismatch => "model SHA-256 did not match the pinned digest",
-                .InvalidArgument => "visual-clue inference received an invalid argument",
-            }
-            unavailable_visual_clue(
-                tier_str,
-                mode_str,
-                request.models_dir,
-                runtime,
-                reason,
-            )
-        }
     }
 }
 
@@ -501,13 +291,13 @@ priv fn fmt_opt_score(value: Option<f64>) -> str {
 pub fn format_visual_clue_text(rep: VisualClueReport) -> str {
     let lines: Vec<str> = [
         ""
-        "--- Layer 4 Visual Clue (opt-in local ONNX; experimental learned pattern indicator) ---"
+        "--- Layer 4 Visual Clue (opt-in pure-Blood SIMD SLOP v1; experimental learned pattern indicator) ---"
     ]
 
     if rep.status == .Computed {
         lines.push("Status: computed")
         lines.push("Profile: tier=${rep.requested_tier}, mode=${rep.scan_mode}, models_dir=${rep.models_dir}")
-        lines.push("ONNX Runtime: ${rep.onnx_version}")
+        lines.push("Engine: ${rep.engine_backend}")
         lines.push("Visual pattern score: ${fmt_opt_score(rep.score)} (learned pattern indicator, NOT a calibrated probability)")
         if rep.band_key is .Some(band) {
             lines.push("Band: $band")
@@ -555,7 +345,7 @@ pub fn format_visual_clue_text(rep: VisualClueReport) -> str {
     } else {
         lines.push("Status: unavailable")
         lines.push("Profile: tier=${rep.requested_tier}, mode=${rep.scan_mode}, models_dir=${rep.models_dir}")
-        lines.push("ONNX Runtime: ${if rep.onnx_runtime_available { rep.onnx_version } else { "unavailable" }}")
+        lines.push("Engine: ${rep.engine_backend}")
         if rep.error is .Some(reason) {
             lines.push("Reason: $reason")
         }
@@ -572,14 +362,14 @@ pub fn format_visual_clue_text(rep: VisualClueReport) -> str {
 pub fn format_visual_clue_markdown(rep: VisualClueReport) -> str {
     let lines: Vec<str> = [
         ""
-        "### Layer 4 Visual Clue (opt-in local ONNX; experimental learned pattern indicator)"
+        "### Layer 4 Visual Clue (opt-in pure-Blood SIMD SLOP v1; experimental learned pattern indicator)"
         ""
     ]
 
     if rep.status == .Computed {
         lines.push("- **Status:** computed")
         lines.push("- **Profile:** tier=${rep.requested_tier}, mode=${rep.scan_mode}")
-        lines.push("- **ONNX Runtime:** ${rep.onnx_version}")
+        lines.push("- **Engine:** ${rep.engine_backend}")
         lines.push("- **Visual pattern score (learned indicator, NOT calibrated probability):** ${fmt_opt_score(rep.score)}")
         if rep.band_key is .Some(band) {
             lines.push("- **Band:** $band")
@@ -615,7 +405,7 @@ pub fn format_visual_clue_markdown(rep: VisualClueReport) -> str {
     } else {
         lines.push("- **Status:** unavailable")
         lines.push("- **Profile:** tier=${rep.requested_tier}, mode=${rep.scan_mode}")
-        lines.push("- **ONNX Runtime:** ${if rep.onnx_runtime_available { rep.onnx_version } else { "unavailable" }}")
+        lines.push("- **Engine:** ${rep.engine_backend}")
         if rep.error is .Some(reason) {
             lines.push("- **Reason:** $reason")
         }
@@ -637,7 +427,7 @@ priv fn escape_html(raw: str) -> str {
 pub fn format_visual_clue_html_section(rep: VisualClueReport) -> str {
     let lines: Vec<str> = [
         "<section class=\"layer4-visual-clue\">"
-        "<h2>Layer 4 Visual Clue (opt-in local ONNX; experimental learned pattern indicator)</h2>"
+        "<h2>Layer 4 Visual Clue (opt-in pure-Blood SIMD SLOP v1; experimental learned pattern indicator)</h2>"
     ]
 
     if rep.status == .Computed {
@@ -691,9 +481,6 @@ pub fn insert_visual_clue_html(base: str, rep: VisualClueReport) -> str {
     }
 }
 
-/// Appends `"layer4_visual_clue"` as a top-level JSON member while preserving
-/// the sanitised `FullAnalysisReport` JSON verbatim (and valid). Only called
-/// when the user explicitly requested visual clues; default JSON is untouched.
 pub fn append_visual_clue_json(base: str, rep: VisualClueReport) -> str {
     if !base.ends_with("}") {
         return "${base}\n"

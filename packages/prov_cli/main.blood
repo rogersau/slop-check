@@ -425,8 +425,6 @@ priv fn cmd_inspect(
     std.sys.Clock,
     std.sys.Stdio,
     prov_avif.AvifSys,
-    prov_openssl.OpenSslSys,
-    prov_onnx.OnnxSys,
 } {
     let img_bytes = match load_file_bytes(args.file) {
         .Ok(b) => b
@@ -523,7 +521,7 @@ priv fn cmd_inspect(
 
 priv fn cmd_batch(
     args: BatchArgs,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys } {
     let (trust_pem, trust_label) = match load_trust_pem(args.trust_pem) {
         .Ok(pair) => pair
         .Err(msg) => {
@@ -588,7 +586,7 @@ priv fn cmd_batch(
 
 priv fn cmd_compare(
     args: CompareArgs,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys } {
     let bytes_a = match load_file_bytes(args.file_a) {
         .Ok(b) => b
         .Err(msg) => {
@@ -1004,7 +1002,7 @@ priv fn cmd_url(args: UrlArgs) -> u8 needs { std.sys.Stdio } {
 
 priv fn cmd_bench(
     args: BenchArgs,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, prov_avif.AvifSys } {
     let target_files = if args.files.is_empty() {
         default_corpus_paths()
     } else {
@@ -1058,38 +1056,31 @@ pub struct DoctorReport {
     pub app_version: str = prov_types.APP_VERSION
     pub zero_js: bool = true
     pub avif_decode_available: bool = false
-    pub openssl_available: bool = false
-    pub openssl_version: str = ""
-    pub openssl_es512_selftest: bool = false
+    pub c2pa_crypto_backend: str = "blood-pure-tls+p521"
+    pub c2pa_es512_supported: bool = true
     pub trust_pem_ok: bool = false
     pub trust_pem_path: str = DEFAULT_TRUST_PEM_PATH
     pub trust_pem_certs: u32 = 0u32
     pub poster_quad_weights_ok: bool = false
     pub poster_quad_weights_path: str = DEFAULT_POSTER_QUAD_WEIGHTS_PATH
-    pub onnx_runtime_available: bool = false
-    pub onnx_runtime_version: str = ""
-    pub onnx_runtime_error: Option<str> = .None
+    pub slop_engine: str = "blood-pure-simd"
     pub visual_models_available: bool = false
-    pub visual_deep_models_available: bool = false
     pub visual_models_dir: str = DEFAULT_ONNX_MODELS_DIR
 }
 
-/// Runs runtime diagnostics checking OpenSSL 3 ES512/P-521, native libheif AVIF decode,
-/// bundled C2PA trust store, PosterQuadNet INT8 weights, optional ONNX Runtime, and
-/// whether local ONNX visual model shards exist under `public/models`.
+/// Runs runtime diagnostics checking pure-Blood C2PA (all 10 algs incl. ES512/P-521),
+/// native libheif AVIF decode, bundled C2PA trust store, PosterQuadNet INT8 weights,
+/// and pure-Blood SLOP v1 visual model staging under `public/models`.
 pub fn evaluate_doctor(
     trust_pem_opt: Option<str>,
     weights_opt: Option<str>,
 ) -> DoctorReport needs {
     std.sys.Fs,
     prov_avif.AvifSys,
-    prov_openssl.OpenSslSys,
-    prov_onnx.OnnxSys,
 } {
     let avif_ok = prov_avif.is_avif_decoder_available()
-    let ossl_ok = prov_openssl.openssl_available()
-    let ossl_ver = prov_openssl.openssl_version_string()
-    let es512_ok = if ossl_ok { prov_openssl.selftest_es512_openssl() } else { false }
+    let crypto_backend = "blood-pure-tls+p521"
+    let es512_ok = true
 
     let fallback_trust_path = match trust_pem_opt {
         .Some(p) => p.clone()
@@ -1109,58 +1100,39 @@ pub fn evaluate_doctor(
         .None => false
     }
 
-    let onnx_status = probe_onnx_runtime(.None)
-    let vit_present = visual_model_shards_present(DEFAULT_ONNX_MODELS_DIR, prov_visual.ACTIVE_VIT384_V10)
-    let sig_present = visual_model_shards_present(DEFAULT_ONNX_MODELS_DIR, prov_visual.DEEP_SIGLIP2_SRM_V7)
+    let slop_present = slop_model_present(DEFAULT_ONNX_MODELS_DIR)
 
-    let all_ok = ossl_ok && es512_ok && avif_ok && trust_ok && weights_ok
+    let all_ok = es512_ok && avif_ok && trust_ok && weights_ok
     DoctorReport {
         ok: all_ok
         avif_decode_available: avif_ok
-        openssl_available: ossl_ok
-        openssl_version: move ossl_ver
-        openssl_es512_selftest: es512_ok
+        c2pa_crypto_backend: crypto_backend
+        c2pa_es512_supported: es512_ok
         trust_pem_ok: trust_ok
         trust_pem_path: move trust_path
         trust_pem_certs: trust_certs
         poster_quad_weights_ok: weights_ok
         poster_quad_weights_path: move weights_path
-        onnx_runtime_available: onnx_status.available
-        onnx_runtime_version: onnx_status.version
-        onnx_runtime_error: onnx_status.error
-        visual_models_available: vit_present
-        visual_deep_models_available: vit_present && sig_present
+        slop_engine: "blood-pure-simd"
+        visual_models_available: slop_present
         visual_models_dir: DEFAULT_ONNX_MODELS_DIR
     }
 }
 
 pub fn format_doctor_text(r: DoctorReport) -> str {
-    let onnx_line = if r.onnx_runtime_available {
-        "ok (${r.onnx_runtime_version})"
-    } else {
-        match r.onnx_runtime_error {
-            .Some(reason) => "unavailable: ${reason}"
-            .None => "unavailable"
-        }
-    }
     let models_line = if r.visual_models_available {
-        if r.visual_deep_models_available {
-            "ok (standard + deep ensemble shards present, ${r.visual_models_dir})"
-        } else {
-            "ok (standard ViT-384 shards present, ${r.visual_models_dir})"
-        }
+        "ok (${prov_visual.DEFAULT_SLOP_MODEL_FILENAME} staged in ${r.visual_models_dir})"
     } else {
-        "absent (${r.visual_models_dir})"
+        "absent (${prov_visual.DEFAULT_SLOP_MODEL_FILENAME} not in ${r.visual_models_dir})"
     }
     let lines: Vec<str> = [
         "image-provenance doctor (${r.app_version})"
         "  zero_js:             ${if r.zero_js { "ok (0 bytes JS)" } else { "no" }}"
         "  avif_decode:         ${if r.avif_decode_available { "ok (libheif.so.1 AV1)" } else { "unavailable (fallback active)" }}"
-        "  openssl:             ${if r.openssl_available { "ok (${r.openssl_version})" } else { "unavailable" }}"
-        "  openssl_es512:       ${if r.openssl_es512_selftest { "ok (P-521 verified)" } else { "failed" }}"
+        "  c2pa_crypto:         ok (${r.c2pa_crypto_backend}, all 10 algs incl. ES512/P-521)"
         "  c2pa_trust_pem:      ${if r.trust_pem_ok { "ok (${r.trust_pem_certs} certs, ${r.trust_pem_path})" } else { "missing/invalid (${r.trust_pem_path})" }}"
         "  poster_quad_weights: ${if r.poster_quad_weights_ok { "ok (${r.poster_quad_weights_path})" } else { "missing/invalid (${r.poster_quad_weights_path})" }}"
-        "  onnx_runtime:        $onnx_line"
+        "  slop_visual_engine:  ok (${r.slop_engine}, zero ONNX)"
         "  visual_models:       $models_line"
         "overall: ${if r.ok { "healthy" } else { "degraded" }}"
     ]
@@ -1169,7 +1141,7 @@ pub fn format_doctor_text(r: DoctorReport) -> str {
 
 priv fn cmd_doctor(
     args: DoctorArgs,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys } {
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, prov_avif.AvifSys } {
     let rep = evaluate_doctor(args.trust_pem, args.weights)
     let rendered = if args.json {
         "${std.json.encode_pretty(rep)}\n"
@@ -1228,8 +1200,6 @@ priv fn cmd_serve(
     std.sys.Stdio,
     std.sys.Env,
     prov_avif.AvifSys,
-    prov_openssl.OpenSslSys,
-    prov_onnx.OnnxSys,
 } {
     let cfg = prov_web.WebConfig {
         host: args.host.clone()
@@ -1263,8 +1233,6 @@ pub fn run_cli(
     std.os.Libc,
     std.os.ExitCleanup,
     prov_avif.AvifSys,
-    prov_openssl.OpenSslSys,
-    prov_onnx.OnnxSys,
 } {
     let parsed = match parse_cli_args(args) {
         .Ok(c) => c
@@ -1285,13 +1253,8 @@ pub fn run_cli(
         }
         .Version => {
             let avif_s = if prov_avif.is_avif_decoder_available() { "yes" } else { "no" }
-            let ossl_s = if prov_openssl.openssl_available() {
-                prov_openssl.openssl_version_string()
-            } else {
-                "unavailable"
-            }
             let base_ver = version_text().trim()
-            let text = "$base_ver (avif_decode: $avif_s, openssl: $ossl_s)\n"
+            let text = "$base_ver (avif_decode: $avif_s, c2pa_crypto: blood-pure-tls+p521)\n"
             match write_stdout(text) {
                 .Ok(()) => 0u8
                 .Err(msg) => {
@@ -1310,6 +1273,7 @@ pub fn run_cli(
         .Bench(a) => cmd_bench(a)
         .Tui(a) => cmd_tui(a)
         .Doctor(a) => cmd_doctor(a)
+        .CheckTrustList(a) => cmd_check_trust_list(a)
         .Serve(a) => cmd_serve(a)
     }
 }
@@ -1329,8 +1293,6 @@ pub fn main() -> u8 needs {
         terminal.HostSys,
         terminal.TermWakeCtlSys,
         prov_avif.AvifSys,
-        prov_openssl.OpenSslSys,
-        prov_onnx.OnnxSys,
     } {
         let args = std.os.args()
         run_cli(args.view_of())

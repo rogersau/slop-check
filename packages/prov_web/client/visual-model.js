@@ -1,84 +1,23 @@
-// Layer 4 Visual AI panel for the interactive `/app` page.
-// Downloads pinned model shards from same-origin `/models/...`, verifies exact
-// byte length + SHA-256 via WebCrypto BEFORE ONNX Runtime sees any bytes, runs
-// ONNX Runtime Web locally (WebGPU then WASM), and falls back to the same-origin
-// native Blood ONNX endpoint when Web ORT is unavailable. Safe DOM builders only.
+// Layer 4 Visual AI panel for the interactive `/` page.
+// Downloads a single pinned `.slop` v1 model file (from same-origin `/models/...`
+// or `PROV_MODELS_BASE_URL`), verifies exact byte length + SHA-256 via WebCrypto
+// BEFORE inference, and runs 100% pure-Blood SIMD inference inside zero-import
+// `prov_wasm` (zero ONNX Runtime Web, zero sharding), with opt-in native Blood
+// server fallback (`POST /api/visual-check`). Safe DOM builders only.
 
 import { h, clear, setStatus, formatBytes } from "./dom.js";
 import { icon } from "./icons.js";
 
-export const VISUAL_MODEL_CACHE_NAME = "slop-check-visual-models-v2";
-
-const SHORTEST_EDGE = 440;
-const CROP_SIZE = 384;
-const TENSOR_LEN = 3 * 384 * 384;
-const MEAN = [0.485, 0.456, 0.406];
-const STD = [0.229, 0.224, 0.225];
-const LOCALIZED_PEAK_MIN_SCORE = 0.93;
-const LOCALIZED_PEAK_MIN_DELTA = 0.25;
+export const VISUAL_MODEL_CACHE_NAME = "slop-check-visual-models-v3";
 
 const MODEL_VIT = {
-  id: "slop-check-vit384-v10-fp16",
-  label: "Slop Check ViT-384 v10 (Spatial-Distilled · FP16)",
-  slug: "slop-check-vit384-v10-fp16",
-  onnxPath: "slop_check_vit384_v10_fp16.onnx",
-  shardCount: 2,
-  sizeBytes: 43_772_290,
-  sha256: "6bb662ca1ff2c6c1675cb8d643af34ce214dc0c314ea4aede871578d88ead45a",
-  weight: 1.0,
-  posterWeight: 1.0,
-  slope: 2.362236,
-  intercept: -0.8886,
-  revision: "6bb662ca1ff2c6c1675cb8d643af34ce214dc0c3",
+  id: "slop-check-vit384-v10-q8",
+  label: "Slop Check ViT-384 v10 (Pure-Blood Q8 · SLOP v1)",
+  fileName: "slop-check-vit384-v10-q8.slop",
+  sizeBytes: 23_722_756,
+  sha256: "771df1725ab6bb3108377960b84adb6571a54a94ba040c6a2d42f5b5b8800c89",
+  revision: "slop-v1",
   license: "CC-BY-NC-4.0",
-};
-
-const MODEL_SIG = {
-  id: "slop-check-siglip2-srm-v7-q4",
-  label: "Slop Check SigLIP2-SRM 384 v7 (High-Pass Forensic · Q4)",
-  slug: "slop-check-siglip2-srm-v7-q4",
-  onnxPath: "slop_check_siglip2_srm_v7_q4.onnx",
-  shardCount: 3,
-  sizeBytes: 67_328_955,
-  sha256: "97ecaecc676c487d17eefd9b3489282b1751e000b8e093003769531014291624",
-  weight: 0.45,
-  posterWeight: 0.70,
-  slope: 1.111234,
-  intercept: -0.706858,
-  revision: "97ecaecc676c487d17eefd9b3489282b1751e000",
-  license: "CC-BY-NC-4.0",
-};
-
-const THRESHOLDS = {
-  standard: { noStrongMax: 0.35, moderateMin: 0.78, strongMin: 0.85 },
-  poster: { noStrongMax: 0.35, moderateMin: 0.88, strongMin: 0.94 },
-};
-
-const BENCHMARKS = {
-  standard: {
-    corpusSize: 58,
-    aiRecall: 0.875,
-    nonAiFpr: 0.0714,
-    evaluatedAt: "2026-12-29T05:00:00.000Z",
-    rocAuc: 0.9896,
-    tprAt5Fpr: 0.875,
-  },
-  deep: {
-    corpusSize: 58,
-    aiRecall: 0.875,
-    nonAiFpr: 0.0476,
-    evaluatedAt: "2026-12-29T05:00:00.000Z",
-    rocAuc: 0.9911,
-    tprAt5Fpr: 0.9375,
-  },
-  poster: {
-    corpusSize: 51,
-    aiRecall: 0.2857,
-    nonAiFpr: 0.0,
-    evaluatedAt: "2026-12-29T05:00:00.000Z",
-    rocAuc: 0.8238,
-    tprAt5Fpr: 0.381,
-  },
 };
 
 const HONESTY_NOTE =
@@ -86,44 +25,8 @@ const HONESTY_NOTE =
 const NEVER_OVERRIDES_C2PA_CAVEAT =
   "Never overrides C2PA — visual clues are independent screening evidence and never override cryptographic C2PA provenance.";
 const NO_STRONG_SIGNAL_CAVEAT = "No strong signal does not prove human authorship.";
-const PRINT_POSTER_ANALOG_HOLE_CAVEAT =
-  "Visual AI accuracy is substantially lower on photographed prints than on original digital files — treat this as a screening clue, not proof.";
 const HOTSPOT_HONESTY_NOTE =
-  "Hotspot maps show where the visual model responds most strongly across 3×3 overlapping crops; they do not prove tampering or AI editing.";
-
-const LIMITATIONS = {
-  standard: [
-    "Learned pattern indicator — NOT a calibrated probability. Visual model scores are learned pattern indicators, not calibrated probabilities or cryptographic proof of authorship.",
-    "Severe downscaling (e.g., <=128px), multi-hop social-media re-encoding, small partial AI edits, or unseen future generators can reduce recall.",
-    "Heavily processed photographs, classical fine-art paintings, stylized digital illustrations, and screenshots can still occasionally trigger false positives.",
-    "No strong visual signal does not prove an image is human-made.",
-  ],
-  deep: [
-    "Learned pattern indicator — NOT a calibrated probability. Visual model scores are learned pattern indicators, not calibrated probabilities or cryptographic proof of authorship.",
-    "Combining two distinct architectures (ViT-384 + SigLIP-2 with a high-pass SRM forensic branch) improves wild-social and photographed-print robustness and reduces fine-art false positives, but heavy downscaling, partial edits, or unseen generators can still reduce accuracy.",
-    "Stylized digital illustrations and heavily processed photographs can occasionally trigger false positives even across two architectures.",
-    "No strong visual signal does not prove an image is human-made.",
-  ],
-  poster: [
-    PRINT_POSTER_ANALOG_HOLE_CAVEAT,
-    "Measured on 51 real held-out camera/smartphone photos of physically printed posters, signs, banners, and menus (21 printed-AI vs. 30 pre-2022 printed-real): 29% recall at 0% FPR (>=0.88), ROC-AUC 0.824.",
-    "Crisp poster borders and vector typography can raise false positives — framing the artwork interior improves reliability.",
-    "Learned pattern indicator — NOT a calibrated probability. Visual model scores are learned pattern indicators, not calibrated probabilities or cryptographic proof of authorship.",
-    "Many distant, weathered, backlit, or painterly printed AI posters score low or inconclusive — no strong signal never proves a print is human-made.",
-  ],
-};
-
-const REGION_LABELS = [
-  "Top-left",
-  "Top-center",
-  "Top-right",
-  "Middle-left",
-  "Center",
-  "Middle-right",
-  "Bottom-left",
-  "Bottom-center",
-  "Bottom-right",
-];
+  "Hotspot maps show where the visual model responds most strongly across spatial regions; they do not prove tampering or AI editing.";
 
 const states = new WeakMap();
 
@@ -217,7 +120,7 @@ export async function triggerServerVisualScan(
   st.progress = {
     phase: "inferring",
     percent: 50,
-    detail: "Running server native ONNX Runtime (opt-in upload)…",
+    detail: "Running native Blood SIMD engine (opt-in upload)…",
   };
   notifyState(item);
   try {
@@ -300,17 +203,17 @@ export async function triggerVisualScan(
       if (browserErr && browserErr.name === "AbortError") throw browserErr;
       const health = await fetchHealth();
       const reason =
-        browserErr && browserErr.message ? browserErr.message : "ONNX Runtime Web failed.";
-      if (health && health.onnx_native_available) {
+        browserErr && browserErr.message ? browserErr.message : "Browser Blood Wasm SLOP scan failed.";
+      if (health && health.visual_models_staged) {
         st.canUseServerFallback = true;
         const err = new Error(
-          `${reason} Browser ONNX failed; your image was NOT uploaded automatically. Click below to explicitly run it on this server's native ONNX Runtime instead.`,
+          `${reason} Your image was NOT uploaded automatically. Click below to explicitly run it on this server's native pure-Blood SIMD engine instead.`,
         );
         err.code = "visual_browser_failed";
         throw err;
       }
       const err = new Error(
-        `${reason} Same-origin server native ONNX Runtime is also unavailable. Stage /app/ort/ with scripts/stage-ort-web.sh, stage verified model shards under public/models/, or install libonnxruntime.so on the server (PROV_ONNX_LIB).`,
+        `${reason} Stage ${MODEL_VIT.fileName} under public/models/ or configure PROV_MODELS_BASE_URL.`,
       );
       err.code = "visual_unavailable";
       throw err;
@@ -351,10 +254,6 @@ function abortError() {
   return err;
 }
 
-function formatModelSize(n) {
-  return `${(Number(n) / (1024 * 1024)).toFixed(0)} MB`;
-}
-
 function formatPercent(ratio) {
   return `${(Number(ratio) * 100).toFixed(1)}%`;
 }
@@ -375,7 +274,7 @@ async function sha256Hex(bytes) {
 
 function modelCacheKey(model) {
   return new Request(
-    `${window.location.origin}/models/${model.slug}/${model.onnxPath}.merged`,
+    `${window.location.origin}/models/${model.fileName}`,
     { method: "GET" },
   );
 }
@@ -433,25 +332,34 @@ async function resolveModelsBaseUrl() {
   return cachedModelsBaseUrl;
 }
 
-async function downloadSingleExternalModel(baseUrl, model, signal, onProgress) {
-  const url = `${baseUrl}/${model.onnxPath}`;
+async function downloadSingleFileModel(url, label, expected, isExternal, signal, onProgress) {
   onProgress({
     phase: "downloading",
     percent: 0,
-    detail: `Downloading ${model.label} from CDN…`,
+    detail: `Downloading ${label}…`,
   });
-  const res = await fetch(url, {
-    method: "GET",
-    mode: "cors",
-    credentials: "omit",
-    referrerPolicy: "no-referrer",
-    cache: "force-cache",
-    signal,
-  });
+  const res = await fetch(
+    url,
+    isExternal
+      ? {
+          method: "GET",
+          mode: "cors",
+          credentials: "omit",
+          referrerPolicy: "no-referrer",
+          cache: "force-cache",
+          signal,
+        }
+      : {
+          method: "GET",
+          mode: "same-origin",
+          credentials: "same-origin",
+          cache: "force-cache",
+          signal,
+        },
+  );
   if (!res.ok) {
-    throw new Error(`CDN model download failed (HTTP ${res.status}).`);
+    throw new Error(`SLOP model download failed (${url}, HTTP ${res.status}).`);
   }
-  const expected = model.sizeBytes;
   if (res.body && typeof res.body.getReader === "function") {
     const reader = res.body.getReader();
     const chunks = [];
@@ -469,14 +377,14 @@ async function downloadSingleExternalModel(baseUrl, model, signal, onProgress) {
           if (loaded > expected) {
             await reader.cancel().catch(() => undefined);
             throw new Error(
-              `Downloaded model exceeded expected length (${expected} bytes). Refusing unverified weights.`,
+              `Downloaded SLOP model exceeded expected length (${expected} bytes). Refusing unverified weights.`,
             );
           }
           chunks.push(value);
           onProgress({
             phase: "downloading",
             percent: Math.min(98, Math.round((loaded / expected) * 98)),
-            detail: `Downloading from Hugging Face (${formatBytes(loaded)} / ${formatBytes(expected)})`,
+            detail: `Downloading ${formatBytes(loaded)} / ${formatBytes(expected)}`,
           });
         }
       }
@@ -485,7 +393,7 @@ async function downloadSingleExternalModel(baseUrl, model, signal, onProgress) {
     }
     if (loaded !== expected) {
       throw new Error(
-        `Downloaded model length mismatch (${loaded} bytes, expected ${expected}). Refusing to run unverified weights.`,
+        `Downloaded SLOP model length mismatch (${loaded} bytes, expected ${expected}). Refusing to run unverified weights.`,
       );
     }
     const merged = new Uint8Array(loaded);
@@ -499,7 +407,7 @@ async function downloadSingleExternalModel(baseUrl, model, signal, onProgress) {
   const buf = new Uint8Array(await res.arrayBuffer());
   if (buf.byteLength !== expected) {
     throw new Error(
-      `Downloaded model length mismatch (${buf.byteLength} bytes, expected ${expected}). Refusing to run unverified weights.`,
+      `Downloaded SLOP model length mismatch (${buf.byteLength} bytes, expected ${expected}). Refusing to run unverified weights.`,
     );
   }
   return buf;
@@ -516,367 +424,51 @@ async function downloadVerifiedModel(model, signal, onProgress) {
     return cached;
   }
 
-  // Prefer pinned external HTTPS CDN (e.g. Hugging Face Hub) when configured by the server,
-  // still enforcing exact byte length + WebCrypto SHA-256; fall back to same-origin `/models/*`.
-  let merged = null;
+  // Prefer same-origin `/models/<file>.slop` when staged locally, or pinned external HTTPS CDN.
+  let bytes = null;
   const cdnBase = await resolveModelsBaseUrl();
   if (cdnBase) {
     try {
-      merged = await downloadSingleExternalModel(cdnBase, model, signal, onProgress);
+      bytes = await downloadSingleFileModel(
+        `${cdnBase}/${model.fileName}`,
+        model.label,
+        model.sizeBytes,
+        true,
+        signal,
+        onProgress,
+      );
     } catch (cdnErr) {
       if (cdnErr && cdnErr.name === "AbortError") throw cdnErr;
-      merged = null;
+      bytes = null;
     }
   }
-
-  if (!merged) {
-    const shards = [];
-    let loaded = 0;
-    for (let i = 0; i < model.shardCount; i += 1) {
-      if (signal.aborted) throw abortError();
-      const url = `/models/${model.slug}/${model.onnxPath}.part${i}`;
-      onProgress({
-        phase: "downloading",
-        percent: Math.round((loaded / model.sizeBytes) * 100),
-        detail: `Downloading shard ${i + 1}/${model.shardCount}…`,
-      });
-      const res = await fetch(url, {
-        method: "GET",
-        mode: "same-origin",
-        credentials: "same-origin",
-        cache: "force-cache",
-        signal,
-      });
-      if (!res.ok) {
-        const err = new Error(
-          `Model shard unavailable (${url}, HTTP ${res.status}). Stage verified shards under public/models/ or set PROV_MODELS_BASE_URL.`,
-        );
-        err.code = "model_unavailable";
-        throw err;
-      }
-      const part = new Uint8Array(await res.arrayBuffer());
-      if (part.byteLength === 0) {
-        const err = new Error(`Model shard ${i + 1}/${model.shardCount} was empty.`);
-        err.code = "model_unavailable";
-        throw err;
-      }
-      shards.push(part);
-      loaded += part.byteLength;
-      onProgress({
-        phase: "downloading",
-        percent: Math.min(99, Math.round((loaded / model.sizeBytes) * 100)),
-        detail: `Downloaded shard ${i + 1}/${model.shardCount} (${formatBytes(loaded)} / ${formatBytes(model.sizeBytes)})`,
-      });
-    }
-    if (signal.aborted) throw abortError();
-    const total = shards.reduce((sum, s) => sum + s.byteLength, 0);
-    if (total !== model.sizeBytes) {
-      throw new Error(
-        `Downloaded model length mismatch (${total} bytes, expected ${model.sizeBytes}). Refusing to run unverified weights.`,
-      );
-    }
-    merged = new Uint8Array(total);
-    let off = 0;
-    for (const s of shards) {
-      merged.set(s, off);
-      off += s.byteLength;
-    }
+  if (!bytes) {
+    bytes = await downloadSingleFileModel(
+      `/models/${model.fileName}`,
+      model.label,
+      model.sizeBytes,
+      false,
+      signal,
+      onProgress,
+    );
   }
 
   onProgress({ phase: "downloading", percent: 99, detail: "Verifying SHA-256…" });
-  const hex = await sha256Hex(merged);
+  const hex = await sha256Hex(bytes);
   if (hex !== model.sha256) {
     throw new Error(
-      `Model SHA-256 mismatch for ${model.label}. Refusing to run unverified weights.`,
+      `SLOP model SHA-256 mismatch for ${model.label}. Refusing to run unverified weights.`,
     );
   }
-  await storeCachedVerified(model, merged);
+  await storeCachedVerified(model, bytes);
   onProgress({ phase: "downloading", percent: 100, detail: `${model.label}: SHA-256 verified` });
-  return merged;
+  return bytes;
 }
 
 // ---------------------------------------------------------------------------
-// ONNX Runtime Web loading (same-origin `/app/ort/`, no external origins)
+// Browser image decode + crop helpers (all preprocessing, neural inference,
+// scoring, threshold interpretation, and hotspot PNG rendering run in Blood Wasm)
 // ---------------------------------------------------------------------------
-let ortPromise = null;
-
-async function loadOrtModule(url) {
-  const ort = await import(url);
-  if (ort && ort.env && ort.env.wasm) {
-    ort.env.wasm.wasmPaths = "/app/ort/";
-    ort.env.wasm.numThreads = 1;
-    ort.env.wasm.proxy = false;
-  }
-  if (!ort || !ort.InferenceSession || !ort.Tensor) {
-    throw new Error("ONNX Runtime Web module did not expose InferenceSession/Tensor.");
-  }
-  return ort;
-}
-
-async function getOrtWebgpu() {
-  if (!ortPromise) {
-    ortPromise = loadOrtModule("/app/ort/ort.webgpu.min.mjs").catch((err) => {
-      ortPromise = null;
-      throw err;
-    });
-  }
-  return ortPromise;
-}
-
-let webgpuAdapterChecked = false;
-let webgpuAdapterAvailable = false;
-
-async function hasWorkingWebGpu() {
-  if (webgpuAdapterChecked) return webgpuAdapterAvailable;
-  webgpuAdapterChecked = true;
-  try {
-    if (typeof navigator !== "undefined" && navigator.gpu && typeof navigator.gpu.requestAdapter === "function") {
-      const adapter = await navigator.gpu.requestAdapter();
-      webgpuAdapterAvailable = Boolean(adapter);
-    }
-  } catch {
-    webgpuAdapterAvailable = false;
-  }
-  return webgpuAdapterAvailable;
-}
-
-async function getOrtWasm() {
-  return loadOrtModule("/app/ort/ort.wasm.min.mjs");
-}
-
-async function getPreferredOrt() {
-  if (await hasWorkingWebGpu()) {
-    try {
-      return await getOrtWebgpu();
-    } catch {
-      return getOrtWasm();
-    }
-  }
-  return getOrtWasm();
-}
-
-async function createSessionWithOrt(ort, modelBytes, signal, preferWebGpu = false) {
-  if (signal.aborted) throw abortError();
-  let session = null;
-  let backend = "wasm";
-  if (preferWebGpu) {
-    try {
-      session = await ort.InferenceSession.create(modelBytes, {
-        executionProviders: ["webgpu"],
-      });
-      backend = "webgpu";
-    } catch {
-      session = null;
-    }
-  }
-  if (!session) {
-    session = await ort.InferenceSession.create(modelBytes, {
-      executionProviders: ["wasm"],
-    });
-    backend = "wasm";
-  }
-  return { session, backend };
-}
-
-async function runOrtModel(model, modelBytes, tensorData, signal, onProgress) {
-  let ort = null;
-  let usedBackend = "wasm";
-  let session = null;
-  const preferWebGpu = await hasWorkingWebGpu();
-  try {
-    ort = preferWebGpu ? await getOrtWebgpu() : await getOrtWasm();
-    const created = await createSessionWithOrt(ort, modelBytes, signal, preferWebGpu);
-    session = created.session;
-    usedBackend = preferWebGpu ? created.backend : "wasm";
-  } catch (firstErr) {
-    if (!preferWebGpu) {
-      const err = new Error(
-        `ONNX Runtime Web could not start (${firstErr && firstErr.message ? firstErr.message : "module unavailable"}).`,
-      );
-      err.code = "ort_unavailable";
-      throw err;
-    }
-    try {
-      ort = await getOrtWasm();
-      const created = await createSessionWithOrt(ort, modelBytes, signal, false);
-      session = created.session;
-      usedBackend = created.backend === "webgpu" ? "wasm" : created.backend;
-    } catch (wasmErr) {
-      const err = new Error(
-        `ONNX Runtime Web could not start (${wasmErr && wasmErr.message ? wasmErr.message : "module unavailable"}).`,
-      );
-      err.code = "ort_unavailable";
-      throw err;
-    }
-  }
-  if (signal.aborted) {
-    if (session && typeof session.release === "function") await session.release().catch(() => undefined);
-    throw abortError();
-  }
-  try {
-    const inputName = (session.inputNames && session.inputNames[0]) || "input";
-    const outputName = (session.outputNames && session.outputNames[0]) || "output";
-    onProgress({
-      phase: "inferring",
-      percent: 50,
-      detail: `Running ${model.label}…`,
-    });
-    const input = new ort.Tensor("float32", tensorData, [1, 3, CROP_SIZE, CROP_SIZE]);
-    const outputs = await session.run({ [inputName]: input });
-    if (signal.aborted) throw abortError();
-    const out = outputs[outputName] || outputs[Object.keys(outputs)[0]];
-    const data = out && out.data ? out.data : null;
-    let raw = NaN;
-    if (data) {
-      for (let i = 0; i < data.length; i += 1) {
-        const v = Number(data[i]);
-        if (Number.isFinite(v)) {
-          raw = v;
-          break;
-        }
-      }
-    }
-    if (!Number.isFinite(raw)) throw new Error("ONNX model returned a non-finite output.");
-    return { rawLogit: raw, backend: usedBackend };
-  } finally {
-    if (session && typeof session.release === "function") {
-      await session.release().catch(() => undefined);
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Pure-JS Pillow-parity-ish bicubic preprocessing + scoring fallback
-// ---------------------------------------------------------------------------
-function bicubicKernel(x) {
-  const a = -0.5;
-  const ax = Math.abs(x);
-  if (ax <= 1) return (a + 2) * ax * ax * ax - (a + 3) * ax * ax + 1;
-  if (ax < 2) return a * ax * ax * ax - 5 * a * ax * ax + 8 * a * ax - 4 * a;
-  return 0;
-}
-
-function superSampleRange(srcLen, dstLen, dstIndex) {
-  const scale = srcLen / dstLen;
-  const fscale = scale > 1 ? scale : 1;
-  const support = 2 * fscale;
-  const center = (dstIndex + 0.5) * scale - 0.5;
-  const xmin = Math.floor(center - support);
-  const xmax = Math.ceil(center + support);
-  const weights = [];
-  let total = 0;
-  for (let i = xmin; i <= xmax; i += 1) {
-    const w = bicubicKernel((i - center) / fscale) / fscale;
-    weights.push({ i, w });
-    total += w;
-  }
-  if (total !== 0) {
-    for (const item of weights) item.w /= total;
-  }
-  return weights;
-}
-
-function computeShortestEdge(srcW, srcH, edge) {
-  if (srcW <= srcH) {
-    if (srcW === edge) return [srcW, srcH];
-    return [edge, Math.max(1, Math.floor((srcH * edge) / srcW))];
-  }
-  if (srcH === edge) return [srcW, srcH];
-  return [Math.max(1, Math.floor((srcW * edge) / srcH)), edge];
-}
-
-function resampleRgbaToRgbBicubic(rgba, sw, sh, dw, dh) {
-  const horiz = new Float32Array(dw * sh * 3);
-  const hTables = new Array(dw);
-  for (let x = 0; x < dw; x += 1) hTables[x] = superSampleRange(sw, dw, x);
-  for (let y = 0; y < sh; y += 1) {
-    const rowBase = y * sw * 4;
-    for (let x = 0; x < dw; x += 1) {
-      const taps = hTables[x];
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      for (let k = 0; k < taps.length; k += 1) {
-        const sx = Math.min(sw - 1, Math.max(0, taps[k].i));
-        const si = rowBase + sx * 4;
-        const w = taps[k].w;
-        r += rgba[si] * w;
-        g += rgba[si + 1] * w;
-        b += rgba[si + 2] * w;
-      }
-      const oi = (y * dw + x) * 3;
-      horiz[oi] = r;
-      horiz[oi + 1] = g;
-      horiz[oi + 2] = b;
-    }
-  }
-  const out = new Uint8Array(dw * dh * 3);
-  const vTables = new Array(dh);
-  for (let y = 0; y < dh; y += 1) vTables[y] = superSampleRange(sh, dh, y);
-  const rowStride = dw * 3;
-  for (let y = 0; y < dh; y += 1) {
-    const taps = vTables[y];
-    for (let x = 0; x < dw; x += 1) {
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      const col = x * 3;
-      for (let k = 0; k < taps.length; k += 1) {
-        const sy = Math.min(sh - 1, Math.max(0, taps[k].i));
-        const si = sy * rowStride + col;
-        const w = taps[k].w;
-        r += horiz[si] * w;
-        g += horiz[si + 1] * w;
-        b += horiz[si + 2] * w;
-      }
-      const oi = y * rowStride + col;
-      out[oi] = Math.min(255, Math.max(0, Math.round(r)));
-      out[oi + 1] = Math.min(255, Math.max(0, Math.round(g)));
-      out[oi + 2] = Math.min(255, Math.max(0, Math.round(b)));
-    }
-  }
-  return out;
-}
-
-function centerCropRgb(rgb, sw, sh, cw, ch) {
-  const out = new Uint8Array(cw * ch * 3);
-  const top = Math.floor((sh - ch) / 2);
-  const left = Math.floor((sw - cw) / 2);
-  for (let y = 0; y < ch; y += 1) {
-    const sy = y + top;
-    if (sy < 0 || sy >= sh) continue;
-    for (let x = 0; x < cw; x += 1) {
-      const sx = x + left;
-      if (sx < 0 || sx >= sw) continue;
-      const si = (sy * sw + sx) * 3;
-      const di = (y * cw + x) * 3;
-      out[di] = rgb[si];
-      out[di + 1] = rgb[si + 1];
-      out[di + 2] = rgb[si + 2];
-    }
-  }
-  return out;
-}
-
-function rgbToNchw(rgb) {
-  const plane = CROP_SIZE * CROP_SIZE;
-  const tensor = new Float32Array(3 * plane);
-  for (let i = 0; i < plane; i += 1) {
-    const si = i * 3;
-    tensor[i] = (rgb[si] / 255 - MEAN[0]) / STD[0];
-    tensor[plane + i] = (rgb[si + 1] / 255 - MEAN[1]) / STD[1];
-    tensor[2 * plane + i] = (rgb[si + 2] / 255 - MEAN[2]) / STD[2];
-  }
-  return tensor;
-}
-
-function preprocessRgbaToNchw(rgba, sw, sh) {
-  const [rw, rh] = computeShortestEdge(sw, sh, SHORTEST_EDGE);
-  const resized = resampleRgbaToRgbBicubic(rgba, sw, sh, rw, rh);
-  const cropped = centerCropRgb(resized, rw, rh, CROP_SIZE, CROP_SIZE);
-  return rgbToNchw(cropped);
-}
-
 async function decodeImageRgba(bytes, mime) {
   const blob = new Blob([bytes], { type: mime || "application/octet-stream" });
   let bitmap = null;
@@ -912,118 +504,6 @@ async function decodeImageRgba(bytes, mime) {
   }
 }
 
-function cropRgba(rgba, srcW, srcH, sx, sy, cw, ch) {
-  const out = new Uint8ClampedArray(cw * ch * 4);
-  for (let y = 0; y < ch; y += 1) {
-    const syy = Math.min(srcH - 1, Math.max(0, sy + y));
-    for (let x = 0; x < cw; x += 1) {
-      const sxx = Math.min(srcW - 1, Math.max(0, sx + x));
-      const si = (syy * srcW + sxx) * 4;
-      const di = (y * cw + x) * 4;
-      out[di] = rgba[si];
-      out[di + 1] = rgba[si + 1];
-      out[di + 2] = rgba[si + 2];
-      out[di + 3] = rgba[si + 3];
-    }
-  }
-  return out;
-}
-
-function sigmoid(x) {
-  if (!Number.isFinite(x)) throw new Error("Non-finite logit in scoring.");
-  if (x >= 0) return 1 / (1 + Math.exp(-x));
-  const z = Math.exp(x);
-  return z / (1 + z);
-}
-
-function scoreFromLogit(rawLogit, spec) {
-  if (!Number.isFinite(rawLogit)) throw new Error("Non-finite raw logit.");
-  return sigmoid(spec.slope * rawLogit + spec.intercept);
-}
-
-function clampedLogOdds(score, cap = 6.0) {
-  const p = Math.min(1 - 1e-6, Math.max(1e-6, score));
-  const lo = Math.log(p / (1 - p));
-  return Math.max(-cap, Math.min(cap, lo));
-}
-
-function combineLogOdds(entries) {
-  if (entries.length === 1) return entries[0].score;
-  let weighted = 0;
-  let total = 0;
-  for (const e of entries) {
-    weighted += clampedLogOdds(e.score) * e.weight;
-    total += e.weight;
-  }
-  return sigmoid(weighted / total);
-}
-
-function interpretScore(score, posterMode) {
-  const th = posterMode ? THRESHOLDS.poster : THRESHOLDS.standard;
-  let bandKey = "no_strong_signal";
-  if (score >= th.strongMin) bandKey = "strong_ai_clue";
-  else if (score >= th.moderateMin) bandKey = "moderate_ai_clue";
-  else if (score > th.noStrongMax) bandKey = "inconclusive";
-  if (posterMode) {
-    if (bandKey === "strong_ai_clue") {
-      return {
-        bandKey,
-        verdictLabel: "Strong visual AI pattern (poster scan)",
-        summary:
-          "Visual patterns in the straightened poster strongly match AI-generated images. Accuracy is substantially lower on photographed prints than on original digital files — treat as a screening clue, not proof.",
-      };
-    }
-    if (bandKey === "moderate_ai_clue") {
-      return {
-        bandKey,
-        verdictLabel: "Moderate visual AI pattern (poster scan)",
-        summary:
-          "Visual patterns in the straightened poster lean synthetic, though print dots and camera capture raise false positives. Accuracy is lower on photographed prints — treat as a screening clue, not proof.",
-      };
-    }
-    if (bandKey === "inconclusive") {
-      return {
-        bandKey,
-        verdictLabel: "Inconclusive (poster scan)",
-        summary:
-          "Score is inside the wide printed-poster abstention band where photographed real and AI prints overlap. Accuracy is lower on photographed prints than on original digital files.",
-      };
-    }
-    return {
-      bandKey,
-      verdictLabel: "No strong AI pattern",
-      summary:
-        "No strong AI visual patterns found in the straightened poster. Printing and camera capture can obscure AI cues — does not prove human authorship.",
-    };
-  }
-  if (bandKey === "strong_ai_clue") {
-    return {
-      bandKey,
-      verdictLabel: "Strong visual AI pattern",
-      summary: "Visual patterns strongly match AI-generated images. Heuristic signal — not proof.",
-    };
-  }
-  if (bandKey === "moderate_ai_clue") {
-    return {
-      bandKey,
-      verdictLabel: "Moderate visual AI pattern",
-      summary: "Visual patterns lean synthetic. Check credentials or source context.",
-    };
-  }
-  if (bandKey === "inconclusive") {
-    return {
-      bandKey,
-      verdictLabel: "Inconclusive",
-      summary: "Score is inside the abstention band where real and AI images overlap.",
-    };
-  }
-  return {
-    bandKey,
-    verdictLabel: "No strong AI pattern",
-    summary: "No strong AI visual patterns found. Does not prove human authorship.",
-  };
-}
-
 function normalizeCropRect(rect) {
   if (!rect || typeof rect !== "object") return null;
   const x = Math.min(1, Math.max(0, Number(rect.x) || 0));
@@ -1048,208 +528,14 @@ function toPixelCropRect(normRect, imgW, imgH) {
   return { x, y, width, height };
 }
 
-function medianValue(values) {
-  if (!Array.isArray(values) || values.length === 0) return 0;
-  const sorted = values.slice().sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
-function planFallbackNativePatches(width, height) {
-  const patchSize = SHORTEST_EDGE;
-  if (width < patchSize + 120 || height < patchSize + 120) return [];
-  const cx = Math.max(0, Math.floor((width - patchSize) / 2));
-  const cy = Math.max(0, Math.floor((height - patchSize) / 2));
-  const qx1 = Math.max(0, Math.floor(width * 0.25 - patchSize / 2));
-  const qy1 = Math.max(0, Math.floor(height * 0.25 - patchSize / 2));
-  const qx2 = Math.max(0, Math.min(width - patchSize, Math.floor(width * 0.75 - patchSize / 2)));
-  const qy2 = Math.max(0, Math.min(height - patchSize, Math.floor(height * 0.75 - patchSize / 2)));
-  return [
-    { kind: "patch", x: cx, y: cy, w: patchSize, h: patchSize },
-    { kind: "patch", x: qx1, y: qy1, w: patchSize, h: patchSize },
-    { kind: "patch", x: qx2, y: qy2, w: patchSize, h: patchSize },
-  ];
-}
-
-function buildResult({
-  tier,
-  mode,
-  posterMode = false,
-  modelSpecs,
-  modelEntries,
-  score,
-  backend,
-  benchmark,
-  limitations,
-  caveats,
-  hotspot,
-  croppedRegion = null,
-  descreened = false,
-  multiCrop = null,
-}) {
-  const isPoster = Boolean(posterMode || mode === "poster" || mode === "printed-poster");
-  const interpreted = interpretScore(score, isPoster);
-  return {
-    tier,
-    mode: isPoster ? "poster" : mode,
-    scanMode: isPoster ? "printed-poster" : "standard",
-    modelLabel:
-      tier === "deep"
-        ? "Slop Check Deep Scan (ViT-384 v10 + SigLIP2-SRM 384 v7 · 2-Model Ensemble)"
-        : MODEL_VIT.label,
-    revision: tier === "deep" ? MODEL_SIG.revision : MODEL_VIT.revision,
-    license:
-      tier === "deep"
-        ? "CC-BY-NC-4.0 (ViT-384 v10 + Apache-2.0 SigLIP-2 Base/384 SRM fine-tune)"
-        : "CC-BY-NC-4.0",
-    score,
-    bandKey: interpreted.bandKey,
-    verdictLabel: interpreted.verdictLabel,
-    summary: interpreted.summary,
-    models: modelSpecs.map((spec, idx) => ({
-      modelId: spec.id,
-      modelLabel: spec.label,
-      weight: modelEntries[idx].weight,
-      score: modelEntries[idx].score,
-      rawLogit: modelEntries[idx].rawLogit,
-    })),
-    backend,
-    benchmark,
-    limitations,
-    caveats,
-    hotspot: hotspot || null,
-    croppedRegion: croppedRegion || null,
-    descreened: Boolean(isPoster && descreened),
-    multiCrop: multiCrop || null,
-  };
-}
-
-function buildHotspotHeatmap(scores, width, height, outW, outH) {
-  const canvas = document.createElement("canvas");
-  canvas.width = outW;
-  canvas.height = outH;
-  const c2d = canvas.getContext("2d");
-  if (!c2d) throw new Error("Canvas 2D unavailable for hotspot rendering.");
-  const img = c2d.createImageData(outW, outH);
-  const data = img.data;
-  function sampleGrid(gx, gy) {
-    const x0 = Math.floor(gx);
-    const y0 = Math.floor(gy);
-    const x1 = Math.min(2, x0 + 1);
-    const y1 = Math.min(2, y0 + 1);
-    const fx = gx - x0;
-    const fy = gy - y0;
-    const sx0 = Math.min(2, Math.max(0, x0));
-    const sy0 = Math.min(2, Math.max(0, y0));
-    const s00 = scores[sy0 * 3 + sx0];
-    const s10 = scores[sy0 * 3 + x1];
-    const s01 = scores[y1 * 3 + sx0];
-    const s11 = scores[y1 * 3 + x1];
-    return s00 * (1 - fx) * (1 - fy) + s10 * fx * (1 - fy) + s01 * (1 - fx) * fy + s11 * fx * fy;
+function extractSubRectRgba(decoded, pixelCrop) {
+  const { x, y, width, height } = pixelCrop;
+  const out = new Uint8ClampedArray(width * height * 4);
+  for (let row = 0; row < height; row += 1) {
+    const srcStart = ((y + row) * decoded.width + x) * 4;
+    out.set(decoded.rgba.subarray(srcStart, srcStart + width * 4), row * width * 4);
   }
-  for (let y = 0; y < outH; y += 1) {
-    const v = (y + 0.5) / outH;
-    const gy = Math.min(2, Math.max(0, v * 4 - 1));
-    for (let x = 0; x < outW; x += 1) {
-      const u = (x + 0.5) / outW;
-      const gx = Math.min(2, Math.max(0, u * 4 - 1));
-      const s = sampleGrid(gx, gy);
-      const t = Math.min(1, Math.max(0, (s - 0.1) / 0.85));
-      const r = Math.round(255 * Math.min(1, Math.max(0, t * 1.8 - 0.1)));
-      const g = Math.round(255 * Math.min(1, Math.max(0, 1.4 * t - Math.abs(t - 0.55) * 1.6)));
-      const b = Math.round(255 * Math.min(1, Math.max(0, 1 - t * 1.9)));
-      const oi = (y * outW + x) * 4;
-      data[oi] = r;
-      data[oi + 1] = g;
-      data[oi + 2] = b;
-      data[oi + 3] = 205;
-    }
-  }
-  c2d.putImageData(img, 0, 0);
-  return canvas.toDataURL("image/png");
-}
-
-async function computeBrowserHotspots(ort, modelBytes, modelSpec, decoded, signal, onProgress, backend) {
-  const w = decoded.width;
-  const h = decoded.height;
-  const tileW = Math.max(1, Math.round(w * 0.5));
-  const tileH = Math.max(1, Math.round(h * 0.5));
-  const startsX = [0, Math.floor(w * 0.25), Math.max(0, w - tileW)];
-  const startsY = [0, Math.floor(h * 0.25), Math.max(0, h - tileH)];
-  const scores = [];
-  let session = null;
-  let ortMod = ort;
-  let usedBackend = backend;
-  try {
-    let created;
-    try {
-      created = await createSessionWithOrt(ortMod, modelBytes, signal);
-    } catch {
-      ortMod = await getOrtWasm();
-      created = await createSessionWithOrt(ortMod, modelBytes, signal);
-    }
-    session = created.session;
-    usedBackend = created.backend;
-    const inputName = (session.inputNames && session.inputNames[0]) || "input";
-    const outputName = (session.outputNames && session.outputNames[0]) || "output";
-    let idx = 0;
-    for (let gy = 0; gy < 3; gy += 1) {
-      for (let gx = 0; gx < 3; gx += 1) {
-        if (signal.aborted) throw abortError();
-        onProgress({
-          phase: "inferring",
-          percent: Math.round((idx / 9) * 100),
-          detail: `Scoring hotspot tile ${idx + 1}/9 (${REGION_LABELS[idx]})…`,
-        });
-        const crop = cropRgba(decoded.rgba, w, h, startsX[gx], startsY[gy], tileW, tileH);
-        const tensorData = preprocessRgbaToNchw(crop, tileW, tileH);
-        const input = new ortMod.Tensor("float32", tensorData, [1, 3, CROP_SIZE, CROP_SIZE]);
-        const outputs = await session.run({ [inputName]: input });
-        const out = outputs[outputName] || outputs[Object.keys(outputs)[0]];
-        let raw = NaN;
-        if (out && out.data) {
-          for (let i = 0; i < out.data.length; i += 1) {
-            const v = Number(out.data[i]);
-            if (Number.isFinite(v)) {
-              raw = v;
-              break;
-            }
-          }
-        }
-        if (!Number.isFinite(raw)) throw new Error("Hotspot model returned a non-finite output.");
-        scores.push(scoreFromLogit(raw, modelSpec));
-        idx += 1;
-      }
-    }
-  } finally {
-    if (session && typeof session.release === "function") {
-      await session.release().catch(() => undefined);
-    }
-  }
-  const maxScore = Math.max(...scores);
-  const minScore = Math.min(...scores);
-  const meanScore = scores.reduce((a, b) => a + b, 0) / scores.length;
-  const maxIdx = scores.indexOf(maxScore);
-  const peakRegion = REGION_LABELS[maxIdx] || "Center";
-  const maxEdge = 512;
-  const scale = Math.min(1, maxEdge / Math.max(w, h));
-  const outW = Math.max(1, Math.round(w * scale));
-  const outH = Math.max(1, Math.round(h * scale));
-  const heatmapDataUrl = buildHotspotHeatmap(scores, w, h, outW, outH);
-  return {
-    description:
-      `Peak model response is in the ${peakRegion.toLowerCase()} region (${maxScore.toFixed(2)}), range ${minScore.toFixed(2)}–${maxScore.toFixed(2)}.`,
-    peakRegions: [peakRegion],
-    minScore,
-    maxScore,
-    meanScore,
-    uniform: maxScore - minScore < 0.06,
-    width: outW,
-    height: outH,
-    honestyNote: HOTSPOT_HONESTY_NOTE,
-    heatmapDataUrl,
-    backend: usedBackend,
-  };
+  return out;
 }
 
 async function fetchHealth() {
@@ -1338,7 +624,7 @@ async function callNativeVisualCheck(ctx, item, mode, wantHotspots, scanOpts, si
           height: Number((hotspotRaw && hotspotRaw.height) || 0),
           honestyNote: (hotspotRaw && hotspotRaw.honesty_note) || HOTSPOT_HONESTY_NOTE,
           heatmapDataUrl,
-          backend: "server-onnx",
+          backend: "server-blood-simd",
         }
       : null;
   const models = Array.isArray(vc.models)
@@ -1363,7 +649,7 @@ async function callNativeVisualCheck(ctx, item, mode, wantHotspots, scanOpts, si
     verdictLabel: vc.verdict_label || "",
     summary: vc.summary || "",
     models,
-    backend: "server-onnx",
+    backend: "server-blood-simd",
     benchmark: {
       corpusSize: Number(bench.corpus_size || 0),
       aiRecall: Number(bench.ai_recall || 0),
@@ -1373,7 +659,7 @@ async function callNativeVisualCheck(ctx, item, mode, wantHotspots, scanOpts, si
       tprAt5Fpr:
         bench.tpr_at_5_fpr === null || bench.tpr_at_5_fpr === undefined ? null : Number(bench.tpr_at_5_fpr),
     },
-    limitations: Array.isArray(vc.limitations) ? vc.limitations : LIMITATIONS[posterMode ? "poster" : tier],
+    limitations: Array.isArray(vc.limitations) ? vc.limitations : [],
     caveats: Array.isArray(vc.caveats) ? vc.caveats : [],
     hotspot,
     croppedRegion:
@@ -1402,277 +688,164 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, scanOpts, signal, o
       : null;
   const tier = mode === "deep" ? "deep" : "standard";
   const posterMode = mode === "poster" || mode === "printed-poster" || Boolean(rectifiedBytes);
-  const modelSpecs = tier === "deep" ? [MODEL_VIT, MODEL_SIG] : [MODEL_VIT];
-  const weights = tier === "deep"
-    ? modelSpecs.map((m) => (posterMode ? m.posterWeight : m.weight))
-    : [1.0];
 
-  onProgress({ phase: "initializing", percent: 0, detail: "Preparing on-device scan…" });
-
-  const modelBytesList = [];
-  for (let i = 0; i < modelSpecs.length; i += 1) {
-    const bytes = await downloadVerifiedModel(modelSpecs[i], signal, (p) => {
-      const base = Math.round((i / modelSpecs.length) * 80);
-      onProgress({
-        phase: p.phase,
-        percent: Math.min(84, base + Math.round((p.percent / 100) * (80 / modelSpecs.length))),
-        detail: p.detail,
-      });
-    });
-    modelBytesList.push(bytes);
+  if (
+    !ctx ||
+    !ctx.wasm ||
+    typeof ctx.wasm.visualInferSlopJson !== "function" ||
+    typeof ctx.wasm.visualInferSlopRgbaJson !== "function"
+  ) {
+    throw new Error("Pure-Blood Wasm SLOP inference engine is unavailable in this build.");
   }
+
+  onProgress({ phase: "initializing", percent: 0, detail: "Preparing on-device pure-Blood scan…" });
+
+  const slopBytes = await downloadVerifiedModel(MODEL_VIT, signal, (p) => {
+    onProgress({
+      phase: p.phase,
+      percent: Math.min(82, Math.round((p.percent / 100) * 82)),
+      detail: p.detail,
+    });
+  });
   if (signal.aborted) throw abortError();
 
   // Never mutate item.bytes — rectifiedBytes is a separate PNG copy when provided.
   const effectiveBytes = rectifiedBytes || item.bytes;
   const effectiveMime = rectifiedBytes ? "image/png" : item.report?.image_info?.mime;
 
-  onProgress({
-    phase: "initializing",
-    percent: 86,
-    detail: rectifiedBytes
-      ? "Decoding straightened poster locally…"
-      : normCrop
-        ? "Decoding cropped screenshot region locally…"
-        : "Decoding image pixels locally…",
-  });
-  const decodedFull = await decodeImageRgba(effectiveBytes, effectiveMime);
-  if (signal.aborted) throw abortError();
+  // SLOP Wasm flags: bit 0 = poster mode, bit 1 = multi-crop/poster multi-view, bit 2 = hotspots.
+  const useMulticrop = tier === "deep" || posterMode;
+  const flags = (posterMode ? 1 : 0) | (useMulticrop ? 2 : 0) | (wantHotspots ? 4 : 0);
 
   let pixelCrop = null;
-  let activeDecoded = decodedFull;
+  let scored = null;
   if (normCrop) {
+    onProgress({
+      phase: "inferring",
+      percent: 86,
+      detail: "Decoding cropped region and running pure-Blood SLOP inference…",
+    });
+    const decodedFull = await decodeImageRgba(effectiveBytes, effectiveMime);
+    if (signal.aborted) throw abortError();
     pixelCrop = toPixelCropRect(normCrop, decodedFull.width, decodedFull.height);
     if (pixelCrop) {
-      const croppedRgba = cropRgba(
+      const subRgba = extractSubRectRgba(decodedFull, pixelCrop);
+      scored = ctx.wasm.visualInferSlopRgbaJson(
+        subRgba,
+        pixelCrop.width,
+        pixelCrop.height,
+        slopBytes,
+        flags,
+      );
+    } else {
+      scored = ctx.wasm.visualInferSlopRgbaJson(
         decodedFull.rgba,
         decodedFull.width,
         decodedFull.height,
-        pixelCrop.x,
-        pixelCrop.y,
-        pixelCrop.width,
-        pixelCrop.height,
+        slopBytes,
+        flags,
       );
-      activeDecoded = {
-        width: pixelCrop.width,
-        height: pixelCrop.height,
-        rgba: croppedRgba,
-      };
     }
-  }
-
-  // Prefer Blood Wasm visual preprocessing export (exact Pillow-parity bicubic 440->384 NCHW)
-  // when present; otherwise use the pure-JS fallback.
-  const wasmMode = posterMode ? 2 : tier === "deep" ? 1 : 0;
-  let wasmPlan = null;
-  if (!pixelCrop && ctx.wasm && typeof ctx.wasm.visualPlanJson === "function") {
-    try {
-      wasmPlan = ctx.wasm.visualPlanJson(effectiveBytes, wasmMode);
-    } catch {
-      wasmPlan = null;
-    }
-  }
-  let tensorData = null;
-  if (ctx.wasm && typeof ctx.wasm.visualPreprocessF32 === "function") {
-    try {
-      const maybe = pixelCrop
-        ? ctx.wasm.visualPreprocessF32(
-            effectiveBytes,
-            pixelCrop.x,
-            pixelCrop.y,
-            pixelCrop.width,
-            pixelCrop.height,
-          )
-        : ctx.wasm.visualPreprocessF32(effectiveBytes, 0, 0, 0, 0);
-      if (maybe && maybe.length === TENSOR_LEN) tensorData = maybe;
-    } catch {
-      tensorData = null;
-    }
-  }
-  if (!tensorData) {
-    onProgress({ phase: "initializing", percent: 88, detail: "Running bicubic 440→384 preprocessing…" });
-    tensorData = preprocessRgbaToNchw(activeDecoded.rgba, activeDecoded.width, activeDecoded.height);
-  }
-  if (signal.aborted) throw abortError();
-
-  const modelEntries = [];
-  let backend = "wasm";
-  let vitGlobalLogit = null;
-  let siglipGlobalLogit = null;
-  const vitPatchLogits = [];
-  const vitPatchEntries = [];
-  let posterCenterLogit = null;
-  const posterTileLogits = [];
-
-  for (let i = 0; i < modelSpecs.length; i += 1) {
-    const spec = modelSpecs[i];
-    const run = await runOrtModel(spec, modelBytesList[i], tensorData, signal, (p) => {
-      onProgress({
-        phase: p.phase,
-        percent: Math.min(94, 88 + Math.round(((i + 0.5) / modelSpecs.length) * 6)),
-        detail: p.detail,
-      });
-    });
-    backend = run.backend;
-    if (i === 0) vitGlobalLogit = run.rawLogit;
-    else siglipGlobalLogit = run.rawLogit;
-    const score = scoreFromLogit(run.rawLogit, spec);
-    modelEntries.push({ weight: weights[i], score, rawLogit: run.rawLogit, backend });
-  }
-
-  // Run additional Blood-planned views (multi-crop native 440px patches or poster views)
-  // through Blood Wasm preprocessing + ViT-384 when available (or JS fallback for cropped regions).
-  let extraViews = [];
-  if (wasmPlan && Array.isArray(wasmPlan.views)) {
-    extraViews = wasmPlan.views.filter((v) => v && v.kind && v.kind !== "whole");
-  } else if (!posterMode) {
-    extraViews = planFallbackNativePatches(activeDecoded.width, activeDecoded.height);
-  }
-
-  for (let vi = 0; vi < extraViews.length; vi += 1) {
-    if (signal.aborted) throw abortError();
-    const view = extraViews[vi];
+  } else {
     onProgress({
       phase: "inferring",
-      percent: Math.min(97, 94 + Math.round(((vi + 1) / Math.max(1, extraViews.length)) * 3)),
-      detail: `Scoring ${String(view.kind).replace(/_/g, " ")} view ${vi + 1}/${extraViews.length}…`,
+      percent: 88,
+      detail: rectifiedBytes
+        ? "Running pure-Blood SLOP inference on straightened poster…"
+        : wantHotspots
+          ? "Running pure-Blood SLOP inference + spatial hotspot map…"
+          : "Running pure-Blood SLOP inference locally…",
     });
     try {
-      let subTensor = null;
-      if (ctx.wasm && typeof ctx.wasm.visualPreprocessF32 === "function") {
-        const offX = pixelCrop ? pixelCrop.x + view.x : view.x;
-        const offY = pixelCrop ? pixelCrop.y + view.y : view.y;
-        const maybe = ctx.wasm.visualPreprocessF32(effectiveBytes, offX, offY, view.w, view.h);
-        if (maybe && maybe.length === TENSOR_LEN) subTensor = maybe;
-      }
-      if (!subTensor) {
-        const subCrop = cropRgba(
-          activeDecoded.rgba,
-          activeDecoded.width,
-          activeDecoded.height,
-          view.x,
-          view.y,
-          view.w,
-          view.h,
-        );
-        subTensor = preprocessRgbaToNchw(subCrop, view.w, view.h);
-      }
-      if (subTensor && subTensor.length === TENSOR_LEN) {
-        const subRun = await runOrtModel(MODEL_VIT, modelBytesList[0], subTensor, signal, () => {});
-        if (view.kind === "patch") {
-          vitPatchLogits.push(subRun.rawLogit);
-          vitPatchEntries.push({
-            rawLogit: subRun.rawLogit,
-            score: scoreFromLogit(subRun.rawLogit, MODEL_VIT),
-            rect: { x: view.x, y: view.y, width: view.w, height: view.h },
-          });
-        } else if (view.kind === "poster_center") {
-          posterCenterLogit = subRun.rawLogit;
-        } else if (view.kind === "poster_tile") {
-          posterTileLogits.push(subRun.rawLogit);
-        }
-      }
+      scored = ctx.wasm.visualInferSlopJson(effectiveBytes, slopBytes, flags);
     } catch {
-      // Ignore single sub-view failure; global view already succeeded.
+      // Fallback for browser-decoded formats (e.g. AVIF) via Canvas RGBA -> Blood Wasm SLOP.
+      const decodedFull = await decodeImageRgba(effectiveBytes, effectiveMime);
+      if (signal.aborted) throw abortError();
+      scored = ctx.wasm.visualInferSlopRgbaJson(
+        decodedFull.rgba,
+        decodedFull.width,
+        decodedFull.height,
+        slopBytes,
+        flags,
+      );
     }
   }
-
-  let hotspot = null;
-  let hotspotLogits = [];
-  if (wantHotspots) {
-    onProgress({ phase: "inferring", percent: 98, detail: "Mapping 3×3 spatial hotspot grid…" });
-    const ortMod = await getPreferredOrt();
-    hotspot = await computeBrowserHotspots(
-      ortMod,
-      modelBytesList[0],
-      MODEL_VIT,
-      activeDecoded,
-      signal,
-      onProgress,
-      backend,
-    );
-    if (hotspot && Array.isArray(hotspot.tiles) && hotspot.tiles.length === 9) {
-      hotspotLogits = hotspot.tiles.map((t) => t.rawLogit).filter((v) => Number.isFinite(v));
-    }
+  if (signal.aborted) throw abortError();
+  if (!scored || !Number.isFinite(Number(scored.score))) {
+    throw new Error("Pure-Blood Wasm SLOP inference returned an invalid result.");
   }
 
-  // Score via Blood Wasm `prov_wasm_visual_score_json` using the exact VisualScoreInputJson
-  // schema (falling back to JS only if an older Wasm binary without visual exports is loaded).
-  let finalScore =
-    tier === "deep"
-      ? combineLogOdds(modelEntries.map((e) => ({ score: e.score, weight: e.weight })))
-      : modelEntries[0].score;
-  if (ctx.wasm && typeof ctx.wasm.visualScoreJson === "function" && Number.isFinite(vitGlobalLogit)) {
-    try {
-      const scoreReq = {
-        mode: wasmMode,
-        width: activeDecoded.width,
-        height: activeDecoded.height,
-        vit_global_logit: vitGlobalLogit,
-        vit_patch_logits: vitPatchLogits,
-        siglip_global_logit: siglipGlobalLogit,
-        poster_center_logit: posterCenterLogit,
-        poster_tile_logits: posterTileLogits,
-        hotspot_logits: hotspotLogits.length === 9 ? hotspotLogits : [],
-      };
-      const scored = ctx.wasm.visualScoreJson(scoreReq);
-      if (scored && Number.isFinite(Number(scored.score))) {
-        finalScore = Number(scored.score);
-        if (scored.hotspot_png_data_url && hotspot) {
-          hotspot.heatmapDataUrl = scored.hotspot_png_data_url;
-        }
-      }
-    } catch {
-      // Keep JS-computed finalScore fallback.
-    }
-  }
-
-  // Compute multi-crop summary & localized peak clue (non-overriding partial-edit screening clue).
+  const backend = "blood-wasm-slop";
   let multiCrop = null;
-  if (vitPatchEntries.length > 0) {
-    const globalScore = modelEntries[0].score;
-    const patchScores = vitPatchEntries.map((p) => p.score);
-    let bestPatch = vitPatchEntries[0];
-    for (let i = 1; i < vitPatchEntries.length; i += 1) {
-      if (vitPatchEntries[i].score > bestPatch.score) bestPatch = vitPatchEntries[i];
-    }
-    const nativeMaxScore = bestPatch.score;
-    const nativeMedianScore = medianValue(patchScores);
-    const moderateMin = posterMode ? THRESHOLDS.poster.moderateMin : THRESHOLDS.standard.moderateMin;
-    const localizedPeak =
-      finalScore < moderateMin &&
-      nativeMaxScore >= LOCALIZED_PEAK_MIN_SCORE &&
-      nativeMaxScore - globalScore >= LOCALIZED_PEAK_MIN_DELTA
-        ? { score: nativeMaxScore, rect: bestPatch.rect }
-        : null;
+  if (scored.multi_crop) {
+    const peakScore = scored.multi_crop.localized_peak_score;
     multiCrop = {
-      viewCount: 1 + vitPatchEntries.length,
-      patchCount: vitPatchEntries.length,
-      globalScore,
-      nativeMedianScore,
-      nativeMaxScore,
-      ...(localizedPeak ? { localizedPeak } : {}),
+      viewCount: Number(scored.multi_crop.view_count || 0),
+      patchCount: Number(scored.multi_crop.patch_count || 0),
+      globalScore: Number(scored.multi_crop.global_score || 0),
+      nativeMedianScore: Number(scored.multi_crop.native_median_score || 0),
+      nativeMaxScore: Number(scored.multi_crop.native_max_score || 0),
+      ...(peakScore !== null && peakScore !== undefined && Number.isFinite(Number(peakScore))
+        ? { localizedPeak: { score: Number(peakScore), rect: null } }
+        : {}),
     };
   }
 
+  const hsRaw = scored.hotspot || null;
+  const hotspot = hsRaw
+    ? {
+        description: (hsRaw.peak && hsRaw.peak.description) || "Spatial hotspot heatmap",
+        peakRegions: (hsRaw.peak && hsRaw.peak.peak_regions) || [],
+        minScore: Number((hsRaw.peak && hsRaw.peak.min_score) || 0),
+        maxScore: Number((hsRaw.peak && hsRaw.peak.max_score) || 0),
+        meanScore: Number((hsRaw.peak && hsRaw.peak.mean_score) || 0),
+        uniform: Boolean(hsRaw.peak && hsRaw.peak.uniform),
+        width: Number(hsRaw.heatmap_width || 0),
+        height: Number(hsRaw.heatmap_height || 0),
+        honestyNote: hsRaw.honesty_note || HOTSPOT_HONESTY_NOTE,
+        heatmapDataUrl: scored.hotspot_png_data_url || hsRaw.hotspot_png_data_url || "",
+        backend,
+      }
+    : null;
+
+  const bench = scored.benchmark_summary || {};
+  const models = Array.isArray(scored.models)
+    ? scored.models.map((m) => ({
+        modelId: m.model_id || "",
+        modelLabel: m.model_label || "",
+        weight: Number(m.weight || 0),
+        score: Number(m.score || 0),
+        rawLogit: m.raw_logit === null || m.raw_logit === undefined ? null : Number(m.raw_logit),
+      }))
+    : [];
+
   onProgress({ phase: "inferring", percent: 100, detail: "Visual AI scan complete." });
 
-  return buildResult({
+  return {
     tier,
     mode: posterMode ? "poster" : mode,
-    posterMode,
-    modelSpecs,
-    modelEntries,
-    score: finalScore,
+    scanMode: posterMode ? "printed-poster" : "standard",
+    modelLabel: (models[0] && models[0].modelLabel) || MODEL_VIT.label,
+    revision: MODEL_VIT.revision,
+    license: MODEL_VIT.license,
+    score: Number(scored.score),
+    bandKey: scored.band_key || "",
+    verdictLabel: scored.verdict_label || "",
+    summary: scored.summary || "",
+    models,
     backend,
-    benchmark: BENCHMARKS[posterMode ? "poster" : tier],
-    limitations: LIMITATIONS[posterMode ? "poster" : tier],
-    caveats: [
-      HONESTY_NOTE,
-      NEVER_OVERRIDES_C2PA_CAVEAT,
-      NO_STRONG_SIGNAL_CAVEAT,
-      ...(posterMode ? [PRINT_POSTER_ANALOG_HOLE_CAVEAT] : []),
-    ],
+    benchmark: {
+      corpusSize: Number(bench.corpus_size || 0),
+      aiRecall: Number(bench.ai_recall || 0),
+      nonAiFpr: Number(bench.non_ai_fpr || 0),
+      evaluatedAt: bench.evaluated_at || "",
+      rocAuc: bench.roc_auc === null || bench.roc_auc === undefined ? null : Number(bench.roc_auc),
+      tprAt5Fpr:
+        bench.tpr_at_5_fpr === null || bench.tpr_at_5_fpr === undefined ? null : Number(bench.tpr_at_5_fpr),
+    },
+    limitations: Array.isArray(scored.limitations) ? scored.limitations : [],
+    caveats: Array.isArray(scored.caveats) ? scored.caveats : [],
     hotspot,
     croppedRegion:
       normCrop && pixelCrop
@@ -1684,7 +857,7 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, scanOpts, signal, o
         : null,
     descreened: Boolean(posterMode && scanOpts && scanOpts.descreen),
     multiCrop,
-  });
+  };
 }
 
 export function mountVisualModelPanel(container, ctx, item, options = {}) {
@@ -1735,8 +908,8 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
   const modeSelect = h(
     "select",
     { id: compact ? "visual-compact-scan-mode" : "visual-scan-mode", "aria-label": "Visual scan tier and mode" },
-    h("option", { value: "standard" }, "Standard (ViT-384 v10 · 42 MB once)"),
-    h("option", { value: "deep" }, "Deep Ensemble (ViT-384 + SigLIP2-SRM v7 · 107 MB once)"),
+    h("option", { value: "standard" }, "Standard (ViT-384 v10 · 23 MB SLOP v1 once)"),
+    h("option", { value: "deep" }, "Deep Multi-View (native 1:1 patches · same 23 MB model)"),
     h("option", { value: "poster" }, "Printed Poster mode (wide abstention band)"),
   );
   modeSelect.value = st.selectedMode || "standard";
@@ -1771,7 +944,7 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
         else void triggerVisualScan(ctx, item, "deep", false, st.lastScanOpts);
       },
     },
-    "Deep Scan (2 models · +65 MB)",
+    "Deep Multi-View Scan",
   );
   const hotspotBtn = h(
     "button",
@@ -1793,7 +966,7 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
     h("li", {}, HONESTY_NOTE),
     h("li", {}, NEVER_OVERRIDES_C2PA_CAVEAT),
     h("li", {}, NO_STRONG_SIGNAL_CAVEAT),
-    h("li", {}, "Model weights: CC-BY-NC-4.0 (never committed to this repository; SHA-256 verified before ONNX Runtime)."),
+    h("li", {}, "Model weights: CC-BY-NC-4.0 (never committed to this repository; SHA-256 verified before pure-Blood SLOP inference)."),
   );
 
   const panel = compact
@@ -1835,8 +1008,8 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
           h(
             "div",
             { class: "visual-model-chips" },
-            h("span", { class: "pill" }, "42 MB standard · 107 MB deep (once)"),
-            h("span", { class: "pill" }, "On-device"),
+            h("span", { class: "pill" }, "23 MB SLOP v1 (once)"),
+            h("span", { class: "pill" }, "Pure Blood Wasm"),
           ),
         ),
         h(
@@ -2169,7 +1342,7 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
                   st.lastScanOpts,
                 ),
             },
-            "Upload image to server ONNX instead",
+            "Upload image to server Blood SIMD instead",
           ),
         );
       }

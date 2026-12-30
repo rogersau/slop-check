@@ -53,7 +53,7 @@ test "prov_web SPA: CSP constants, / and /app shells, and zero-JS /zero-js prese
         assert app_csp_for_state(configured_state) == APP_TURNSTILE_CSP
 
         let state = spa_load_state()
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let zero_js = http.call(http.Method.Get, "/zero-js")
             assert zero_js.status == 200u16
             let zero_body = std.bytes.to_str(zero_js.body.as_bytes())?
@@ -106,7 +106,7 @@ test "prov_web SPA: CSP constants, / and /app shells, and zero-JS /zero-js prese
 test "prov_web SPA: allowlisted static routes, MIME types, honest wasm 503, traversal blocked" {
     provide { std.sys.SystemFs, FixedTestClock(4_000_000u64) } {
         let state = spa_load_state()
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let css = http.call(http.Method.Get, "/app/app.css")
             assert css.status == 200u16
             assert spa_header_is(css, "content-security-policy", APP_CSP)
@@ -199,7 +199,7 @@ test "prov_web SPA: allowlisted static routes, MIME types, honest wasm 503, trav
     provide { std.sys.SystemFs, FixedTestClock(4_100_000u64) } {
         let state_no_wasm = spa_load_state()
         state_no_wasm.wasm_path = .Some("assets/wasm/does-not-exist-test.wasm")
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state_no_wasm) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state_no_wasm) } {
             let wasm_res = http.call(http.Method.Get, "/app/prov_wasm.wasm")
             assert wasm_res.status == 503u16
             let wasm_body = std.bytes.to_str(wasm_res.body.as_bytes())?
@@ -212,7 +212,7 @@ test "prov_web SPA: allowlisted static routes, MIME types, honest wasm 503, trav
     provide { std.sys.SystemFs, FixedTestClock(4_200_000u64) } {
         let state_with_wasm = spa_load_state()
         state_with_wasm.wasm_path = .Some("assets/weights/poster-quad-v1.bin")
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state_with_wasm) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state_with_wasm) } {
             let wasm_res = http.call(http.Method.Get, "/app/prov_wasm.wasm")
             assert wasm_res.status == 200u16
             assert (wasm_res.header("content-type") ?? "").contains("application/wasm")

@@ -429,7 +429,7 @@ async function run() {
     // 3. P-521 / ES512 C2PA JPEG verified directly in browser Blood Wasm
     await test("P-521/ES512 C2PA JPEG verifies directly in browser Blood Wasm", async () => {
       await resetToLanding(page);
-      const p521Path = resolve(REPO_ROOT, "packages/prov_openssl/fixtures/p521-es512-c2pa.jpg");
+      const p521Path = resolve(REPO_ROOT, "tests/fixtures/images/p521-es512-c2pa.jpg");
       await page.locator("#image-input").setInputFiles(p521Path);
       await waitForResultDone(page);
 

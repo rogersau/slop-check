@@ -19,7 +19,6 @@ pub struct WebConfig {
     pub client_dir: str = "packages/prov_web/client"
     pub public_dir: str = "public"
     pub models_dir: str = "public/models"
-    pub ort_dir: str = "assets/ort"
 }
 
 /// Parses an IPv4 bind host ("127.0.0.1", "localhost", "0.0.0.0", or dotted-quad IPv4)
@@ -125,7 +124,7 @@ priv fn handle_inspect(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { std.sys.Clock, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> http.Response needs { std.sys.Clock, prov_avif.AvifSys } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
         .Ok(f) => move f
@@ -185,7 +184,7 @@ priv fn handle_sample(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, prov_avif.AvifSys } {
     let params = parse_query_params(req.query())
     let raw_name = form_field(params.view_of(), "name") ?? ""
     let .Some(safe_name) = resolve_sample_filename(raw_name) else {
@@ -285,7 +284,7 @@ priv fn handle_compare(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> http.Response needs { prov_avif.AvifSys } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
         .Ok(f) => move f
@@ -435,7 +434,7 @@ priv fn handle_batch(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> http.Response needs { prov_avif.AvifSys } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart_with_limits(ct, req.body_bytes(), MAX_BATCH_BODY_BYTES, MAX_BATCH_PARTS) {
         .Ok(f) => move f
@@ -532,7 +531,7 @@ priv fn handle_export_get(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { std.sys.Fs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> http.Response needs { std.sys.Fs, prov_avif.AvifSys } {
     let params = parse_query_params(req.query())
     let raw_sample = form_field(params.view_of(), "sample") ?? (form_field(params.view_of(), "name") ?? "")
     let .Some(safe_name) = resolve_sample_filename(raw_sample) else {
@@ -589,7 +588,7 @@ priv fn handle_export_post(
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> http.Response needs { prov_avif.AvifSys } {
     let ct = req.header("content-type") ?? ""
     let form = match parse_multipart(ct, req.body_bytes(), state.max_body_bytes) {
         .Ok(f) => move f
@@ -638,7 +637,7 @@ priv fn handle_url_check(
     now_ns: u64,
     now_utc: str,
     eval_epoch_secs: i64,
-) -> http.Response needs { std.sys.Clock, http.Client, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> http.Response needs { std.sys.Clock, http.Client, prov_avif.AvifSys } {
     let pairs = match parse_urlencoded_form(req.body_bytes()) {
         .Ok(p) => move p
         .Err(msg) => return html_error(400u16, "Invalid form submission", "Bad Request", msg)
@@ -719,7 +718,7 @@ priv fn handle_visual_check_form(
     state: WebState,
     store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>>,
     now_ns: u64,
-) -> http.Response needs { std.sys.Fs, prov_avif.AvifSys, prov_onnx.OnnxSys } {
+) -> http.Response needs { std.sys.Fs, prov_avif.AvifSys } {
     let client_key = extract_client_key(req, state.trust_proxy_headers)
     if check_rate_limit(store, client_key, now_ns) is .Err(retry_s) {
         return html_error(
@@ -787,8 +786,6 @@ pub layer ProvWebApp(move state: WebState): http.App needs {
     std.sys.Clock,
     http.Client,
     prov_avif.AvifSys,
-    prov_openssl.OpenSslSys,
-    prov_onnx.OnnxSys,
 } {
     let store: std.sync.Shared<std.sync.Mutex<WebRuntimeState>> =
         create_runtime_store_for_state(state)
@@ -830,12 +827,11 @@ pub layer ProvWebApp(move state: WebState): http.App needs {
             ROUTE_HEALTH => handle_health_payload(HealthPayload {
                 remote_enabled: any_remote_provider_available(state.remote_env)
                 avif_decode: prov_avif.is_avif_decoder_available()
-                openssl_available: prov_openssl.openssl_available()
-                openssl_version: prov_openssl.openssl_version_string()
+                c2pa_crypto_backend: "blood-pure-tls+p521"
+                c2pa_es512_supported: true
                 visual_models_staged: visual_models_staged_in_dir(state.models_dir)
                 models_base_url: state.models_base_url.clone()
-                ort_web_staged: ort_web_staged_in_dir(state.ort_dir)
-                onnx_native_available: prov_onnx.onnx_available()
+                slop_engine: "blood-pure-simd"
             })
             ROUTE_API_CAPABILITIES => handle_api_capabilities_with_env(state.remote_env, now_utc)
             ROUTE_API_CHECK => handle_api_check(req, state, store, std.sys.Clock.now(), now_utc, eval_epoch_ms)
@@ -996,12 +992,6 @@ pub fn apply_env_to_web_state(mut state: WebState) needs { std.sys.Env } {
     if std.sys.Env.var("PROV_MODELS_BASE_URL") is .Some(base_raw) {
         state.models_base_url = parse_models_base_url_env(base_raw)
     }
-    if std.sys.Env.var("PROV_ORT_DIR") is .Some(ort_raw) {
-        let p = ort_raw.trim()
-        if !p.is_empty() {
-            state.ort_dir = p.clone()
-        }
-    }
 }
 
 /// Bounded HTTP head/header limits roomy enough for cloud reverse proxies (Azure App Service,
@@ -1032,8 +1022,6 @@ pub fn serve_web(
     std.sys.Stdio,
     std.sys.Env,
     prov_avif.AvifSys,
-    prov_openssl.OpenSslSys,
-    prov_onnx.OnnxSys,
 } {
     let addr = match parse_bind_addr(config.host) {
         .Ok(a) => a

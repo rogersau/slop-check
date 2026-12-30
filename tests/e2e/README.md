@@ -8,7 +8,7 @@ Zero-npm-lockfile Playwright end-to-end tests for the **Slop Check · Image Fact
 
 1. **Home `/` shell**: page title `Slop Check · Image Facts`, zero console/page/HTTP errors, `What we check` and `Privacy` dialogs, and `Auto | Light | Dark` theme toggle.
 2. **All 4 bundled samples** (`signed-photo.jpg`, `ai-metadata.webp`, `unmarked-ai.webp`, `unmarked-photo.png`): exact verdicts, mandatory negative caveat, and `Plain | Full label` toggle.
-3. **P-521 / ES512 C2PA JPEG** (`packages/prov_openssl/fixtures/p521-es512-c2pa.jpg`): cryptographic verification directly in browser Blood Wasm while keeping valid signature distinct from trusted identity.
+3. **P-521 / ES512 C2PA JPEG** (`tests/fixtures/images/p521-es512-c2pa.jpg`): cryptographic verification directly in browser Blood Wasm while keeping valid signature distinct from trusted identity.
 4. **Spot AI Guide**: 6 interactive checkboxes, live spotted count, takeaway text, and `Clear ticks`.
 5. **Privacy & Clean** (`tests/fixtures/images/jpeg-camera-leica-gps.jpg`): GPS hidden by default, lossless metadata scrub via `prov_wasm_scrub_lossless`, and opt-in local-only GPS reveal via `prov_wasm_inspect_sensitive_json`.
 6. **Technical Forensic Lab**: 20+ derived forensic maps, 256-bin RGB/luma histogram canvas, live ELA quality slider (`prov_wasm_ela_png`), and Forensic Pixel Loupe click readout (`X`, `Y`, `RGB`, `HEX`, `YCbCr`).

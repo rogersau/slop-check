@@ -68,10 +68,10 @@ self.addEventListener("activate", (event) => {
 
 function isCacheableStatic(url) {
   const p = url.pathname;
-  // Never cache model weights, same-origin ONNX Runtime Web files, or API
-  // responses in the shell cache. `visual-model.js` owns its dedicated Cache
-  // API store (`slop-check-visual-models-v2`) for verified model bytes.
-  if (p.startsWith("/models/") || p.startsWith("/app/ort/") || p.startsWith("/api/")) return false;
+  // Never cache model weights or API responses in the shell cache.
+  // `visual-model.js` owns its dedicated Cache API store (`slop-check-visual-models-v3`)
+  // for SHA-256-verified `.slop` model bytes.
+  if (p.startsWith("/models/") || p.startsWith("/api/")) return false;
   if (p === "/" || p === "/app" || p === "/manifest.webmanifest" || p === "/favicon.svg") return true;
   if (p.startsWith("/app/")) {
     // Never cache Wasm/trust PEM bytes through the generic shell cache:
@@ -89,7 +89,7 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/")) return;
-  if (url.pathname.startsWith("/models/") || url.pathname.startsWith("/app/ort/")) return;
+  if (url.pathname.startsWith("/models/")) return;
   if (url.pathname === "/health" || url.pathname.startsWith("/sample")) return;
 
   if (request.mode === "navigate") {

@@ -532,7 +532,7 @@ priv fn all_32_oracle_cases() -> Vec<OracleExpect> {
 // ============================================================================
 
 test "e2e 32-fixture parity: fast local pipeline and prod-anchor C2PA pipeline match golden_oracle.json" {
-    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys } {
         let cases = all_32_oracle_cases()
         assert cases.len() == 32u64
         assert default_corpus_paths().len() == 32u64
@@ -692,7 +692,7 @@ test "e2e 32-fixture parity: fast local pipeline and prod-anchor C2PA pipeline m
 }
 
 test "e2e C2PA parity: all 6 C2PA PNG fixtures + signed-photo.jpg with test roots vs prod anchors" {
-    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys } {
         let test_pem = std.sys.Fs.read("tests/fixtures/trust/test-roots.pem")?
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
         assert prov_c2pa.parse_pem_certificate_count(test_pem.view_of()) == 2u32
@@ -828,13 +828,13 @@ test "e2e C2PA parity: all 6 C2PA PNG fixtures + signed-photo.jpg with test root
             assert c.trust_status == .ValidUntrusted
             assert c.ingredients.len() == 1u64
             assert c.ingredients[0u64].title is .None
-            let saw_audited_openssl = false
+            let saw_pure_blood = false
             for lim in c.limitations {
-                if std.text.contains(lim, "audited backend openssl-3 (") {
-                    saw_audited_openssl = true
+                if std.text.contains(lim, "pure-Blood") {
+                    saw_pure_blood = true
                 }
             }
-            assert saw_audited_openssl
+            assert saw_pure_blood
         } else { assert false }
         if r_sp_prod.report.jpeg_fingerprint is .Some(jf) {
             assert jf.estimated_quality == .Some(75u32)
@@ -861,7 +861,7 @@ test "e2e C2PA parity: all 6 C2PA PNG fixtures + signed-photo.jpg with test root
 // ============================================================================
 
 test "privacy invariant: Leica GPS and 6/6 prompt fixtures redacted by default/JSON, revealed only with --reveal-sensitive" {
-    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys } {
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
 
         // 1. jpeg-camera-leica-gps.jpg -> Shot on LEICA M11-P, High privacy, Sydney coords opt-in only
@@ -945,7 +945,7 @@ test "privacy invariant: Leica GPS and 6/6 prompt fixtures redacted by default/J
 }
 
 test "deep forensics pipeline: C2PA + pHash/dHash + watermarks + pixel forensics across formats & >16MP safe skip" {
-    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys } {
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
 
         // JPEG with C2PA (signed-photo.jpg)
@@ -1194,7 +1194,7 @@ test "cli arg parser: all subcommands, flags, inline values, and error rejection
 // ============================================================================
 
 test "compare subcommand: identical bytes, signed vs scrubbed C2PA strip, and distinct images" {
-    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys } {
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
         let sp = std.sys.Fs.read("public/examples/signed-photo.jpg")?
         let scrubbed = prov_forensics.scrub_lossless(sp.view_of())
@@ -1251,7 +1251,7 @@ test "compare subcommand: identical bytes, signed vs scrubbed C2PA strip, and di
 }
 
 test "batch subcommand: anonymized CSV/JSON exports and validation error handling" {
-    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys } {
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
         let paths: Vec<str> = [
             "tests/fixtures/images/metadata-ai-tool.png"
@@ -1305,8 +1305,6 @@ test "scrub subcommand: round-trip disk write, byte deltas, clean verify, reenco
         terminal.HostSys,
         terminal.TermWakeCtlSys,
         prov_avif.AvifSys,
-        prov_openssl.OpenSslSys,
-        prov_onnx.OnnxSys,
     } {
         provide { std.sys.Stdio.Null } {
         let tmp = std.r#test.TempDir.with_prefix("prov-cli-scrub")?
@@ -1391,8 +1389,6 @@ test "url subcommand: strictly offline validation and social platform download g
         terminal.HostSys,
         terminal.TermWakeCtlSys,
         prov_avif.AvifSys,
-        prov_openssl.OpenSslSys,
-        prov_onnx.OnnxSys,
     } {
         provide { std.sys.Stdio.Null } {
             assert run_cli(["url", "https://x.com/user/status/12345", "--json"]) == 0u8
@@ -1409,8 +1405,6 @@ test "bench subcommand: monotonic Clock benchmark across parity, c2pa, and deep 
         terminal.HostSys,
         terminal.TermWakeCtlSys,
         prov_avif.AvifSys,
-        prov_openssl.OpenSslSys,
-        prov_onnx.OnnxSys,
     } {
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
         let sample_files: Vec<str> = [
@@ -1660,7 +1654,7 @@ priv fn build_jpeg_with_embedded_exif_thumb(base_jpeg: [u8], thumb_jpeg: [u8]) -
 }
 
 test "e2e C2PA eval_epoch_secs & verified sigTst precedence in pipeline" {
-    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys } {
         let test_pem = std.sys.Fs.read("tests/fixtures/trust/test-roots.pem")?
         let test_snap = trust_snapshot_from_pem(test_pem.view_of(), "tests/fixtures/trust/test-roots.pem")
 
@@ -1715,7 +1709,7 @@ test "e2e C2PA eval_epoch_secs & verified sigTst precedence in pipeline" {
 }
 
 test "e2e deep pipeline dead-wiring closure: channels, copy-move, PosterQuadNet, real RecaptureContext & ScreenshotContext" {
-    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys } {
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
         let weights = load_optional_poster_quad_weights(.None)
         assert weights.is_some()
@@ -1812,8 +1806,6 @@ test "e2e inspect --html, --verdict-card, and --maps-dir (PNG maps + EXIF thumbn
         terminal.HostSys,
         terminal.TermWakeCtlSys,
         prov_avif.AvifSys,
-        prov_openssl.OpenSslSys,
-        prov_onnx.OnnxSys,
     } {
         provide { std.sys.Stdio.Null } {
             let tmp = std.r#test.TempDir.with_prefix("prov-cli-exports")?
@@ -1954,8 +1946,6 @@ test "e2e compare --diff-png --gain, rectify [--weights], and crop-screenshot su
         terminal.HostSys,
         terminal.TermWakeCtlSys,
         prov_avif.AvifSys,
-        prov_openssl.OpenSslSys,
-        prov_onnx.OnnxSys,
     } {
         provide { std.sys.Stdio.Null } {
             let tmp = std.r#test.TempDir.with_prefix("prov-cli-visual")?
@@ -2085,27 +2075,23 @@ test "e2e B2 cli args (tui & doctor), doctor diagnostics, coded AVIF deep forens
         terminal.HostSys,
         terminal.TermWakeCtlSys,
         prov_avif.AvifSys,
-        prov_openssl.OpenSslSys,
-        prov_onnx.OnnxSys,
     } {
         provide { std.sys.Stdio.Null } {
-            // 2. Doctor verifies OpenSSL 3 ES512/P-521, native AVIF libheif decode, trust PEM & PosterQuadNet weights
+            // 2. Doctor verifies pure-Blood C2PA ES512/P-521, native AVIF libheif decode, trust PEM & PosterQuadNet weights
             let doc = evaluate_doctor(.None, .None)
             assert doc.ok
             assert doc.zero_js
             assert doc.avif_decode_available
-            assert doc.openssl_available
-            assert doc.openssl_version.contains("OpenSSL 3")
-            assert doc.openssl_es512_selftest
+            assert doc.c2pa_crypto_backend == "blood-pure-tls+p521"
+            assert doc.c2pa_es512_supported
             assert doc.trust_pem_ok && doc.trust_pem_certs >= 30u32
             assert doc.poster_quad_weights_ok
             assert doc.visual_models_dir == DEFAULT_ONNX_MODELS_DIR
             let doc_text = format_doctor_text(doc)
-            assert doc_text.contains("onnx_runtime:")
+            assert doc_text.contains("slop_visual_engine:")
             assert doc_text.contains("visual_models:")
             let doc_json = std.json.encode_pretty(doc)
-            assert doc_json.contains("\"onnx_runtime_available\"")
-            assert doc_json.contains("\"onnx_runtime_version\"")
+            assert doc_json.contains("\"slop_engine\"")
             assert doc_json.contains("\"visual_models_available\"")
             assert run_cli(["doctor", "--json"]) == 0u8
             assert run_cli(["--version"]) == 0u8
@@ -2158,7 +2144,7 @@ test "e2e B2 cli args (tui & doctor), doctor diagnostics, coded AVIF deep forens
 // ============================================================================
 
 test "visual clue: opt-in --visual-ai with missing runtime/models reports honest unavailable and preserves provenance" {
-    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys } {
+    provide { std.sys.SystemFs, prov_avif.AvifSys } {
         let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
         let sp = std.sys.Fs.read("public/examples/signed-photo.jpg")?
 
@@ -2186,7 +2172,7 @@ test "visual clue: opt-in --visual-ai with missing runtime/models reports honest
         }
         let clue = evaluate_visual_clue(sp.view_of(), request)
         assert clue.status == .Unavailable
-        assert !clue.onnx_runtime_available
+        assert clue.engine_backend == "blood-pure-simd"
         assert clue.error.is_some()
         assert clue.score is .None
         assert clue.models.is_empty()
@@ -2215,18 +2201,16 @@ test "visual clue: opt-in --visual-ai with missing runtime/models reports honest
         assert deep_clue.status == .Unavailable
         assert deep_clue.requested_tier == "deep"
 
-        // If ONNX Runtime is live, missing model shards must still degrade honestly.
-        if prov_onnx.onnx_available() {
-            let no_models = evaluate_visual_clue(sp.view_of(), VisualClueRequest {
-                deep: false
-                poster: false
-                models_dir: missing_models
-                onnx_lib: .None
-            })
-            assert no_models.status == .Unavailable
-            assert no_models.onnx_runtime_available
-            assert no_models.error.is_some()
-        }
+        // Missing SLOP model degrades honestly without crashing.
+        let no_models = evaluate_visual_clue(sp.view_of(), VisualClueRequest {
+            deep: false
+            poster: false
+            models_dir: missing_models
+            onnx_lib: .None
+        })
+        assert no_models.status == .Unavailable
+        assert no_models.engine_backend == "blood-pure-simd"
+        assert no_models.error.is_some()
 
         res.visual_clue = .Some(move clue)
         // Visual clue evaluation NEVER changes provenance or C2PA conclusions.
@@ -2254,14 +2238,10 @@ test "visual clue: opt-in --visual-ai with missing runtime/models reports honest
     }
 }
 
-test "visual clue: live ViT-384 inference on signed-photo.jpg when runtime and public/models exist" {
-    provide { std.sys.SystemFs, prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys } {
-        let vit_part0 = "public/models/slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part0"
-        let vit_part1 = "public/models/slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part1"
-        if !std.sys.Fs.exists(vit_part0)? || !std.sys.Fs.exists(vit_part1)? {
-            return
-        }
-        if !prov_onnx.onnx_available() {
+test "visual clue: live pure-Blood SIMD SLOP v1 inference on signed-photo.jpg when .slop model exists" {
+    provide { std.sys.SystemFs, prov_avif.AvifSys } {
+        let slop_path = "public/models/${prov_visual.DEFAULT_SLOP_MODEL_FILENAME}"
+        if !std.sys.Fs.exists(slop_path)? {
             return
         }
 
@@ -2282,17 +2262,17 @@ test "visual clue: live ViT-384 inference on signed-photo.jpg when runtime and p
             onnx_lib: .None
         })
         assert clue.status == .Computed
-        assert clue.onnx_runtime_available
-        assert !clue.onnx_version.is_empty()
+        assert clue.engine_backend == "blood-pure-simd"
         assert clue.requested_tier == "standard"
         assert clue.scan_mode == "standard"
         assert clue.error is .None
         assert clue.models.len() == 1u64
-        assert clue.models[0u64].model_id == "slop-check-vit384-v10-fp16"
+        assert clue.models[0u64].model_id == prov_visual.DEFAULT_SLOP_MODEL_ID
         assert clue.models[0u64].weight == 1.0
         let .Some(score) = clue.score else { assert false; return }
         assert std.f64.is_finite(score) && score >= 0.0 && score <= 1.0
-        assert clue.multi_crop.is_some()
+        // Matches ONNX FP16 reference on signed-photo.jpg (logit ~ -0.032 vs -0.072, score ~ 0.276)
+        assert score < 0.35
         assert clue.limitations.len() >= 4u64
         assert clue.limitations[0u64].contains("not calibrated probabilities")
         assert clue.caveats.len() == 3u64
@@ -2322,5 +2302,54 @@ test "visual clue: live ViT-384 inference on signed-photo.jpg when runtime and p
         assert js.contains("\"layer4_visual_clue\"")
         assert js.contains("\"calibrated_probability\":false") || js.contains("\"calibrated_probability\": false")
         assert js.contains("\"overrides_c2pa\":false") || js.contains("\"overrides_c2pa\": false")
+    }
+}
+
+test "check-trust-list: pure Blood offline C2PA trust-list health check (prod OK, test-root & expired fail-closed)" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        prov_avif.AvifSys,
+    } {
+        let prod_pem = std.sys.Fs.read(DEFAULT_TRUST_PEM_PATH)?
+        let now_epoch = 1_798_588_800i64 // 2026-12-30T00:00:00Z
+        let rep = evaluate_trust_list_bytes(prod_pem.view_of(), now_epoch)
+        assert rep.ok
+        assert rep.sha256_match
+        assert rep.count_match
+        assert rep.actual_count == prov_types.TRUST_SNAPSHOT_CERT_COUNT
+        assert rep.parse_errors == 0u32
+        assert rep.expired_count == 0u32
+        assert !rep.contains_test_root
+        assert rep.soonest_expiry.is_some()
+
+        let txt = format_trust_health_text(rep)
+        assert txt.contains("Trust-list health: OK (30/30 certs")
+        assert txt.contains("sha256Match=true")
+
+        // Test roots bundle MUST fail closed (contains test root + SHA/count mismatch)
+        let test_pem = std.sys.Fs.read("tests/fixtures/trust/test-roots.pem")?
+        let bad_rep = evaluate_trust_list_bytes(test_pem.view_of(), now_epoch)
+        assert !bad_rep.ok
+        assert !bad_rep.sha256_match
+        assert bad_rep.contains_test_root
+
+        // Far-future timestamp MUST report expired certs and fail closed
+        let expired_rep = evaluate_trust_list_bytes(prod_pem.view_of(), 2_500_000_000i64)
+        assert !expired_rep.ok
+        assert expired_rep.expired_count > 0u32
+
+        // Arg parsing and end-to-end CLI invocation
+        assert parse_cli_args(["check-trust-list", "--json"]).is_ok()
+        assert parse_cli_args(["check-trust-list", "--pem", "a.pem", "--out", "o.json", "--check-upstream"]).is_ok()
+        assert parse_cli_args(["check-trust-list", "--unknown"]).is_err()
+
+        provide { std.sys.Stdio.Null } {
+            assert run_cli(["check-trust-list", "--json"]) == 0u8
+            assert run_cli(["check-trust-list", "--pem", "tests/fixtures/trust/test-roots.pem"]) == 1u8
+        }
     }
 }

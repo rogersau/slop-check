@@ -88,7 +88,6 @@ pub struct WebState {
     pub wasm_path: Option<str> = .None
     pub models_dir: str = "public/models"
     pub models_base_url: Option<str> = .None
-    pub ort_dir: str = "assets/ort"
 }
 
 /// Mutable per-server runtime state guarded by `std.sync.Shared<std.sync.Mutex<WebRuntimeState>>`.
@@ -188,7 +187,6 @@ pub fn load_web_state(config: WebConfig) -> Result<WebState, str> needs { std.sy
         public_dir: config.public_dir.clone()
         wasm_path: .None
         models_dir: config.models_dir.clone()
-        ort_dir: config.ort_dir.clone()
     })
 }
 
@@ -386,29 +384,19 @@ pub fn run_local_inspection(
     scanned_at_utc: str,
     eval_epoch_secs: i64 = 0i64,
     poster_quad_weights: Option<[u8]> = .None,
-) -> Result<InspectionBundle, prov_types.ValidationError> needs { prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> Result<InspectionBundle, prov_types.ValidationError> needs { prov_avif.AvifSys } {
     // 1. Authoritative magic-byte & dimension validation before anything else.
     let info = prov_formats.validate_image_bytes(bytes)?
 
-    // 2. Local offline C2PA Content Credentials verification at current UTC epoch seconds
-    // (routes through audited OpenSSL 3 including ES512/P-521 when available, else pure Blood).
-    let (c2pa_report, c2pa_check) = if prov_openssl.openssl_available() {
-        prov_openssl.check_c2pa_with_snapshot_at_time_openssl(
-            scan_id,
-            bytes,
-            trust_pem,
-            trust_snapshot,
-            eval_epoch_secs,
-        )
-    } else {
-        prov_c2pa.check_c2pa_with_snapshot_at_time(
-            scan_id,
-            bytes,
-            trust_pem,
-            trust_snapshot,
-            eval_epoch_secs,
-        )
-    }
+    // 2. Local offline pure-Blood C2PA Content Credentials verification at current UTC epoch seconds
+    // (covers all 10 C2PA algorithms including ES512/P-521 via `PureBloodCrypto`).
+    let (c2pa_report, c2pa_check) = prov_c2pa.check_c2pa_with_snapshot_at_time(
+        scan_id,
+        bytes,
+        trust_pem,
+        trust_snapshot,
+        eval_epoch_secs,
+    )
 
     // 3. Container format, metadata, forensic context, segment tree, and JPEG fingerprint.
     let fmt = prov_formats.analyze_formats(bytes, .Some(c2pa_report.clone()))?
@@ -752,7 +740,7 @@ pub fn run_local_compare(
     threshold: u8 = 1u8,
     eval_epoch_secs: i64 = 0i64,
     poster_quad_weights: Option<[u8]> = .None,
-) -> Result<CompareBundle, prov_types.ValidationError> needs { prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> Result<CompareBundle, prov_types.ValidationError> needs { prov_avif.AvifSys } {
     let opts = InspectOptions {
         deep_forensics: false
         reveal_sensitive: false
@@ -811,7 +799,7 @@ pub fn run_local_batch(
     scanned_at_utc: str,
     eval_epoch_secs: i64 = 0i64,
     poster_quad_weights: Option<[u8]> = .None,
-) -> BatchInspectionBundle needs { prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> BatchInspectionBundle needs { prov_avif.AvifSys } {
     let items: Vec<prov_types.BatchItemSummary> = []
     let counts = prov_domain.BatchExportCounts {}
     let limit = std.num.min<u64>(files.len(), MAX_BATCH_FILES)

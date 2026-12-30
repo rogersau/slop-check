@@ -594,6 +594,16 @@ export class ProvWasm {
     return this._callJson("prov_wasm_visual_plan_json", [bytes], [mode >>> 0]);
   }
 
+  visualPlanRgbaJson(rgbaBytes, width, height, mode = 0) {
+    if (!this.hasVisualExport("prov_wasm_visual_plan_rgba_json")) return null;
+    const valid = validateRgbaBuffer(rgbaBytes, width, height);
+    return this._callJson(
+      "prov_wasm_visual_plan_rgba_json",
+      [valid.rgba],
+      [valid.width >>> 0, valid.height >>> 0, mode >>> 0],
+    );
+  }
+
   visualPreprocessF32(bytes, x = 0, y = 0, w = 0, h = 0) {
     if (!this.hasVisualExport("prov_wasm_visual_preprocess_f32")) return null;
     const raw = this._callRaw(
@@ -609,11 +619,53 @@ export class ProvWasm {
     return new Float32Array(copy.buffer, 0, copy.byteLength / 4).slice();
   }
 
+  visualPreprocessRgbaF32(rgbaBytes, width, height, x = 0, y = 0, w = 0, h = 0) {
+    if (!this.hasVisualExport("prov_wasm_visual_preprocess_rgba_f32")) return null;
+    const valid = validateRgbaBuffer(rgbaBytes, width, height);
+    const raw = this._callRaw(
+      "prov_wasm_visual_preprocess_rgba_f32",
+      [valid.rgba],
+      [
+        valid.width >>> 0,
+        valid.height >>> 0,
+        x >>> 0,
+        y >>> 0,
+        w >>> 0,
+        h >>> 0,
+      ],
+    );
+    if (raw.byteLength % 4 !== 0) throw new Error("Wasm visual RGBA preprocess returned invalid float bytes");
+    if (raw.byteOffset % 4 === 0) {
+      return new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4).slice();
+    }
+    const copy = new Uint8Array(raw);
+    return new Float32Array(copy.buffer, 0, copy.byteLength / 4).slice();
+  }
+
   visualScoreJson(scoreRequest) {
     if (!this.hasVisualExport("prov_wasm_visual_score_json")) return null;
     const payload =
       typeof scoreRequest === "string" ? scoreRequest : JSON.stringify(scoreRequest || {});
     return this._callJson("prov_wasm_visual_score_json", [encodeText(payload)]);
+  }
+
+  visualInferSlopJson(imgBytes, slopModelBytes, flags = 0) {
+    if (!this.hasVisualExport("prov_wasm_visual_infer_slop_json")) return null;
+    return this._callJson(
+      "prov_wasm_visual_infer_slop_json",
+      [imgBytes, slopModelBytes],
+      [flags >>> 0],
+    );
+  }
+
+  visualInferSlopRgbaJson(rgbaBytes, width, height, slopModelBytes, flags = 0) {
+    if (!this.hasVisualExport("prov_wasm_visual_infer_slop_rgba_json")) return null;
+    const valid = validateRgbaBuffer(rgbaBytes, width, height);
+    return this._callJson(
+      "prov_wasm_visual_infer_slop_rgba_json",
+      [valid.rgba, slopModelBytes],
+      [valid.width >>> 0, valid.height >>> 0, flags >>> 0],
+    );
   }
 }
 

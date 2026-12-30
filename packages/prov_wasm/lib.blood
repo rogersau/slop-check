@@ -2103,13 +2103,39 @@ priv fn poster_tile_rects(w: u32, h: u32) -> Vec<(u32, u32, u32, u32)> {
     move rects
 }
 
-/// Computes the exact visual view plan for `mode` (0 standard, 1 deep, 2 poster,
-/// 3 hotspots) over decoded image dimensions.
-pub fn visual_plan_to_json(img_bytes: [u8], mode: u32) -> Result<str, str> {
+/// Validates caller-supplied raw RGBA8 pixel buffers for visual planning/preprocessing.
+priv fn image_from_rgba_visual(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+) -> Result<image.Image, str> {
+    if width == 0u32 || height == 0u32 {
+        return .Err("visual RGBA dimensions must be positive")
+    }
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    if w64 > prov_types.MAX_SIDE.to_u64() || h64 > prov_types.MAX_SIDE.to_u64() {
+        return .Err("visual RGBA side exceeds maximum allowed dimension")
+    }
+    let pixels = w64 * h64
+    if pixels > prov_types.PREVIEW_PIXEL_LIMIT {
+        return .Err("visual RGBA pixel count exceeds browser safety limit")
+    }
+    let expected = pixels * 4u64
+    if rgba.len() != expected {
+        return .Err("visual RGBA buffer length does not match width * height * 4")
+    }
+    let buf: Vec<u8> = Vec.with_capacity(expected)
+    for b in rgba {
+        buf.push(b)
+    }
+    .Ok(image.Image { w: width, h: height, pixels: move buf })
+}
+
+priv fn visual_plan_from_image(img: image.Image, mode: u32) -> Result<str, str> {
     if mode > 3u32 {
         return .Err("visual mode must be 0 (standard), 1 (deep), 2 (poster), or 3 (hotspots)")
     }
-    let img = decode_visual_image(img_bytes)?
     let w = img.w
     let h = img.h
     let views: Vec<VisualPlanViewJson> = Vec.with_capacity(10u64)
@@ -2225,17 +2251,38 @@ pub fn visual_plan_to_json(img_bytes: [u8], mode: u32) -> Result<str, str> {
     .Ok(std.json.encode(out))
 }
 
-/// Decodes `img`, optionally slices `(crop_x, crop_y, crop_w, crop_h)` with strict
-/// bounds checking, and returns Pillow-parity bicubic 440->384 ImageNet NCHW
-/// preprocessing as little-endian IEEE-754 `f32` bytes (1,769,472 bytes).
-pub fn visual_preprocess_f32_bytes(
-    img_bytes: [u8],
+/// Computes the exact visual view plan for `mode` (0 standard, 1 deep, 2 poster,
+/// 3 hotspots) over decoded image bytes.
+pub fn visual_plan_to_json(img_bytes: [u8], mode: u32) -> Result<str, str> {
+    if mode > 3u32 {
+        return .Err("visual mode must be 0 (standard), 1 (deep), 2 (poster), or 3 (hotspots)")
+    }
+    let img = decode_visual_image(img_bytes)?
+    visual_plan_from_image(img, mode)
+}
+
+/// Computes the exact visual view plan for `mode` (0..=3) over validated raw RGBA8 pixels
+/// (supporting browser-decoded AVIF and cropped canvases with zero JS fallback math).
+pub fn visual_plan_rgba_to_json(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    mode: u32,
+) -> Result<str, str> {
+    if mode > 3u32 {
+        return .Err("visual mode must be 0 (standard), 1 (deep), 2 (poster), or 3 (hotspots)")
+    }
+    let img = image_from_rgba_visual(rgba, width, height)?
+    visual_plan_from_image(img, mode)
+}
+
+priv fn visual_preprocess_image_f32_bytes(
+    img: image.Image,
     crop_x: u32,
     crop_y: u32,
     crop_w: u32,
     crop_h: u32,
 ) -> Result<Vec<u8>, str> {
-    let img = decode_visual_image(img_bytes)?
     let no_crop = crop_x == 0u32 && crop_y == 0u32 && crop_w == 0u32 && crop_h == 0u32
     let work: image.Image = if no_crop {
         img
@@ -2276,6 +2323,35 @@ pub fn visual_preprocess_f32_bytes(
         return .Err("serialized f32 tensor length does not match 3 * 384 * 384 * 4")
     }
     .Ok(move out)
+}
+
+/// Decodes `img`, optionally slices `(crop_x, crop_y, crop_w, crop_h)` with strict
+/// bounds checking, and returns Pillow-parity bicubic 440->384 ImageNet NCHW
+/// preprocessing as little-endian IEEE-754 `f32` bytes (1,769,472 bytes).
+pub fn visual_preprocess_f32_bytes(
+    img_bytes: [u8],
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> Result<Vec<u8>, str> {
+    let img = decode_visual_image(img_bytes)?
+    visual_preprocess_image_f32_bytes(img, crop_x, crop_y, crop_w, crop_h)
+}
+
+/// Runs exact Pillow-parity bicubic 440->384 ImageNet NCHW preprocessing directly on
+/// validated raw RGBA8 pixels (optionally cropping `(crop_x, crop_y, crop_w, crop_h)`).
+pub fn visual_preprocess_rgba_f32_bytes(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> Result<Vec<u8>, str> {
+    let img = image_from_rgba_visual(rgba, width, height)?
+    visual_preprocess_image_f32_bytes(img, crop_x, crop_y, crop_w, crop_h)
 }
 
 @derive(std.Json)
@@ -2837,6 +2913,187 @@ pub fn visual_score_to_json(input_json: [u8]) -> Result<str, str> {
     .Ok(std.json.encode(out))
 }
 
+priv fn slop_visual_result_to_json(
+    res: view prov_visual.SlopVisualClueResult,
+    mode: u32,
+    width: u32,
+    height: u32,
+) -> Result<str, str> {
+    let models: Vec<VisualModelScoreJson> = Vec.with_capacity(res.models.len())
+    for m in res.models {
+        models.push(VisualModelScoreJson {
+            model_id: m.model_id.clone()
+            model_label: m.model_label.clone()
+            weight: m.weight
+            score: m.score
+            raw_logit: m.raw_logit
+            multi_crop: .None
+            poster_multi_view: .None
+        })
+    }
+    let multi_crop_opt: Option<VisualMultiCropJson> = match res.multi_crop {
+        .Some(mc) => .Some(multi_crop_json_from_summary(mc))
+        .None => .None
+    }
+    let poster_opt: Option<VisualPosterMultiViewJson> = match res.poster_multi_view {
+        .Some(pmv) => .Some(poster_multi_view_json(pmv))
+        .None => .None
+    }
+    let hotspot_opt: Option<VisualHotspotMapJson> = .None
+    let hotspot_png_data_url: Option<str> = .None
+    let hotspot_png_base64: Option<str> = .None
+    let hotspot_peak: Option<VisualHotspotPeakJson> = .None
+    let hotspot_honesty_note: Option<str> = .None
+
+    match res.hotspot {
+        .Some(hs) => {
+            let tiles_json: Vec<VisualHotspotTileJson> = Vec.with_capacity(hs.tiles.len())
+            for t in hs.tiles {
+                tiles_json.push(VisualHotspotTileJson {
+                    index: t.tile.index
+                    row: t.tile.row
+                    col: t.tile.col
+                    region_label: t.tile.region_label.clone()
+                    x: t.tile.x
+                    y: t.tile.y
+                    width: t.tile.width
+                    height: t.tile.height
+                    score: t.score
+                    raw_logit: t.raw_logit
+                    center_x: t.tile.center_x
+                    center_y: t.tile.center_y
+                    rect: VisualRectJson {
+                        x: t.tile.rect.x
+                        y: t.tile.rect.y
+                        width: t.tile.rect.width
+                        height: t.tile.rect.height
+                    }
+                })
+            }
+            let peak_json = VisualHotspotPeakJson {
+                peak_regions: hs.peak.peak_regions.clone()
+                description: hs.peak.description.clone()
+                max_score: hs.peak.max_score
+                min_score: hs.peak.min_score
+                mean_score: hs.peak.mean_score
+                spread: hs.peak.spread
+                uniform: hs.peak.uniform
+            }
+            let png_b64 = b64(hs.png_bytes.view_of())
+            let png_url = "data:image/png;base64,$png_b64"
+            hotspot_peak = .Some(peak_json.clone())
+            hotspot_png_base64 = .Some(png_b64.clone())
+            hotspot_png_data_url = .Some(png_url.clone())
+            hotspot_honesty_note = .Some(hs.honesty_note.clone())
+            hotspot_opt = .Some(VisualHotspotMapJson {
+                model_id: res.model_id.clone()
+                model_label: res.model_label.clone()
+                rows: hs.rows
+                cols: hs.cols
+                image_width: width
+                image_height: height
+                heatmap_width: hs.width
+                heatmap_height: hs.height
+                tiles: move tiles_json
+                peak: peak_json
+                heatmap_png_base64: png_b64.clone()
+                hotspot_png_base64: png_b64
+                hotspot_png_data_url: png_url
+                honesty_note: hs.honesty_note.clone()
+            })
+        }
+        .None => {}
+    }
+
+    let scan_mode_key = match res.scan_mode {
+        .Standard => "standard"
+        .PrintedPoster => "printed-poster"
+    }
+    let out = VisualScoreResultJson {
+        mode
+        mode_key: scan_mode_key.clone()
+        requested_tier: "standard"
+        scan_mode: scan_mode_key
+        width
+        height
+        score: res.score
+        visual_pattern_score: res.score
+        band: res.band_key.clone()
+        band_key: res.band_key.clone()
+        verdict_label: res.verdict_label.clone()
+        summary: res.summary.clone()
+        models: move models
+        multi_crop: move multi_crop_opt
+        poster_multi_view: move poster_opt
+        hotspot: move hotspot_opt
+        hotspot_png_data_url: move hotspot_png_data_url
+        hotspot_png_base64: move hotspot_png_base64
+        hotspot_peak: move hotspot_peak
+        hotspot_honesty_note: move hotspot_honesty_note
+        benchmark_summary: visual_benchmark_json(res.benchmark_summary)
+        limitations: res.limitations.clone()
+        caveats: res.caveats.clone()
+        honesty_note: res.honesty_note.clone()
+        c2pa_primacy_note: prov_visual.NEVER_OVERRIDES_C2PA_CAVEAT.clone()
+        no_strong_signal_caveat: prov_visual.NO_STRONG_SIGNAL_CAVEAT.clone()
+        calibrated_probability: false
+        overrides_c2pa: false
+        proves_authorship: false
+    }
+    .Ok(std.json.encode(out))
+}
+
+/// Runs pure-Blood SIMD `SLOP` v1 neural inference directly on encoded image bytes
+/// (zero ONNX Runtime, zero host imports). `flags`: bit 0 = poster mode,
+/// bit 1 = multi-crop/poster multi-view, bit 2 = hotspots.
+pub fn visual_infer_slop_to_json(
+    img_bytes: [u8],
+    slop_model_bytes: [u8],
+    flags: u32,
+) -> Result<str, str> {
+    let img = decode_visual_image(img_bytes)?
+    let model = prov_visual.parse_slop_model(slop_model_bytes)?
+    let scan_mode: prov_visual.VisualScanMode = if (flags & 1u32) != 0u32 {
+        .PrintedPoster
+    } else {
+        .Standard
+    }
+    let opts = prov_visual.SlopRunOptions {
+        scan_mode
+        use_multicrop: (flags & 2u32) != 0u32
+        want_hotspots: (flags & 4u32) != 0u32
+    }
+    let res = prov_visual.run_slop_visual_clue(model, img, opts)?
+    let mode = if scan_mode == .PrintedPoster { 2u32 } else { 0u32 }
+    slop_visual_result_to_json(res, mode, img.w, img.h)
+}
+
+/// Runs pure-Blood SIMD `SLOP` v1 neural inference directly on validated raw RGBA8 pixels
+/// (e.g. browser-decoded AVIF or cropped canvases).
+pub fn visual_infer_slop_rgba_to_json(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    slop_model_bytes: [u8],
+    flags: u32,
+) -> Result<str, str> {
+    let img = image_from_rgba_visual(rgba, width, height)?
+    let model = prov_visual.parse_slop_model(slop_model_bytes)?
+    let scan_mode: prov_visual.VisualScanMode = if (flags & 1u32) != 0u32 {
+        .PrintedPoster
+    } else {
+        .Standard
+    }
+    let opts = prov_visual.SlopRunOptions {
+        scan_mode
+        use_multicrop: (flags & 2u32) != 0u32
+        want_hotspots: (flags & 4u32) != 0u32
+    }
+    let res = prov_visual.run_slop_visual_clue(model, img, opts)?
+    let mode = if scan_mode == .PrintedPoster { 2u32 } else { 0u32 }
+    slop_visual_result_to_json(res, mode, width, height)
+}
+
 // ============================================================================
 // Exported Zero-Host-Import WebAssembly C-ABI (`wasm32-unknown-unknown --emit cdylib`)
 // ============================================================================
@@ -3163,6 +3420,19 @@ pub fn prov_wasm_visual_plan_json(
     }
 }
 
+@export("prov_wasm_visual_plan_rgba_json")
+pub fn prov_wasm_visual_plan_rgba_json(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    mode: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(visual_plan_rgba_to_json(rgba, width, height, mode), mut out_len)
+    }
+}
+
 @export("prov_wasm_visual_preprocess_f32")
 pub fn prov_wasm_visual_preprocess_f32(
     img: [u8],
@@ -3180,6 +3450,25 @@ pub fn prov_wasm_visual_preprocess_f32(
     }
 }
 
+@export("prov_wasm_visual_preprocess_rgba_f32")
+pub fn prov_wasm_visual_preprocess_rgba_f32(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    crop_x: u32,
+    crop_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_bytes(
+            visual_preprocess_rgba_f32_bytes(rgba, width, height, crop_x, crop_y, crop_w, crop_h),
+            mut out_len,
+        )
+    }
+}
+
 @export("prov_wasm_visual_score_json")
 pub fn prov_wasm_visual_score_json(
     input_json: [u8],
@@ -3187,6 +3476,35 @@ pub fn prov_wasm_visual_score_json(
 ) -> Option<std.ffi.Ptr<u8>> {
     provide { WasmBufSys } {
         export_result_str(visual_score_to_json(input_json), mut out_len)
+    }
+}
+
+@export("prov_wasm_visual_infer_slop_json")
+pub fn prov_wasm_visual_infer_slop_json(
+    img: [u8],
+    slop_model: [u8],
+    flags: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(visual_infer_slop_to_json(img, slop_model, flags), mut out_len)
+    }
+}
+
+@export("prov_wasm_visual_infer_slop_rgba_json")
+pub fn prov_wasm_visual_infer_slop_rgba_json(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    slop_model: [u8],
+    flags: u32,
+    mut out_len: u32,
+) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(
+            visual_infer_slop_rgba_to_json(rgba, width, height, slop_model, flags),
+            mut out_len,
+        )
     }
 }
 

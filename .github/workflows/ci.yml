@@ -27,8 +27,6 @@ jobs:
             curl \
             libheif-plugin-aomdec \
             libheif1 \
-            libssl-dev \
-            libssl3t64 \
             lld
 
       - name: Install pinned Blood toolchain (${{ env.BLOOD_VERSION }})
@@ -62,19 +60,14 @@ jobs:
           blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib -o assets/wasm/prov_wasm.wasm prov_wasm
           ls -lh target/release/blood-provenance assets/wasm/prov_wasm.wasm
 
-      - name: Stage ONNX Runtime Web assets
-        env:
-          TMPDIR: /tmp
-        run: bash scripts/stage-ort-web.sh
-
       - name: Syntax-check browser client modules
         run: |
           for file in packages/prov_web/client/*.js; do
             node --check "${file}"
           done
 
-      - name: Offline C2PA trust-list health check
-        run: node scripts/check-trust-list.mjs
+      - name: Offline C2PA trust-list health check (pure Blood CLI)
+        run: ./target/release/blood-provenance check-trust-list
 
       - name: Run MV3 browser extension tests
         env:

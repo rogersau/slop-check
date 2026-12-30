@@ -984,6 +984,215 @@ test "prov_wasm ABI v2 parity exports: arbitrary level sweep, bit plane channels
                 let iv_len = 99u32
                 let iv_ptr = prov_wasm_verdict_card_svg_with_visual(signed.view_of(), pem.view_of(), inf_vis.view_of(), mut iv_len)
                 assert iv_ptr.is_none() && iv_len == 0u32
+
+                // 5. RGBA visual planning (standard + hotspots) and RGBA bicubic NCHW preprocessing
+                let vplan_len = 0u32
+                let vplan_ptr = prov_wasm_visual_plan_rgba_json(rgba.view_of(), rw, rh, 3u32, mut vplan_len)
+                let vplan = read_exported_str(vplan_ptr, vplan_len)
+                assert vplan.contains("\"mode\":3") || vplan.contains("\"mode\": 3")
+                assert vplan.contains("hotspot_8")
+
+                let vpre_len = 0u32
+                let vpre_ptr = prov_wasm_visual_preprocess_rgba_f32(
+                    rgba.view_of(),
+                    rw,
+                    rh,
+                    0u32,
+                    0u32,
+                    0u32,
+                    0u32,
+                    mut vpre_len,
+                )
+                assert vpre_ptr.is_some()
+                assert vpre_len.to_u64() == prov_visual.PREPROCESS_TENSOR_LEN * 4u64
+                let vpre_bytes = read_exported_bytes(vpre_ptr, vpre_len)
+                assert vpre_bytes.len() == prov_visual.PREPROCESS_TENSOR_LEN * 4u64
+
+                // Cropped RGBA preprocess succeeds within bounds and fails closed out of bounds
+                let vcrop_len = 0u32
+                let vcrop_ptr = prov_wasm_visual_preprocess_rgba_f32(
+                    rgba.view_of(),
+                    rw,
+                    rh,
+                    4u32,
+                    4u32,
+                    24u32,
+                    24u32,
+                    mut vcrop_len,
+                )
+                assert vcrop_ptr.is_some()
+                let _vcrop = read_exported_bytes(vcrop_ptr, vcrop_len)
+
+                let vbad_len = 99u32
+                let vbad_ptr = prov_wasm_visual_preprocess_rgba_f32(
+                    rgba.view_of(),
+                    rw,
+                    rh,
+                    0u32,
+                    0u32,
+                    rw + 1u32,
+                    rh,
+                    mut vbad_len,
+                )
+                assert vbad_ptr.is_none() && vbad_len == 0u32
+            }
+        }
+    }
+}
+
+priv fn test_slop_f32_tensor(name: str, dims: [u32; 4], ndims: u32, fill: f32) -> prov_visual.SlopF32Tensor {
+    let n = 1u64
+    let i = 0u32
+    while i < ndims {
+        n = n * dims[i.to_u64()].to_u64()
+        i = i + 1u32
+    }
+    let data: Vec<f32> = Vec.with_capacity(n)
+    let k = 0u64
+    while k < n {
+        data.push(fill)
+        k = k + 1u64
+    }
+    prov_visual.SlopF32Tensor { name: name.clone(), ndims, dims, data: move data }
+}
+
+priv fn test_slop_q8_tensor(name: str, rows: u32, cols: u32) -> prov_visual.SlopQ8Tensor {
+    let n = rows.to_u64() * cols.to_u64()
+    let w: Vec<f32> = Vec.with_capacity(n)
+    let r = 0u64
+    while r < rows.to_u64() {
+        let c = 0u64
+        while c < cols.to_u64() {
+            let sign = if ((r + c) % 2u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+            w.push(sign * 0.08f32)
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    match prov_visual.quantize_matrix_q8_row(name, rows, cols, w.view_of()) {
+        .Ok(q) => move q
+        .Err(_) => {
+            assert false
+            prov_visual.SlopQ8Tensor { name: "", rows: 0u32, cols: 0u32, scales: [], data: [] }
+        }
+    }
+}
+
+priv fn build_tiny_convnext_dense_slop() -> Vec<u8> {
+    let depth_packed = 1u32 | (1u32 << 8u32) | (1u32 << 16u32) | (1u32 << 24u32)
+    let hdr = prov_visual.SlopHeader {
+        version: prov_visual.SLOP_FORMAT_VERSION
+        arch_id: prov_visual.SLOP_ARCH_CONVNEXT_DENSE
+        flags: prov_visual.SLOP_FLAG_SRM_INPUT | prov_visual.SLOP_FLAG_DENSE_HEAD
+        input_size: 64u32
+        input_channels: 6u32
+        stem_stride: 4u32
+        embed_dim: 4u32
+        depth: depth_packed
+        num_heads: 3u32
+        mlp_dim: 2u32
+        num_tensors: 0u32
+        calib_slope: 1.5
+        calib_intercept: -0.2
+        standard_thresholds: prov_visual.STANDARD_THRESHOLDS
+        poster_thresholds: prov_visual.PRINT_POSTER_THRESHOLDS
+        norm_eps: 1.0e-6f32
+        model_id: "slop-wasm-test-convnext-dense"
+        model_label: "Synthetic Wasm ConvNeXt-Dense+SRM"
+    }
+    let f32s: Vec<prov_visual.SlopF32Tensor> = [
+        test_slop_f32_tensor("stem.w", [4u32, 6u32, 4u32, 4u32], 4u32, 0.05f32)
+        test_slop_f32_tensor("stem.b", [4u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        test_slop_f32_tensor("stem.n.w", [4u32, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        test_slop_f32_tensor("stem.n.b", [4u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+    ]
+    let q8s: Vec<prov_visual.SlopQ8Tensor> = []
+    let stage_cs: [u32; 4] = [4u32, 8u32, 16u32, 32u32]
+    for s in 0u64..4u64 {
+        let ch = stage_cs[s]
+        if s > 0u64 {
+            let prev = stage_cs[s - 1u64]
+            f32s.push(test_slop_f32_tensor("ds$s.n.w", [prev, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+            f32s.push(test_slop_f32_tensor("ds$s.n.b", [prev, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+            f32s.push(test_slop_f32_tensor("ds$s.w", [ch, prev, 2u32, 2u32], 4u32, 0.04f32))
+            f32s.push(test_slop_f32_tensor("ds$s.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        }
+        let pfx = "s$s.b0"
+        f32s.push(test_slop_f32_tensor("$pfx.dw.w", [ch, 9u32, 0u32, 0u32], 2u32, 0.1f32))
+        f32s.push(test_slop_f32_tensor("$pfx.dw.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        f32s.push(test_slop_f32_tensor("$pfx.n.w", [ch, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+        f32s.push(test_slop_f32_tensor("$pfx.n.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        q8s.push(test_slop_q8_tensor("$pfx.pw1.w", ch * 2u32, ch))
+        f32s.push(test_slop_f32_tensor("$pfx.pw1.b", [ch * 2u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        q8s.push(test_slop_q8_tensor("$pfx.pw2.w", ch, ch * 2u32))
+        f32s.push(test_slop_f32_tensor("$pfx.pw2.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        f32s.push(test_slop_f32_tensor("$pfx.gamma", [ch, 0u32, 0u32, 0u32], 1u32, 0.5f32))
+    }
+    f32s.push(test_slop_f32_tensor("norm.w", [32u32, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+    f32s.push(test_slop_f32_tensor("norm.b", [32u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    f32s.push(test_slop_f32_tensor("head.w", [32u32, 0u32, 0u32, 0u32], 1u32, 0.12f32))
+    f32s.push(test_slop_f32_tensor("head.b", [1u32, 0u32, 0u32, 0u32], 1u32, -0.1f32))
+    f32s.push(test_slop_f32_tensor("dense.w", [32u32, 0u32, 0u32, 0u32], 1u32, 0.15f32))
+    f32s.push(test_slop_f32_tensor("dense.b", [1u32, 0u32, 0u32, 0u32], 1u32, 0.05f32))
+    prov_visual.encode_slop_model(hdr, f32s.view_of(), q8s.view_of())
+}
+
+test "prov_wasm_visual_infer_slop_json and RGBA: single-pass ConvNeXt-Dense+SRM and fail-closed checks" {
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let slop = build_tiny_convnext_dense_slop()
+                let signed = read_fixture("public/examples/signed-photo.jpg")
+
+                // Encoded bytes path with hotspots flag (4u32) -> single-pass 2x2 dense heatmap PNG
+                let out_len = 0u32
+                let ptr = prov_wasm_visual_infer_slop_json(
+                    signed.view_of(),
+                    slop.view_of(),
+                    4u32,
+                    mut out_len,
+                )
+                assert ptr.is_some() && out_len > 200u32
+                let json = read_exported_str(ptr, out_len)
+                assert json.contains("slop-wasm-test-convnext-dense")
+                assert json.contains("\"calibrated_probability\": false") || json.contains("\"calibrated_probability\":false")
+                assert json.contains("\"overrides_c2pa\": false") || json.contains("\"overrides_c2pa\":false")
+                assert json.contains("data:image/png;base64,")
+
+                // Raw RGBA path (e.g. browser-decoded AVIF / cropped region)
+                let rw = 64u32
+                let rh = 64u32
+                let rgba: Vec<u8> = Vec.with_capacity(rw.to_u64() * rh.to_u64() * 4u64)
+                for y in 0u32..rh {
+                    for x in 0u32..rw {
+                        rgba.push(((x * 3u32) % 255u32).to_u8())
+                        rgba.push(((y * 5u32) % 255u32).to_u8())
+                        rgba.push((((x + y) * 2u32) % 255u32).to_u8())
+                        rgba.push(255u8)
+                    }
+                }
+                let r_len = 0u32
+                let r_ptr = prov_wasm_visual_infer_slop_rgba_json(
+                    rgba.view_of(),
+                    rw,
+                    rh,
+                    slop.view_of(),
+                    1u32,
+                    mut r_len,
+                )
+                assert r_ptr.is_some() && r_len > 200u32
+                let r_json = read_exported_str(r_ptr, r_len)
+                assert r_json.contains("printed-poster")
+
+                // Truncated SLOP buffer MUST fail closed
+                let bad_len = 99u32
+                let bad_ptr = prov_wasm_visual_infer_slop_json(
+                    signed.view_of(),
+                    slop.view_of()[0u64..64u64],
+                    0u32,
+                    mut bad_len,
+                )
+                assert bad_ptr.is_none() && bad_len == 0u32
             }
         }
     }

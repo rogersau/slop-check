@@ -1,0 +1,201 @@
+namespace prov_visual
+
+priv fn make_f32_tensor(name: str, dims: [u32; 4], ndims: u32, fill: f32) -> SlopF32Tensor {
+    let n = 1u64
+    let i = 0u32
+    while i < ndims {
+        n = n * dims[i.to_u64()].to_u64()
+        i = i + 1u32
+    }
+    let data: Vec<f32> = Vec.with_capacity(n)
+    let k = 0u64
+    while k < n {
+        data.push(fill)
+        k = k + 1u64
+    }
+    SlopF32Tensor { name: name.clone(), ndims, dims, data: move data }
+}
+
+priv fn make_q8_tensor_pattern(name: str, rows: u32, cols: u32, scale: f32) -> SlopQ8Tensor {
+    let n = rows.to_u64() * cols.to_u64()
+    let w: Vec<f32> = Vec.with_capacity(n)
+    let r = 0u64
+    while r < rows.to_u64() {
+        let c = 0u64
+        while c < cols.to_u64() {
+            let sign = if ((r + c) % 2u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+            w.push(sign * scale * ((c % 7u64) + 1u64).to_f32() / 7.0f32)
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    match quantize_matrix_q8_row(name, rows, cols, w.view_of()) {
+        .Ok(q) => move q
+        .Err(_) => {
+            assert false
+            SlopQ8Tensor { name: "", rows: 0u32, cols: 0u32, scales: [], data: [] }
+        }
+    }
+}
+
+test "SLOP v1 format: round-trip encode/parse, SHA-256 verification, and fail-closed corruption checks" {
+    let hdr = SlopHeader {
+        version: SLOP_FORMAT_VERSION
+        arch_id: SLOP_ARCH_VIT_CLS
+        flags: 0u32
+        input_size: 8u32
+        input_channels: 3u32
+        stem_stride: 4u32
+        embed_dim: 16u32
+        depth: 1u32
+        num_heads: 2u32
+        mlp_dim: 32u32
+        num_tensors: 0u32
+        calib_slope: 2.0
+        calib_intercept: -0.5
+        standard_thresholds: STANDARD_THRESHOLDS
+        poster_thresholds: PRINT_POSTER_THRESHOLDS
+        norm_eps: 1.0e-6f32
+        model_id: "slop-test-vit-tiny"
+        model_label: "Synthetic Tiny ViT"
+    }
+    let f32s: Vec<SlopF32Tensor> = [
+        make_f32_tensor("cls_token", [16u32, 0u32, 0u32, 0u32], 1u32, 0.1f32)
+        make_f32_tensor("pos_embed", [5u32, 16u32, 0u32, 0u32], 2u32, 0.05f32)
+        make_f32_tensor("patch_embed.w", [16u32, 48u32, 0u32, 0u32], 2u32, 0.02f32)
+        make_f32_tensor("patch_embed.b", [16u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor("b0.n1.w", [16u32, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("b0.n1.b", [16u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor("b0.qkv.b", [48u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor("b0.proj.b", [16u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor("b0.n2.w", [16u32, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("b0.n2.b", [16u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor("b0.fc1.b", [32u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor("b0.fc2.b", [16u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor("norm.w", [16u32, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("norm.b", [16u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor("head.w", [16u32, 0u32, 0u32, 0u32], 1u32, 0.25f32)
+        make_f32_tensor("head.b", [1u32, 0u32, 0u32, 0u32], 1u32, 0.35f32)
+    ]
+    let q8s: Vec<SlopQ8Tensor> = [
+        make_q8_tensor_pattern("b0.qkv.w", 48u32, 16u32, 0.1f32)
+        make_q8_tensor_pattern("b0.proj.w", 16u32, 16u32, 0.1f32)
+        make_q8_tensor_pattern("b0.fc1.w", 32u32, 16u32, 0.1f32)
+        make_q8_tensor_pattern("b0.fc2.w", 16u32, 32u32, 0.1f32)
+    ]
+    let blob = encode_slop_model(hdr, f32s.view_of(), q8s.view_of())
+    let digest = sha256_hex(blob.view_of())
+
+    // Verified parse succeeds and runs pure-Blood SIMD ViT inference cleanly
+    let model = match parse_slop_model_verified(blob.view_of(), digest) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+    assert model.header.model_id == "slop-test-vit-tiny"
+    assert model.header.num_tensors == 20u32
+
+    let nchw: Vec<f32> = Vec.with_capacity(3u64 * 8u64 * 8u64)
+    for i in 0u64..(3u64 * 8u64 * 8u64) {
+        nchw.push(((i % 13u64).to_f32() - 6.0f32) * 0.15f32)
+    }
+    let out = match run_slop_inference(model, nchw.view_of()) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    assert std.f64.is_finite(out.raw_logit)
+    assert out.calibrated_score >= 0.0 && out.calibrated_score <= 1.0
+    assert out.spatial_grid.is_none()
+
+    // SHA-256 mismatch and truncated buffer MUST fail closed
+    assert parse_slop_model_verified(blob.view_of(), "0000000000000000000000000000000000000000000000000000000000000000").is_err()
+    assert parse_slop_model(blob.view_of()[0u64..100u64]).is_err()
+}
+
+test "SLOP v1 ConvNeXt-Dense + Blood-SRM single-pass inference emits global score and spatial heatmap" {
+    // Tiny 32x32 ConvNeXt-Dense: stem_stride=4 -> stages [8x8, 4x4, 2x2, 1x1] with C0=4 -> [4, 8, 16, 32]
+    // Actually use input_size=64 -> final spatial grid 2x2 (4 cells!) so dense heatmap is non-trivial!
+    let c0 = 4u32
+    let depth_packed = 1u32 | (1u32 << 8u32) | (1u32 << 16u32) | (1u32 << 24u32)
+    let hdr = SlopHeader {
+        version: SLOP_FORMAT_VERSION
+        arch_id: SLOP_ARCH_CONVNEXT_DENSE
+        flags: SLOP_FLAG_SRM_INPUT | SLOP_FLAG_DENSE_HEAD
+        input_size: 64u32
+        input_channels: 6u32
+        stem_stride: 4u32
+        embed_dim: c0
+        depth: depth_packed
+        num_heads: 3u32 // 3x3 dwconv for fast unit test
+        mlp_dim: 2u32   // 2x expansion
+        num_tensors: 0u32
+        calib_slope: 1.5
+        calib_intercept: -0.2
+        standard_thresholds: STANDARD_THRESHOLDS
+        poster_thresholds: PRINT_POSTER_THRESHOLDS
+        norm_eps: 1.0e-6f32
+        model_id: "slop-test-convnext-dense"
+        model_label: "Synthetic ConvNeXt-Dense+SRM"
+    }
+    let f32s: Vec<SlopF32Tensor> = [
+        make_f32_tensor("stem.w", [4u32, 6u32, 4u32, 4u32], 4u32, 0.05f32)
+        make_f32_tensor("stem.b", [4u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor("stem.n.w", [4u32, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("stem.n.b", [4u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+    ]
+    let q8s: Vec<SlopQ8Tensor> = []
+    let stage_cs: [u32; 4] = [4u32, 8u32, 16u32, 32u32]
+    for s in 0u64..4u64 {
+        let ch = stage_cs[s]
+        if s > 0u64 {
+            let prev = stage_cs[s - 1u64]
+            f32s.push(make_f32_tensor("ds$s.n.w", [prev, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+            f32s.push(make_f32_tensor("ds$s.n.b", [prev, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+            f32s.push(make_f32_tensor("ds$s.w", [ch, prev, 2u32, 2u32], 4u32, 0.04f32))
+            f32s.push(make_f32_tensor("ds$s.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        }
+        let pfx = "s$s.b0"
+        f32s.push(make_f32_tensor("$pfx.dw.w", [ch, 9u32, 0u32, 0u32], 2u32, 0.1f32))
+        f32s.push(make_f32_tensor("$pfx.dw.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        f32s.push(make_f32_tensor("$pfx.n.w", [ch, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+        f32s.push(make_f32_tensor("$pfx.n.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        q8s.push(make_q8_tensor_pattern("$pfx.pw1.w", ch * 2u32, ch, 0.1f32))
+        f32s.push(make_f32_tensor("$pfx.pw1.b", [ch * 2u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        q8s.push(make_q8_tensor_pattern("$pfx.pw2.w", ch, ch * 2u32, 0.1f32))
+        f32s.push(make_f32_tensor("$pfx.pw2.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        f32s.push(make_f32_tensor("$pfx.gamma", [ch, 0u32, 0u32, 0u32], 1u32, 0.5f32))
+    }
+    f32s.push(make_f32_tensor("norm.w", [32u32, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+    f32s.push(make_f32_tensor("norm.b", [32u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    f32s.push(make_f32_tensor("head.w", [32u32, 0u32, 0u32, 0u32], 1u32, 0.12f32))
+    f32s.push(make_f32_tensor("head.b", [1u32, 0u32, 0u32, 0u32], 1u32, -0.1f32))
+    f32s.push(make_f32_tensor("dense.w", [32u32, 0u32, 0u32, 0u32], 1u32, 0.15f32))
+    f32s.push(make_f32_tensor("dense.b", [1u32, 0u32, 0u32, 0u32], 1u32, 0.05f32))
+
+    let blob = encode_slop_model(hdr, f32s.view_of(), q8s.view_of())
+    let model = match parse_slop_model(blob.view_of()) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+
+    // Feed 3-channel RGB (64x64) -> engine automatically appends Blood-SRM3 channels!
+    let nchw_rgb: Vec<f32> = Vec.with_capacity(3u64 * 64u64 * 64u64)
+    for i in 0u64..(3u64 * 64u64 * 64u64) {
+        nchw_rgb.push(((i % 17u64).to_f32() - 8.0f32) * 0.1f32)
+    }
+    let out = match run_slop_inference(model, nchw_rgb.view_of()) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    assert std.f64.is_finite(out.raw_logit)
+    assert out.calibrated_score >= 0.0 && out.calibrated_score <= 1.0
+    match out.spatial_grid {
+        .Some(grid) => {
+            assert grid.rows == 2u32 && grid.cols == 2u32
+            assert grid.scores.len() == 4u64
+            for s in grid.scores {
+                assert s >= 0.0 && s <= 1.0
+            }
+        }
+        .None => assert false
+    }
+}

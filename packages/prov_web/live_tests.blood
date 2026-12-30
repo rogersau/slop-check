@@ -190,7 +190,7 @@ test "prov_web live endpoints: POST /api/fetch-url and POST /url-check full zero
                 http.ClientHeaders.new(),
                 move jpg_bytes,
             ))
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(move stub_cfg), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(move stub_cfg), ProvWebApp(move state) } {
             // Origin enforcement on /api/fetch-url
             let bad_req = http.TestReq.post("/api/fetch-url")
                 .header("Origin", "https://other.example")
@@ -242,29 +242,23 @@ test "prov_web live endpoints: POST /api/fetch-url and POST /url-check full zero
     }
 }
 
-test "prov_web static model and ORT allowlists: immutable headers, MIME, traversal blocked, health fields" {
+test "prov_web static SLOP model allowlist: immutable headers, MIME, traversal blocked, health fields" {
     provide { std.sys.SystemFs, LiveTestClock(10_000_000_000u64) } {
         let base = "/tmp/opencode/prov-web-live-models-test"
         std.sys.Fs.remove_tree(base)?
-        std.sys.Fs.make_dir_all("$base/models/slop-check-vit384-v10-fp16")?
-        std.sys.Fs.make_dir_all("$base/models/slop-check-siglip2-srm-v7-q4")?
-        std.sys.Fs.make_dir_all("$base/ort")?
-        std.sys.Fs.write("$base/models/slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part0", std.bytes.of_str("vit-shard-0"))?
-        std.sys.Fs.write("$base/models/slop-check-siglip2-srm-v7-q4/slop_check_siglip2_srm_v7_q4.onnx.part2", std.bytes.of_str("sig-shard-2"))?
-        std.sys.Fs.write("$base/ort/ort.webgpu.min.mjs", std.bytes.of_str("export const env = {};"))?
-        std.sys.Fs.write("$base/ort/ort-wasm-simd-threaded.jsep.wasm", std.bytes.of_str("\x00asm\x01\x00\x00\x00"))?
+        std.sys.Fs.make_dir_all("$base/models")?
+        std.sys.Fs.write("$base/models/slop-check-vit384-v10-q8.slop", std.bytes.of_str("SLOP-test-payload"))?
 
         let state = live_test_state()
         state.models_dir = "$base/models"
-        state.ort_dir = "$base/ort"
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let js = http.call(http.Method.Get, "/app/visual-model.js")
             assert js.status == 200u16
             assert (js.header("content-type") ?? "").contains("text/javascript")
 
             let model = http.call(
                 http.Method.Get,
-                "/models/slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part0",
+                "/models/slop-check-vit384-v10-q8.slop",
             )
             assert model.status == 200u16
             assert live_header_is(model, "content-type", "application/octet-stream")
@@ -272,38 +266,19 @@ test "prov_web static model and ORT allowlists: immutable headers, MIME, travers
             assert live_header_is(model, "x-content-type-options", "nosniff")
             assert live_header_is(model, "cross-origin-resource-policy", "same-origin")
 
-            let sig = http.call(
-                http.Method.Get,
-                "/models/slop-check-siglip2-srm-v7-q4/slop_check_siglip2_srm_v7_q4.onnx.part2",
-            )
-            assert sig.status == 200u16
-            assert live_header_is(sig, "content-type", "application/octet-stream")
-
-            let ort_js = http.call(http.Method.Get, "/app/ort/ort.webgpu.min.mjs")
-            assert ort_js.status == 200u16
-            assert (ort_js.header("content-type") ?? "").contains("text/javascript")
-            assert live_header_is(ort_js, "cache-control", "public, max-age=31536000, immutable")
-
-            let ort_wasm = http.call(http.Method.Get, "/app/ort/ort-wasm-simd-threaded.jsep.wasm")
-            assert ort_wasm.status == 200u16
-            assert live_header_is(ort_wasm, "content-type", "application/wasm")
-            assert live_header_is(ort_wasm, "cache-control", "public, max-age=31536000, immutable")
-            assert live_header_is(ort_wasm, "x-content-type-options", "nosniff")
-            assert live_header_is(ort_wasm, "cross-origin-resource-policy", "same-origin")
-
-            // Unstaged shard returns clean 404
+            // Unstaged ConvNeXt model returns clean 404
             let missing = http.call(
                 http.Method.Get,
-                "/models/slop-check-vit384-v10-fp16/slop_check_vit384_v10_fp16.onnx.part1",
+                "/models/slop-check-convnext-v11-q8.slop",
             )
             assert missing.status == 404u16
 
             let blocked: [str; 5] = [
                 "/models/../AGENTS.md"
                 "/models/%2e%2e/AGENTS.md"
-                "/app/ort/../AGENTS.md"
+                "/app/ort/ort.wasm.min.mjs"
                 "/app/ort/%2e%2e/app.js"
-                "/models/unknown-part.onnx.part0"
+                "/models/unknown.slop"
             ]
             for b in blocked {
                 let r = http.call(http.Method.Get, b)
@@ -316,23 +291,18 @@ test "prov_web static model and ORT allowlists: immutable headers, MIME, travers
             let health = http.call(http.Method.Get, "/health")
             assert health.status == 200u16
             let htxt = std.bytes.to_str(health.body.as_bytes())?
-            let expected_onnx = if prov_onnx.onnx_available() { "true" } else { "false" }
-            assert htxt.contains("\"visual_models_staged\":false")
-            assert htxt.contains("\"ort_web_staged\":false")
-            assert htxt.contains("\"onnx_native_available\":$expected_onnx")
+            assert htxt.contains("\"visual_models_staged\":true")
+            assert htxt.contains("\"slop_engine\":\"blood-pure-simd\"")
         }
 
-        // Default state also reports false health flags honestly.
+        // Missing models dir reports false health flag honestly.
         let def_state = live_test_state()
         def_state.models_dir = "$base/missing-models"
-        def_state.ort_dir = "$base/missing-ort"
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move def_state) } {
-            let expected_onnx2 = if prov_onnx.onnx_available() { "true" } else { "false" }
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move def_state) } {
             let health = http.call(http.Method.Get, "/health")
             let htxt = std.bytes.to_str(health.body.as_bytes())?
             assert htxt.contains("\"visual_models_staged\":false")
-            assert htxt.contains("\"ort_web_staged\":false")
-            assert htxt.contains("\"onnx_native_available\":$expected_onnx2")
+            assert htxt.contains("\"slop_engine\":\"blood-pure-simd\"")
         }
 
         std.sys.Fs.remove_tree(base)?
@@ -355,8 +325,7 @@ test "prov_web CSP + visual endpoints: strict / zero-JS CSP, graceful unavailabl
         let jpg_bytes = std.sys.Fs.read("public/examples/signed-photo.jpg")?
         let state = live_test_state()
         state.models_dir = "/tmp/opencode/prov-web-no-models-staged"
-        state.ort_dir = "/tmp/opencode/prov-web-no-ort-staged"
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let bnd = "LiveVisualBoundary77"
             let mp = live_build_multipart_image(bnd, jpg_bytes.view_of())
 

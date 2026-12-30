@@ -250,7 +250,7 @@ test "prov_web multipart: exact binary byte preservation and hard resource bound
 test "prov_web GET /zero-js and / and /health and /styles.css: zero-JS HTML and strict CSP headers" {
     provide { std.sys.SystemFs, FixedTestClock(1_000_000u64) } {
         let state = make_test_state()
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let res = http.call(http.Method.Get, "/zero-js")
             assert res.status == 200u16
             assert_resp_security_headers(res, HTML_CSP)
@@ -302,7 +302,7 @@ test "prov_web GET /zero-js and / and /health and /styles.css: zero-JS HTML and 
 test "prov_web GET /sample: all 4 allowed samples succeed and path traversal is rejected" {
     provide { std.sys.SystemFs, FixedTestClock(2_000_000u64) } {
         let state = make_test_state()
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let allowed: [str; 4] = [
                 "signed-photo.jpg"
                 "ai-metadata.webp"
@@ -357,7 +357,7 @@ test "prov_web POST /inspect: XSS escaping and default vs opt-in GPS/prompt reda
         let gps_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
         let large_bytes = std.sys.Fs.read("tests/fixtures/images/large-dimensions.png")?
 
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let bnd = "TestInspectBoundary42"
 
             // 1. metadata-params.png default: prompt & <script> payload redacted completely
@@ -465,7 +465,7 @@ test "prov_web POST /scrub: strips GPS losslessly from JPEG and honestly refuses
         let gps_bytes = std.sys.Fs.read("tests/fixtures/images/jpeg-camera-leica-gps.jpg")?
         let avif_bytes = std.sys.Fs.read("tests/fixtures/images/avif-exif-midjourney.avif")?
 
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let bnd = "ScrubBoundary99"
 
             // 1. Scrub Leica GPS JPEG -> returns clean JPEG attachment with zero GPS
@@ -518,7 +518,7 @@ test "prov_web POST /compare: side-by-side comparison of two fixtures" {
         let scrubbed_b = prov_forensics.scrub_lossless(img_a.view_of())
         assert scrubbed_b.result.ok
 
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let bnd = "CompareBoundary77"
             let body = build_multipart_two_files(bnd, img_a.view_of(), scrubbed_b.bytes.view_of())
             let req = http.TestReq.post("/compare")
@@ -566,7 +566,7 @@ test "prov_web POST /url-check: blocks loopback/private IP, guides social pages,
                 http.ClientHeaders.new(),
                 move xss_html_body,
             ))
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(move stub_cfg), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(move stub_cfg), ProvWebApp(move state) } {
             let res_ip = http.call(
                 http.Method.Post,
                 "/url-check",
@@ -627,7 +627,7 @@ test "prov_web API: /api/capabilities fail-closed and /api/check origin, rate-li
 
         // Part A: Proxy-trusted mode (independent per-IP buckets via CF-Connecting-IP / X-Forwarded-For)
         let proxy_state = make_proxy_test_state()
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move proxy_state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move proxy_state) } {
             // 1. GET /api/capabilities -> all 5 remote providers disabled fail-closed
             let cap_res = http.call(http.Method.Get, "/api/capabilities")
             assert cap_res.status == 200u16
@@ -788,7 +788,7 @@ test "prov_web API: /api/capabilities fail-closed and /api/check origin, rate-li
         // X-Forwarded-For MUST NOT bypass the 5/60s rate limit!
         let default_state = make_test_state()
         assert !default_state.trust_proxy_headers
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move default_state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move default_state) } {
             for idx in 0u64..5u64 {
                 let r = http.TestReq.post("/api/check")
                     .header("X-Client-Key", "spoofed-key-$idx")
@@ -849,7 +849,7 @@ test "prov_web security: fail-closed trust store loading and HTML POST cross-sit
         assert custom_st.trust_snapshot.certificate_count > 0u32
 
         // 5. Cross-site Sec-Fetch-Site and mismatched Origin blocked (403) on ALL HTML POST routes
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move prod_st) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move prod_st) } {
             let routes: [str; 4] = ["/inspect", "/compare", "/scrub", "/url-check"]
             for path in routes {
                 let req_sfs = http.TestReq.post(path)
@@ -878,7 +878,7 @@ test "prov_web security: fail-closed trust store loading and HTML POST cross-sit
 test "prov_web Swiss Provenance Facts UI: tokens, pure-CSS theme toggle, sample thumbnails, 5-tab workbench, checklist, SVG histogram & container bar" {
     provide { std.sys.SystemFs, FixedTestClock(30_000_000_000u64) } {
         let state = make_test_state()
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             // 1. Stylesheet carries exact Provenance Facts light + dark tokens and pure-CSS :has() theme toggle
             let css_res = http.call(http.Method.Get, "/styles.css")
             assert css_res.status == 200u16
@@ -1001,7 +1001,7 @@ test "prov_web regression: HTTP 431 limits, Referrer-Policy, and Origin:null Sec
     provide { std.sys.SystemFs, FixedTestClock(70_000_000_000u64) } {
         let state = make_test_state()
         state.allowed_origins = ["http://127.0.0.1:8080"]
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let ok_req = http.TestReq.post("/url-check")
                 .host("127.0.0.1:8080")
                 .header("Origin", "null")
@@ -1134,7 +1134,7 @@ test "prov_web quota persistence: PROV_QUOTA_STATE_PATH write/reload, UTC rollov
 test "prov_web GET /sample-asset: allowlisted thumbnails served with nosniff + private cache, path traversal blocked" {
     provide { std.sys.SystemFs, FixedTestClock(31_000_000_000u64) } {
         let state = make_test_state()
-        provide { prov_avif.AvifSys, prov_openssl.OpenSslSys, prov_onnx.OnnxSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
+        provide { prov_avif.AvifSys, http.Client.Stub(http.ClientStubConfig.empty()), ProvWebApp(move state) } {
             let expected: [(str, str); 4] = [
                 ("signed-photo.jpg", "image/jpeg")
                 ("ai-metadata.webp", "image/webp")

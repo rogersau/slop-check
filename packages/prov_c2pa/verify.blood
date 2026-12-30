@@ -774,6 +774,79 @@ priv fn parse_pem_certificates(pem: [u8]) -> Vec<OwnedCert> {
     out
 }
 
+/// Public summary of a parsed X.509 certificate in a PEM trust bundle (pure, in-memory).
+@derive(std.Json, Eq, Show)
+pub struct PemCertInfo {
+    pub subject_cn: Option<str> = .None
+    pub subject_o: Option<str> = .None
+    pub issuer_cn: Option<str> = .None
+    pub issuer_o: Option<str> = .None
+    pub not_before_epoch: i64 = 0i64
+    pub not_after_epoch: i64 = 0i64
+    pub is_ca: bool = false
+}
+
+/// Result of inspecting all PEM certificate blocks in a trust bundle (pure, in-memory).
+@derive(std.Json, Eq, Show)
+pub struct PemBundleInspection {
+    pub block_count: u32 = 0u32
+    pub parse_errors: u32 = 0u32
+    pub certificates: Vec<PemCertInfo> = []
+}
+
+/// Inspects every `BEGIN CERTIFICATE`..`END CERTIFICATE` block in `pem` using the
+/// pure-Blood C2PA X.509 parser (zero Fs/Net I/O), recording parse errors honestly.
+pub fn inspect_pem_trust_bundle(pem: [u8]) -> PemBundleInspection {
+    let certs: Vec<PemCertInfo> = []
+    let block_count = 0u32
+    let parse_errors = 0u32
+    let begin_marker = b"-----BEGIN CERTIFICATE-----"
+    let end_marker = b"-----END CERTIFICATE-----"
+    let pos: u64 = 0u64
+    while pos < pem.len() && block_count.to_u64() < MAX_PEM_ANCHORS {
+        let start_opt = find_bytes_from(pem, begin_marker, pos)
+        let .Some(bstart) = start_opt else { break }
+        let body_start = bstart + begin_marker.len()
+        let end_opt = find_bytes_from(pem, end_marker, body_start)
+        let .Some(bend) = end_opt else {
+            parse_errors = parse_errors + 1u32
+            break
+        }
+        block_count = block_count + 1u32
+        let b64 = strip_ascii_ws(pem[body_start..bend])
+        let der_opt: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(b64, .Standard)?) } catch {
+            std.Malformed { at: _ } => .None
+        }
+        match der_opt {
+            .Some(der) => match parse_c2pa_x509(der) {
+                .Some(parsed) => {
+                    certs.push(PemCertInfo {
+                        subject_cn: parsed.subject_cn
+                        subject_o: parsed.subject_o
+                        issuer_cn: parsed.issuer_cn
+                        issuer_o: parsed.issuer_o
+                        not_before_epoch: parsed.not_before
+                        not_after_epoch: parsed.not_after
+                        is_ca: parsed.is_ca
+                    })
+                }
+                .None => {
+                    parse_errors = parse_errors + 1u32
+                }
+            }
+            .None => {
+                parse_errors = parse_errors + 1u32
+            }
+        }
+        pos = bend + end_marker.len()
+    }
+    PemBundleInspection {
+        block_count
+        parse_errors
+        certificates: move certs
+    }
+}
+
 /// Counts parseable X.509 certificates in a PEM trust bundle (pure, in-memory).
 pub fn parse_pem_certificate_count(trust_pem_bytes: [u8]) -> u32 {
     parse_pem_certificates(trust_pem_bytes).len().to_u32()

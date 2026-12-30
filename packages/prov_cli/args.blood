@@ -132,6 +132,14 @@ pub struct DoctorArgs {
 }
 
 @derive(Eq, Show)
+pub struct CheckTrustListArgs {
+    pub json: bool = false
+    pub check_upstream: bool = false
+    pub pem: Option<str> = .None
+    pub out_path: Option<str> = .None
+}
+
+@derive(Eq, Show)
 pub struct ServeArgs {
     pub host: str = "127.0.0.1"
     pub port: u16 = 8080u16
@@ -153,6 +161,7 @@ pub enum CliCommand {
     Bench(BenchArgs)
     Tui(TuiArgs)
     Doctor(DoctorArgs)
+    CheckTrustList(CheckTrustListArgs)
     Serve(ServeArgs)
 }
 
@@ -176,6 +185,7 @@ Usage:
   image-provenance bench [--runs N] [--mode parity|c2pa|deep] [--trust-pem <path>] [--json] [files...]
   image-provenance tui <file> [--trust-pem <path>] [--weights <path>]
   image-provenance doctor [--json] [--trust-pem <path>] [--weights <path>]
+  image-provenance check-trust-list [--pem <path>] [--json] [--out <path>] [--check-upstream]
   image-provenance serve [--host 127.0.0.1] [--port 8080] [--trust-pem <path>] [--examples-dir <path>]
   image-provenance --help | -h
   image-provenance --version | -V
@@ -794,6 +804,46 @@ priv fn parse_doctor_args(args: [str]) -> Result<CliCommand, str> {
     }))
 }
 
+priv fn parse_check_trust_list_args(args: [str]) -> Result<CliCommand, str> {
+    let json = false
+    let check_upstream = false
+    let pem: Option<str> = .None
+    let out_path: Option<str> = .None
+
+    let i = 1u64
+    while i < args.len() {
+        let raw = args[i]
+        let (flag, inline_val) = split_flag_eq(raw)
+        if flag == "--help" || flag == "-h" {
+            return .Ok(.Help)
+        } else if flag == "--json" {
+            if inline_val.is_some() { return .Err("$flag does not take a value") }
+            json = true
+        } else if flag == "--check-upstream" {
+            if inline_val.is_some() { return .Err("$flag does not take a value") }
+            check_upstream = true
+        } else if flag == "--pem" {
+            let v = take_flag_value(args, flag, inline_val, mut i)?
+            if v.trim().is_empty() { return .Err("--pem requires a non-empty path") }
+            pem = .Some(move v)
+        } else if flag == "--out" {
+            let v = take_flag_value(args, flag, inline_val, mut i)?
+            if v.trim().is_empty() { return .Err("--out requires a non-empty path") }
+            out_path = .Some(move v)
+        } else {
+            return .Err("unknown check-trust-list option '$raw'")
+        }
+        i = i + 1u64
+    }
+
+    .Ok(.CheckTrustList(CheckTrustListArgs {
+        json
+        check_upstream
+        pem: move pem
+        out_path: move out_path
+    }))
+}
+
 priv fn parse_serve_args(args: [str]) -> Result<CliCommand, str> {
     let host = "127.0.0.1"
     let port = 8080u16
@@ -880,6 +930,9 @@ pub fn parse_cli_args(args: [str]) -> Result<CliCommand, str> {
     }
     if cmd == "doctor" {
         return parse_doctor_args(args)
+    }
+    if cmd == "check-trust-list" {
+        return parse_check_trust_list_args(args)
     }
     if cmd == "serve" {
         return parse_serve_args(args)

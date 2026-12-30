@@ -119,12 +119,11 @@ pub struct HealthPayload {
     pub zero_js: bool = true
     pub remote_enabled: bool = false
     pub avif_decode: bool = false
-    pub openssl_available: bool = false
-    pub openssl_version: str = ""
+    pub c2pa_crypto_backend: str = "blood-pure-tls+p521"
+    pub c2pa_es512_supported: bool = true
     pub visual_models_staged: bool = false
     pub models_base_url: Option<str> = .None
-    pub ort_web_staged: bool = false
-    pub onnx_native_available: bool = false
+    pub slop_engine: str = "blood-pure-simd"
 }
 
 @derive(std.Json, Eq, Show)
@@ -776,7 +775,7 @@ pub fn handle_api_check(
     now_ns: u64,
     now_utc: str,
     now_epoch_ms: i64 = 0i64,
-) -> http.Response needs { http.Client, std.sys.Fs, prov_avif.AvifSys, prov_openssl.OpenSslSys } {
+) -> http.Response needs { http.Client, std.sys.Fs, prov_avif.AvifSys } {
     let any_rem = any_remote_provider_available(state.remote_env)
 
     // 1. Exact Origin and Sec-Fetch-Site enforcement before reading body bytes.
@@ -1071,7 +1070,7 @@ pub fn handle_api_fetch_url(
 }
 
 /// Handles `POST /api/visual-check` with multipart `image` + `mode` + optional `hotspots`.
-/// Runs native ONNX Runtime only when staged; otherwise returns honest 503 JSON.
+/// Runs pure-Blood SIMD SLOP v1 inference only when staged; otherwise returns honest 503 JSON.
 pub fn handle_api_visual_check(
     req: http.Request,
     state: WebState,
@@ -1080,7 +1079,6 @@ pub fn handle_api_visual_check(
 ) -> http.Response needs {
     std.sys.Fs,
     prov_avif.AvifSys,
-    prov_onnx.OnnxSys,
 } {
     if check_origin_and_fetch_site(req, state.allowed_origins.view_of()) is .Err(msg) {
         let body = VisualCheckResponse { ok: false, error: .Some(msg) }
