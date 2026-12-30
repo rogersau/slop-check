@@ -1062,7 +1062,540 @@ def run_folder_mode() -> None:
     print(json.dumps(info, indent=2), flush=True)
 
 
+# ---------------------------------------------------------------------------
+# Fast In-RAM Dual-Teacher Cache Mode (`SLOP_MODE=cached_distill`, T4 High-RAM)
+# ---------------------------------------------------------------------------
+def run_cached_distill_colab() -> None:
+    """
+    Two-phase training built specifically to get A100-class throughput on a
+    5-second-allocation Colab T4 High-RAM VM (51 GiB RAM):
+      Phase 1 (~6-8 min): Stream `SLOP_CACHE_SIZE` (default 16,000) balanced clean
+        images across all 53 HF streams + CartoonSet10k + `train_pack_v8`, score
+        every image ONCE with BOTH frozen super-teachers (`SigLIP2-SRM v7` +
+        `ViT-384 v10`) at 384px, store `(uint8 256px, y, is_hard_neg, teacher_lo)`
+        in ~3.2 GiB CPU RAM, then stop Parquet threads and evict both teachers.
+      Phase 2 (~18-20 min): Train `convnext_tiny.fb_in22k_ft_in1k` (MIT, 28M) for
+        `TOTAL_STEPS` (default 3,000) directly from RAM with fresh GPU Wild-Print,
+        Social, random flip, and 8x8 patch-aligned CutMix every step (~0.35s/step),
+        evaluate on `ValSuiteV3`, build Top-3 SWA soup, and export `SLOP` v1 Q8.
+    """
+    import pyarrow as pa
+    from train_colab_vit384_v3 import (
+        ValSuiteV3,
+        build_or_load_val_suite_v3,
+        ensure_cartoonset10k,
+        evaluate_suite,
+        fit_balanced_platt,
+    )
+    from train_colab_vit384_distill_v8 import grad_reverse, pairwise_relational_kd_loss
+    from train_colab_siglip2_srm_v7 import Siglip2SrmForensicDetector
+    from hillclimb_v5_common import (
+        ExactBalancedStreamingPoolV6,
+        GpuWildCameraPrintAugmenterV5,
+        discover_all_shards_v5,
+        load_local_train_pack,
+        pairwise_auc_margin_loss,
+        release_native_memory,
+    )
+
+    pa.set_cpu_count(2)
+    pa.set_io_thread_count(2)
+
+    cache_size = int(os.environ.get("SLOP_CACHE_SIZE", "16000"))
+    cache_size = (cache_size // 32) * 32
+    set_seed(SEED)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    assert device.type == "cuda", "CUDA GPU required."
+    gpu_name = torch.cuda.get_device_name(0)
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    use_bf16 = torch.cuda.get_device_capability(0)[0] >= 8 and torch.cuda.is_bf16_supported()
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    micro_batch, grad_accum = 32, 2
+    eff_batch = micro_batch * grad_accum
+
+    print(
+        f"[env:cached:{RUN_TAG}] GPU={gpu_name} ({vram_gb:.1f} GiB) bf16={use_bf16} "
+        f"backbone={BACKBONE_NAME} input={INPUT_SIZE} cache={cache_size} steps={TOTAL_STEPS}",
+        flush=True,
+    )
+
+    # ---- PHASE 1: Build ValSuiteV3 + In-RAM Dual-Teacher Cache ----
+    t0_all = time.time()
+    teachers: list[dict[str, Any]] = []
+    if TEACHER_SIG2_CKPT and os.path.exists(TEACHER_SIG2_CKPT):
+        t_m = Siglip2SrmForensicDetector(
+            backbone_name="vit_base_patch16_siglip_384.v2_webli",
+            drop_path_rate=0.0,
+        ).to(device)
+        t_m.load_state_dict(torch.load(TEACHER_SIG2_CKPT, map_location=device, weights_only=True), strict=True)
+        t_m.eval()
+        for p in t_m.parameters():
+            p.requires_grad_(False)
+        teachers.append(
+            {
+                "name": "siglip2_srm_v7",
+                "model": t_m,
+                "slope": TEACHER_SIG2_PLATT[0],
+                "intercept": TEACHER_SIG2_PLATT[1],
+                "weight": TEACHER_WEIGHTS[0],
+            }
+        )
+    if TEACHER_VIT10_CKPT and os.path.exists(TEACHER_VIT10_CKPT):
+        t_v = timm.create_model("vit_small_patch16_384", pretrained=False, num_classes=1).to(device)
+        t_v.load_state_dict(torch.load(TEACHER_VIT10_CKPT, map_location=device, weights_only=True), strict=True)
+        t_v.eval()
+        for p in t_v.parameters():
+            p.requires_grad_(False)
+        teachers.append(
+            {
+                "name": "vit384_v10",
+                "model": t_v,
+                "slope": TEACHER_VIT10_PLATT[0],
+                "intercept": TEACHER_VIT10_PLATT[1],
+                "weight": TEACHER_WEIGHTS[1] if len(TEACHER_WEIGHTS) > 1 else 0.45,
+            }
+        )
+    print(f"[phase1] Loaded {len(teachers)} teachers: {[(t['name'], t['weight']) for t in teachers]}", flush=True)
+
+    cartoon_all = ensure_cartoonset10k()
+    cartoon_train = cartoon_all[:-500] if len(cartoon_all) > 600 else []
+    cartoon_val = cartoon_all[-500:] if len(cartoon_all) > 600 else []
+    local_pack = load_local_train_pack(PACK_PATH)
+    shard_map = discover_all_shards_v5()
+
+    val_cache = OUT_DIR / "val_suite_v3_384.pt"
+    if not val_cache.exists() and Path("/content/val_suite_v3_384.pt").exists():
+        val_cache = Path("/content/val_suite_v3_384.pt")
+    if not val_cache.exists():
+        tmp_suite = build_or_load_val_suite_v3(shard_map, cartoon_val)
+        torch.save(tmp_suite.__dict__, val_cache)
+        del tmp_suite
+        gc.collect()
+        release_native_memory()
+
+    gpu_norm384 = GpuWildCameraPrintAugmenterV5(device, img_size=384, notch_prob=0.18)
+    pool = ExactBalancedStreamingPoolV6(
+        seed=SEED,
+        shard_map=shard_map,
+        cartoon_train_paths=cartoon_train,
+        local_pack=local_pack,
+        local_pack_dir=PACK_PATH,
+        img_size=384,
+        resize_short=440,
+    )
+    pool.start()
+    print(f"[phase1] Warming up 53 HF streams + train_pack_v8 (20s) to cache {cache_size} images...", flush=True)
+    time.sleep(20.0)
+
+    imgs_u8 = torch.empty((cache_size, 3, INPUT_SIZE, INPUT_SIZE), dtype=torch.uint8)
+    labels_f32 = torch.empty((cache_size,), dtype=torch.float32)
+    hard_neg_b = torch.empty((cache_size,), dtype=torch.bool)
+    teacher_lo_f32 = torch.zeros((cache_size,), dtype=torch.float32)
+    cache_rng = random.Random(SEED + 31415)
+
+    n_batches = cache_size // 32
+    t_p1 = time.time()
+    try:
+        with torch.no_grad():
+            for bi in range(n_batches):
+                _, c_cl, _, c_y, c_hn = pool.next_exact_balanced_batch(32, cache_rng, print_frac=0.0, social_frac=0.0)
+                x384_u8 = c_cl.to(device, non_blocking=True)
+                x384_norm = gpu_norm384.normalize(x384_u8)
+
+                if teachers:
+                    num = torch.zeros(32, device=device, dtype=torch.float32)
+                    den = 0.0
+                    with torch.amp.autocast("cuda", dtype=amp_dtype):
+                        for t in teachers:
+                            raw_l = t["model"](x384_norm).squeeze(-1).float()
+                            cal_l = (raw_l * t["slope"] + t["intercept"]).clamp(-7.5, 7.5)
+                            num = num + t["weight"] * cal_l
+                            den += t["weight"]
+                    t_lo = (num / max(1e-6, den)).cpu()
+                else:
+                    t_lo = torch.zeros(32, dtype=torch.float32)
+
+                # Store 50% sharp 1:1 native 256px crops (for Blood-SRM3 sensor texture)
+                # and 50% bicubic 384->256 full-frame views in uint8 CPU RAM!
+                if INPUT_SIZE < 384 and (bi % 2 == 0):
+                    y0 = cache_rng.randint(0, 384 - INPUT_SIZE)
+                    x0 = cache_rng.randint(0, 384 - INPUT_SIZE)
+                    x_small = x384_u8[:, :, y0 : y0 + INPUT_SIZE, x0 : x0 + INPUT_SIZE].contiguous().cpu()
+                elif INPUT_SIZE == 384:
+                    x_small = c_cl
+                else:
+                    x_f = F.interpolate(
+                        x384_u8.float(),
+                        size=(INPUT_SIZE, INPUT_SIZE),
+                        mode="bicubic",
+                        align_corners=False,
+                    ).clamp(0.0, 255.0).round().to(torch.uint8).cpu()
+                    x_small = x_f
+
+                s0 = bi * 32
+                imgs_u8[s0 : s0 + 32] = x_small
+                labels_f32[s0 : s0 + 32] = c_y
+                hard_neg_b[s0 : s0 + 32] = c_hn
+                teacher_lo_f32[s0 : s0 + 32] = t_lo
+                if (bi + 1) % 50 == 0 or bi == 0 or (bi + 1) == n_batches:
+                    dt = time.time() - t_p1
+                    rate = (bi + 1) * 32 / max(1e-3, dt)
+                    print(f"[phase1] cached {(bi + 1) * 32:5d}/{cache_size} ({rate:.1f} img/s, {dt:.0f}s)", flush=True)
+    finally:
+        pool.stop()
+
+    # Evict both teachers & 384 augmenter completely from VRAM!
+    has_teachers = len(teachers) > 0
+    for t in teachers:
+        del t["model"]
+    teachers.clear()
+    del gpu_norm384
+    gc.collect()
+    release_native_memory()
+    torch.cuda.empty_cache()
+
+    pos_indices = torch.nonzero(labels_f32 > 0.5, as_tuple=False).squeeze(-1).numpy()
+    neg_indices = torch.nonzero(labels_f32 <= 0.5, as_tuple=False).squeeze(-1).numpy()
+    print(
+        f"[phase1] DONE in {time.time() - t_p1:.0f}s! Cached {len(pos_indices)} AI + {len(neg_indices)} Real "
+        f"({imgs_u8.numel() / (1024**3):.2f} GiB RAM). Teachers evicted; starting fast Phase 2!",
+        flush=True,
+    )
+
+    # ---- PHASE 2: Fast In-RAM Training (zero HTTP/Parquet/teacher overhead!) ----
+    model = SlopConvNeXtDenseSRM(BACKBONE_NAME, drop_path_rate=0.20).to(device)
+    if INIT_CKPT and os.path.exists(INIT_CKPT):
+        print(f"[init] Warm-starting from {INIT_CKPT}...", flush=True)
+        model.load_state_dict(torch.load(INIT_CKPT, map_location=device, weights_only=True), strict=True)
+    anchor_params = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
+    ema_model = copy.deepcopy(model).eval()
+    for p in ema_model.parameters():
+        p.requires_grad_(False)
+
+    domain_disc = nn.Sequential(
+        nn.LayerNorm(model.feat_dim),
+        nn.Linear(model.feat_dim, 128),
+        nn.GELU(),
+        nn.Linear(128, 3),
+    ).to(device)
+    gpu_aug = GpuWildCameraPrintAugmenterV5(device, img_size=INPUT_SIZE, notch_prob=0.18)
+
+    def run_val_lazy(m_eval: SlopConvNeXtDenseSRM, return_raw: bool = False):
+        wrapper = EvalResizeAdapter(m_eval, INPUT_SIZE).to(device).eval()
+        torch.cuda.empty_cache()
+        s = ValSuiteV3(**torch.load(val_cache, map_location="cpu", weights_only=False, mmap=True))
+        res, raw = evaluate_suite(wrapper, s, device)
+        del s
+        gc.collect()
+        return (res, raw) if return_raw else res
+
+    param_groups = build_convnext_llrd_groups(model)
+    param_groups.append(
+        {"params": list(domain_disc.parameters()), "lr": HEAD_PEAK_LR, "lr_mult": HEAD_PEAK_LR / BB_PEAK_LR, "weight_decay": 0.0}
+    )
+    optimizer = torch.optim.AdamW(param_groups, lr=BB_PEAK_LR, betas=(0.9, 0.999))
+    scaler = torch.amp.GradScaler("cuda", enabled=(not use_bf16))
+
+    def lr_for_step(step: int) -> float:
+        if step < WARMUP_STEPS:
+            return BB_PEAK_LR * float(step + 1) / float(max(1, WARMUP_STEPS))
+        prog = float(step - WARMUP_STEPS) / float(max(1, TOTAL_STEPS - WARMUP_STEPS))
+        min_lr = BB_PEAK_LR * MIN_LR_RATIO
+        return min_lr + 0.5 * (BB_PEAK_LR - min_lr) * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+    np_rng = np.random.default_rng(SEED + 2026)
+    train_rng = random.Random(SEED + 7777)
+    grid_size = INPUT_SIZE // 32
+    student_slope, student_intercept = 1.0, 0.0
+    best_comp, best_step = -1.0, 0
+    best_metrics: dict[str, Any] = {}
+    saved_ckpts: list[tuple[int, float, Path]] = []
+    history: list[dict[str, Any]] = []
+    sam_start_step = int(TOTAL_STEPS * SAM_START_FRAC)
+    t_p2 = time.time()
+    r_bce = r_auc = r_dense = r_dist = r_cons = 0.0
+    r_n = 0
+
+    for step in range(1, TOTAL_STEPS + 1):
+        lr = lr_for_step(step - 1)
+        for pg in optimizer.param_groups:
+            pg["lr"] = lr * float(pg.get("lr_mult", 1.0))
+
+        use_sam = (SAM_RHO > 0.0) and (step >= sam_start_step)
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+        s_bce = s_auc = s_dense = s_dist = s_cons = 0.0
+
+        fetched_mbs = []
+        for _ in range(grad_accum):
+            p_sel = np_rng.choice(pos_indices, size=micro_batch // 2, replace=False)
+            n_sel = np_rng.choice(neg_indices, size=micro_batch // 2, replace=False)
+            idx = np.concatenate([p_sel, n_sel])
+            np_rng.shuffle(idx)
+            idx_t = torch.from_numpy(idx)
+
+            xb_clean_u8 = imgs_u8[idx_t].to(device, non_blocking=True)
+            # Random horizontal flip per image
+            flip_mask = torch.rand(micro_batch, device=device) < 0.5
+            if flip_mask.any():
+                xb_clean_u8 = torch.where(
+                    flip_mask.view(-1, 1, 1, 1),
+                    torch.flip(xb_clean_u8, dims=[3]),
+                    xb_clean_u8,
+                )
+
+            yb = labels_f32[idx_t].to(device, non_blocking=True)
+            is_hard_neg = hard_neg_b[idx_t].to(device, non_blocking=True)
+            t_log_odds = teacher_lo_f32[idx_t].to(device, non_blocking=True) if has_teachers else None
+
+            # Fresh GPU domain mode per image: 0=clean, 1=social, 2=wild camera-print
+            u_m = torch.rand(micro_batch, device=device)
+            mb = torch.where(
+                u_m < PRINT_FRAC,
+                torch.full((micro_batch,), 2, device=device, dtype=torch.long),
+                torch.where(
+                    u_m < (PRINT_FRAC + SOCIAL_FRAC),
+                    torch.full((micro_batch,), 1, device=device, dtype=torch.long),
+                    torch.zeros((micro_batch,), device=device, dtype=torch.long),
+                ),
+            )
+            xb = gpu_aug(xb_clean_u8, mb)
+            is_print = mb == 2
+            xb_mix, yb_soft, cm_mask, dense_y = apply_patch_aligned_cutmix_grid(
+                xb, yb, is_print, grid_size, train_rng, prob=CUTMIX_PROB
+            )
+            fetched_mbs.append((xb_mix, xb_clean_u8, mb, is_print, yb, yb_soft, cm_mask, dense_y, is_hard_neg, t_log_odds))
+
+        def compute_and_backward(record_stats: bool) -> None:
+            nonlocal s_bce, s_auc, s_dense, s_dist, s_cons
+            for xb_m, xb_clean_u8, mb, is_print, yb_hard, yb_soft, cm_mask, dense_y, is_hard_neg, t_log_odds in fetched_mbs:
+                with torch.amp.autocast("cuda", dtype=amp_dtype):
+                    logits, feats, d_logits = model.forward_all(xb_m)
+
+                    bce_ex = F.binary_cross_entropy_with_logits(logits, yb_soft, reduction="none")
+                    if FOCAL_GAMMA > 0.0:
+                        pt = torch.exp(-bce_ex)
+                        bce_ex = ((1.0 - pt).clamp_(0.0, 1.0) ** FOCAL_GAMMA) * bce_ex
+                    sw = torch.where(is_print, torch.tensor(PRINT_BCE_WEIGHT, device=device), torch.tensor(1.0, device=device))
+                    sw = torch.where(is_hard_neg & (~cm_mask), sw * HARD_NEG_WEIGHT, sw)
+                    bce = (bce_ex * sw).mean()
+
+                    pure_dig = (~is_print) & (~cm_mask)
+                    auc_loss = torch.zeros((), device=device, dtype=torch.float32)
+                    if AUC_LOSS_WEIGHT > 0.0:
+                        l_dig = pairwise_auc_margin_loss(logits[pure_dig], yb_hard[pure_dig], margin=AUC_MARGIN, topk_frac=0.35)
+                        l_pr = pairwise_auc_margin_loss(logits[is_print], yb_hard[is_print], margin=AUC_MARGIN, topk_frac=0.35)
+                        auc_loss = AUC_LOSS_WEIGHT * (0.45 * l_dig + 0.55 * l_pr)
+
+                    dense_loss = torch.zeros((), device=device, dtype=torch.float32)
+                    if DENSE_LOSS_WEIGHT > 0.0:
+                        d_bce = F.binary_cross_entropy_with_logits(d_logits.float(), dense_y.float(), reduction="none")
+                        dw = torch.where(cm_mask, torch.tensor(2.5, device=device), torch.tensor(1.0, device=device)).view(-1, 1, 1)
+                        dense_loss = DENSE_LOSS_WEIGHT * (d_bce * dw).mean()
+
+                    dist_loss = torch.zeros((), device=device, dtype=torch.float32)
+                    if t_log_odds is not None:
+                        valid_kd = ~cm_mask
+                        if DISTILL_WEIGHT > 0.0 and valid_kd.any():
+                            t_lo_v = t_log_odds[valid_kd]
+                            y_v = yb_hard[valid_kd]
+                            l_v = logits[valid_kd].float()
+                            t_prob = torch.sigmoid(t_lo_v / DISTILL_TEMP)
+                            agree = (((y_v > 0.5) & (t_lo_v > -0.25)) | ((y_v < 0.5) & (t_lo_v < 0.25))).float()
+                            s_cal = (l_v * student_slope + student_intercept) / DISTILL_TEMP
+                            kl_ex = F.binary_cross_entropy_with_logits(s_cal, t_prob, reduction="none") * (DISTILL_TEMP * DISTILL_TEMP)
+                            dist_loss = dist_loss + DISTILL_WEIGHT * ((kl_ex * agree).sum() / agree.sum().clamp_min(1.0))
+                        if REL_KD_WEIGHT > 0.0:
+                            r_dig = pairwise_relational_kd_loss(logits[pure_dig], t_log_odds[pure_dig], yb_hard[pure_dig], s_slope=student_slope)
+                            r_pr = pairwise_relational_kd_loss(logits[is_print], t_log_odds[is_print], yb_hard[is_print], s_slope=student_slope)
+                            dist_loss = dist_loss + REL_KD_WEIGHT * (0.45 * r_dig + 0.55 * r_pr)
+
+                    feat_loss = torch.zeros((), device=device, dtype=torch.float32)
+                    cons_loss = torch.zeros((), device=device, dtype=torch.float32)
+                    deg_idx = torch.nonzero((mb >= 1) & (~cm_mask), as_tuple=False).squeeze(-1)
+                    if deg_idx.numel() > 0 and step > WARMUP_STEPS:
+                        with torch.no_grad():
+                            xc_norm = gpu_aug.normalize(xb_clean_u8[deg_idx])
+                            c_logits, c_feats, _ = ema_model.forward_all(xc_norm)
+                            c_logits = c_logits.float()
+                            c_feats_n = F.normalize(c_feats.float(), dim=-1)
+                        r_feats_n = F.normalize(feats[deg_idx].float(), dim=-1)
+                        mode_w = torch.where(mb[deg_idx] == 2, torch.tensor(1.0, device=device), torch.tensor(0.65, device=device))
+                        feat_loss = FEAT_ALIGN_WEIGHT * (((1.0 - torch.sum(r_feats_n * c_feats_n, dim=-1)) * mode_w).sum() / mode_w.sum().clamp_min(1.0))
+                        y_deg = yb_hard[deg_idx]
+                        cm = (((y_deg > 0.5) & (c_logits > 1.5)) | ((y_deg < 0.5) & (c_logits < -1.5))).float() * mode_w
+                        cons_loss = LOGIT_CONS_WEIGHT * (
+                            (F.smooth_l1_loss(logits[deg_idx].float(), c_logits.clamp(-8.0, 8.0), beta=1.0, reduction="none") * cm).sum()
+                            / cm.sum().clamp_min(1.0)
+                        )
+
+                    grl_loss = torch.zeros((), device=device, dtype=torch.float32)
+                    if GRL_DOMAIN_WEIGHT > 0.0:
+                        grl_idx = torch.nonzero(~cm_mask, as_tuple=False).squeeze(-1)
+                        if grl_idx.numel() > 0:
+                            dom_logits = domain_disc(grad_reverse(feats[grl_idx].float(), 1.0))
+                            grl_loss = GRL_DOMAIN_WEIGHT * F.cross_entropy(dom_logits, mb[grl_idx].long())
+
+                    l2sp = torch.zeros((), device=device, dtype=torch.float32)
+                    if L2SP_LAMBDA > 0.0:
+                        for name, p in model.named_parameters():
+                            if p.requires_grad and p.ndim > 1:
+                                l2sp = l2sp + torch.sum((p.float() - anchor_params[name].float()) ** 2)
+                        l2sp = 0.5 * L2SP_LAMBDA * l2sp
+
+                    loss = (bce + auc_loss + dense_loss + dist_loss + feat_loss + cons_loss + grl_loss + l2sp) / float(grad_accum)
+
+                if scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                else:
+                    loss.backward()
+
+                if record_stats:
+                    s_bce += float(bce.item()) / float(grad_accum)
+                    s_auc += float(auc_loss.item()) / float(grad_accum)
+                    s_dense += float(dense_loss.item()) / float(grad_accum)
+                    s_dist += float(dist_loss.item()) / float(grad_accum)
+                    s_cons += float((feat_loss + cons_loss).item()) / float(grad_accum)
+
+        compute_and_backward(record_stats=True)
+        if use_sam:
+            grad_scale = float(scaler.get_scale()) if scaler.is_enabled() else 1.0
+            sq_sum = torch.zeros((), device=device, dtype=torch.float32)
+            for p in model.parameters():
+                if p.requires_grad and p.grad is not None:
+                    g_unscaled = p.grad.float() / max(1e-12, grad_scale)
+                    sq_sum = sq_sum + torch.sum(g_unscaled * g_unscaled)
+            gnorm = torch.sqrt(sq_sum)
+            if torch.isfinite(gnorm) and gnorm > 1e-12:
+                scale_sam = SAM_RHO / (float(gnorm.item()) + 1e-12)
+                saved_eps = []
+                with torch.no_grad():
+                    for p in model.parameters():
+                        if p.requires_grad and p.grad is not None:
+                            e_w = (p.grad.float() / max(1e-12, grad_scale)).to(p.dtype) * scale_sam
+                            p.add_(e_w)
+                            saved_eps.append((p, e_w))
+                optimizer.zero_grad(set_to_none=True)
+                compute_and_backward(record_stats=False)
+                with torch.no_grad():
+                    for p, e_w in saved_eps:
+                        p.sub_(e_w)
+
+        if scaler.is_enabled():
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            optimizer.step()
+
+        decay = min(EMA_DECAY, (1.0 + step) / (10.0 + step))
+        with torch.no_grad():
+            for p_ema, p in zip(ema_model.parameters(), model.parameters()):
+                p_ema.mul_(decay).add_(p, alpha=1.0 - decay)
+
+        r_bce += s_bce
+        r_auc += s_auc
+        r_dense += s_dense
+        r_dist += s_dist
+        r_cons += s_cons
+        r_n += 1
+
+        if step % 100 == 0 or step == 1:
+            el = time.time() - t_p2
+            print(
+                f"[p2 step {step:4d}/{TOTAL_STEPS}] lr={lr:.2e} bce={r_bce/r_n:.3f} auc={r_auc/r_n:.3f} "
+                f"dense={r_dense/r_n:.3f} dist={r_dist/r_n:.3f} cons={r_cons/r_n:.3f} ({el:.0f}s)",
+                flush=True,
+            )
+            r_bce = r_auc = r_dense = r_dist = r_cons = 0.0
+            r_n = 0
+
+        if step % EVAL_EVERY == 0 or step == TOTAL_STEPS:
+            m_val, raw_val = run_val_lazy(ema_model, return_raw=True)
+            pl_s, pl_b = fit_balanced_platt(raw_val["dig_l"], raw_val["dig_y"])
+            student_slope, student_intercept = float(pl_s), float(pl_b)
+            m_val["platt_s"] = round(student_slope, 6)
+            m_val["platt_b"] = round(student_intercept, 6)
+            del raw_val
+            print(f"[val step={step:4d}] {json.dumps(m_val)}", flush=True)
+            history.append({"step": step, "val": m_val})
+            ckpt_p = OUT_DIR / f"ema_{RUN_TAG}_step{step}.pt"
+            torch.save(ema_model.state_dict(), ckpt_p)
+            saved_ckpts.append((step, float(m_val["composite"]), ckpt_p))
+            if float(m_val["composite"]) > best_comp:
+                best_comp = float(m_val["composite"])
+                best_step = step
+                best_metrics = dict(m_val)
+                torch.save(ema_model.state_dict(), OUT_DIR / f"best_ema_{RUN_TAG}.pt")
+
+    # Top-3 SWA Model Soup vs best single checkpoint
+    saved_ckpts.sort(key=lambda x: x[1], reverse=True)
+    top_k = saved_ckpts[: min(3, len(saved_ckpts))]
+    best_sd = torch.load(OUT_DIR / f"best_ema_{RUN_TAG}.pt", map_location="cpu", weights_only=True)
+    winner_name = f"step{best_step}"
+    winner_sd = best_sd
+    winner_val = best_metrics
+
+    if len(top_k) >= 2:
+        soup_sd: dict[str, torch.Tensor] = {}
+        for _, _, p in top_k:
+            sd = torch.load(p, map_location="cpu", weights_only=True)
+            for k, v in sd.items():
+                soup_sd[k] = v.float() if k not in soup_sd else soup_sd[k] + v.float()
+        for k in soup_sd:
+            soup_sd[k] = soup_sd[k] / float(len(top_k))
+        ema_model.load_state_dict(soup_sd, strict=True)
+        soup_val, soup_raw = run_val_lazy(ema_model, return_raw=True)
+        sp_s, sp_b = fit_balanced_platt(soup_raw["dig_l"], soup_raw["dig_y"])
+        soup_val["platt_s"] = round(float(sp_s), 6)
+        soup_val["platt_b"] = round(float(sp_b), 6)
+        del soup_raw
+        print(f"[val TOP-{len(top_k)} SWA] {json.dumps(soup_val)}", flush=True)
+        history.append({"step": "top3_swa", "val": soup_val})
+        if float(soup_val["composite"]) >= best_comp:
+            winner_name = f"top{len(top_k)}_swa"
+            winner_sd = soup_sd
+            winner_val = soup_val
+            torch.save(soup_sd, OUT_DIR / f"winner_ema_{RUN_TAG}.pt")
+
+    ema_model.load_state_dict(winner_sd, strict=True)
+    slop_path = OUT_DIR / f"{MODEL_ID}.slop"
+    export_info = export_convnext_dense_to_slop(
+        ema_model,
+        slop_path,
+        input_size=INPUT_SIZE,
+        calib_slope=float(winner_val["platt_s"]),
+        calib_intercept=float(winner_val["platt_b"]),
+        model_id=MODEL_ID,
+        model_label=MODEL_LABEL,
+    )
+    summary = {
+        "mode": "cached_distill",
+        "run_tag": RUN_TAG,
+        "backbone": BACKBONE_NAME,
+        "license": "MIT" if "fb_in22k" in BACKBONE_NAME else "Apache-2.0",
+        "gpu": gpu_name,
+        "cache_size": cache_size,
+        "total_steps": TOTAL_STEPS,
+        "duration_seconds": round(time.time() - t0_all, 1),
+        "winner": winner_name,
+        "winner_val": winner_val,
+        "history": history,
+        "slop_export": export_info,
+    }
+    (OUT_DIR / f"{MODEL_ID}.summary.json").write_text(json.dumps(summary, indent=2))
+    print("\n=== SLOP v1 CACHED-DISTILL EXPORT COMPLETE ===", flush=True)
+    print(json.dumps(summary, indent=2), flush=True)
+
+
 def main() -> None:
+    if MODE == "cached_distill":
+        run_cached_distill_colab()
+        return
     use_hillclimb = MODE == "hillclimb"
     if MODE == "auto":
         try:
