@@ -584,7 +584,10 @@ def run_hillclimb_colab() -> None:
     # Load frozen Phase-2 Super-Teachers (`SigLIP2-SRM v7` + `ViT-384 v10`)
     teachers: list[dict[str, Any]] = []
     if TEACHER_SIG2_CKPT and os.path.exists(TEACHER_SIG2_CKPT):
-        t_m = Siglip2SrmForensicDetector(drop_path_rate=0.0).to(device)
+        t_m = Siglip2SrmForensicDetector(
+            backbone_name="vit_base_patch16_siglip_384.v2_webli",
+            drop_path_rate=0.0,
+        ).to(device)
         t_m.load_state_dict(torch.load(TEACHER_SIG2_CKPT, map_location=device, weights_only=True), strict=True)
         t_m.eval()
         for p in t_m.parameters():
@@ -599,7 +602,7 @@ def run_hillclimb_colab() -> None:
             }
         )
     if TEACHER_VIT10_CKPT and os.path.exists(TEACHER_VIT10_CKPT):
-        t_v = load_base_model(device)
+        t_v = timm.create_model("vit_small_patch16_384", pretrained=False, num_classes=1).to(device)
         t_v.load_state_dict(torch.load(TEACHER_VIT10_CKPT, map_location=device, weights_only=True), strict=True)
         t_v.eval()
         for p in t_v.parameters():
