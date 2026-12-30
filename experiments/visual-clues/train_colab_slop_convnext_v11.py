@@ -636,9 +636,17 @@ def run_hillclimb_colab() -> None:
                 den += t["weight"]
         return num / max(1e-6, den)
 
-    def to_student_res(x384: torch.Tensor) -> torch.Tensor:
+    def to_student_res(x384: torch.Tensor, rng_opt: random.Random | None = None) -> torch.Tensor:
         if x384.shape[-1] == INPUT_SIZE and x384.shape[-2] == INPUT_SIZE:
             return x384
+        # During training, mix 50% native 1:1 sharp crops (preserving high-freq SRM-3 sensor noise)
+        # with 50% full-frame bicubic resize so small crisp photos don't trigger OOD SRM-3 spikes.
+        if rng_opt is not None and x384.shape[-1] > INPUT_SIZE and x384.shape[-2] > INPUT_SIZE and rng_opt.random() < 0.5:
+            max_y = x384.shape[-2] - INPUT_SIZE
+            max_x = x384.shape[-1] - INPUT_SIZE
+            y0 = rng_opt.randint(0, max_y)
+            x0 = rng_opt.randint(0, max_x)
+            return x384[:, :, y0 : y0 + INPUT_SIZE, x0 : x0 + INPUT_SIZE].contiguous()
         return F.interpolate(x384, size=(INPUT_SIZE, INPUT_SIZE), mode="bicubic", align_corners=False)
 
     gpu_aug = GpuWildCameraPrintAugmenterV5(device, img_size=384, notch_prob=0.18)
@@ -752,7 +760,7 @@ def run_hillclimb_colab() -> None:
                     t_in = torch.where((mb >= 1).view(-1, 1, 1, 1), xc384, xb384)
                     t_log_odds = predict_teachers(t_in)
 
-                xb_stu = to_student_res(xb384)
+                xb_stu = to_student_res(xb384, train_rng)
                 xb_mix, yb_soft, cm_mask, dense_y = apply_patch_aligned_cutmix_grid(
                     xb_stu, yb, is_print, grid_size, train_rng, prob=CUTMIX_PROB
                 )
