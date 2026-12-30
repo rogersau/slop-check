@@ -3081,6 +3081,8 @@ pub fn visual_slop_load_to_json(
     } else {
         prov_visual.parse_slop_model_verified(slop_model_bytes, expected_sha)?
     }
+    // Self-verify embedded `SLOP` v2 PROBE fixture (if present) before caching the handle.
+    prov_visual.verify_slop_probe(model)?
     let sha_raw = std.bytes.of_str(model.sha256)
     let handle = WasmBufSys.slop_store(slop_model_bytes, sha_raw.view_of())
     if handle == 0u32 {
@@ -3722,6 +3724,19 @@ pub fn prov_wasm_visual_score_json(
 ) -> Option<std.ffi.Ptr<u8>> {
     provide { WasmBufSys } {
         export_result_str(visual_score_to_json(input_json), mut out_len)
+    }
+}
+
+/// Returns the canonical pinned `.slop` visual model registry JSON (single source of truth).
+pub fn visual_registry_to_json() -> Result<str, str> {
+    let reg = prov_visual.canonical_slop_registry()
+    .Ok(std.json.encode(reg))
+}
+
+@export("prov_wasm_visual_registry_json")
+pub fn prov_wasm_visual_registry_json(mut out_len: u32) -> Option<std.ffi.Ptr<u8>> {
+    provide { WasmBufSys } {
+        export_result_str(visual_registry_to_json(), mut out_len)
     }
 }
 

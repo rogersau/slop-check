@@ -17,6 +17,52 @@ pub const DEFAULT_SLOP_MODEL_SHA256: str = "771df1725ab6bb3108377960b84adb6571a5
 /// Staged ConvNeXt-Dense+SRM single-pass model filename (canonical constant shared across web/assets).
 pub const SLOP_CONVNEXT_NANO_V11_FILENAME: str = "slop-check-convnext-nano256-v11-q8.slop"
 
+/// Canonical registry entry for a pinned pure-Blood `.slop` model artifact.
+/// Single source of truth shared across Blood CLI, Web server allowlist, and browser Wasm.
+@derive(std.Json, Show)
+pub struct SlopModelRegistryEntry {
+    pub id: str
+    pub label: str
+    pub file_name: str
+    pub role: str
+    pub arch_id: u32
+    pub input_size: u32
+    pub size_bytes: u64
+    pub sha256: str
+    pub license: str
+    pub single_pass_heatmap: bool
+}
+
+/// Returns the canonical list of pinned `.slop` visual models recognized by this build.
+pub fn canonical_slop_registry() -> Vec<SlopModelRegistryEntry> {
+    [
+        SlopModelRegistryEntry {
+            id: DEFAULT_SLOP_MODEL_ID
+            label: "Slop Check ViT-384 v10 (Pure-Blood Q8 · SLOP v1)"
+            file_name: DEFAULT_SLOP_MODEL_FILENAME
+            role: "visual.primary"
+            arch_id: SLOP_ARCH_VIT_CLS
+            input_size: 384u32
+            size_bytes: DEFAULT_SLOP_MODEL_SIZE_BYTES
+            sha256: DEFAULT_SLOP_MODEL_SHA256
+            license: "CC-BY-NC-4.0"
+            single_pass_heatmap: false
+        }
+        SlopModelRegistryEntry {
+            id: "slop-check-convnext-nano256-v11-q8"
+            label: "Slop Check ConvNeXt-Dense+SRM 256 v11 (Apache-2.0 · Q8)"
+            file_name: SLOP_CONVNEXT_NANO_V11_FILENAME
+            role: "visual.fast_dense"
+            arch_id: SLOP_ARCH_CONVNEXT_DENSE
+            input_size: 256u32
+            size_bytes: 19_069_256u64
+            sha256: "1849f3590b77de94a84674a66a8f10772a571c0a3a826f6c533c2016c5e51cb0"
+            license: "Apache-2.0"
+            single_pass_heatmap: true
+        }
+    ]
+}
+
 @derive(Copy)
 pub struct SlopRunOptions {
     pub scan_mode: VisualScanMode
@@ -46,6 +92,7 @@ pub struct SlopHotspotResult {
 pub struct SlopVisualClueResult {
     pub model_id: str
     pub model_label: str
+    pub model_license: str
     pub model_sha256: str
     pub arch_id: u32
     pub scan_mode: VisualScanMode
@@ -234,12 +281,77 @@ priv fn build_dense_grid_hotspot(
     })
 }
 
-/// Runs end-to-end pure-Blood visual AI screening on `img` using `model`.
-/// If `use_multicrop` is false, runs a single global forward pass (fast mode);
-/// if true, runs native detail patches / printed-poster multi-view crops.
-/// If `want_hotspots` is true:
-///   - `SLOP_ARCH_CONVNEXT_DENSE` uses its zero-extra-cost single-pass spatial head!
-///   - `SLOP_ARCH_VIT_CLS` evaluates the 3x3 overlapping hotspot grid.
+priv fn active_regime_calibration(
+    model: view SlopModel,
+    scan_mode: VisualScanMode,
+) -> (f64, f64, VisualThresholds) {
+    let hdr = model.header
+    match model.meta_v2 {
+        .Some(meta) => {
+            match scan_mode {
+                .PrintedPoster => {
+                    if meta.calib_poster is .Some(cp) && cp.validated {
+                        return (
+                            cp.slope,
+                            cp.intercept,
+                            VisualThresholds {
+                                no_strong_max: cp.no_strong_max
+                                moderate_min: cp.moderate_min
+                                strong_min: cp.strong_min
+                            },
+                        )
+                    }
+                    if meta.calib_digital is .Some(cd) {
+                        return (cd.slope, cd.intercept, hdr.poster_thresholds)
+                    }
+                    (hdr.calib_slope, hdr.calib_intercept, hdr.poster_thresholds)
+                }
+                .Standard => {
+                    if meta.calib_digital is .Some(cd) {
+                        return (
+                            cd.slope,
+                            cd.intercept,
+                            VisualThresholds {
+                                no_strong_max: cd.no_strong_max
+                                moderate_min: cd.moderate_min
+                                strong_min: cd.strong_min
+                            },
+                        )
+                    }
+                    (hdr.calib_slope, hdr.calib_intercept, hdr.standard_thresholds)
+                }
+            }
+        }
+        .None => {
+            let thr = match scan_mode {
+                .Standard => hdr.standard_thresholds
+                .PrintedPoster => hdr.poster_thresholds
+            }
+            (hdr.calib_slope, hdr.calib_intercept, thr)
+        }
+    }
+}
+
+priv fn preprocess_for_slop_model_with_meta(
+    img: view image.Image,
+    model: view SlopModel,
+) -> Result<Vec<f32>, str> {
+    match model.meta_v2 {
+        .Some(meta) => preprocess_image_for_slop(img, model.header.input_size, meta.preprocess)
+        .None => preprocess_for_slop_model(img, model.header.input_size)
+    }
+}
+
+priv fn calibrate_output_for_regime(raw_logit: f64, slope: f64, intercept: f64) -> Result<f64, str> {
+    if !std.f64.is_finite(raw_logit) {
+        return .Err("SLOP inference produced a non-finite logit.")
+    }
+    sigmoid(slope * raw_logit + intercept)
+}
+
+/// Runs end-to-end pure-Blood visual AI screening on `img` using `model` (`SLOP` v1 or v2).
+/// Automatically honors embedded `SLOP` v2 preprocessing, per-regime calibration,
+/// license, benchmark card, and limitations when present.
 pub fn run_slop_visual_clue(
     model: view SlopModel,
     img: view image.Image,
@@ -249,16 +361,16 @@ pub fn run_slop_visual_clue(
     let use_multicrop = opts.use_multicrop
     let want_hotspots = opts.want_hotspots
     let hdr = model.header
+    let (calib_slope, calib_intercept, thresholds) = active_regime_calibration(model, scan_mode)
     let spec = spec_from_slop_header(hdr)
-    let thresholds = match scan_mode {
-        .Standard => hdr.standard_thresholds
-        .PrintedPoster => hdr.poster_thresholds
-    }
+    spec.slope = calib_slope
+    spec.intercept = calib_intercept
 
-    let nchw = preprocess_for_slop_model(img, hdr.input_size)?
+    let nchw = preprocess_for_slop_model_with_meta(img, model)?
     let global_out = run_slop_inference(model, nchw.view_of())?
+    let global_cal = calibrate_output_for_regime(global_out.raw_logit, calib_slope, calib_intercept)?
 
-    let final_score = global_out.calibrated_score
+    let final_score = global_cal
     let final_logit: Option<f64> = .Some(global_out.raw_logit)
     let multi_crop_opt: Option<VisualMultiCropSummary> = .None
     let poster_opt: Option<PosterMultiViewResult> = .None
@@ -275,10 +387,11 @@ pub fn run_slop_visual_clue(
                     let samples: Vec<MultiViewScoreSample> = Vec.with_capacity(patches.len())
                     for p in patches {
                         let sub_img = slice_rgba_exact(img, p.x.to_i64(), p.y.to_i64(), p.width, p.height)?
-                        let sub_nchw = preprocess_for_slop_model(sub_img, hdr.input_size)?
+                        let sub_nchw = preprocess_for_slop_model_with_meta(sub_img, model)?
                         let sub_out = run_slop_inference(model, sub_nchw.view_of())?
+                        let sub_cal = calibrate_output_for_regime(sub_out.raw_logit, calib_slope, calib_intercept)?
                         samples.push(MultiViewScoreSample {
-                            score: sub_out.calibrated_score
+                            score: sub_cal
                             raw_logit: .Some(sub_out.raw_logit)
                             rect: .Some(NormalizedCropRect {
                                 x: p.x.to_f64() / img.w.to_f64()
@@ -289,7 +402,7 @@ pub fn run_slop_visual_clue(
                         })
                     }
                     let global_sample = MultiViewScoreSample {
-                        score: global_out.calibrated_score
+                        score: global_cal
                         raw_logit: .Some(global_out.raw_logit)
                         rect: .None
                     }
@@ -307,19 +420,20 @@ pub fn run_slop_visual_clue(
             .PrintedPoster => {
                 let (cx, cy, cw, ch) = poster_center_box(img.w, img.h)
                 let c_img = slice_rgba_exact(img, cx.to_i64(), cy.to_i64(), cw, ch)?
-                let c_nchw = preprocess_for_slop_model(c_img, hdr.input_size)?
+                let c_nchw = preprocess_for_slop_model_with_meta(c_img, model)?
                 let c_out = run_slop_inference(model, c_nchw.view_of())?
+                let c_cal = calibrate_output_for_regime(c_out.raw_logit, calib_slope, calib_intercept)?
                 let boxes = poster_tile_boxes(img.w, img.h)
                 let tile_scores: Vec<f64> = Vec.with_capacity(boxes.len())
                 for bx in boxes {
                     let t_img = slice_rgba_exact(img, bx.0.to_i64(), bx.1.to_i64(), bx.2, bx.3)?
-                    let t_nchw = preprocess_for_slop_model(t_img, hdr.input_size)?
+                    let t_nchw = preprocess_for_slop_model_with_meta(t_img, model)?
                     let t_out = run_slop_inference(model, t_nchw.view_of())?
-                    tile_scores.push(t_out.calibrated_score)
+                    tile_scores.push(calibrate_output_for_regime(t_out.raw_logit, calib_slope, calib_intercept)?)
                 }
                 let poster_res = combine_poster_multi_view_scores(
-                    global_out.calibrated_score,
-                    c_out.calibrated_score,
+                    global_cal,
+                    c_cal,
                     tile_scores.view_of(),
                 )?
                 final_score = poster_res.score
@@ -343,11 +457,12 @@ pub fn run_slop_visual_clue(
                         tile.width,
                         tile.height,
                     )?
-                    let sub_nchw = preprocess_for_slop_model(sub_img, hdr.input_size)?
+                    let sub_nchw = preprocess_for_slop_model_with_meta(sub_img, model)?
                     let sub_out = run_slop_inference(model, sub_nchw.view_of())?
+                    let sub_cal = calibrate_output_for_regime(sub_out.raw_logit, calib_slope, calib_intercept)?
                     scored_tiles.push(HotspotTileScore {
                         tile: tile.clone()
-                        score: sub_out.calibrated_score
+                        score: sub_cal
                         raw_logit: .Some(sub_out.raw_logit)
                     })
                 }
@@ -394,13 +509,44 @@ pub fn run_slop_visual_clue(
             raw_logit: final_logit
         }
     ]
-    let bench = benchmark_for_mode(scan_mode, .Standard)
-    let lims = limitations_for_mode(scan_mode, .Standard)
+    let model_license = match model.meta_v2 {
+        .Some(meta) => if !meta.license.is_empty() { meta.license.clone() } else { "CC-BY-NC-4.0" }
+        .None => if hdr.model_label.contains("Apache-2.0") {
+            "Apache-2.0"
+        } else if hdr.model_label.contains("MIT") {
+            "MIT"
+        } else {
+            "CC-BY-NC-4.0"
+        }
+    }
+    let bench = match model.meta_v2 {
+        .Some(meta) => match meta.benchmark {
+            .Some(bm) => VisualBenchmarkSummary {
+                corpus_size: bm.corpus_size
+                ai_recall: bm.ai_recall
+                non_ai_fpr: bm.non_ai_fpr
+                evaluated_at: bm.evaluated_at.clone()
+                roc_auc: bm.roc_auc
+                tpr_at_5_fpr: bm.tpr_at_5_fpr
+            }
+            .None => benchmark_for_mode(scan_mode, .Standard)
+        }
+        .None => benchmark_for_mode(scan_mode, .Standard)
+    }
+    let lims = match model.meta_v2 {
+        .Some(meta) => if !meta.limitations.is_empty() {
+            meta.limitations.clone()
+        } else {
+            limitations_for_mode(scan_mode, .Standard)
+        }
+        .None => limitations_for_mode(scan_mode, .Standard)
+    }
     let cavs = honesty_caveats(.Standard, scan_mode)
 
     .Ok(SlopVisualClueResult {
         model_id: hdr.model_id.clone()
         model_label: hdr.model_label.clone()
+        model_license: move model_license
         model_sha256: model.sha256.clone()
         arch_id: hdr.arch_id
         scan_mode

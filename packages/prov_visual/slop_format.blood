@@ -19,9 +19,11 @@ pub const SLOP_MAGIC_1: u8 = 0x4Cu8 // 'L'
 pub const SLOP_MAGIC_2: u8 = 0x4Fu8 // 'O'
 pub const SLOP_MAGIC_3: u8 = 0x50u8 // 'P'
 pub const SLOP_FORMAT_VERSION: u32 = 1u32
+pub const SLOP_FORMAT_VERSION_V2: u32 = 2u32
 pub const SLOP_HEADER_BYTES: u64 = 256u64
 pub const SLOP_TENSOR_DESC_BYTES: u64 = 64u64
 pub const SLOP_MAX_TENSORS: u32 = 1024u32
+pub const SLOP_MAX_V2_META_BYTES: u32 = 1_048_576u32
 
 pub const SLOP_ARCH_VIT_CLS: u32 = 1u32
 pub const SLOP_ARCH_CONVNEXT_DENSE: u32 = 2u32
@@ -29,9 +31,72 @@ pub const SLOP_ARCH_CONVNEXT_DENSE: u32 = 2u32
 pub const SLOP_FLAG_SRM_INPUT: u32 = 1u32
 pub const SLOP_FLAG_DENSE_HEAD: u32 = 2u32
 pub const SLOP_FLAG_POSTER_CALIBRATED: u32 = 4u32
+/// Raw-RGB BT.601 luma SRM3 + Cb/Cr chroma high-pass (8 channels, edge-replicate borders).
+pub const SLOP_FLAG_FORENSIC8_INPUT: u32 = 8u32
+/// Multi-scale Stage-2/3/4 FPN-lite dense localization head (4x sharper spatial grid).
+pub const SLOP_FLAG_FPN_DENSE_HEAD: u32 = 16u32
+/// ConvNeXt V2 Global Response Normalization (GRN) after GELU in each block.
+pub const SLOP_FLAG_GRN_BLOCKS: u32 = 32u32
 
 pub const SLOP_DTYPE_F32: u32 = 0u32
 pub const SLOP_DTYPE_Q8_ROW: u32 = 2u32
+
+/// Per-regime calibration curve and qualitative band cutpoints embedded in `SLOP` v2.
+@derive(std.Json, Show)
+pub struct SlopRegimeCalib {
+    pub slope: f64 = 1.0
+    pub intercept: f64 = 0.0
+    pub no_strong_max: f64 = 0.35
+    pub moderate_min: f64 = 0.78
+    pub strong_min: f64 = 0.85
+    pub validated: bool = false
+    pub split_sha256: str = ""
+}
+
+/// Declarative preprocessing specification embedded in `SLOP` v2.
+@derive(std.Json, Show)
+pub struct SlopPreprocessMeta {
+    pub resize_mode: str = "shortest_edge_center_crop"
+    pub resize_edge: u32 = 0u32
+    pub mean_r: f64 = 0.485
+    pub mean_g: f64 = 0.456
+    pub mean_b: f64 = 0.406
+    pub std_r: f64 = 0.229
+    pub std_g: f64 = 0.224
+    pub std_b: f64 = 0.225
+    pub srm_mode: str = "none"
+}
+
+/// Self-describing measured benchmark summary embedded in `SLOP` v2.
+@derive(std.Json, Show)
+pub struct SlopBenchmarkMeta {
+    pub corpus_size: u32 = 0u32
+    pub ai_recall: f64 = 0.0
+    pub non_ai_fpr: f64 = 0.0
+    pub roc_auc: Option<f64> = .None
+    pub tpr_at_5_fpr: Option<f64> = .None
+    pub evaluated_at: str = ""
+    pub split_label: str = ""
+}
+
+/// Self-describing JSON metadata payload carried immediately after the 256-byte header in `SLOP` v2.
+@derive(std.Json, Show)
+pub struct SlopV2Meta {
+    pub schema: str = "slop.meta.v2"
+    pub license: str = ""
+    pub repo_id: str = ""
+    pub revision: str = ""
+    pub role: str = "visual.primary"
+    pub preprocess: SlopPreprocessMeta = SlopPreprocessMeta {}
+    pub calib_digital: Option<SlopRegimeCalib> = .None
+    pub calib_poster: Option<SlopRegimeCalib> = .None
+    pub calib_dense: Option<SlopRegimeCalib> = .None
+    pub benchmark: Option<SlopBenchmarkMeta> = .None
+    pub limitations: Vec<str> = []
+    pub probe_input_seed: Option<u32> = .None
+    pub probe_expected_logit: Option<f64> = .None
+    pub probe_tolerance: f64 = 0.05
+}
 
 @derive(Show)
 pub struct SlopHeader {
@@ -84,6 +149,7 @@ pub struct SlopTensorEntry {
 pub struct SlopModel {
     pub header: SlopHeader
     pub sha256: str
+    pub meta_v2: Option<SlopV2Meta>
     pub entries: Vec<SlopTensorEntry>
     pub f32_tensors: Vec<SlopF32Tensor>
     pub q8_tensors: Vec<SlopQ8Tensor>
@@ -197,7 +263,61 @@ priv fn checked_elem_count(ndims: u32, dims: [u32; 4]) -> Result<u64, str> {
     .Ok(total)
 }
 
-/// Parses and strictly validates a single-file `SLOP` v1 binary weight pack,
+priv fn validate_regime_calib(c: view SlopRegimeCalib, label: str) -> Result<(), str> {
+    if !std.f64.is_finite(c.slope) || !std.f64.is_finite(c.intercept) {
+        return .Err("SLOP v2 $label calibration slope/intercept must be finite.")
+    }
+    if !std.f64.is_finite(c.no_strong_max)
+        || !std.f64.is_finite(c.moderate_min)
+        || !std.f64.is_finite(c.strong_min)
+        || c.no_strong_max < 0.0
+        || c.no_strong_max > c.moderate_min
+        || c.moderate_min > c.strong_min
+        || c.strong_min > 1.0
+    {
+        return .Err("SLOP v2 $label thresholds are invalid.")
+    }
+    .Ok(())
+}
+
+priv fn validate_slop_v2_meta(meta: view SlopV2Meta) -> Result<(), str> {
+    if meta.schema != "slop.meta.v2" {
+        return .Err("Unsupported SLOP v2 metadata schema '${meta.schema}'.")
+    }
+    let p = meta.preprocess
+    if !std.f64.is_finite(p.mean_r) || !std.f64.is_finite(p.mean_g) || !std.f64.is_finite(p.mean_b)
+        || !std.f64.is_finite(p.std_r) || !std.f64.is_finite(p.std_g) || !std.f64.is_finite(p.std_b)
+        || p.std_r <= 0.0 || p.std_g <= 0.0 || p.std_b <= 0.0
+    {
+        return .Err("SLOP v2 preprocessing mean/std values are invalid.")
+    }
+    if p.resize_mode != "shortest_edge_center_crop" && p.resize_mode != "letterbox" {
+        return .Err("Unsupported SLOP v2 resize_mode '${p.resize_mode}'.")
+    }
+    if p.srm_mode != "none" && p.srm_mode != "blood_srm3_v1" && p.srm_mode != "blood_forensic8_v2" {
+        return .Err("Unsupported SLOP v2 srm_mode '${p.srm_mode}'.")
+    }
+    if meta.calib_digital is .Some(cd) {
+        validate_regime_calib(cd, "digital")?
+    }
+    if meta.calib_poster is .Some(cp) {
+        validate_regime_calib(cp, "poster")?
+    }
+    if meta.calib_dense is .Some(cn) {
+        validate_regime_calib(cn, "dense")?
+    }
+    if !std.f64.is_finite(meta.probe_tolerance) || meta.probe_tolerance <= 0.0 {
+        return .Err("SLOP v2 probe_tolerance must be finite and positive.")
+    }
+    if meta.probe_expected_logit is .Some(lg) {
+        if !std.f64.is_finite(lg) {
+            return .Err("SLOP v2 probe_expected_logit must be finite.")
+        }
+    }
+    .Ok(())
+}
+
+/// Parses and strictly validates a single-file `SLOP` v1 or v2 binary weight pack,
 /// attaching a caller-supplied verified SHA-256 hex digest (avoiding double hashing).
 pub fn parse_slop_model_with_digest(bytes: [u8], digest: str) -> Result<SlopModel, str> {
     if bytes.len() < SLOP_HEADER_BYTES || bytes.len() > MAX_MODEL_BYTES {
@@ -211,7 +331,7 @@ pub fn parse_slop_model_with_digest(bytes: [u8], digest: str) -> Result<SlopMode
         return .Err("Invalid SLOP model magic header.")
     }
     let version = read_u32_le(bytes, 4u64)?
-    if version != SLOP_FORMAT_VERSION {
+    if version != SLOP_FORMAT_VERSION && version != SLOP_FORMAT_VERSION_V2 {
         return .Err("Unsupported SLOP format version: $version.")
     }
     let arch_id = read_u32_le(bytes, 8u64)?
@@ -244,6 +364,7 @@ pub fn parse_slop_model_with_digest(bytes: [u8], digest: str) -> Result<SlopMode
     let p_mod = read_f64_le(bytes, 96u64)?
     let p_str = read_f64_le(bytes, 104u64)?
     let norm_eps = read_f32_le(bytes, 112u64)?
+    let meta_len_raw = read_u32_le(bytes, 116u64)?
     if norm_eps <= 0.0f32 {
         return .Err("SLOP norm_eps must be positive.")
     }
@@ -260,8 +381,35 @@ pub fn parse_slop_model_with_digest(bytes: [u8], digest: str) -> Result<SlopMode
         return .Err("SLOP model_id must not be empty.")
     }
 
+    let meta_v2: Option<SlopV2Meta> = .None
+    let table_start = SLOP_HEADER_BYTES
+    if version == SLOP_FORMAT_VERSION_V2 && meta_len_raw > 0u32 {
+        if meta_len_raw > SLOP_MAX_V2_META_BYTES {
+            return .Err("SLOP v2 metadata exceeds safety ceiling.")
+        }
+        let mlen = meta_len_raw.to_u64()
+        let meta_end = SLOP_HEADER_BYTES + mlen
+        if meta_end > bytes.len() {
+            return .Err("SLOP v2 metadata exceeds file length.")
+        }
+        let meta_str = try {
+            std.bytes.to_str(bytes[SLOP_HEADER_BYTES..meta_end])?
+        } catch {
+            std.Malformed { .. } => return .Err("SLOP v2 metadata is not valid UTF-8.")
+        }
+        let parsed_meta: SlopV2Meta = try {
+            std.json.decode<SlopV2Meta>(meta_str)?
+        } catch {
+            std.json.Bad { .. } => return .Err("SLOP v2 metadata JSON is malformed.")
+        }
+        validate_slop_v2_meta(parsed_meta)?
+        meta_v2 = .Some(move parsed_meta)
+        // Align tensor table offset to 8 bytes after metadata JSON.
+        table_start = SLOP_HEADER_BYTES + ((mlen + 7u64) & ~7u64)
+    }
+
     let table_bytes = num_tensors.to_u64() * SLOP_TENSOR_DESC_BYTES
-    let table_end = SLOP_HEADER_BYTES + table_bytes
+    let table_end = table_start + table_bytes
     if table_end > bytes.len() {
         return .Err("SLOP tensor descriptor table exceeds file length.")
     }
@@ -272,7 +420,7 @@ pub fn parse_slop_model_with_digest(bytes: [u8], digest: str) -> Result<SlopMode
 
     let ti = 0u64
     while ti < num_tensors.to_u64() {
-        let doff = SLOP_HEADER_BYTES + ti * SLOP_TENSOR_DESC_BYTES
+        let doff = table_start + ti * SLOP_TENSOR_DESC_BYTES
         let name = read_fixed_str(bytes, doff, 32u64)?
         if name.is_empty() {
             return .Err("SLOP tensor entry has an empty name.")
@@ -401,6 +549,7 @@ pub fn parse_slop_model_with_digest(bytes: [u8], digest: str) -> Result<SlopMode
             model_label: move model_label
         }
         sha256: digest.clone()
+        meta_v2: move meta_v2
         entries: move entries
         f32_tensors: move f32_tensors
         q8_tensors: move q8_tensors
@@ -509,6 +658,112 @@ pub fn quantize_matrix_q8_row(
         scales: move scales
         data: move data
     })
+}
+
+/// Serializes a self-describing `SLOP` v2 binary buffer containing the 256-byte header,
+/// 8-byte-aligned UTF-8 JSON `SlopV2Meta`, tensor descriptor table, and tensor payloads.
+pub fn encode_slop_v2_model(
+    header: SlopHeader,
+    meta: SlopV2Meta,
+    f32_tensors: [SlopF32Tensor],
+    q8_tensors: [SlopQ8Tensor],
+) -> Vec<u8> {
+    let meta_json = std.json.encode(meta)
+    let meta_bytes = std.bytes.of_str(meta_json)
+    let meta_len = meta_bytes.len()
+    let meta_padded = (meta_len + 7u64) & ~7u64
+    let total_tensors = (f32_tensors.len() + q8_tensors.len()).to_u32()
+    let table_start = SLOP_HEADER_BYTES + meta_padded
+    let data_start = table_start + total_tensors.to_u64() * SLOP_TENSOR_DESC_BYTES
+
+    let payload_size = 0u64
+    for t in f32_tensors {
+        payload_size = payload_size + t.data.len() * 4u64
+    }
+    for t in q8_tensors {
+        payload_size = payload_size + t.scales.len() * 4u64 + t.data.len()
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(data_start + payload_size)
+    // 256-byte fixed header with version=2 and meta_len at offset 116
+    out.push(SLOP_MAGIC_0)
+    out.push(SLOP_MAGIC_1)
+    out.push(SLOP_MAGIC_2)
+    out.push(SLOP_MAGIC_3)
+    push_u32_le(mut out, SLOP_FORMAT_VERSION_V2)
+    push_u32_le(mut out, header.arch_id)
+    push_u32_le(mut out, header.flags)
+    push_u32_le(mut out, header.input_size)
+    push_u32_le(mut out, header.input_channels)
+    push_u32_le(mut out, header.stem_stride)
+    push_u32_le(mut out, header.embed_dim)
+    push_u32_le(mut out, header.depth)
+    push_u32_le(mut out, header.num_heads)
+    push_u32_le(mut out, header.mlp_dim)
+    push_u32_le(mut out, total_tensors)
+    push_f64_le(mut out, header.calib_slope)
+    push_f64_le(mut out, header.calib_intercept)
+    push_f64_le(mut out, header.standard_thresholds.no_strong_max)
+    push_f64_le(mut out, header.standard_thresholds.moderate_min)
+    push_f64_le(mut out, header.standard_thresholds.strong_min)
+    push_f64_le(mut out, header.poster_thresholds.no_strong_max)
+    push_f64_le(mut out, header.poster_thresholds.moderate_min)
+    push_f64_le(mut out, header.poster_thresholds.strong_min)
+    push_f32_le(mut out, header.norm_eps)
+    push_u32_le(mut out, meta_len.to_u32())
+    push_fixed_str(mut out, header.model_id, 64u64)
+    push_fixed_str(mut out, header.model_label, 72u64)
+
+    // Metadata JSON + zero padding to 8-byte boundary
+    for b in meta_bytes.view_of() {
+        out.push(b)
+    }
+    let pad_i = meta_len
+    while pad_i < meta_padded {
+        out.push(0u8)
+        pad_i = pad_i + 1u64
+    }
+
+    // Tensor descriptor table
+    let cursor = data_start
+    for t in f32_tensors {
+        push_fixed_str(mut out, t.name, 32u64)
+        push_u32_le(mut out, SLOP_DTYPE_F32)
+        push_u32_le(mut out, t.ndims)
+        push_u32_le(mut out, t.dims[0u64])
+        push_u32_le(mut out, t.dims[1u64])
+        push_u32_le(mut out, t.dims[2u64])
+        push_u32_le(mut out, t.dims[3u64])
+        push_u64_le(mut out, cursor)
+        cursor = cursor + t.data.len() * 4u64
+    }
+    for t in q8_tensors {
+        push_fixed_str(mut out, t.name, 32u64)
+        push_u32_le(mut out, SLOP_DTYPE_Q8_ROW)
+        push_u32_le(mut out, 2u32)
+        push_u32_le(mut out, t.rows)
+        push_u32_le(mut out, t.cols)
+        push_u32_le(mut out, 0u32)
+        push_u32_le(mut out, 0u32)
+        push_u64_le(mut out, cursor)
+        cursor = cursor + t.scales.len() * 4u64 + t.data.len()
+    }
+
+    // Tensor payloads
+    for t in f32_tensors {
+        for v in t.data {
+            push_f32_le(mut out, v)
+        }
+    }
+    for t in q8_tensors {
+        for s in t.scales {
+            push_f32_le(mut out, s)
+        }
+        for q in t.data {
+            out.push(q.to_u8())
+        }
+    }
+    move out
 }
 
 /// Serializes a `SlopHeader` plus `f32_tensors` and `q8_tensors` into an exact

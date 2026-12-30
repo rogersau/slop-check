@@ -101,12 +101,9 @@ pub fn visual_models_staged_in_dir(models_dir: str) -> bool needs { std.sys.Fs }
 }
 
 pub fn visual_slop_asset_bytes(models_dir: str, relative: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let allowed: [str; 2] = [
-        prov_visual.DEFAULT_SLOP_MODEL_FILENAME
-        prov_visual.SLOP_CONVNEXT_NANO_V11_FILENAME
-    ]
-    let matched = for a in allowed {
-        if a == relative {
+    let reg = prov_visual.canonical_slop_registry()
+    let matched = for entry in reg {
+        if entry.file_name == relative {
             break true
         }
     } else {
@@ -160,6 +157,12 @@ priv fn run_visual_check(
         prov_visual.DEFAULT_SLOP_MODEL_SHA256,
     ) {
         .Ok(m) => move m
+        .Err(msg) => {
+            return .Err(VisualCheckFailure { status: 503u16, message: move msg })
+        }
+    }
+    match prov_visual.verify_slop_probe(model) {
+        .Ok(_) => {}
         .Err(msg) => {
             return .Err(VisualCheckFailure { status: 503u16, message: move msg })
         }
@@ -230,13 +233,18 @@ priv fn run_visual_check(
         .None => .None
     }
 
+    let rev_label = if model.header.version >= prov_visual.SLOP_FORMAT_VERSION_V2 {
+        "slop-v2"
+    } else {
+        "slop-v1"
+    }
     .Ok(VisualCheckPayload {
         status: "computed"
         requested_tier: if tier_deep { "deep" } else { "standard" }
         scan_mode: if poster_mode { "printed-poster" } else { "standard" }
         model_label: result.model_label
-        revision: "slop-v1"
-        license: "CC-BY-NC-4.0"
+        revision: rev_label
+        license: result.model_license
         score: result.score
         band: prov_visual.VisualBand.as_str(result.band)
         band_key: result.band_key

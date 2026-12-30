@@ -199,3 +199,179 @@ test "SLOP v1 ConvNeXt-Dense + Blood-SRM single-pass inference emits global scor
         .None => assert false
     }
 }
+
+test "SLOP v2 self-describing container: Forensic-8, GRN, multi-scale FPN dense head, letterbox, multi-regime calib, and PROBE" {
+    // 64x64 ConvNeXt-V2 + Forensic-8 + GRN + FPN-lite:
+    // Stage 0: 16x16 (C=4), Stage 1: 8x8 (C=8), Stage 2: 4x4 (C=16), Stage 3: 2x2 (C=32)
+    // FPN fuses Stage 1 (8x8) + Stage 2 (4x4) + Stage 3 (2x2) -> 8x8 dense spatial grid (4x sharper than 2x2)!
+    let c0 = 4u32
+    let depth_packed = 1u32 | (1u32 << 8u32) | (1u32 << 16u32) | (1u32 << 24u32)
+    let flags = SLOP_FLAG_FORENSIC8_INPUT | SLOP_FLAG_FPN_DENSE_HEAD | SLOP_FLAG_GRN_BLOCKS | SLOP_FLAG_POSTER_CALIBRATED
+    let hdr = SlopHeader {
+        version: SLOP_FORMAT_VERSION_V2
+        arch_id: SLOP_ARCH_CONVNEXT_DENSE
+        flags
+        input_size: 64u32
+        input_channels: 8u32
+        stem_stride: 4u32
+        embed_dim: c0
+        depth: depth_packed
+        num_heads: 3u32
+        mlp_dim: 2u32
+        num_tensors: 0u32
+        calib_slope: 1.5
+        calib_intercept: -0.2
+        standard_thresholds: STANDARD_THRESHOLDS
+        poster_thresholds: PRINT_POSTER_THRESHOLDS
+        norm_eps: 1.0e-6f32
+        model_id: "slop-test-v2-ff-convnext"
+        model_label: "Synthetic FF-ConvNeXt v2 (MIT)"
+    }
+    let f32s: Vec<SlopF32Tensor> = [
+        make_f32_tensor("stem.w", [4u32, 8u32, 4u32, 4u32], 4u32, 0.04f32)
+        make_f32_tensor("stem.b", [4u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor("stem.n.w", [4u32, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("stem.n.b", [4u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+    ]
+    let q8s: Vec<SlopQ8Tensor> = []
+    let stage_cs: [u32; 4] = [4u32, 8u32, 16u32, 32u32]
+    for s in 0u64..4u64 {
+        let ch = stage_cs[s]
+        if s > 0u64 {
+            let prev = stage_cs[s - 1u64]
+            f32s.push(make_f32_tensor("ds$s.n.w", [prev, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+            f32s.push(make_f32_tensor("ds$s.n.b", [prev, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+            f32s.push(make_f32_tensor("ds$s.w", [ch, prev, 2u32, 2u32], 4u32, 0.04f32))
+            f32s.push(make_f32_tensor("ds$s.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        }
+        let pfx = "s$s.b0"
+        f32s.push(make_f32_tensor("$pfx.dw.w", [ch, 9u32, 0u32, 0u32], 2u32, 0.1f32))
+        f32s.push(make_f32_tensor("$pfx.dw.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        f32s.push(make_f32_tensor("$pfx.n.w", [ch, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+        f32s.push(make_f32_tensor("$pfx.n.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        q8s.push(make_q8_tensor_pattern("$pfx.pw1.w", ch * 2u32, ch, 0.1f32))
+        f32s.push(make_f32_tensor("$pfx.pw1.b", [ch * 2u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        f32s.push(make_f32_tensor("$pfx.grn.g", [ch * 2u32, 0u32, 0u32, 0u32], 1u32, 0.25f32))
+        f32s.push(make_f32_tensor("$pfx.grn.b", [ch * 2u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        q8s.push(make_q8_tensor_pattern("$pfx.pw2.w", ch, ch * 2u32, 0.1f32))
+        f32s.push(make_f32_tensor("$pfx.pw2.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        f32s.push(make_f32_tensor("$pfx.gamma", [ch, 0u32, 0u32, 0u32], 1u32, 0.5f32))
+    }
+    f32s.push(make_f32_tensor("norm.w", [32u32, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+    f32s.push(make_f32_tensor("norm.b", [32u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    f32s.push(make_f32_tensor("head.w", [32u32, 0u32, 0u32, 0u32], 1u32, 0.12f32))
+    f32s.push(make_f32_tensor("head.b", [1u32, 0u32, 0u32, 0u32], 1u32, -0.1f32))
+    // FPN-lite lateral projections (D=8) + 3x3 dw + LN + linear head
+    f32s.push(make_f32_tensor("fpn.l1.w", [8u32, 8u32, 0u32, 0u32], 2u32, 0.05f32))
+    f32s.push(make_f32_tensor("fpn.l1.b", [8u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    f32s.push(make_f32_tensor("fpn.l2.w", [8u32, 16u32, 0u32, 0u32], 2u32, 0.05f32))
+    f32s.push(make_f32_tensor("fpn.l2.b", [8u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    f32s.push(make_f32_tensor("fpn.l3.w", [8u32, 32u32, 0u32, 0u32], 2u32, 0.05f32))
+    f32s.push(make_f32_tensor("fpn.l3.b", [8u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    f32s.push(make_f32_tensor("fpn.dw.w", [8u32, 9u32, 0u32, 0u32], 2u32, 0.1f32))
+    f32s.push(make_f32_tensor("fpn.dw.b", [8u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    f32s.push(make_f32_tensor("fpn.n.w", [8u32, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+    f32s.push(make_f32_tensor("fpn.n.b", [8u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    f32s.push(make_f32_tensor("fpn.head.w", [8u32, 0u32, 0u32, 0u32], 1u32, 0.15f32))
+    f32s.push(make_f32_tensor("fpn.head.b", [1u32, 0u32, 0u32, 0u32], 1u32, 0.05f32))
+
+    let meta0 = SlopV2Meta {
+        license: "MIT"
+        repo_id: "rogersau/slop-check"
+        revision: "v13-test"
+        role: "visual.primary"
+        preprocess: SlopPreprocessMeta {
+            resize_mode: "letterbox"
+            srm_mode: "blood_forensic8_v2"
+        }
+        calib_digital: .Some(SlopRegimeCalib {
+            slope: 1.5
+            intercept: -0.2
+            validated: true
+        })
+        calib_poster: .Some(SlopRegimeCalib {
+            slope: 0.9
+            intercept: -0.6
+            no_strong_max: 0.35
+            moderate_min: 0.88
+            strong_min: 0.94
+            validated: true
+        })
+        calib_dense: .Some(SlopRegimeCalib {
+            slope: 1.1
+            intercept: -0.3
+            validated: true
+        })
+        benchmark: .Some(SlopBenchmarkMeta {
+            corpus_size: 120u32
+            ai_recall: 0.95
+            non_ai_fpr: 0.01
+            roc_auc: .Some(0.995)
+            tpr_at_5_fpr: .Some(0.96)
+            evaluated_at: "2026-12-30T00:00:00Z"
+            split_label: "locked-test-v2"
+        })
+    }
+
+    // First encode without probe to measure exact deterministic probe logit
+    let blob0 = encode_slop_v2_model(hdr.clone(), meta0.clone(), f32s.view_of(), q8s.view_of())
+    let m0 = match parse_slop_model(blob0.view_of()) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+    let probe_in = generate_slop_probe_nchw(20261230u32, 64u32)
+    let probe_out = match run_slop_inference(m0, probe_in.view_of()) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    // FPN-lite dense head produces 8x8 = 64 cells (4x sharper than 2x2 stride-32!)
+    match probe_out.spatial_grid {
+        .Some(grid) => {
+            assert grid.rows == 8u32 && grid.cols == 8u32 && grid.scores.len() == 64u64
+        }
+        .None => assert false
+    }
+
+    // Re-encode with exact PROBE expectation -> verify_slop_probe passes; wrong expected logit fails closed!
+    meta0.probe_input_seed = .Some(20261230u32)
+    meta0.probe_expected_logit = .Some(probe_out.raw_logit)
+    meta0.probe_tolerance = 1.0e-4
+    let blob_ok = encode_slop_v2_model(hdr.clone(), meta0.clone(), f32s.view_of(), q8s.view_of())
+    let m_ok = match parse_slop_model(blob_ok.view_of()) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+    assert verify_slop_probe(m_ok).is_ok()
+
+    // Run end-to-end visual clue runner on a wide 96x48 synthetic RGBA image (exercises letterbox + meta_v2!)
+    let pixels: Vec<u8> = Vec.with_capacity(96u64 * 48u64 * 4u64)
+    for y in 0u64..48u64 {
+        for x in 0u64..96u64 {
+            pixels.push(((x * 3u64) % 255u64).to_u8())
+            pixels.push(((y * 5u64) % 255u64).to_u8())
+            pixels.push((((x + y) * 2u64) % 255u64).to_u8())
+            pixels.push(255u8)
+        }
+    }
+    let test_img = image.Image { w: 96u32, h: 48u32, pixels: move pixels }
+    let res = match run_slop_visual_clue(m_ok, test_img, SlopRunOptions {
+        scan_mode: .Standard
+        use_multicrop: false
+        want_hotspots: true
+    }) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    assert res.model_license == "MIT"
+    assert res.benchmark_summary.corpus_size == 120u32
+    assert res.hotspot.is_some()
+
+    // Probe mismatch MUST fail closed
+    meta0.probe_expected_logit = .Some(probe_out.raw_logit + 5.0)
+    let blob_bad_probe = encode_slop_v2_model(hdr, meta0, f32s.view_of(), q8s.view_of())
+    let m_bad = match parse_slop_model(blob_bad_probe.view_of()) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+    assert verify_slop_probe(m_bad).is_err()
+}

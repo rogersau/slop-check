@@ -10,7 +10,7 @@ import { icon } from "./icons.js";
 
 export const VISUAL_MODEL_CACHE_NAME = "slop-check-visual-models-v3";
 
-const MODEL_VIT = {
+const FALLBACK_PRIMARY_MODEL = {
   id: "slop-check-vit384-v10-q8",
   label: "Slop Check ViT-384 v10 (Pure-Blood Q8 · SLOP v1)",
   fileName: "slop-check-vit384-v10-q8.slop",
@@ -19,6 +19,31 @@ const MODEL_VIT = {
   revision: "slop-v1",
   license: "CC-BY-NC-4.0",
 };
+
+function resolvePrimaryModelSpec(ctx) {
+  try {
+    if (ctx && ctx.wasm && typeof ctx.wasm.visualRegistryJson === "function") {
+      const reg = ctx.wasm.visualRegistryJson();
+      if (Array.isArray(reg) && reg.length > 0) {
+        const primary = reg.find((e) => e && e.role === "visual.primary") || reg[0];
+        if (primary && primary.file_name && primary.sha256 && Number(primary.size_bytes) > 0) {
+          return {
+            id: primary.id || FALLBACK_PRIMARY_MODEL.id,
+            label: primary.label || FALLBACK_PRIMARY_MODEL.label,
+            fileName: primary.file_name,
+            sizeBytes: Number(primary.size_bytes),
+            sha256: String(primary.sha256),
+            revision: "slop-registry",
+            license: primary.license || FALLBACK_PRIMARY_MODEL.license,
+          };
+        }
+      }
+    }
+  } catch {
+    // Fall back to compiled default spec if older Wasm lacks registry export.
+  }
+  return FALLBACK_PRIMARY_MODEL;
+}
 
 const HONESTY_NOTE =
   "Learned pattern indicator — NOT a calibrated probability. Visual model scores are learned pattern indicators, not calibrated probabilities or cryptographic proof of authorship.";
@@ -214,8 +239,9 @@ export async function triggerVisualScan(
         err.code = "visual_browser_failed";
         throw err;
       }
+      const primaryModel = resolvePrimaryModelSpec(ctx);
       const err = new Error(
-        `${reason} Stage ${MODEL_VIT.fileName} under public/models/ or configure PROV_MODELS_BASE_URL.`,
+        `${reason} Stage ${primaryModel.fileName} under public/models/ or configure PROV_MODELS_BASE_URL.`,
       );
       err.code = "visual_unavailable";
       throw err;
@@ -703,8 +729,9 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, scanOpts, signal, o
   }
 
   onProgress({ phase: "initializing", percent: 0, detail: "Preparing on-device pure-Blood scan…" });
+  const activeModel = resolvePrimaryModelSpec(ctx);
 
-  // Prefer stateful Wasm handle cache: verifies & loads the 23 MB model ONCE per session
+  // Prefer stateful Wasm handle cache: verifies & loads the model ONCE per session
   // (zero per-scan Cache API read, WebCrypto hash, JS->Wasm byte copy, or Wasm SHA-256).
   const canUseHandle =
     typeof ctx.wasm.loadVisualSlopModel === "function" &&
@@ -718,17 +745,17 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, scanOpts, signal, o
   if (canUseHandle) {
     const existing =
       typeof ctx.wasm.getLoadedVisualSlopHandle === "function"
-        ? ctx.wasm.getLoadedVisualSlopHandle(MODEL_VIT.sha256)
+        ? ctx.wasm.getLoadedVisualSlopHandle(activeModel.sha256)
         : null;
     if (existing && existing.handle) {
       slopHandle = existing.handle;
       onProgress({
         phase: "downloading",
         percent: 82,
-        detail: `${MODEL_VIT.label}: verified model ready in memory`,
+        detail: `${activeModel.label}: verified model ready in memory`,
       });
     } else {
-      const downloaded = await downloadVerifiedModel(MODEL_VIT, signal, (p) => {
+      const downloaded = await downloadVerifiedModel(activeModel, signal, (p) => {
         onProgress({
           phase: p.phase,
           percent: Math.min(80, Math.round((p.percent / 100) * 80)),
@@ -737,7 +764,7 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, scanOpts, signal, o
       });
       if (signal.aborted) throw abortError();
       onProgress({ phase: "loading", percent: 82, detail: "Loading verified SLOP model into Wasm…" });
-      const loaded = ctx.wasm.loadVisualSlopModel(downloaded, MODEL_VIT.sha256);
+      const loaded = ctx.wasm.loadVisualSlopModel(downloaded, activeModel.sha256);
       if (loaded && loaded.handle) {
         slopHandle = loaded.handle;
       } else {
@@ -745,7 +772,7 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, scanOpts, signal, o
       }
     }
   } else {
-    slopBytes = await downloadVerifiedModel(MODEL_VIT, signal, (p) => {
+    slopBytes = await downloadVerifiedModel(activeModel, signal, (p) => {
       onProgress({
         phase: p.phase,
         percent: Math.min(82, Math.round((p.percent / 100) * 82)),
@@ -865,9 +892,9 @@ async function runBrowserScan(ctx, item, mode, wantHotspots, scanOpts, signal, o
     tier,
     mode: posterMode ? "poster" : mode,
     scanMode: posterMode ? "printed-poster" : "standard",
-    modelLabel: (models[0] && models[0].modelLabel) || MODEL_VIT.label,
-    revision: MODEL_VIT.revision,
-    license: MODEL_VIT.license,
+    modelLabel: (models[0] && models[0].modelLabel) || activeModel.label,
+    revision: activeModel.revision,
+    license: activeModel.license,
     score: Number(scored.score),
     bandKey: scored.band_key || "",
     verdictLabel: scored.verdict_label || "",
@@ -1007,6 +1034,21 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
     h("li", {}, "Model weights: CC-BY-NC-4.0 (never committed to this repository; SHA-256 verified before pure-Blood SLOP inference)."),
   );
 
+  const activeModelMeta = resolvePrimaryModelSpec(ctx);
+  const modelReadyInMem = Boolean(
+    ctx &&
+      ctx.wasm &&
+      typeof ctx.wasm.getLoadedVisualSlopHandle === "function" &&
+      ctx.wasm.getLoadedVisualSlopHandle(activeModelMeta.sha256),
+  );
+  const modelSizePill = h(
+    "span",
+    { class: "pill" },
+    modelReadyInMem
+      ? "Model ready on device"
+      : `${formatBytes(activeModelMeta.sizeBytes)} once · cached`,
+  );
+
   const panel = compact
     ? h(
         "section",
@@ -1040,22 +1082,28 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
             h(
               "p",
               { class: "section-sub" },
-              "Looks for visual patterns common in AI-generated images. Runs privately in your browser with verified models; your image is never uploaded unless you click the opt-in server fallback.",
+              "Looks for visual patterns common in AI-generated images. Runs privately on your device with a SHA-256 verified model; your image is never uploaded unless you click the opt-in server fallback.",
             ),
           ),
           h(
             "div",
             { class: "visual-model-chips" },
-            h("span", { class: "pill" }, "23 MB SLOP v1 (once)"),
+            modelSizePill,
             h("span", { class: "pill" }, "Pure Blood Wasm"),
           ),
         ),
         h(
           "div",
           { class: "visual-model-controls" },
-          h("label", { for: "visual-scan-mode", class: "field-label" }, "Mode"),
-          modeSelect,
-          h("div", { class: "visual-model-actions-row" }, runBtn, deepBtn, hotspotBtn),
+          h("div", { class: "visual-model-actions-row" }, runBtn, hotspotBtn),
+          h(
+            "details",
+            { class: "visual-advanced-options" },
+            h("summary", { class: "small muted" }, "Scan options (auto-routed by default)"),
+            h("label", { for: "visual-scan-mode", class: "field-label" }, "Scan mode override"),
+            modeSelect,
+            h("div", { class: "visual-model-actions-row" }, deepBtn),
+          ),
         ),
         progressBox,
         statusNote,

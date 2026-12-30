@@ -434,3 +434,155 @@ pub fn preprocess_image_to_nchw(img: view image.Image) -> Result<PreprocessedTen
     }
     preprocess_rgba_to_nchw(img.pixels.view_of(), img.w, img.h)
 }
+
+/// Converts a packed RGB buffer to planar NCHW f32 with explicit per-channel mean/std.
+pub fn rgb_to_nchw_f32_with_norm(
+    rgb: [u8],
+    width: u32,
+    height: u32,
+    mean_r: f64,
+    mean_g: f64,
+    mean_b: f64,
+    std_r: f64,
+    std_g: f64,
+    std_b: f64,
+) -> Result<Vec<f32>, str> {
+    if width == 0u32 || height == 0u32 {
+        return .Err("Tensor width and height must be positive.")
+    }
+    if std_r <= 0.0 || std_g <= 0.0 || std_b <= 0.0 {
+        return .Err("Normalization std values must be positive.")
+    }
+    let plane = width.to_u64() * height.to_u64()
+    if rgb.len() < plane * 3u64 {
+        return .Err("RGB buffer is smaller than width * height * 3.")
+    }
+    let tensor: Vec<f32> = Vec.with_capacity(3u64 * plane)
+    let scale = 1.0 / 255.0
+    let inv_r = 1.0 / std_r
+    let inv_g = 1.0 / std_g
+    let inv_b = 1.0 / std_b
+    let i = 0u64
+    while i < plane {
+        let si = i * 3u64
+        tensor.push(((rgb[si].to_f64() * scale - mean_r) * inv_r).to_f32())
+        i = i + 1u64
+    }
+    let i2 = 0u64
+    while i2 < plane {
+        let si = i2 * 3u64
+        tensor.push(((rgb[si + 1u64].to_f64() * scale - mean_g) * inv_g).to_f32())
+        i2 = i2 + 1u64
+    }
+    let i3 = 0u64
+    while i3 < plane {
+        let si = i3 * 3u64
+        tensor.push(((rgb[si + 2u64].to_f64() * scale - mean_b) * inv_b).to_f32())
+        i3 = i3 + 1u64
+    }
+    .Ok(move tensor)
+}
+
+/// Aspect-preserving bicubic letterbox into a square `target_size x target_size` RGB canvas
+/// (preserves 100% of wide/portrait edges & outpainting without center-crop loss).
+pub fn letterbox_rgba_to_rgb_bicubic(
+    rgba: [u8],
+    src_width: u32,
+    src_height: u32,
+    target_size: u32,
+) -> Result<Vec<u8>, str> {
+    if src_width == 0u32 || src_height == 0u32 || target_size == 0u32 {
+        return .Err("Letterbox dimensions must be positive.")
+    }
+    let (rw, rh): (u32, u32) = if src_width >= src_height {
+        let nh = (src_height.to_u64() * target_size.to_u64()) / src_width.to_u64()
+        let ch = if nh < 1u64 { 1u64 } else if nh > target_size.to_u64() { target_size.to_u64() } else { nh }
+        (target_size, ch.to_u32())
+    } else {
+        let nw = (src_width.to_u64() * target_size.to_u64()) / src_height.to_u64()
+        let cw = if nw < 1u64 { 1u64 } else if nw > target_size.to_u64() { target_size.to_u64() } else { nw }
+        (cw.to_u32(), target_size)
+    }
+    let resized = resample_rgba_to_rgb_bicubic(rgba, src_width, src_height, rw, rh)?
+    if rw == target_size && rh == target_size {
+        return .Ok(move resized)
+    }
+    // Pad centered onto `target_size x target_size` using edge-replicated border pixels
+    // so fixed SRM/chroma filters never see an artificial sharp black bar.
+    let ts = target_size.to_u64()
+    let out: Vec<u8> = std.Vec.zeroed_u8(ts * ts * 3u64)
+    let pad_left = ((target_size - rw) / 2u32).to_i64()
+    let pad_top = ((target_size - rh) / 2u32).to_i64()
+    let rw_i = rw.to_i64()
+    let rh_i = rh.to_i64()
+    let rw_u = rw.to_u64()
+    let y = 0u64
+    while y < ts {
+        let sy_raw = y.to_i64() - pad_top
+        let sy = if sy_raw < 0i64 {
+            0u64
+        } else if sy_raw >= rh_i {
+            (rh_i - 1i64).to_u64()
+        } else {
+            sy_raw.to_u64()
+        }
+        let src_row = sy * rw_u * 3u64
+        let dst_row = y * ts * 3u64
+        let x = 0u64
+        while x < ts {
+            let sx_raw = x.to_i64() - pad_left
+            let sx = if sx_raw < 0i64 {
+                0u64
+            } else if sx_raw >= rw_i {
+                (rw_i - 1i64).to_u64()
+            } else {
+                sx_raw.to_u64()
+            }
+            let si = src_row + sx * 3u64
+            let di = dst_row + x * 3u64
+            out[di] = resized[si]
+            out[di + 1u64] = resized[si + 1u64]
+            out[di + 2u64] = resized[si + 2u64]
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    .Ok(move out)
+}
+
+/// Declarative preprocessing driven by `SlopPreprocessMeta` (supports both v1
+/// shortest-edge center crop and v2 aspect-preserving letterbox with custom mean/std).
+pub fn preprocess_image_for_slop(
+    img: view image.Image,
+    input_size: u32,
+    prep: view SlopPreprocessMeta,
+) -> Result<Vec<f32>, str> {
+    if img.w == 0u32 || img.h == 0u32 {
+        return .Err("Image dimensions must be positive.")
+    }
+    let rgb = if prep.resize_mode == "letterbox" {
+        letterbox_rgba_to_rgb_bicubic(img.pixels.view_of(), img.w, img.h, input_size)?
+    } else {
+        let edge = if prep.resize_edge > 0u32 {
+            prep.resize_edge
+        } else if input_size == PREPROCESS_CROP_SIZE {
+            PREPROCESS_SHORTEST_EDGE
+        } else {
+            input_size + (input_size / 7u32)
+        }
+        let (rw, rh) = compute_shortest_edge_dimensions(img.w, img.h, edge)?
+        let resized = resample_rgba_to_rgb_bicubic(img.pixels.view_of(), img.w, img.h, rw, rh)?
+        center_crop_rgb(resized.view_of(), rw, rh, input_size, input_size)?
+    }
+    rgb_to_nchw_f32_with_norm(
+        rgb.view_of(),
+        input_size,
+        input_size,
+        prep.mean_r,
+        prep.mean_g,
+        prep.mean_b,
+        prep.std_r,
+        prep.std_g,
+        prep.std_b,
+    )
+}

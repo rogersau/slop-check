@@ -702,6 +702,11 @@ export class ProvWasm {
     return this._callJson("prov_wasm_visual_score_json", [encodeText(payload)]);
   }
 
+  visualRegistryJson() {
+    if (!this.hasVisualExport("prov_wasm_visual_registry_json")) return null;
+    return this._callJson("prov_wasm_visual_registry_json", []);
+  }
+
   getLoadedVisualSlopHandle(sha256) {
     if (!sha256 || !this._slopHandles) return null;
     return this._slopHandles.get(sha256) || null;

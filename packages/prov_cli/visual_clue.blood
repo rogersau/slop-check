@@ -134,16 +134,18 @@ priv fn load_slop_model_from_request(
             return .Err("failed to read SLOP model '$ep' ($kind)")
         }
     }
-    match expected_sha_opt {
+    let (model, pinned): (prov_visual.SlopModel, bool) = match expected_sha_opt {
         .Some(expected) => {
-            let model = prov_visual.parse_slop_model_verified(bytes.view_of(), expected)?
-            .Ok((move model, true))
+            let m = prov_visual.parse_slop_model_verified(bytes.view_of(), expected)?
+            (move m, true)
         }
         .None => {
-            let model = prov_visual.parse_slop_model(bytes.view_of())?
-            .Ok((move model, false))
+            let m = prov_visual.parse_slop_model(bytes.view_of())?
+            (move m, false)
         }
     }
+    prov_visual.verify_slop_probe(model)?
+    .Ok((move model, pinned))
 }
 
 priv fn unavailable_visual_clue(

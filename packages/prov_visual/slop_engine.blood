@@ -434,12 +434,238 @@ priv fn axpy_f32(
     }
 }
 
-priv fn calibrated_from_header(raw_logit: f64, header: view SlopHeader) -> Result<f64, str> {
+priv fn calibrated_from_slope_intercept(raw_logit: f64, slope: f64, intercept: f64) -> Result<f64, str> {
     if !std.f64.is_finite(raw_logit) {
         return .Err("SLOP inference produced a non-finite logit.")
     }
-    let z = header.calib_slope * raw_logit + header.calib_intercept
-    sigmoid(z)
+    sigmoid(slope * raw_logit + intercept)
+}
+
+priv fn calibrated_from_header(raw_logit: f64, header: view SlopHeader) -> Result<f64, str> {
+    calibrated_from_slope_intercept(raw_logit, header.calib_slope, header.calib_intercept)
+}
+
+/// Computes an 8-channel forensic input tensor `[8, H, W]` from normalized NCHW RGB:
+///   - Ch 0..2: original normalized RGB (preserves pretrained stem compatibility)
+///   - Ch 3..5: raw `[0,1]` BT.601 luma 3x3 SRM residuals (Laplacian, KV, Diagonal)
+///   - Ch 6..7: raw `[0,1]` BT.601 Cb & Cr chroma high-pass residuals (`C - mean3x3(C)`)
+/// Uses edge-replicate border padding (zero artificial 1px zero-ring) and fixed scaling (`* 4.0`, clamped `[-3, 3]`).
+/// Shared bit-identically with `experiments/visual-clues/train_colab_slop_v13.py`.
+pub fn compute_forensic8_channels_nchw(
+    nchw_norm_rgb: [f32],
+    height: u32,
+    width: u32,
+    mean_r: f32,
+    mean_g: f32,
+    mean_b: f32,
+    std_r: f32,
+    std_g: f32,
+    std_b: f32,
+) -> Result<Vec<f32>, str> {
+    let h = height.to_u64()
+    let w = width.to_u64()
+    let plane = h * w
+    if h < 3u64 || w < 3u64 || nchw_norm_rgb.len() < 3u64 * plane {
+        return .Err("Invalid NCHW RGB tensor for Forensic-8 residual computation.")
+    }
+    let y_p: Vec<f32> = Vec.with_capacity(plane)
+    let cb_p: Vec<f32> = Vec.with_capacity(plane)
+    let cr_p: Vec<f32> = Vec.with_capacity(plane)
+    let i = 0u64
+    while i < plane {
+        let r = std.f32.clamp(nchw_norm_rgb[i] * std_r + mean_r, 0.0f32, 1.0f32)
+        let g = std.f32.clamp(nchw_norm_rgb[plane + i] * std_g + mean_g, 0.0f32, 1.0f32)
+        let b = std.f32.clamp(nchw_norm_rgb[2u64 * plane + i] * std_b + mean_b, 0.0f32, 1.0f32)
+        let yv = 0.299f32 * r + 0.587f32 * g + 0.114f32 * b
+        let cbv = -0.168736f32 * r - 0.331264f32 * g + 0.5f32 * b
+        let crv = 0.5f32 * r - 0.418688f32 * g - 0.081312f32 * b
+        y_p.push(yv)
+        cb_p.push(cbv)
+        cr_p.push(crv)
+        i = i + 1u64
+    }
+
+    let out: Vec<f32> = vec_zeroed_f32(8u64 * plane)
+    // Copy channels 0..2 (normalized RGB)
+    let k = 0u64
+    while k < 3u64 * plane {
+        out[k] = nchw_norm_rgb[k]
+        k = k + 1u64
+    }
+
+    let inv9 = 1.0f32 / 9.0f32
+    let y = 0u64
+    while y < h {
+        let ym1 = if y == 0u64 { 0u64 } else { y - 1u64 }
+        let yp1 = if y + 1u64 >= h { h - 1u64 } else { y + 1u64 }
+        let rm1 = ym1 * w
+        let r0 = y * w
+        let rp1 = yp1 * w
+        let x = 0u64
+        while x < w {
+            let xm1 = if x == 0u64 { 0u64 } else { x - 1u64 }
+            let xp1 = if x + 1u64 >= w { w - 1u64 } else { x + 1u64 }
+            let idx = r0 + x
+
+            let c = y_p[idx]
+            let n = y_p[rm1 + x]
+            let s = y_p[rp1 + x]
+            let l = y_p[r0 + xm1]
+            let r = y_p[r0 + xp1]
+            let nw = y_p[rm1 + xm1]
+            let ne = y_p[rm1 + xp1]
+            let sw = y_p[rp1 + xm1]
+            let se = y_p[rp1 + xp1]
+
+            // Raw BT.601 luma residuals (scaled to match ~[-3, 3] forensic dynamic range)
+            let f0 = -4.0f32 * c + n + s + l + r
+            let f1 = -4.0f32 * c + 2.0f32 * (n + s + l + r) - (nw + ne + sw + se)
+            let f2 = -4.0f32 * c + nw + ne + sw + se
+
+            // Cb / Cr 3x3 high-pass chroma residuals (sensitive to 4:2:0 subsampling & splicing)
+            let cb_sum = cb_p[rm1 + xm1] + cb_p[rm1 + x] + cb_p[rm1 + xp1]
+                + cb_p[r0 + xm1] + cb_p[idx] + cb_p[r0 + xp1]
+                + cb_p[rp1 + xm1] + cb_p[rp1 + x] + cb_p[rp1 + xp1]
+            let cr_sum = cr_p[rm1 + xm1] + cr_p[rm1 + x] + cr_p[rm1 + xp1]
+                + cr_p[r0 + xm1] + cr_p[idx] + cr_p[r0 + xp1]
+                + cr_p[rp1 + xm1] + cr_p[rp1 + x] + cr_p[rp1 + xp1]
+            let cb_hp = (cb_p[idx] - cb_sum * inv9) * 4.0f32
+            let cr_hp = (cr_p[idx] - cr_sum * inv9) * 4.0f32
+
+            out[3u64 * plane + idx] = std.f32.clamp(f0, -3.0f32, 3.0f32)
+            out[4u64 * plane + idx] = std.f32.clamp(f1, -3.0f32, 3.0f32)
+            out[5u64 * plane + idx] = std.f32.clamp(f2, -3.0f32, 3.0f32)
+            out[6u64 * plane + idx] = std.f32.clamp(cb_hp, -3.0f32, 3.0f32)
+            out[7u64 * plane + idx] = std.f32.clamp(cr_hp, -3.0f32, 3.0f32)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    .Ok(move out)
+}
+
+/// ConvNeXt V2 Global Response Normalization (GRN) in-place over `[hw, ch]` NHWC activations.
+/// Computes per-channel spatial L2 norm `gx[c]`, normalizes `nx[c] = gx[c] / (mean(gx) + eps)`,
+/// and applies `x = gamma * (x * nx) + beta + x`.
+priv fn grn_nhwc_inplace(
+    mut data: [f32],
+    hw: u64,
+    ch: u64,
+    gamma: [f32],
+    beta: [f32],
+    eps: f32,
+) {
+    let gx: Vec<f32> = vec_zeroed_f32(ch)
+    let p = 0u64
+    while p < hw {
+        let base = p * ch
+        let c = 0u64
+        while c + 8u64 <= ch {
+            let v = std.simd.f32x8.load_slice(data, base + c)
+            let acc = std.simd.f32x8.load_slice(gx.view_of(), c)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(v, v, acc), mut gx, c)
+            c = c + 8u64
+        }
+        while c < ch {
+            let v = data[base + c]
+            gx[c] = gx[c] + v * v
+            c = c + 1u64
+        }
+        p = p + 1u64
+    }
+    let sum_gx = 0.0f32
+    let c = 0u64
+    while c < ch {
+        let norm_c = std.f32.sqrt(gx[c] + 1.0e-12f32)
+        gx[c] = norm_c
+        sum_gx = sum_gx + norm_c
+        c = c + 1u64
+    }
+    let denom = sum_gx / ch.to_f32() + eps
+    let inv_denom = 1.0f32 / denom
+    // Precompute scale_c = 1 + gamma[c] * (gx[c] * inv_denom)
+    let sc: Vec<f32> = Vec.with_capacity(ch)
+    c = 0u64
+    while c < ch {
+        sc.push(1.0f32 + gamma[c] * (gx[c] * inv_denom))
+        c = c + 1u64
+    }
+    let scv = sc.view_of()
+    p = 0u64
+    while p < hw {
+        let base = p * ch
+        c = 0u64
+        while c + 8u64 <= ch {
+            let xv = std.simd.f32x8.load_slice(data, base + c)
+            let sv = std.simd.f32x8.load_slice(scv, c)
+            let bv = std.simd.f32x8.load_slice(beta, c)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(xv, sv, bv), mut data, base + c)
+            c = c + 8u64
+        }
+        while c < ch {
+            data[base + c] = data[base + c] * scv[c] + beta[c]
+            c = c + 1u64
+        }
+        p = p + 1u64
+    }
+}
+
+/// F32 dense 1x1 projection `out[m, n] = dot(x[m], W[n]) + bias[n]` for compact FPN lateral heads.
+priv fn linear_f32_rows(
+    x: [f32],
+    rows: u64,
+    in_dim: u64,
+    weight: [f32], // [out_dim, in_dim]
+    bias: [f32],   // [out_dim]
+    out_dim: u64,
+    mut out: [f32],
+) {
+    let m = 0u64
+    while m < rows {
+        let x_off = m * in_dim
+        let o_off = m * out_dim
+        let n = 0u64
+        while n < out_dim {
+            out[o_off + n] = dot_f32(x, x_off, weight, n * in_dim, in_dim) + bias[n]
+            n = n + 1u64
+        }
+        m = m + 1u64
+    }
+}
+
+/// Adds nearest-2x upsampled `[src_h, src_w, ch]` feature map into `[dst_h, dst_w, ch]` in-place.
+priv fn upsample_2x_add_nhwc(
+    src: [f32],
+    src_h: u64,
+    src_w: u64,
+    ch: u64,
+    mut dst: [f32],
+    dst_h: u64,
+    dst_w: u64,
+) {
+    let dy = 0u64
+    while dy < dst_h {
+        let sy = if dy / 2u64 < src_h { dy / 2u64 } else { src_h - 1u64 }
+        let dx = 0u64
+        while dx < dst_w {
+            let sx = if dx / 2u64 < src_w { dx / 2u64 } else { src_w - 1u64 }
+            let s_off = (sy * src_w + sx) * ch
+            let d_off = (dy * dst_w + dx) * ch
+            let c = 0u64
+            while c + 8u64 <= ch {
+                let dv = std.simd.f32x8.load_slice(dst, d_off + c)
+                let sv = std.simd.f32x8.load_slice(src, s_off + c)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(dv, sv), mut dst, d_off + c)
+                c = c + 8u64
+            }
+            while c < ch {
+                dst[d_off + c] = dst[d_off + c] + src[s_off + c]
+                c = c + 1u64
+            }
+            dx = dx + 1u64
+        }
+        dy = dy + 1u64
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -1070,7 +1296,10 @@ pub fn run_slop_convnext_dense(
     let dw_k = if hdr.num_heads == 0u32 { 7u64 } else { hdr.num_heads.to_u64() }
     let exp_ratio = if hdr.mlp_dim == 0u32 { 4u64 } else { hdr.mlp_dim.to_u64() }
     let use_srm = (hdr.flags & SLOP_FLAG_SRM_INPUT) != 0u32
+    let use_forensic8 = (hdr.flags & SLOP_FLAG_FORENSIC8_INPUT) != 0u32
     let has_dense = (hdr.flags & SLOP_FLAG_DENSE_HEAD) != 0u32
+    let has_fpn = (hdr.flags & SLOP_FLAG_FPN_DENSE_HEAD) != 0u32
+    let has_grn = (hdr.flags & SLOP_FLAG_GRN_BLOCKS) != 0u32
 
     if stride == 0u64 || img_sz % (stride * 8u64) != 0u64 || c0 == 0u64 {
         return .Err("Invalid ConvNeXt-Dense architecture parameters in SLOP header.")
@@ -1078,7 +1307,46 @@ pub fn run_slop_convnext_dense(
 
     let plane = img_sz * img_sz
     let expected_rgb = 3u64 * plane
-    let full_input: Vec<f32> = if use_srm {
+    let (mean_r, mean_g, mean_b, std_r, std_g, std_b): (f32, f32, f32, f32, f32, f32) = match model.meta_v2 {
+        .Some(m) => (
+            m.preprocess.mean_r.to_f32(),
+            m.preprocess.mean_g.to_f32(),
+            m.preprocess.mean_b.to_f32(),
+            m.preprocess.std_r.to_f32(),
+            m.preprocess.std_g.to_f32(),
+            m.preprocess.std_b.to_f32(),
+        )
+        .None => (
+            IMAGENET_MEAN_R.to_f32(),
+            IMAGENET_MEAN_G.to_f32(),
+            IMAGENET_MEAN_B.to_f32(),
+            IMAGENET_STD_R.to_f32(),
+            IMAGENET_STD_G.to_f32(),
+            IMAGENET_STD_B.to_f32(),
+        )
+    }
+
+    let full_input: Vec<f32> = if use_forensic8 {
+        if nchw_in.len() == 8u64 * plane {
+            let v: Vec<f32> = Vec.with_capacity(nchw_in.len())
+            for x in nchw_in { v.push(x) }
+            move v
+        } else if nchw_in.len() == expected_rgb {
+            compute_forensic8_channels_nchw(
+                nchw_in,
+                hdr.input_size,
+                hdr.input_size,
+                mean_r,
+                mean_g,
+                mean_b,
+                std_r,
+                std_g,
+                std_b,
+            )?
+        } else {
+            return .Err("Input NCHW length does not match RGB or Forensic-8 for ConvNeXt-Dense.")
+        }
+    } else if use_srm {
         if nchw_in.len() == 6u64 * plane {
             let v: Vec<f32> = Vec.with_capacity(nchw_in.len())
             for x in nchw_in { v.push(x) }
@@ -1142,6 +1410,16 @@ pub fn run_slop_convnext_dense(
 
     let max_ch = c0 * 8u64 * exp_ratio
     let q8_scratch = new_q8_scratch(max_ch)
+
+    // Optional Stage 1 (stride-8 / P2) & Stage 2 (stride-16 / P3) feature taps for FPN-lite dense head
+    let fpn_s1: Vec<f32> = []
+    let fpn_s1_h = 0u64
+    let fpn_s1_w = 0u64
+    let fpn_s1_c = 0u64
+    let fpn_s2: Vec<f32> = []
+    let fpn_s2_h = 0u64
+    let fpn_s2_w = 0u64
+    let fpn_s2_c = 0u64
 
     let s = 0u64
     while s < 4u64 {
@@ -1227,6 +1505,18 @@ pub fn run_slop_convnext_dense(
                 mut q8_scratch,
             )?
             gelu_exact_inplace(mut pw1_buf)
+            if has_grn {
+                let grn_g_i = slop_find_f32(model, "$pfx.grn.g")?
+                let grn_b_i = slop_find_f32(model, "$pfx.grn.b")?
+                grn_nhwc_inplace(
+                    mut pw1_buf,
+                    hw,
+                    hid_c,
+                    model.f32_tensors[grn_g_i].data.view_of(),
+                    model.f32_tensors[grn_b_i].data.view_of(),
+                    hdr.norm_eps,
+                )
+            }
             linear_q8_rows(
                 pw1_buf.view_of(),
                 hw,
@@ -1256,6 +1546,17 @@ pub fn run_slop_convnext_dense(
                 p = p + 1u64
             }
             b = b + 1u64
+        }
+        if has_fpn && s == 1u64 {
+            fpn_s1 = x.clone()
+            fpn_s1_h = cur_h
+            fpn_s1_w = cur_w
+            fpn_s1_c = cur_c
+        } else if has_fpn && s == 2u64 {
+            fpn_s2 = x.clone()
+            fpn_s2_h = cur_h
+            fpn_s2_w = cur_w
+            fpn_s2_c = cur_c
         }
         s = s + 1u64
     }
@@ -1303,14 +1604,125 @@ pub fn run_slop_convnext_dense(
     let head_w = model.f32_tensors[head_w_i].data.view_of()
     let head_b = model.f32_tensors[head_b_i].data.view_of()
 
+    let (glob_slope, glob_intercept): (f64, f64) = match model.meta_v2 {
+        .Some(m) => match m.calib_digital {
+            .Some(cd) => (cd.slope, cd.intercept)
+            .None => (hdr.calib_slope, hdr.calib_intercept)
+        }
+        .None => (hdr.calib_slope, hdr.calib_intercept)
+    }
+    let (dense_slope, dense_intercept): (f64, f64) = match model.meta_v2 {
+        .Some(m) => match m.calib_dense {
+            .Some(cn) => (cn.slope, cn.intercept)
+            .None => (glob_slope, glob_intercept)
+        }
+        .None => (glob_slope, glob_intercept)
+    }
+
     let pooled_norm: Vec<f32> = vec_zeroed_f32(cur_c)
     layer_norm_rows(pooled.view_of(), 1u64, cur_c, norm_w, norm_b, hdr.norm_eps, mut pooled_norm)
     let raw_f32 = dot_f32(pooled_norm.view_of(), 0u64, head_w, 0u64, cur_c) + head_b[0u64]
     let raw_logit = raw_f32.to_f64()
-    let cal_score = calibrated_from_header(raw_logit, hdr)?
+    let cal_score = calibrated_from_slope_intercept(raw_logit, glob_slope, glob_intercept)?
 
-    //   2. Optional single-pass dense spatial heatmap head (`dense.w [cur_c]`, `dense.b [1]`)
-    let spatial_grid: Option<SlopSpatialGrid> = if has_dense {
+    //   2. Optional single-pass dense spatial heatmap head:
+    //      - `SLOP_FLAG_FPN_DENSE_HEAD`: fuses Stage 1 (stride-8), Stage 2 (stride-16), and Stage 3 (stride-32)
+    //        into a 4x sharper spatial grid (`32x32` at 256px) with 3x3 depthwise local refinement.
+    //      - `SLOP_FLAG_DENSE_HEAD`: v1 stride-32 single-layer linear head (`8x8` at 256px).
+    let spatial_grid: Option<SlopSpatialGrid> = if has_fpn {
+        let l1_w_i = slop_find_f32(model, "fpn.l1.w")?
+        let l1_b_i = slop_find_f32(model, "fpn.l1.b")?
+        let l2_w_i = slop_find_f32(model, "fpn.l2.w")?
+        let l2_b_i = slop_find_f32(model, "fpn.l2.b")?
+        let l3_w_i = slop_find_f32(model, "fpn.l3.w")?
+        let l3_b_i = slop_find_f32(model, "fpn.l3.b")?
+        let dw_w_i = slop_find_f32(model, "fpn.dw.w")?
+        let dw_b_i = slop_find_f32(model, "fpn.dw.b")?
+        let fn_fpn_w_i = slop_find_f32(model, "fpn.n.w")?
+        let fn_fpn_b_i = slop_find_f32(model, "fpn.n.b")?
+        let fh_w_i = slop_find_f32(model, "fpn.head.w")?
+        let fh_b_i = slop_find_f32(model, "fpn.head.b")?
+
+        let fpn_d = model.f32_tensors[l3_b_i].data.len()
+        if fpn_d == 0u64 || fpn_s1.is_empty() || fpn_s2.is_empty() {
+            return .Err("Invalid FPN-lite dense head state.")
+        }
+        let p3: Vec<f32> = vec_zeroed_f32(hw_final * fpn_d)
+        linear_f32_rows(
+            x.view_of(),
+            hw_final,
+            cur_c,
+            model.f32_tensors[l3_w_i].data.view_of(),
+            model.f32_tensors[l3_b_i].data.view_of(),
+            fpn_d,
+            mut p3,
+        )
+        let hw2 = fpn_s2_h * fpn_s2_w
+        let p2: Vec<f32> = vec_zeroed_f32(hw2 * fpn_d)
+        linear_f32_rows(
+            fpn_s2.view_of(),
+            hw2,
+            fpn_s2_c,
+            model.f32_tensors[l2_w_i].data.view_of(),
+            model.f32_tensors[l2_b_i].data.view_of(),
+            fpn_d,
+            mut p2,
+        )
+        upsample_2x_add_nhwc(p3.view_of(), cur_h, cur_w, fpn_d, mut p2, fpn_s2_h, fpn_s2_w)
+
+        let hw1 = fpn_s1_h * fpn_s1_w
+        let p1: Vec<f32> = vec_zeroed_f32(hw1 * fpn_d)
+        linear_f32_rows(
+            fpn_s1.view_of(),
+            hw1,
+            fpn_s1_c,
+            model.f32_tensors[l1_w_i].data.view_of(),
+            model.f32_tensors[l1_b_i].data.view_of(),
+            fpn_d,
+            mut p1,
+        )
+        upsample_2x_add_nhwc(p2.view_of(), fpn_s2_h, fpn_s2_w, fpn_d, mut p1, fpn_s1_h, fpn_s1_w)
+
+        let p1_dw: Vec<f32> = vec_zeroed_f32(hw1 * fpn_d)
+        dwconv_nhwc(
+            p1.view_of(),
+            fpn_s1_h,
+            fpn_s1_w,
+            fpn_d,
+            model.f32_tensors[dw_w_i].data.view_of(),
+            model.f32_tensors[dw_b_i].data.view_of(),
+            3u64,
+            mut p1_dw,
+        )
+        let p1_norm: Vec<f32> = vec_zeroed_f32(hw1 * fpn_d)
+        layer_norm_rows(
+            p1_dw.view_of(),
+            hw1,
+            fpn_d,
+            model.f32_tensors[fn_fpn_w_i].data.view_of(),
+            model.f32_tensors[fn_fpn_b_i].data.view_of(),
+            hdr.norm_eps,
+            mut p1_norm,
+        )
+        gelu_exact_inplace(mut p1_norm)
+        let fpn_hw = model.f32_tensors[fh_w_i].data.view_of()
+        let fpn_hb = model.f32_tensors[fh_b_i].data.view_of()
+        let raw_logits: Vec<f64> = Vec.with_capacity(hw1)
+        let grid_scores: Vec<f64> = Vec.with_capacity(hw1)
+        let idx = 0u64
+        while idx < hw1 {
+            let lg = (dot_f32(p1_norm.view_of(), idx * fpn_d, fpn_hw, 0u64, fpn_d) + fpn_hb[0u64]).to_f64()
+            raw_logits.push(lg)
+            grid_scores.push(calibrated_from_slope_intercept(lg, dense_slope, dense_intercept)?)
+            idx = idx + 1u64
+        }
+        .Some(SlopSpatialGrid {
+            rows: fpn_s1_h.to_u32()
+            cols: fpn_s1_w.to_u32()
+            scores: move grid_scores
+            raw_logits: move raw_logits
+        })
+    } else if has_dense {
         let dw_i = slop_find_f32(model, "dense.w")?
         let db_i = slop_find_f32(model, "dense.b")?
         let dense_w = model.f32_tensors[dw_i].data.view_of()
@@ -1323,7 +1735,7 @@ pub fn run_slop_convnext_dense(
         while idx < hw_final {
             let lg = (dot_f32(x_norm_final.view_of(), idx * cur_c, dense_w, 0u64, cur_c) + dense_b[0u64]).to_f64()
             raw_logits.push(lg)
-            grid_scores.push(calibrated_from_header(lg, hdr)?)
+            grid_scores.push(calibrated_from_slope_intercept(lg, dense_slope, dense_intercept)?)
             idx = idx + 1u64
         }
         .Some(SlopSpatialGrid {
@@ -1343,7 +1755,7 @@ pub fn run_slop_convnext_dense(
     })
 }
 
-/// Unified pure-Blood SIMD inference dispatcher for any valid `SLOP` v1 model.
+/// Unified pure-Blood SIMD inference dispatcher for any valid `SLOP` v1/v2 model.
 pub fn run_slop_inference(
     model: view SlopModel,
     nchw: [f32],
@@ -1355,4 +1767,43 @@ pub fn run_slop_inference(
     } else {
         .Err("Unsupported SLOP architecture id: ${model.header.arch_id}.")
     }
+}
+
+/// Generates a deterministic 3-channel NCHW probe tensor from `seed` (LCG bit-identical
+/// between Python v13 export and Blood runtime self-verification).
+pub fn generate_slop_probe_nchw(seed: u32, size: u32) -> Vec<f32> {
+    let total = 3u64 * size.to_u64() * size.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(total)
+    let state = seed
+    let i = 0u64
+    while i < total {
+        state = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        let bucket = ((state >> 16u32) & 0xFFFFu32).to_f32() / 32767.5f32 - 1.0f32
+        out.push(bucket * 1.25f32)
+        i = i + 1u64
+    }
+    move out
+}
+
+/// Runs the embedded `SLOP` v2 deterministic `PROBE` self-test if present, failing closed
+/// if the runtime's raw logit diverges beyond `probe_tolerance`.
+pub fn verify_slop_probe(model: view SlopModel) -> Result<(), str> {
+    let .Some(meta) = model.meta_v2 else {
+        return .Ok(())
+    }
+    let .Some(seed) = meta.probe_input_seed else {
+        return .Ok(())
+    }
+    let .Some(expected) = meta.probe_expected_logit else {
+        return .Ok(())
+    }
+    let probe = generate_slop_probe_nchw(seed, model.header.input_size)
+    let out = run_slop_inference(model, probe.view_of())?
+    let delta = std.f64.abs(out.raw_logit - expected)
+    if delta > meta.probe_tolerance {
+        return .Err(
+            "SLOP v2 PROBE parity check failed: expected logit $expected, got ${out.raw_logit} (delta $delta > tol ${meta.probe_tolerance}).",
+        )
+    }
+    .Ok(())
 }

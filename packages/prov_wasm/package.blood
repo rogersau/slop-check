@@ -41,6 +41,7 @@ Package {
             "prov_wasm_visual_preprocess_f32",
             "prov_wasm_visual_preprocess_rgba_f32",
             "prov_wasm_visual_score_json",
+            "prov_wasm_visual_registry_json",
             "prov_wasm_visual_slop_load",
             "prov_wasm_visual_slop_release",
             "prov_wasm_visual_slop_infer_handle_json",

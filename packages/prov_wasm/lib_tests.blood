@@ -1290,3 +1290,99 @@ test "prov_wasm stateful SLOP handle cache and Layer 4 visual signal re-fusion" 
         }
     }
 }
+
+test "prov_wasm_visual_registry_json and SLOP v2 PROBE verification" {
+    provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { WasmBufSys } {
+                let reg_len = 0u32
+                let reg_ptr = prov_wasm_visual_registry_json(mut reg_len)
+                assert reg_ptr.is_some() && reg_len > 100u32
+                let reg_json = read_exported_str(reg_ptr, reg_len)
+                assert reg_json.contains(prov_visual.DEFAULT_SLOP_MODEL_ID)
+                assert reg_json.contains(prov_visual.DEFAULT_SLOP_MODEL_FILENAME)
+                assert reg_json.contains(prov_visual.DEFAULT_SLOP_MODEL_SHA256)
+                assert reg_json.contains(prov_visual.SLOP_CONVNEXT_NANO_V11_FILENAME)
+
+                // Construct a SLOP v2 model from the synthetic v1 weights + valid PROBE logit
+                let v1_bytes = build_tiny_convnext_dense_slop()
+                let v1_model = match prov_visual.parse_slop_model(v1_bytes.view_of()) {
+                    .Ok(m) => move m
+                    .Err(_) => { assert false; return }
+                }
+                let probe_in = prov_visual.generate_slop_probe_nchw(0x13572468u32, v1_model.header.input_size)
+                let probe_out = match prov_visual.run_slop_convnext_dense(v1_model, probe_in.view_of()) {
+                    .Ok(o) => move o
+                    .Err(_) => { assert false; return }
+                }
+
+                let meta_ok = prov_visual.SlopV2Meta {
+                    license: "Apache-2.0"
+                    probe_input_seed: .Some(0x13572468u32)
+                    probe_expected_logit: .Some(probe_out.raw_logit)
+                    probe_tolerance: 1.0e-3
+                }
+                let v2_hdr = prov_visual.SlopHeader {
+                    version: prov_visual.SLOP_FORMAT_VERSION_V2
+                    arch_id: v1_model.header.arch_id
+                    flags: v1_model.header.flags
+                    input_size: v1_model.header.input_size
+                    input_channels: v1_model.header.input_channels
+                    stem_stride: v1_model.header.stem_stride
+                    embed_dim: v1_model.header.embed_dim
+                    depth: v1_model.header.depth
+                    num_heads: v1_model.header.num_heads
+                    mlp_dim: v1_model.header.mlp_dim
+                    num_tensors: 0u32
+                    calib_slope: v1_model.header.calib_slope
+                    calib_intercept: v1_model.header.calib_intercept
+                    standard_thresholds: v1_model.header.standard_thresholds
+                    poster_thresholds: v1_model.header.poster_thresholds
+                    norm_eps: v1_model.header.norm_eps
+                    model_id: "slop-v2-wasm-probe-test"
+                    model_label: "Synthetic Wasm SLOP v2 Probe Test"
+                }
+                let v2_ok = prov_visual.encode_slop_v2_model(
+                    v2_hdr,
+                    meta_ok,
+                    v1_model.f32_tensors.view_of(),
+                    v1_model.q8_tensors.view_of(),
+                )
+                let ok_sha = std.bytes.of_str(prov_formats.sha256_hex(v2_ok.view_of()))
+                let l_len = 0u32
+                let l_ptr = prov_wasm_visual_slop_load(v2_ok.view_of(), ok_sha.view_of(), mut l_len)
+                assert l_ptr.is_some() && l_len > 30u32
+                let loaded_json = read_exported_str(l_ptr, l_len)
+                let loaded = try {
+                    std.json.decode<SlopLoadedModelJson>(loaded_json)?
+                } catch {
+                    std.json.Bad { .. } => { assert false; return }
+                }
+                assert loaded.model_id == "slop-v2-wasm-probe-test"
+                assert prov_wasm_visual_slop_release(loaded.handle) == 1u32
+
+                // Corrupted probe_expected_logit MUST fail closed in prov_wasm_visual_slop_load
+                let meta_bad = prov_visual.SlopV2Meta {
+                    license: "Apache-2.0"
+                    probe_input_seed: .Some(0x13572468u32)
+                    probe_expected_logit: .Some(probe_out.raw_logit + 1.5)
+                    probe_tolerance: 1.0e-3
+                }
+                let v2_bad = prov_visual.encode_slop_v2_model(
+                    v2_hdr,
+                    meta_bad,
+                    v1_model.f32_tensors.view_of(),
+                    v1_model.q8_tensors.view_of(),
+                )
+                let bad_sha = std.bytes.of_str(prov_formats.sha256_hex(v2_bad.view_of()))
+                let bl_len = 99u32
+                let bl_ptr = prov_wasm_visual_slop_load(v2_bad.view_of(), bad_sha.view_of(), mut bl_len)
+                assert bl_ptr.is_none() && bl_len == 0u32
+                let err_len = 0u32
+                let err_ptr = prov_wasm_last_error(mut err_len)
+                let err_msg = read_exported_str(err_ptr, err_len)
+                assert err_msg.contains("PROBE parity check failed")
+            }
+        }
+    }
+}
