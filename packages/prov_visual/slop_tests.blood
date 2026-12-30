@@ -314,7 +314,7 @@ test "SLOP v2 self-describing container: Forensic-8, GRN, multi-scale FPN dense 
     }
 
     // First encode without probe to measure exact deterministic probe logit
-    let blob0 = encode_slop_v2_model(hdr.clone(), meta0.clone(), f32s.view_of(), q8s.view_of())
+    let blob0 = encode_slop_v2_model(hdr, meta0.clone(), f32s.view_of(), q8s.view_of())
     let m0 = match parse_slop_model(blob0.view_of()) {
         .Ok(m) => move m
         .Err(_) => { assert false; return }
@@ -336,7 +336,7 @@ test "SLOP v2 self-describing container: Forensic-8, GRN, multi-scale FPN dense 
     meta0.probe_input_seed = .Some(20261230u32)
     meta0.probe_expected_logit = .Some(probe_out.raw_logit)
     meta0.probe_tolerance = 1.0e-4
-    let blob_ok = encode_slop_v2_model(hdr.clone(), meta0.clone(), f32s.view_of(), q8s.view_of())
+    let blob_ok = encode_slop_v2_model(hdr, meta0.clone(), f32s.view_of(), q8s.view_of())
     let m_ok = match parse_slop_model(blob_ok.view_of()) {
         .Ok(m) => move m
         .Err(_) => { assert false; return }

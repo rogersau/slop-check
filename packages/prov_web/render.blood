@@ -1328,9 +1328,8 @@ pub fn render_url_fetch_error_page(
     }
 }
 
-/// Renders the zero-JS Layer 4 native ONNX visual AI result card (`POST /visual-check`).
+/// Renders the zero-JS Layer 4 pure-Blood SIMD SLOP visual AI result card (`POST /visual-check`).
 pub fn render_visual_check_result_page(result: VisualCheckPayload) -> Vec<u8> {
-    let pct = std.f64.round(result.score * 100.0).to_i64()
     let bench_txt = match result.benchmark_summary {
         .Some(b) => {
             let recall = std.text.fmt_f64_fixed(b.ai_recall * 100.0, 1u64)

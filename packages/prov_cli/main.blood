@@ -1159,7 +1159,11 @@ pub fn format_doctor_text(r: DoctorReport) -> str {
 priv fn cmd_doctor(
     args: DoctorArgs,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, prov_avif.AvifSys } {
-    let rep = evaluate_doctor_in(args.trust_pem, args.weights, args.models_dir)
+    let rep = if args.models_dir == DEFAULT_ONNX_MODELS_DIR {
+        evaluate_doctor(args.trust_pem, args.weights)
+    } else {
+        evaluate_doctor_in(args.trust_pem, args.weights, args.models_dir)
+    }
     let rendered = if args.json {
         "${std.json.encode_pretty(rep)}\n"
     } else {
