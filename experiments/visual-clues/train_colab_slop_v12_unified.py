@@ -2457,32 +2457,93 @@ if HAS_TORCH:
             n_batches = cache_size // 32
 
             filled_batches = 0
+            stream_hits: dict[str, int] = {}
             try:
                 import queue as _qmod
+
+                hard_real_keys = {
+                    "pre2021_photo_hq",
+                    "art_engravings",
+                    "vector_cartoon_cgi",
+                    "real_posters_ads",
+                    "real_street_prints",
+                    "curated_hard_real_dig",
+                }
+                local_capped_keys = {"real_street_prints", "curated_hard_real_dig", "helium_nb3", "printed_ai_real"}
+                real_keys = list(pool.real_queues.keys())
+                fake_keys = list(pool.fake_queues.keys())
+
+                def _pil_to_u8_384(im: Any) -> torch.Tensor:
+                    im = im.convert("RGB")
+                    w, h = im.size
+                    if w <= h:
+                        rw, rh = 440, max(384, int(round(h * 440.0 / max(1, w))))
+                    else:
+                        rh, rw = 440, max(384, int(round(w * 440.0 / max(1, h))))
+                    im = im.resize((rw, rh), Image.Resampling.BICUBIC)
+                    l0 = max(0, (rw - 384) // 2)
+                    t0 = max(0, (rh - 384) // 2)
+                    im = im.crop((l0, t0, l0 + 384, t0 + 384))
+                    arr = np.asarray(im, dtype=np.uint8)
+                    return torch.from_numpy(arr.transpose(2, 0, 1).copy())
+
+                def _pull_half(qdict: dict[str, Any], keys: list[str], target_n: int, is_real: bool) -> list[tuple[Any, str]]:
+                    picked: list[tuple[Any, str]] = []
+                    local_in_batch = 0
+                    max_local_per_batch = 3
+                    deadline = time.time() + 180.0
+                    while len(picked) < target_n and time.time() < deadline:
+                        order = list(keys)
+                        cache_rng.shuffle(order)
+                        progressed = False
+                        for k in order:
+                            if len(picked) >= target_n:
+                                break
+                            if k in local_capped_keys and local_in_batch >= max_local_per_batch:
+                                continue
+                            try:
+                                item = qdict[k].get_nowait()
+                            except _qmod.Empty:
+                                continue
+                            picked.append((item, k))
+                            stream_hits[f"{'R' if is_real else 'F'}:{k}"] = stream_hits.get(f"{'R' if is_real else 'F'}:{k}", 0) + 1
+                            if k in local_capped_keys:
+                                local_in_batch += 1
+                            progressed = True
+                        if not progressed:
+                            time.sleep(0.15)
+                    return picked
+
                 with torch.no_grad():
                     for bi in range(n_batches):
-                        got_batch = None
-                        for _attempt in range(3):
-                            try:
-                                got_batch = pool.next_exact_balanced_batch(
-                                    32, cache_rng, print_frac=0.0, social_frac=0.0
-                                )
-                                break
-                            except _qmod.Empty:
+                        r_items = _pull_half(pool.real_queues, real_keys, 16, True)
+                        f_items = _pull_half(pool.fake_queues, fake_keys, 16, False)
+                        if len(r_items) < 16 or len(f_items) < 16:
+                            if filled_batches >= 64:
                                 print(
-                                    f"[round {r_idx + 1} cache] queue timeout at batch {bi}/{n_batches} (retry {_attempt + 1}/3)...",
-                                    flush=True,
-                                )
-                                time.sleep(5.0)
-                        if got_batch is None:
-                            if filled_batches >= 128:
-                                print(
-                                    f"[round {r_idx + 1} cache] HF stream stalled after {filled_batches * 32} images; proceeding to Phase 2!",
+                                    f"[round {r_idx + 1} cache] HF streams slowed at {filled_batches * 32} images; proceeding to Phase 2!",
                                     flush=True,
                                 )
                                 break
-                            raise RuntimeError("HF stream timed out before minimum 4,096 cached images.")
-                        _, c_cl, _, c_y, c_hn = got_batch
+                            raise RuntimeError(
+                                f"HF streams stalled before 2,048 images (got R={len(r_items)}, F={len(f_items)})."
+                            )
+
+                        batch_u8_list = []
+                        batch_y_list = []
+                        batch_hn_list = []
+                        for im, k in r_items:
+                            batch_u8_list.append(_pil_to_u8_384(im))
+                            batch_y_list.append(0.0)
+                            batch_hn_list.append(k in hard_real_keys)
+                        for im, _k in f_items:
+                            batch_u8_list.append(_pil_to_u8_384(im))
+                            batch_y_list.append(1.0)
+                            batch_hn_list.append(False)
+
+                        c_cl = torch.stack(batch_u8_list, dim=0)
+                        c_y = torch.tensor(batch_y_list, dtype=torch.float32)
+                        c_hn = torch.tensor(batch_hn_list, dtype=torch.bool)
                         x384_u8 = c_cl.to(backend.device, non_blocking=backend.is_cuda)
                         if has_teachers:
                             t_lo_dev = teachers.predict(norm384.normalize(x384_u8))
@@ -2522,11 +2583,12 @@ if HAS_TORCH:
                             rate = filled_batches * 32 / max(1e-3, dt)
                             print(
                                 f"[round {r_idx + 1} cache] {filled_batches * 32:5d}/{cache_size} "
-                                f"({rate:.1f} img/s, {dt:.0f}s)",
+                                f"({rate:.1f} img/s, {dt:.0f}s) streams={len(stream_hits)}",
                                 flush=True,
                             )
             finally:
                 pool.stop()
+            print(f"[round {r_idx + 1} cache] Stream mix: {dict(sorted(stream_hits.items()))}", flush=True)
 
             actual_n = filled_batches * 32
             if actual_n < cache_size:
