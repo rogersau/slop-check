@@ -72,6 +72,7 @@ MODEL_LABEL = os.environ.get(
 
 MODE = os.environ.get("SLOP_MODE", "auto").strip().lower()
 PACK_PATH = os.environ.get("SLOP_TRAIN_PACK", "/content/train_pack_v8")
+INIT_CKPT = os.environ.get("SLOP_INIT_CKPT", "").strip()
 DATA_DIR = Path(os.environ.get("SLOP_DATA_DIR", "/content/slop_dataset"))
 
 TEACHER_SIG2_CKPT = os.environ.get("SLOP_TEACHER_SIG2", "").strip()
@@ -569,6 +570,9 @@ def run_hillclimb_colab() -> None:
     )
 
     model = SlopConvNeXtDenseSRM(BACKBONE_NAME, drop_path_rate=0.15).to(device)
+    if INIT_CKPT and os.path.exists(INIT_CKPT):
+        print(f"[init] Warm-starting ConvNeXt-Dense+SRM v11 from {INIT_CKPT}...", flush=True)
+        model.load_state_dict(torch.load(INIT_CKPT, map_location=device, weights_only=True), strict=True)
     anchor_params = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
     ema_model = copy.deepcopy(model).eval()
     for p in ema_model.parameters():
@@ -644,7 +648,9 @@ def run_hillclimb_colab() -> None:
     local_pack = load_local_train_pack(PACK_PATH)
     shard_map = discover_all_shards_v5()
 
-    val_cache = Path("/content/val_suite_v3_384.pt")
+    val_cache = OUT_DIR / "val_suite_v3_384.pt"
+    if not val_cache.exists() and Path("/content/val_suite_v3_384.pt").exists():
+        val_cache = Path("/content/val_suite_v3_384.pt")
     if not val_cache.exists():
         tmp_suite = build_or_load_val_suite_v3(shard_map, cartoon_val)
         torch.save(tmp_suite.__dict__, val_cache)
@@ -846,16 +852,21 @@ def run_hillclimb_colab() -> None:
 
             compute_and_backward(record_stats=True)
             if use_sam:
-                if scaler.is_enabled():
-                    scaler.unscale_(optimizer)
-                gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                # Compute perturbation norm directly without calling scaler.unscale_() twice!
+                grad_scale = float(scaler.get_scale()) if scaler.is_enabled() else 1.0
+                sq_sum = torch.zeros((), device=device, dtype=torch.float32)
+                for p in model.parameters():
+                    if p.requires_grad and p.grad is not None:
+                        g_unscaled = p.grad.float() / max(1e-12, grad_scale)
+                        sq_sum = sq_sum + torch.sum(g_unscaled * g_unscaled)
+                gnorm = torch.sqrt(sq_sum)
                 if torch.isfinite(gnorm) and gnorm > 1e-12:
                     scale_sam = SAM_RHO / (float(gnorm.item()) + 1e-12)
                     saved_eps = []
                     with torch.no_grad():
                         for p in model.parameters():
                             if p.requires_grad and p.grad is not None:
-                                e_w = p.grad * scale_sam
+                                e_w = (p.grad.float() / max(1e-12, grad_scale)).to(p.dtype) * scale_sam
                                 p.add_(e_w)
                                 saved_eps.append((p, e_w))
                     optimizer.zero_grad(set_to_none=True)
