@@ -31,7 +31,8 @@ COPY packages/ ./packages/
 RUN mkdir -p /out \
     && blood pkg fetch \
     && blood build --frozen --release -o /out/blood-provenance prov_cli.main \
-    && blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib -o /out/prov_wasm.wasm prov_wasm
+    && blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib -o /out/prov_wasm.wasm prov_wasm \
+    && blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib -o /out/prov_ui.wasm prov_ui_wasm.bw_call
 
 # ---------------------------------------------------------------------------
 # Stage 2: Minimal Non-Root Runtime (Ubuntu 24.04)
@@ -52,6 +53,7 @@ WORKDIR /app
 
 COPY --chown=blood:blood --from=builder /out/blood-provenance /app/blood-provenance
 COPY --chown=blood:blood --from=builder /out/prov_wasm.wasm /app/assets/wasm/prov_wasm.wasm
+COPY --chown=blood:blood --from=builder /out/prov_ui.wasm /app/assets/wasm/prov_ui.wasm
 COPY --chown=blood:blood assets/trust/c2pa-trust-list.pem /app/assets/trust/c2pa-trust-list.pem
 COPY --chown=blood:blood assets/weights/poster-quad-v1.bin /app/assets/weights/poster-quad-v1.bin
 COPY --chown=blood:blood packages/prov_web/client/ /app/packages/prov_web/client/

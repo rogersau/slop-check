@@ -41,9 +41,6 @@ export function installKeyboardShortcuts(ctx) {
     } else if (lower === "s") {
       event.preventDefault();
       if (typeof ctx.openScrubTab === "function") ctx.openScrubTab();
-    } else if (lower === "t") {
-      event.preventDefault();
-      if (typeof ctx.toggleTheme === "function") ctx.toggleTheme();
     } else if (lower === "c") {
       event.preventDefault();
       if (typeof ctx.openCompare === "function") ctx.openCompare();

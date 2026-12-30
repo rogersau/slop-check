@@ -58,11 +58,12 @@ jobs:
           mkdir -p target/release assets/wasm
           blood build --frozen --release -o target/release/blood-provenance prov_cli.main
           blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib -o assets/wasm/prov_wasm.wasm prov_wasm
-          ls -lh target/release/blood-provenance assets/wasm/prov_wasm.wasm
+          blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib -o assets/wasm/prov_ui.wasm prov_ui_wasm.bw_call
+          ls -lh target/release/blood-provenance assets/wasm/prov_wasm.wasm assets/wasm/prov_ui.wasm
 
       - name: Syntax-check browser client modules
         run: |
-          for file in packages/prov_web/client/*.js; do
+          for file in packages/prov_web/client/*.js packages/prov_web/client/bw/*.js; do
             node --check "${file}"
           done
 

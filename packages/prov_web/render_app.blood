@@ -2,33 +2,21 @@ namespace prov_web
 
 // Exact Slop Check · Image Facts HTML5 shell served at `/` and `/app`, rendered
 // directly to UTF-8 bytes through `blood-web` (`web.page_bytes` / `web.View`).
+// The header chrome (brand reset, online/offline stamp, What we check & Privacy
+// native `<dialog>` modals, and Auto|Light|Dark theme toggle) is a live hydrated
+// pure-Blood `blood-web` v4 WASM island (`prov_ui` / `/app/prov_ui.wasm`).
 // Zero inline scripts, zero inline styles, zero `style="..."` attributes.
-// All interactive behavior loads from same-origin `/app/app.js` backed by pure-Blood
-// `prov_wasm`. The 100% pure-Blood zero-JS workbench remains live at `/zero-js`
-// (and in `<noscript>`).
 
-priv fn draw_app_shell(mut v: web.View<web.Empty>) {
+priv fn draw_app_shell(mut v: web.View<()>) {
     v.div(class: "app") { v =>
-        v.header(class: "site-header-bar") { v =>
-            v.div(class: "site-header") { v =>
-                v.el("button", id: "brand-reset-btn", class: "brand brand-btn", label: "Slop Check") { v =>
-                    v.attr("type", "button")
-                    v.span(class: "pf-mark") { v =>
-                        v.text("Slop")
-                        v.leaf("br")
-                        v.text("Check")
-                        v.el("small") { v => v.text("Image facts") }
-                    }
-                }
-                v.span(id: "app-status-stamp", class: "pf-stamp", role: "status") { v =>
-                    v.el("i", decorative: true) { _ => () }
-                    v.text("On this device · 0 bytes sent")
-                }
-                v.nav(id: "app-header-nav", class: "header-actions", label: "About this tool") { _ => () }
-                v.span(id: "app-header-theme") { _ => () }
-            }
-        }
-        v.main_el(id: "app") { v =>
+        v.mount(
+            prov_ui.chrome_app(),
+            tag: "header",
+            class: "site-header-bar",
+            src: "/app/prov_ui.wasm",
+            boot: .Eager,
+        )
+        v.el("main", id: "app") { v =>
             v.section(class: "intake", label: "Image Facts preview") { v =>
                 v.div(class: "pf-drop-grid") { v =>
                     v.div(class: "intake-card pf-label-blank") { v =>
@@ -103,12 +91,15 @@ pub fn render_app_page_bytes() -> Vec<u8> {
         title: "Slop Check · Image Facts"
         description: "Check an image for signed Content Credentials, AI tool tags, pixel clues, and optional on-device Visual AI patterns. Powered by Blood WebAssembly."
         theme_color: "#0e0e0c"
-        styles: "/app/app.css"
+        styles: ["/app/app.css"]
+        icons: web.Icons {
+            svg: "/favicon.svg"
+            apple: "/icons/apple-touch-icon.png"
+        }
         more: [
-            web.Tag.link("manifest", "/manifest.webmanifest"),
-            web.Tag.link("icon", "/favicon.svg").attr("type", "image/svg+xml"),
-            web.Tag.link("apple-touch-icon", "/icons/apple-touch-icon.png"),
-            web.Tag.script("/app/app.js", true),
+            web.Head.Tag.link("manifest", "/manifest.webmanifest"),
+            web.Head.Tag.script("/app/bw/blood-boot.min.js", true),
+            web.Head.Tag.script("/app/app.js", true),
         ]
     }
     web.page_bytes(head) { v => draw_app_shell(mut v) }

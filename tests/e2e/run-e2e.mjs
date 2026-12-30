@@ -143,6 +143,13 @@ async function startLocalServer() {
         `  blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib -o assets/wasm/prov_wasm.wasm prov_wasm`,
     );
   }
+  const uiWasmPath = resolve(REPO_ROOT, "assets/wasm/prov_ui.wasm");
+  if (!existsSync(uiWasmPath)) {
+    throw new Error(
+      `Missing ${uiWasmPath}. Build UI island Wasm first:\n` +
+        `  blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib -o assets/wasm/prov_ui.wasm prov_ui_wasm.bw_call`,
+    );
+  }
   const bin = resolveServerBinary();
   const port = await getFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;

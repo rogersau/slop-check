@@ -10,13 +10,14 @@ Package {
         Dep { name: "prov_forensics" }
         Dep { name: "prov_domain" }
         Dep { name: "prov_visual" }
+        Dep { name: "prov_ui" }
         Dep { name: "prov_avif", allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "html", source: .Blood }
         Dep { name: "image", source: .Blood }
         Dep { name: "ratelimit", source: .Blood }
-        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "fe2e5533e2b62fe3bba2ee3dc16521279a2ce63a", path: "pkg/web" } }
-        Dep { name: "web.http", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "fe2e5533e2b62fe3bba2ee3dc16521279a2ce63a", path: "pkg/web/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "35f0f90ccf02c1cb8af679c9c0a38637caad9256", path: "pkg/web" } }
+        Dep { name: "web.http", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "35f0f90ccf02c1cb8af679c9c0a38637caad9256", path: "pkg/web/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

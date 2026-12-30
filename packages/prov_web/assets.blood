@@ -10,7 +10,6 @@ pub const ROUTE_APP: u32 = 30u32
 pub const ROUTE_APP_CSS: u32 = 31u32
 pub const ROUTE_APP_JS: u32 = 32u32
 pub const ROUTE_WASM_JS: u32 = 33u32
-pub const ROUTE_THEME_JS: u32 = 34u32
 pub const ROUTE_DOM_JS: u32 = 35u32
 pub const ROUTE_ICONS_JS: u32 = 36u32
 pub const ROUTE_INTAKE_JS: u32 = 37u32
@@ -38,9 +37,14 @@ pub const ROUTE_MODEL_SLOP_VIT_Q8: u32 = 60u32
 pub const ROUTE_MODEL_SLOP_CONVNEXT_Q8: u32 = 61u32
 pub const ROUTE_APP_ROOT: u32 = 75u32
 pub const ROUTE_SPOTTER_JS: u32 = 76u32
-pub const ROUTE_DIALOGS_JS: u32 = 77u32
+pub const ROUTE_BW_BOOT_JS: u32 = 78u32
+pub const ROUTE_BW_HOST_JS: u32 = 79u32
+pub const ROUTE_BW_NET_JS: u32 = 80u32
+pub const ROUTE_BW_MOTION_JS: u32 = 81u32
+pub const ROUTE_UI_WASM: u32 = 82u32
 
 pub const APP_WASM_BUILD_HINT: str = "Interactive app Wasm is not staged on this server yet. Build it with: blood build prov_wasm --target wasm32-unknown-unknown --emit cdylib --release -o assets/wasm/prov_wasm.wasm (or set PROV_WASM_PATH)."
+pub const UI_WASM_BUILD_HINT: str = "blood-web UI island Wasm is not staged on this server yet. Build it with: blood build --frozen --release --target wasm32-unknown-unknown --emit cdylib -o assets/wasm/prov_ui.wasm prov_ui_wasm.bw_call."
 
 pub fn resolve_client_asset_name(raw: str) -> Option<str> {
     let name = raw.trim()
@@ -50,7 +54,6 @@ pub fn resolve_client_asset_name(raw: str) -> Option<str> {
     if name == "app.css" { return .Some("app.css") }
     if name == "app.js" { return .Some("app.js") }
     if name == "wasm.js" { return .Some("wasm.js") }
-    if name == "theme.js" { return .Some("theme.js") }
     if name == "dom.js" { return .Some("dom.js") }
     if name == "icons.js" { return .Some("icons.js") }
     if name == "intake.js" { return .Some("intake.js") }
@@ -65,7 +68,6 @@ pub fn resolve_client_asset_name(raw: str) -> Option<str> {
     if name == "pwa.js" { return .Some("pwa.js") }
     if name == "visual-model.js" { return .Some("visual-model.js") }
     if name == "spotter.js" { return .Some("spotter.js") }
-    if name == "dialogs.js" { return .Some("dialogs.js") }
     .None
 }
 
@@ -77,11 +79,14 @@ pub fn register_asset_routes(mut b: http.RouterBuilder) fails { http.RouteConfli
     b.add(http.Method.Get, "/", ROUTE_APP_ROOT)?
     b.add(http.Method.Get, "/app", ROUTE_APP)?
     b.add(http.Method.Get, "/app/spotter.js", ROUTE_SPOTTER_JS)?
-    b.add(http.Method.Get, "/app/dialogs.js", ROUTE_DIALOGS_JS)?
+    b.add(http.Method.Get, "/app/bw/blood-boot.min.js", ROUTE_BW_BOOT_JS)?
+    b.add(http.Method.Get, "/app/bw/blood-host.min.js", ROUTE_BW_HOST_JS)?
+    b.add(http.Method.Get, "/app/bw/blood-net.min.js", ROUTE_BW_NET_JS)?
+    b.add(http.Method.Get, "/app/bw/blood-motion.min.js", ROUTE_BW_MOTION_JS)?
+    b.add(http.Method.Get, "/app/prov_ui.wasm", ROUTE_UI_WASM)?
     b.add(http.Method.Get, "/app/app.css", ROUTE_APP_CSS)?
     b.add(http.Method.Get, "/app/app.js", ROUTE_APP_JS)?
     b.add(http.Method.Get, "/app/wasm.js", ROUTE_WASM_JS)?
-    b.add(http.Method.Get, "/app/theme.js", ROUTE_THEME_JS)?
     b.add(http.Method.Get, "/app/dom.js", ROUTE_DOM_JS)?
     b.add(http.Method.Get, "/app/icons.js", ROUTE_ICONS_JS)?
     b.add(http.Method.Get, "/app/intake.js", ROUTE_INTAKE_JS)?
@@ -119,7 +124,7 @@ pub fn register_asset_routes(mut b: http.RouterBuilder) fails { http.RouteConfli
 
 pub fn is_asset_route(route_id: u32) -> bool {
     (route_id >= ROUTE_APP && route_id <= ROUTE_VISUAL_MODEL_JS)
-        || (route_id >= ROUTE_MODEL_SLOP_VIT_Q8 && route_id <= ROUTE_DIALOGS_JS)
+        || (route_id >= ROUTE_MODEL_SLOP_VIT_Q8 && route_id <= ROUTE_UI_WASM)
 }
 
 pub fn handle_asset_route(req: http.Request, route_id: u32, state: WebState) -> http.Response needs { std.sys.Fs } {
@@ -129,8 +134,20 @@ pub fn handle_asset_route(req: http.Request, route_id: u32, state: WebState) -> 
     if route_id == ROUTE_SPOTTER_JS {
         return handle_client_asset(req, state, "spotter.js")
     }
-    if route_id == ROUTE_DIALOGS_JS {
-        return handle_client_asset(req, state, "dialogs.js")
+    if route_id == ROUTE_BW_BOOT_JS {
+        return handle_bw_runtime_asset(req, state, "blood-boot.min.js")
+    }
+    if route_id == ROUTE_BW_HOST_JS {
+        return handle_bw_runtime_asset(req, state, "blood-host.min.js")
+    }
+    if route_id == ROUTE_BW_NET_JS {
+        return handle_bw_runtime_asset(req, state, "blood-net.min.js")
+    }
+    if route_id == ROUTE_BW_MOTION_JS {
+        return handle_bw_runtime_asset(req, state, "blood-motion.min.js")
+    }
+    if route_id == ROUTE_UI_WASM {
+        return handle_ui_wasm(req)
     }
     if route_id == ROUTE_APP_CSS {
         return handle_client_asset(req, state, "app.css")
@@ -140,9 +157,6 @@ pub fn handle_asset_route(req: http.Request, route_id: u32, state: WebState) -> 
     }
     if route_id == ROUTE_WASM_JS {
         return handle_client_asset(req, state, "wasm.js")
-    }
-    if route_id == ROUTE_THEME_JS {
-        return handle_client_asset(req, state, "theme.js")
     }
     if route_id == ROUTE_DOM_JS {
         return handle_client_asset(req, state, "dom.js")
@@ -261,7 +275,7 @@ priv fn serve_asset_file(
     content_type: str,
     cache_control: str,
 ) -> Option<http.Response> needs { std.sys.Fs } {
-    if web.http.accepts_br(req) {
+    if web.http.accepts_brotli(req) {
         let br_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read("${path}.br")? }
         if br_res is .Ok(data) {
             let res = http.Response.bytes(200u16, move data)
@@ -315,6 +329,29 @@ pub fn handle_client_asset(req: http.Request, state: WebState, raw_name: str) ->
         .Some(res) => move res
         .None => asset_error(404u16, "Client asset is not available on this server.")
     }
+}
+
+pub fn handle_bw_runtime_asset(req: http.Request, state: WebState, safe_name: str) -> http.Response needs { std.sys.Fs } {
+    if !web.http.is_safe_asset_name(safe_name) {
+        return asset_error(404u16, "Runtime asset not found.")
+    }
+    let full_path = std.path.join(std.path.join(state.client_dir, "bw"), safe_name)
+    match serve_asset_file(req, full_path, "text/javascript; charset=utf-8", "no-cache") {
+        .Some(res) => move res
+        .None => asset_error(404u16, "blood-web runtime asset is not available on this server.")
+    }
+}
+
+pub fn handle_ui_wasm(req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let candidates: [str; 2] = ["assets/wasm/prov_ui.wasm", "/tmp/prov_ui.wasm"]
+    for candidate_path in candidates {
+        if serve_asset_file(req, candidate_path, "application/wasm", "no-cache") is .Some(res) {
+            return move res
+        }
+    }
+    let res = http.Response.text(503u16, UI_WASM_BUILD_HINT.clone())
+        .with_content_type("text/plain; charset=utf-8")
+    apply_security_headers_with_cache(move res, APP_CSP, "no-store")
 }
 
 pub fn handle_app_wasm(req: http.Request, state: WebState) -> http.Response needs { std.sys.Fs } {

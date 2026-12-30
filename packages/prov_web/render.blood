@@ -6,7 +6,7 @@ namespace prov_web
 // ZERO JAVASCRIPT: no script elements, inline event handler attributes, or javascript: URLs.
 // All untrusted metadata, filenames, URLs, and prompts are strictly context-escaped.
 
-priv fn draw_coverage_disclosure(mut v: web.View<web.Empty>) {
+priv fn draw_coverage_disclosure(mut v: web.View<()>) {
     let caps = default_capabilities()
     let review_date = caps.documentation_reviewed_at
     v.p(class: "small muted") { v =>
@@ -43,7 +43,7 @@ priv fn draw_coverage_disclosure(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn render_page_shell_view(title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<u8> {
+priv fn render_page_shell_view(title: str, body: (mut web.View<()>) -> ()) -> Vec<u8> {
     let version = prov_types.APP_VERSION
     let caveat = prov_types.NEGATIVE_CAVEAT
     let sun_ic = icon_sun()
@@ -53,10 +53,10 @@ priv fn render_page_shell_view(title: str, body: (mut web.View<web.Empty>) -> ()
     let head = web.Head {
         title: full_title
         theme_color: "#0e0e0c"
-        styles: "/styles.css"
-        more: [
-            web.Tag.link("icon", "/favicon.svg").attr("type", "image/svg+xml"),
-        ]
+        styles: ["/styles.css"]
+        icons: web.Icons {
+            svg: "/favicon.svg"
+        }
     }
     web.page_bytes(head) { v =>
         v.div(class: "app") { v =>
@@ -94,7 +94,7 @@ priv fn render_page_shell_view(title: str, body: (mut web.View<web.Empty>) -> ()
                     }
                 }
             }
-            v.main_el { v => body(mut v) }
+            v.el("main") { v => body(mut v) }
             v.div(class: "page-footer-wrap") { v =>
                 v.el("details", id: "coverage-info", class: "pf-details") { v =>
                     v.el("summary") { v =>

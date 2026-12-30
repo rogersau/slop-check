@@ -1,0 +1,14 @@
+/// Freestanding zero-import `wasm32-unknown-unknown` cdylib entrypoint for `prov_ui`.
+/// Exports `bw_call` for `blood-web` v4 client hydration (`assets/wasm/prov_ui.wasm`).
+Package {
+    name: "prov_ui_wasm"
+    version: "0.1.0"
+    entry: "prov_ui_wasm.bw_call"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "35f0f90ccf02c1cb8af679c9c0a38637caad9256", path: "pkg/web" } }
+        Dep { name: "prov_ui" }
+    ]
+}

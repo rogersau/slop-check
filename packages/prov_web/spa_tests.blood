@@ -95,10 +95,24 @@ test "prov_web SPA: CSP constants, / and /app shells, and zero-JS /zero-js prese
             assert !std.text.ascii_lower_str(app_body).contains("onload=")
             assert !std.text.ascii_lower_str(app_body).contains("javascript:")
 
+            assert app_body.contains("data-bw-island=\"prov-chrome\"")
+            assert app_body.contains("data-bw-src=\"/app/prov_ui.wasm\"")
+            assert app_body.contains("/app/bw/blood-boot.min.js")
+
             let spotter_js = http.call(http.Method.Get, "/app/spotter.js")
             assert spotter_js.status == 200u16
-            let dialogs_js = http.call(http.Method.Get, "/app/dialogs.js")
-            assert dialogs_js.status == 200u16
+            let bw_boot = http.call(http.Method.Get, "/app/bw/blood-boot.min.js")
+            assert bw_boot.status == 200u16
+            let bw_host = http.call(http.Method.Get, "/app/bw/blood-host.min.js")
+            assert bw_host.status == 200u16
+            let bw_net = http.call(http.Method.Get, "/app/bw/blood-net.min.js")
+            assert bw_net.status == 200u16
+            let bw_motion = http.call(http.Method.Get, "/app/bw/blood-motion.min.js")
+            assert bw_motion.status == 200u16
+            let old_theme = http.call(http.Method.Get, "/app/theme.js")
+            assert old_theme.status == 404u16
+            let old_dialogs = http.call(http.Method.Get, "/app/dialogs.js")
+            assert old_dialogs.status == 404u16
         }
     }
 }

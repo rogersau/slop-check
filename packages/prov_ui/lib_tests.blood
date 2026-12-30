@@ -1,0 +1,71 @@
+namespace prov_ui
+
+test "prov_ui chrome: theme preferences, system dark mode, dialogs, and online stamp" {
+    let s = ChromeState {}
+    assert !s.is_dark()
+    assert s.online
+    assert s.dialog is .None
+
+    let c1 = web.Cmds.new<ChromeMsg>()
+    on_mount(mut s, web.Env { dark: true }, mut c1)
+    assert s.system_dark
+    assert s.is_dark()
+    assert c1.host_count() >= 4u64
+
+    // Explicit Light overrides dark OS preference.
+    let c2 = web.Cmds.new<ChromeMsg>()
+    on(mut s, .SetTheme(.Light), mut c2)
+    assert s.theme_pref == .Light
+    assert !s.is_dark()
+
+    // ToggleTheme switches Light -> Dark.
+    let c3 = web.Cmds.new<ChromeMsg>()
+    on(mut s, .ToggleTheme, mut c3)
+    assert s.theme_pref == .Dark
+    assert s.is_dark()
+
+    // StoredTheme restores Auto cleanly.
+    let c4 = web.Cmds.new<ChromeMsg>()
+    on(mut s, .StoredTheme(.Some("auto")), mut c4)
+    assert s.theme_pref == .Auto
+    assert s.is_dark()
+
+    // SystemDark updates effective dark mode when on Auto.
+    let c5 = web.Cmds.new<ChromeMsg>()
+    on(mut s, .SystemDark(false), mut c5)
+    assert !s.is_dark()
+
+    // Dialog open/close transitions.
+    let c6 = web.Cmds.new<ChromeMsg>()
+    on(mut s, .OpenCoverage, mut c6)
+    assert s.dialog == .Coverage
+    let c7 = web.Cmds.new<ChromeMsg>()
+    on(mut s, .CloseDialog, mut c7)
+    assert s.dialog == .None
+
+    let c8 = web.Cmds.new<ChromeMsg>()
+    on(mut s, .OpenPrivacy, mut c8)
+    assert s.dialog == .Privacy
+    let c9 = web.Cmds.new<ChromeMsg>()
+    on(mut s, .DialogClosed, mut c9)
+    assert s.dialog == .None
+
+    // Online status updates state cleanly.
+    let c10 = web.Cmds.new<ChromeMsg>()
+    on(mut s, .Online(false), mut c10)
+    assert !s.online
+
+    // SSR output contains expected DOM structure and zero inline scripts/styles.
+    let html = web.page(web.Head { title: "Test" }) { v =>
+        v.mount(chrome_app(), tag: "header", class: "site-header-bar", src: "/app/prov_ui.wasm", boot: .Eager)
+    }
+    assert html.contains("data-bw-island=\"prov-chrome\"")
+    assert html.contains("data-bw-src=\"/app/prov_ui.wasm\"")
+    assert html.contains("id=\"brand-reset-btn\"")
+    assert html.contains("id=\"app-status-stamp\"")
+    assert html.contains("What we check")
+    assert html.contains("Your privacy")
+    assert html.contains("fieldset class=\"theme-toggle\"")
+    assert !html.contains("style=\"")
+    assert !html.contains("<script>")
+}

@@ -1,14 +1,17 @@
 // Static-shell-only Service Worker for offline local provenance checks.
 // Privacy guarantee: NEVER caches /api/*, POSTs, Turnstile, user images, or scan results.
 // Only the same-origin static app shell and public icons are cached.
-const CACHE_NAME = "slop-check-app-shell-v2";
+const CACHE_NAME = "slop-check-app-shell-v3";
 const PRECACHE_URLS = [
   "/",
   "/app",
   "/app/app.css",
   "/app/app.js",
   "/app/wasm.js",
-  "/app/theme.js",
+  "/app/bw/blood-boot.min.js",
+  "/app/bw/blood-host.min.js",
+  "/app/bw/blood-net.min.js",
+  "/app/bw/blood-motion.min.js",
   "/app/dom.js",
   "/app/icons.js",
   "/app/intake.js",
@@ -23,7 +26,6 @@ const PRECACHE_URLS = [
   "/app/pwa.js",
   "/app/visual-model.js",
   "/app/spotter.js",
-  "/app/dialogs.js",
   "/manifest.webmanifest",
   "/favicon.svg",
   "/icons/icon-192.png",

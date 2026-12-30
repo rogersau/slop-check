@@ -3,20 +3,6 @@
 // images, or scan results.
 
 export function initPwa(ctx = {}) {
-  const statusEl = document.getElementById("app-status-stamp");
-  const updateOnline = () => {
-    const offline = typeof navigator !== "undefined" && navigator.onLine === false;
-    document.body.dataset.offline = offline ? "true" : "false";
-    if (statusEl) {
-      const base = offline ? "Offline · local checks ready" : "On this device · 0 bytes sent";
-      statusEl.lastChild.textContent = base;
-      statusEl.classList.toggle("offline-chip", offline);
-    }
-  };
-  updateOnline();
-  window.addEventListener("online", updateOnline);
-  window.addEventListener("offline", updateOnline);
-
   if ("serviceWorker" in navigator) {
     const register = () => {
       navigator.serviceWorker

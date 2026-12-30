@@ -1,0 +1,12 @@
+/// Pure-Blood `blood-web` v4 UI islands for Slop Check · Image Facts.
+/// Runs on the native server for zero-marker SSR and in freestanding zero-import
+/// `wasm32-unknown-unknown` (`prov_ui_wasm`) after hydration.
+Package {
+    name: "prov_ui"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "35f0f90ccf02c1cb8af679c9c0a38637caad9256", path: "pkg/web" } }
+    ]
+}

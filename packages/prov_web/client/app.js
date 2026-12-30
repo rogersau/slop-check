@@ -1,6 +1,5 @@
 import { h, clear, setStatus } from "./dom.js";
 import { icon } from "./icons.js";
-import { initTheme, buildThemeToggle, toggleTheme } from "./theme.js";
 import { loadProvWasm } from "./wasm.js";
 import { createIntake, fetchImageFromUrl } from "./intake.js";
 import { SessionStore, renderSessionQueue } from "./session.js";
@@ -9,7 +8,6 @@ import { renderCompareView } from "./compare.js";
 import { installKeyboardShortcuts } from "./keyboard.js";
 import { initPwa } from "./pwa.js";
 import { openShortcutsDialog, closeActiveDialog } from "./drawers.js";
-import { createCoverageDialogButton, createPrivacyDialogButton } from "./dialogs.js";
 
 const MAX_BYTES = 10 * 1024 * 1024;
 
@@ -36,44 +34,29 @@ let renderScheduled = false;
 let noticeTimer = null;
 
 const main = document.querySelector("main");
-const headerNav = document.getElementById("app-header-nav");
-const headerTheme = document.getElementById("app-header-theme");
-const brandResetBtn = document.getElementById("brand-reset-btn");
 const footerPrivacyLine = document.getElementById("footer-privacy-line");
-const themeToggle = buildThemeToggle();
 
 if (footerPrivacyLine) {
   clear(footerPrivacyLine);
   footerPrivacyLine.append(icon("lock"), " Checked locally · never uploaded");
 }
 
-if (brandResetBtn) {
-  brandResetBtn.addEventListener("click", () => {
+// Header chrome (brand button, What we check & Privacy dialogs, theme toggle, online stamp)
+// is rendered and hydrated by the pure-Blood `blood-web` island (`prov_ui.wasm`).
+// Delegate brand reset and Shortcuts trigger on document so island hydration keeps handlers live.
+document.addEventListener("click", (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target) return;
+  if (target.closest("#brand-reset-btn")) {
     if (store && (store.items.length > 0 || state.viewMode === "compare")) {
       ctx.clearSession();
     }
-  });
-}
-
-if (headerNav) {
-  const shortcutsBtn = h(
-    "button",
-    {
-      type: "button",
-      class: "ghost-button shortcuts-trigger",
-      id: "shortcuts-btn",
-      title: "Keyboard shortcuts (?)",
-      "aria-label": "Keyboard shortcuts",
-      onClick: () => openShortcutsDialog(),
-    },
-    "Shortcuts",
-  );
-  headerNav.append(createCoverageDialogButton(), createPrivacyDialogButton(), shortcutsBtn);
-}
-
-if (headerTheme) {
-  headerTheme.append(themeToggle.el);
-}
+    return;
+  }
+  if (target.closest("#shortcuts-btn")) {
+    openShortcutsDialog();
+  }
+});
 
 clear(main);
 const noticeSlot = h("div", { class: "inline-error app-notice", id: "app-notice", role: "status", "aria-live": "polite", hidden: true });
@@ -526,10 +509,6 @@ const ctx = {
     scheduleRender();
   },
 
-  toggleTheme() {
-    toggleTheme();
-  },
-
   toggleShortcuts() {
     openShortcutsDialog();
   },
@@ -570,7 +549,6 @@ const ctx = {
 store = new SessionStore(() => scheduleRender());
 ctx.store = store;
 
-initTheme();
 installKeyboardShortcuts(ctx);
 initPwa({
   ingestFiles: (files, kind) => ctx.ingestFiles(files, kind),

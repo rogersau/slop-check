@@ -1,0 +1,333 @@
+/// Pure-Blood `blood-web` v4 island for the Slop Check · Image Facts header chrome:
+/// brand reset button, live online/offline status stamp, What we check & Privacy native
+/// `<dialog>` modals, and Auto | Light | Dark theme toggle with `localStorage` +
+/// `prefers-color-scheme` sync.
+namespace prov_ui
+
+priv const THEME_STORAGE_KEY: str = "ip-theme"
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum ThemePref {
+    @std.Default(default)
+    Auto
+    Light
+    Dark
+}
+
+pub fn ThemePref.as_str(p: ThemePref) -> str {
+    match p {
+        .Auto => "auto",
+        .Light => "light",
+        .Dark => "dark",
+    }
+}
+
+pub fn ThemePref.parse(raw: str) -> ThemePref {
+    let t = raw.trim()
+    if t == "light" { return .Light }
+    if t == "dark" { return .Dark }
+    .Auto
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum ActiveDialog {
+    @std.Default(default)
+    None
+    Coverage
+    Privacy
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub struct ChromeState {
+    pub theme_pref: ThemePref = .Auto
+    pub system_dark: bool = false
+    pub online: bool = true
+    pub dialog: ActiveDialog = .None
+}
+
+pub fn ChromeState.is_dark(s: ChromeState) -> bool {
+    match s.theme_pref {
+        .Dark => true,
+        .Light => false,
+        .Auto => s.system_dark,
+    }
+}
+
+pub enum ChromeMsg {
+    SetTheme(ThemePref)
+    ToggleTheme
+    StoredTheme(Option<str>)
+    SystemDark(bool)
+    Online(bool)
+    OpenCoverage
+    OpenPrivacy
+    CloseDialog
+    DialogClosed
+}
+
+priv fn apply_theme_cmds(s: ChromeState, mut c: web.Cmds<ChromeMsg>, persist: bool) {
+    let dark = s.is_dark()
+    let effective = if dark { "dark" } else { "light" }
+    let pref_s = s.theme_pref.as_str()
+    c.set_doc_attr("data-theme", effective)
+    c.set_doc_attr("data-theme-pref", pref_s)
+    c.set_attr(.Doc("meta[name=\"theme-color\"]"), "content", if dark { "#0a0b09" } else { "#0e0e0c" })
+    if persist {
+        match s.theme_pref {
+            .Auto => c.storage_remove(THEME_STORAGE_KEY),
+            .Light => c.storage_set(THEME_STORAGE_KEY, "light"),
+            .Dark => c.storage_set(THEME_STORAGE_KEY, "dark"),
+        }
+    }
+}
+
+pub fn on_mount(mut s: ChromeState, env: web.Env, mut c: web.Cmds<ChromeMsg>) {
+    s.system_dark = env.dark
+    apply_theme_cmds(s, mut c, false)
+    c.storage_get(THEME_STORAGE_KEY)
+}
+
+pub fn on(mut s: ChromeState, move msg: ChromeMsg, mut c: web.Cmds<ChromeMsg>) {
+    match move msg {
+        .SetTheme(pref) => {
+            s.theme_pref = pref
+            apply_theme_cmds(s, mut c, true)
+        },
+        .ToggleTheme => {
+            s.theme_pref = if s.is_dark() { .Light } else { .Dark }
+            apply_theme_cmds(s, mut c, true)
+        },
+        .StoredTheme(opt) => {
+            let next = match opt {
+                .Some(v) => ThemePref.parse(v),
+                .None => ThemePref.Auto,
+            }
+            s.theme_pref = next
+            apply_theme_cmds(s, mut c, false)
+        },
+        .SystemDark(dark) => {
+            s.system_dark = dark
+            if s.theme_pref is .Auto {
+                apply_theme_cmds(s, mut c, false)
+            } else {
+                c.skip_draw()
+            }
+        },
+        .Online(on) => {
+            s.online = on
+            c.set_attr(.Doc("body"), "data-offline", if on { "false" } else { "true" })
+        },
+        .OpenCoverage => {
+            s.dialog = .Coverage
+            c.show_modal(web.Id.root().child("coverage-dialog"))
+            c.focus(web.Id.root().child("coverage-dialog").child("coverage-close"))
+        },
+        .OpenPrivacy => {
+            s.dialog = .Privacy
+            c.show_modal(web.Id.root().child("privacy-dialog"))
+            c.focus(web.Id.root().child("privacy-dialog").child("privacy-close"))
+        },
+        .CloseDialog => {
+            match s.dialog {
+                .Coverage => c.close_dialog(web.Id.root().child("coverage-dialog")),
+                .Privacy => c.close_dialog(web.Id.root().child("privacy-dialog")),
+                .None => (),
+            }
+            s.dialog = .None
+        },
+        .DialogClosed => {
+            s.dialog = .None
+        },
+    }
+}
+
+pub fn listen(s: ChromeState, mut sub: web.Subs<ChromeMsg>) {
+    sub.media("(prefers-color-scheme: dark)") { dark => .SystemDark(dark) }
+    sub.storage(THEME_STORAGE_KEY) { move v => .StoredTheme(move v) }
+    sub.online { on => .Online(on) }
+    if s.dialog is .None {
+        sub.shortcut("t", .ToggleTheme)
+    }
+}
+
+priv fn draw_icon_svg(mut v: web.View<ChromeMsg>, kind: ThemePref) {
+    v.el("svg", class: "icon", decorative: true) { v =>
+        v.attr("viewBox", "0 0 24 24")
+        v.attr("width", "16")
+        v.attr("height", "16")
+        v.attr("fill", "none")
+        v.attr("stroke", "currentColor")
+        v.attr("stroke-width", "2")
+        v.attr("stroke-linecap", "round")
+        v.attr("stroke-linejoin", "round")
+        match kind {
+            .Light => {
+                v.el("circle") { v =>
+                    v.attr("cx", "12")
+                    v.attr("cy", "12")
+                    v.attr("r", "4")
+                }
+                v.el("path") { v =>
+                    v.attr("d", "M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4")
+                }
+            },
+            .Dark => {
+                v.el("path") { v =>
+                    v.attr("d", "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z")
+                }
+            },
+            .Auto => {
+                v.el("circle") { v =>
+                    v.attr("cx", "12")
+                    v.attr("cy", "12")
+                    v.attr("r", "9")
+                }
+                v.el("path") { v => v.attr("d", "M12 3v18") }
+                v.el("path") { v =>
+                    v.attr("d", "M12 3a9 9 0 0 1 0 18Z")
+                    v.attr("fill", "currentColor")
+                    v.attr("stroke", "none")
+                }
+            },
+        }
+    }
+}
+
+priv fn draw_theme_option(
+    mut v: web.View<ChromeMsg>,
+    pref: ThemePref,
+    key_name: str,
+    label_text: str,
+    title_text: str,
+    current: ThemePref,
+) {
+    let val = pref.as_str()
+    let selected = pref == current
+    v.label(class: "theme-option", title: title_text) { v =>
+        v.el("input", key: key_name) { v =>
+            v.attr("type", "radio")
+            v.attr("name", "app-theme")
+            v.attr("value", val)
+            if selected { v.attr("checked", "") }
+            v.on(web.CHANGE) { _ev => .Some(.SetTheme(pref)) }
+        }
+        draw_icon_svg(mut v, pref)
+        v.span(class: "theme-option-text") { v => v.text(label_text) }
+    }
+}
+
+priv fn draw_coverage_dialog(mut v: web.View<ChromeMsg>) {
+    v.el("dialog", key: "coverage-dialog", class: "pf-dialog", label: "What we check") { v =>
+        v.on_close(.DialogClosed)
+        v.div(class: "dialog-head") { v =>
+            v.h2 { v => v.text("What we check") }
+        }
+        v.div(class: "dialog-body") { v =>
+            v.p { v =>
+                v.text("Four private checks run right on your device for JPEG, PNG, WebP, and AVIF images (powered by pure-Blood WebAssembly):")
+            }
+            v.ul { v =>
+                v.li { v =>
+                    v.el("strong") { v => v.text("Digital stamps & hidden watermarks: ") }
+                    v.text("Looks for signed camera or AI Content Credentials (C2PA) and invisible maker watermarks inside the file.")
+                }
+                v.li { v =>
+                    v.el("strong") { v => v.text("File labels & photo clues: ") }
+                    v.text("Checks for AI tool names, camera details, and signs the photo was screenshot or re-saved by a messaging app. Location (GPS) and prompts stay hidden.")
+                }
+                v.li { v =>
+                    v.el("strong") { v => v.text("Pixel & texture clues: ") }
+                    v.text("Inspects fine grain, compression patterns (ELA, SRM noise, 2D FFT, Bayer CFA), and signs of a photo taken of a printed poster or screen.")
+                }
+                v.li { v =>
+                    v.el("strong") { v => v.text("Optional visual AI scan: ") }
+                    v.text("An on-device pure-Blood SLOP visual helper that inspects the picture itself — only downloaded (SHA-256 verified) and run when you click it.")
+                }
+            }
+            v.p { v =>
+                v.text("No detection doesn't prove human authorship, and no visual clue replaces a verified signature.")
+            }
+        }
+        v.div(class: "dialog-actions") { v =>
+            v.button("coverage-close", "Close", .CloseDialog, class: "button")
+        }
+    }
+}
+
+priv fn draw_privacy_dialog(mut v: web.View<ChromeMsg>) {
+    v.el("dialog", key: "privacy-dialog", class: "pf-dialog", label: "Your privacy") { v =>
+        v.on_close(.DialogClosed)
+        v.div(class: "dialog-head") { v =>
+            v.h2 { v => v.text("Your privacy") }
+        }
+        v.div(class: "dialog-body") { v =>
+            v.p { v =>
+                v.text("Local checks run right in your browser inside a zero-host-import Blood WebAssembly core. Your images stay on your device.")
+            }
+            v.ul { v =>
+                v.li { v =>
+                    v.el("strong") { v => v.text("In memory only: ") }
+                    v.text("Queue and compare tabs clear automatically when you close the page.")
+                }
+                v.li { v =>
+                    v.el("strong") { v => v.text("Hidden by default: ") }
+                    v.text("GPS coordinates and prompt text are never displayed or exported unless you explicitly opt in locally.")
+                }
+                v.li { v =>
+                    v.el("strong") { v => v.text("Opt-in model downloads: ") }
+                    v.text("Visual AI weights are only downloaded when you click Run Visual AI Scan, and every byte is SHA-256 verified before running.")
+                }
+                v.li { v =>
+                    v.el("strong") { v => v.text("Direct links: ") }
+                    v.text("Links are only fetched when you press Check. Exact original image bytes are always preserved.")
+                }
+            }
+            v.p { v => v.text("No accounts, no analytics, no saved scans.") }
+        }
+        v.div(class: "dialog-actions") { v =>
+            v.button("privacy-close", "Close", .CloseDialog, class: "button")
+        }
+    }
+}
+
+pub fn draw(s: ChromeState, mut v: web.View<ChromeMsg>) {
+    v.div(class: "site-header") { v =>
+        v.el("button", id: "brand-reset-btn", class: "brand brand-btn", label: "Slop Check") { v =>
+            v.attr("type", "button")
+            v.span(class: "pf-mark") { v =>
+                v.text("Slop")
+                v.leaf("br")
+                v.text("Check")
+                v.el("small") { v => v.text("Image facts") }
+            }
+        }
+        v.span(id: "app-status-stamp", class: if s.online { "pf-stamp" } else { "pf-stamp offline-chip" }, role: "status") { v =>
+            v.el("i", decorative: true) { _ => () }
+            v.text(if s.online { "On this device · 0 bytes sent" } else { "Offline · local checks ready" })
+        }
+        v.nav(id: "app-header-nav", class: "header-actions", label: "About this tool") { v =>
+            v.button("coverage-btn", "What we check", .OpenCoverage, class: "ghost-button")
+            v.button("privacy-btn", "Privacy", .OpenPrivacy, class: "ghost-button")
+            v.el("button", id: "shortcuts-btn", class: "ghost-button shortcuts-trigger", title: "Keyboard shortcuts (?)", label: "Keyboard shortcuts") { v =>
+                v.attr("type", "button")
+                v.text("Shortcuts")
+            }
+        }
+        v.span(id: "app-header-theme") { v =>
+            v.el("fieldset", class: "theme-toggle") { v =>
+                v.el("legend", class: "visually-hidden") { v => v.text("Colour theme") }
+                draw_theme_option(mut v, .Auto, "theme-auto", "Auto", "Auto theme", s.theme_pref)
+                draw_theme_option(mut v, .Light, "theme-light", "Light", "Light theme", s.theme_pref)
+                draw_theme_option(mut v, .Dark, "theme-dark", "Dark", "Dark theme", s.theme_pref)
+            }
+        }
+    }
+    draw_coverage_dialog(mut v)
+    draw_privacy_dialog(mut v)
+}
+
+pub fn chrome_app() -> web.App<ChromeState, ChromeMsg> {
+    web.App.new<ChromeState, ChromeMsg>("prov-chrome", draw, on)
+        .on_mount(on_mount)
+        .listen(listen)
+}
