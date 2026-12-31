@@ -1140,11 +1140,12 @@ def _extract_image_from_hf_row(row: dict[str, Any], col: str) -> Any | None:
 
 def _iter_hf_dataset_images(spec: SourceSpec, max_samples: int, seed: int) -> Iterator[tuple[Any, str, int]]:
     """
-    Streams a permissive HuggingFace dataset with `streaming=True` and graceful fallback.
+    Streams a permissive HuggingFace dataset with `streaming=True` and `Image(decode=False)`
+    (keeps raw compressed bytes in the shuffle buffer -> 100x less RAM & survives corrupt rows!).
     Yields `(image_or_bytes, hint_id, resolved_label)`.
     """
     try:
-        from datasets import load_dataset
+        from datasets import Image as HfImage, Sequence as HfSequence, load_dataset
     except Exception as exc:
         print(f"[HF] Skipping {spec.name} ({spec.repo_or_path}): `datasets` not installed ({exc})", file=sys.stderr, flush=True)
         return
@@ -1164,9 +1165,24 @@ def _iter_hf_dataset_images(spec: SourceSpec, max_samples: int, seed: int) -> It
         )
         return
 
+    # Cast Image columns to decode=False so corrupt images skip cleanly and shuffle stays tiny in RAM
+    feats = getattr(ds, "features", None)
+    if feats is not None:
+        for col in spec.image_columns:
+            if col not in feats:
+                continue
+            ft = feats[col]
+            try:
+                if isinstance(ft, HfImage):
+                    ds = ds.cast_column(col, HfImage(decode=False))
+                elif isinstance(ft, HfSequence) and isinstance(getattr(ft, "feature", None), HfImage):
+                    ds = ds.cast_column(col, HfSequence(HfImage(decode=False)))
+            except Exception:
+                pass
+
     try:
         # Keep streaming shuffle buffer bounded so high-res datasets start yielding promptly
-        ds = ds.shuffle(seed=seed, buffer_size=min(256, max(32, max_samples // 8)))
+        ds = ds.shuffle(seed=seed, buffer_size=min(128, max(16, max_samples // 16)))
     except Exception:
         pass
 
@@ -1543,8 +1559,9 @@ def harmonize_geometry_parity(
 
     modified_real = 0
     modified_ai = 0
+    work_items: list[tuple[PreparedSample, int, int, str, int, int, int]] = []
 
-    for r_s, a_s in zip(real_paired, ai_paired):
+    for p_idx, (r_s, a_s) in enumerate(zip(real_paired, ai_paired)):
         w1, h1 = int(r_s.meta["width"]), int(r_s.meta["height"])
         w2, h2 = int(a_s.meta["width"]), int(a_s.meta["height"])
         ar_star = math.sqrt((float(w1) / max(1.0, float(h1))) * (float(w2) / max(1.0, float(h2))))
@@ -1560,25 +1577,45 @@ def harmonize_geometry_parity(
         th = max(64, (min(ch1, ch2, h1, h2) // 2) * 2)
 
         codec, quality = _sample_class_agnostic_codec(rng)
-        if _crop_and_downscale_sample(r_s, tw, th, codec=codec, quality=quality, rng=rng):
-            modified_real += 1
-        if _crop_and_downscale_sample(a_s, tw, th, codec=codec, quality=quality, rng=rng):
-            modified_ai += 1
+        work_items.append((r_s, tw, th, codec, quality, seed ^ (p_idx * 2 + 1), 0))
+        work_items.append((a_s, tw, th, codec, quality, seed ^ (p_idx * 2 + 2), 1))
 
     # Pair any surplus non-print samples against opposite-class prints (adjusting ONLY the non-print sample)
     kept_extra: list[PreparedSample] = []
-    for rp, a_s in zip(real_prints, ai_rem):
+    for e_idx, (rp, a_s) in enumerate(zip(real_prints, ai_rem)):
         tw, th = int(rp.meta["width"]), int(rp.meta["height"])
         codec, quality = _sample_class_agnostic_codec(rng)
-        if _crop_and_downscale_sample(a_s, tw, th, codec=codec, quality=quality, rng=rng):
-            modified_ai += 1
+        work_items.append((a_s, tw, th, codec, quality, seed ^ (900000 + e_idx), 1))
         kept_extra.append(a_s)
-    for ap, r_s in zip(ai_prints, real_rem):
+    for e_idx, (ap, r_s) in enumerate(zip(ai_prints, real_rem)):
         tw, th = int(ap.meta["width"]), int(ap.meta["height"])
         codec, quality = _sample_class_agnostic_codec(rng)
-        if _crop_and_downscale_sample(r_s, tw, th, codec=codec, quality=quality, rng=rng):
-            modified_real += 1
+        work_items.append((r_s, tw, th, codec, quality, seed ^ (950000 + e_idx), 0))
         kept_extra.append(r_s)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _run_crop_item(item: tuple[PreparedSample, int, int, str, int, int, int]) -> tuple[int, bool]:
+        s_obj, tw, th, codec, quality, sub_seed, lbl_tag = item
+        changed = _crop_and_downscale_sample(s_obj, tw, th, codec=codec, quality=quality, rng=random.Random(sub_seed))
+        return lbl_tag, changed
+
+    if len(work_items) > 32:
+        with ThreadPoolExecutor(max_workers=min(8, max(2, (os.cpu_count() or 4)))) as ex:
+            for lbl_tag, changed in ex.map(_run_crop_item, work_items):
+                if changed:
+                    if lbl_tag == 0:
+                        modified_real += 1
+                    else:
+                        modified_ai += 1
+    else:
+        for item in work_items:
+            lbl_tag, changed = _run_crop_item(item)
+            if changed:
+                if lbl_tag == 0:
+                    modified_real += 1
+                else:
+                    modified_ai += 1
 
     # Keep prints + balanced matched pairs (guarantees ~50/50 Real/AI & zero resolution shortcut!)
     kept = prints + real_paired + ai_paired + kept_extra
@@ -1758,10 +1795,12 @@ def build_v13_store(
             if ok:
                 accepted.append(s)
 
-    for s_idx, spec in enumerate(sources):
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    def _ingest_one_source(s_idx: int, spec: SourceSpec) -> tuple[int, SourceSpec, list[tuple[PreparedSample, int, int]], int, float]:
         t_src = time.time()
+        src_rng = random.Random(seed + s_idx * 9973)
         cap = max_per_source_override if max_per_source_override is not None else spec.max_samples_default
-        st = {"license": spec.license, "subgroup": spec.subgroup, "label": spec.label, "accepted": 0, "rejected": 0}
         if spec.kind in ("train_pack_v8", "local_dir"):
             iterator = ((b, hint, spec.label) for b, hint in _iter_local_dir_images(Path(spec.repo_or_path), cap, seed + s_idx))
         elif spec.kind == "hf_dataset":
@@ -1769,6 +1808,8 @@ def build_v13_store(
         else:
             raise ValueError(f"Unknown source kind: {spec.kind!r}")
 
+        local_items: list[tuple[PreparedSample, int, int]] = []
+        prep_rejected = 0
         for img_obj, hint_id, resolved_label in iterator:
             try:
                 raw_bytes, ext, codec, orig_codec, w, h, pil_rgb = prepare_image_bytes(
@@ -1777,21 +1818,17 @@ def build_v13_store(
                     codec_parity=codec_parity,
                     preserve_original_bytes=preserve_original_bytes,
                     subgroup=spec.subgroup,
-                    rng=rng,
+                    rng=src_rng,
                 )
             except Exception:
-                st["rejected"] += 1
+                prep_rejected += 1
                 continue
             if min(w, h) < 64:
-                st["rejected"] += 1
+                prep_rejected += 1
                 continue
             sha = hashlib.sha256(raw_bytes).hexdigest()
             dh = compute_dhash64(pil_rgb)
             ph = compute_phash64(pil_rgb)
-            ok, _reason = deduper.check_and_add(sha, dh, ph)
-            if not ok:
-                st["rejected"] += 1
-                continue
             sid = f"{spec.name[:18]}_{sha[:12]}"
             meta = {
                 "id": sid,
@@ -1810,14 +1847,47 @@ def build_v13_store(
                 "phash64": f"{ph:016x}",
                 "pair_id": None,
             }
-            accepted.append(PreparedSample(sample_id=sid, raw_bytes=raw_bytes, ext=ext, meta=meta, pil_rgb=None))
+            local_items.append((PreparedSample(sample_id=sid, raw_bytes=raw_bytes, ext=ext, meta=meta, pil_rgb=None), dh, ph))
+        return s_idx, spec, local_items, prep_rejected, time.time() - t_src
+
+    # Stream & prepare sources concurrently (6 workers), then deduplicate deterministically in registry order
+    source_results: dict[int, tuple[SourceSpec, list[tuple[PreparedSample, int, int]], int, float]] = {}
+    if len(sources) > 1:
+        max_w = min(6, len(sources))
+        print(f"[Phase1] Streaming & preparing {len(sources)} sources with {max_w} parallel workers...", flush=True)
+        with ThreadPoolExecutor(max_workers=max_w) as ex:
+            futs = [ex.submit(_ingest_one_source, s_idx, spec) for s_idx, spec in enumerate(sources)]
+            done_cnt = 0
+            for fut in as_completed(futs):
+                s_idx, spec, local_items, prep_rej, dt_s = fut.result()
+                source_results[s_idx] = (spec, local_items, prep_rej, dt_s)
+                done_cnt += 1
+                print(
+                    f"[Fetch {done_cnt:2d}/{len(sources)}] {spec.name:30s} fetched={len(local_items):5d} "
+                    f"(prep_rej={prep_rej:4d}) in {dt_s:5.1f}s",
+                    flush=True,
+                )
+    else:
+        for s_idx, spec in enumerate(sources):
+            _, _, local_items, prep_rej, dt_s = _ingest_one_source(s_idx, spec)
+            source_results[s_idx] = (spec, local_items, prep_rej, dt_s)
+
+    for s_idx in range(len(sources)):
+        spec, local_items, prep_rej, dt_s = source_results[s_idx]
+        st = {"license": spec.license, "subgroup": spec.subgroup, "label": spec.label, "accepted": 0, "rejected": prep_rej}
+        for sample, dh, ph in local_items:
+            ok, _reason = deduper.check_and_add(sample.meta["sha256"], dh, ph)
+            if not ok:
+                st["rejected"] += 1
+                continue
+            accepted.append(sample)
             st["accepted"] += 1
         source_stats[spec.name] = st
         n_real_now = sum(1 for x in accepted if int(x.meta["label"]) == 0)
         n_ai_now = len(accepted) - n_real_now
         print(
-            f"[Ingest {s_idx + 1:2d}/{len(sources)}] {spec.name:30s} "
-            f"+{st['accepted']:5d} (rej={st['rejected']:4d}) in {time.time() - t_src:5.1f}s | "
+            f"[Dedup {s_idx + 1:2d}/{len(sources)}] {spec.name:30s} "
+            f"+{st['accepted']:5d} (rej={st['rejected']:4d}) | "
             f"total={len(accepted)} (real={n_real_now}, ai={n_ai_now})",
             flush=True,
         )
