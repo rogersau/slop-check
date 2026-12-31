@@ -539,6 +539,7 @@ def build_default_source_registry(train_pack_v8_dir: str | None = None) -> list[
             is_print=False,
             license="MIT",
             image_columns=("image",),
+            split="validation",
             max_samples_default=2000,
             notes="Pre-AI indoor/outdoor street scenes",
         ),
@@ -648,9 +649,10 @@ def build_default_source_registry(train_pack_v8_dir: str | None = None) -> list[
             subgroup="diverse_ai",
             is_print=False,
             license="CC-BY-4.0",
-            image_columns=("image", "image_data"),
-            max_samples_default=12000,
-            notes="4,803-generator forensic dataset (CC-BY-4.0); note: may also contain real rows filtered by label col",
+            image_columns=("image_data", "image"),
+            split="Systematic",
+            max_samples_default=9000,
+            notes="4,803-generator forensic dataset (CC-BY-4.0); Systematic split",
         ),
         SourceSpec(
             name="dda_training_set_ai",
@@ -673,7 +675,7 @@ def build_default_source_registry(train_pack_v8_dir: str | None = None) -> list[
             is_print=False,
             license="CDLA-Permissive-2.0",
             image_columns=("image1", "image2"),
-            max_samples_default=5000,
+            max_samples_default=3500,
             notes="2025/2026 FLUX.2-pro + opponents",
         ),
         SourceSpec(
@@ -685,7 +687,7 @@ def build_default_source_registry(train_pack_v8_dir: str | None = None) -> list[
             is_print=False,
             license="CDLA-Permissive-2.0",
             image_columns=("image1", "image2"),
-            max_samples_default=5000,
+            max_samples_default=3500,
             notes="2025 Imagen-4-ultra + opponents",
         ),
         SourceSpec(
@@ -697,7 +699,7 @@ def build_default_source_registry(train_pack_v8_dir: str | None = None) -> list[
             is_print=False,
             license="CDLA-Permissive-2.0",
             image_columns=("image1", "image2"),
-            max_samples_default=4000,
+            max_samples_default=3000,
             notes="2025 Recraft-v3 graphic/photo AI",
         ),
         SourceSpec(
@@ -709,7 +711,7 @@ def build_default_source_registry(train_pack_v8_dir: str | None = None) -> list[
             is_print=False,
             license="CDLA-Permissive-2.0",
             image_columns=("image1", "image2"),
-            max_samples_default=4000,
+            max_samples_default=3000,
             notes="2025 Seedream-3 AI",
         ),
         SourceSpec(
@@ -721,7 +723,7 @@ def build_default_source_registry(train_pack_v8_dir: str | None = None) -> list[
             is_print=False,
             license="CDLA-Permissive-2.0",
             image_columns=("image1", "image2"),
-            max_samples_default=3500,
+            max_samples_default=2500,
             notes="2025 xAI Aurora + opponents",
         ),
         SourceSpec(
@@ -733,7 +735,7 @@ def build_default_source_registry(train_pack_v8_dir: str | None = None) -> list[
             is_print=False,
             license="CDLA-Permissive-2.0",
             image_columns=("image1", "image2"),
-            max_samples_default=3500,
+            max_samples_default=2500,
             notes="2025 HunyuanImage-2.1 + opponents",
         ),
         SourceSpec(
@@ -745,7 +747,7 @@ def build_default_source_registry(train_pack_v8_dir: str | None = None) -> list[
             is_print=False,
             license="CDLA-Permissive-2.0",
             image_columns=("image1", "image2"),
-            max_samples_default=2300,
+            max_samples_default=2000,
             notes="2025 multi-generator face benchmark (Qwen-Image, Wan2.2, Ideogram3, Imagen4-fast)",
         ),
         SourceSpec(
@@ -757,7 +759,7 @@ def build_default_source_registry(train_pack_v8_dir: str | None = None) -> list[
             is_print=False,
             license="MIT",
             image_columns=("image",),
-            max_samples_default=5000,
+            max_samples_default=3500,
             notes="Midjourney v6 diverse photography/illustration",
         ),
         SourceSpec(
@@ -769,7 +771,7 @@ def build_default_source_registry(train_pack_v8_dir: str | None = None) -> list[
             is_print=False,
             license="CC-BY-4.0",
             image_columns=("target_img",),
-            max_samples_default=3000,
+            max_samples_default=2000,
             notes="Localized AI inpainting / editing",
         ),
         SourceSpec(
@@ -781,7 +783,7 @@ def build_default_source_registry(train_pack_v8_dir: str | None = None) -> list[
             is_print=False,
             license="MIT",
             image_columns=("edited_img",),
-            max_samples_default=4000,
+            max_samples_default=3000,
             notes="Multi-task AI edited imagery",
         ),
     ]
@@ -1013,37 +1015,54 @@ class MultiVaeReconstructor:
         dtype = torch.bfloat16 if (self._device.startswith("cuda") and torch.cuda.is_bf16_supported()) else torch.float32
 
         for raw_spec in model_specs:
-            repo, subfolder = _parse_vae_spec(raw_spec)
-            kwargs: dict[str, Any] = {"torch_dtype": dtype}
-            if subfolder:
-                kwargs["subfolder"] = subfolder
+            # Automatic Apache-2.0 FLUX.1 16-ch fallback if gated black-forest-labs/FLUX.1-schnell is inaccessible
+            spec_candidates = [raw_spec]
+            if raw_spec.strip().lower() == "black-forest-labs/flux.1-schnell::vae":
+                spec_candidates.append("ostris/Flex.1-alpha::vae")
+
             vae = None
+            loaded_repo = ""
+            loaded_sub: str | None = None
             err_msg = ""
-            # Support specialized Qwen-Image VAE class when available in diffusers
-            cls_candidates: list[Any] = []
-            if "qwen" in repo.lower():
-                try:
-                    from diffusers import AutoencoderKLQwenImage  # type: ignore[attr-defined]
+            for cand_spec in spec_candidates:
+                repo, subfolder = _parse_vae_spec(cand_spec)
+                kwargs: dict[str, Any] = {"torch_dtype": dtype}
+                if subfolder:
+                    kwargs["subfolder"] = subfolder
+                cls_candidates: list[Any] = []
+                if "qwen" in repo.lower():
+                    try:
+                        from diffusers import AutoencoderKLQwenImage  # type: ignore[attr-defined]
 
-                    cls_candidates.append(AutoencoderKLQwenImage)
-                except Exception:
-                    pass
-            cls_candidates.append(AutoencoderKL)
+                        cls_candidates.append(AutoencoderKLQwenImage)
+                    except Exception:
+                        pass
+                cls_candidates.append(AutoencoderKL)
 
-            for cls in cls_candidates:
-                try:
-                    vae = cls.from_pretrained(repo, **kwargs)
+                for cls in cls_candidates:
+                    try:
+                        vae = cls.from_pretrained(repo, **kwargs)
+                        loaded_repo = repo
+                        loaded_sub = subfolder
+                        break
+                    except Exception as exc:
+                        err_msg = f"{type(exc).__name__}: {exc}"
+                if vae is not None:
+                    if cand_spec != raw_spec:
+                        print(
+                            f"[VAE] Fallback {raw_spec} -> {cand_spec} (Apache-2.0 FLUX.1 16-ch VAE)",
+                            flush=True,
+                        )
                     break
-                except Exception as exc:
-                    err_msg = f"{type(exc).__name__}: {exc}"
+
             if vae is None:
                 self.skipped.append({"model": raw_spec, "reason": err_msg})
-                print(f"[VAE] Skipping {raw_spec}: {err_msg}", file=sys.stderr)
+                print(f"[VAE] Skipping {raw_spec}: {err_msg}", file=sys.stderr, flush=True)
                 continue
             vae = vae.to(self._device).eval()
-            slug = repo.split("/")[-1].lower().replace(".", "_")
-            self.loaded.append((slug, vae, repo))
-            print(f"[VAE] Loaded {repo} (subfolder={subfolder}) on {self._device} ({dtype})")
+            slug = loaded_repo.split("/")[-1].lower().replace(".", "_")
+            self.loaded.append((slug, vae, loaded_repo))
+            print(f"[VAE] Loaded {loaded_repo} (subfolder={loaded_sub}) on {self._device} ({dtype})", flush=True)
 
     def reconstruct(self, pil_rgb: Any, model_index: int) -> tuple[Any, str] | None:
         if not self.loaded or self._torch is None:
@@ -1103,6 +1122,10 @@ def _extract_image_from_hf_row(row: dict[str, Any], col: str) -> Any | None:
     val = row.get(col)
     if val is None:
         return None
+    if isinstance(val, list):
+        if not val:
+            return None
+        val = val[0]
     if isinstance(val, (bytes, bytearray, memoryview)):
         return bytes(val)
     if HAS_PIL and isinstance(val, Image.Image):
@@ -1123,7 +1146,7 @@ def _iter_hf_dataset_images(spec: SourceSpec, max_samples: int, seed: int) -> It
     try:
         from datasets import load_dataset
     except Exception as exc:
-        print(f"[HF] Skipping {spec.name} ({spec.repo_or_path}): `datasets` not installed ({exc})", file=sys.stderr)
+        print(f"[HF] Skipping {spec.name} ({spec.repo_or_path}): `datasets` not installed ({exc})", file=sys.stderr, flush=True)
         return
 
     try:
@@ -1137,38 +1160,47 @@ def _iter_hf_dataset_images(spec: SourceSpec, max_samples: int, seed: int) -> It
         print(
             f"[HF] Graceful fallback — skipping {spec.name} ({spec.repo_or_path}): {type(exc).__name__}: {exc}",
             file=sys.stderr,
+            flush=True,
         )
         return
 
     try:
-        ds = ds.shuffle(seed=seed, buffer_size=min(2000, max(256, max_samples)))
+        # Keep streaming shuffle buffer bounded so high-res datasets start yielding promptly
+        ds = ds.shuffle(seed=seed, buffer_size=min(256, max(32, max_samples // 8)))
     except Exception:
         pass
 
     yielded = 0
-    for idx, row in enumerate(ds):
-        if yielded >= max_samples:
-            break
-        # Special handling for mixed-label forensic benchmarks like CommunityForensics
-        resolved_label = spec.label
-        if "label" in row and isinstance(row["label"], (int, np.integer)) and spec.name == "community_forensics_ai":
-            if int(row["label"]) == 0:
-                continue  # Keep AI split cleanly separated from real sources
-            resolved_label = 1
-        elif "is_fake" in row and spec.name == "community_forensics_ai":
-            if not bool(row["is_fake"]):
-                continue
-            resolved_label = 1
-
-        for col in spec.image_columns:
+    try:
+        for idx, row in enumerate(ds):
             if yielded >= max_samples:
                 break
-            img_obj = _extract_image_from_hf_row(row, col)
-            if img_obj is None:
-                continue
-            row_id = str(row.get("id", row.get("image_id", f"{idx}_{col}")))
-            yield img_obj, f"{spec.name}_{row_id}", resolved_label
-            yielded += 1
+            # Special handling for mixed-label forensic benchmarks like CommunityForensics
+            resolved_label = spec.label
+            if "label" in row and isinstance(row["label"], (int, np.integer)) and spec.name == "community_forensics_ai":
+                if int(row["label"]) == 0:
+                    continue  # Keep AI split cleanly separated from real sources
+                resolved_label = 1
+            elif "is_fake" in row and spec.name == "community_forensics_ai":
+                if not bool(row["is_fake"]):
+                    continue
+                resolved_label = 1
+
+            for col in spec.image_columns:
+                if yielded >= max_samples:
+                    break
+                img_obj = _extract_image_from_hf_row(row, col)
+                if img_obj is None:
+                    continue
+                row_id = str(row.get("id", row.get("image_id", f"{idx}_{col}")))
+                yield img_obj, f"{spec.name}_{row_id}", resolved_label
+                yielded += 1
+    except Exception as exc:
+        print(
+            f"[HF] Stream ended early for {spec.name} after {yielded} samples: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1388,6 +1420,183 @@ def upload_directory_to_gcs(local_dir: Path, gcs_prefix: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # End-to-End V13 Store Builder
 # ---------------------------------------------------------------------------
+def _sample_class_agnostic_codec(rng: random.Random) -> tuple[str, int]:
+    u = rng.random()
+    if u < 0.68:
+        return "jpeg_420", rng.randint(60, 95)
+    if u < 0.84:
+        return "jpeg_444", rng.randint(72, 95)
+    if u < 0.92:
+        return "webp", rng.randint(65, 95)
+    return "png", 95
+
+
+def _crop_and_downscale_sample(
+    sample: PreparedSample,
+    target_w: int,
+    target_h: int,
+    *,
+    codec: str,
+    quality: int,
+    rng: random.Random,
+) -> bool:
+    """
+    Strictly non-upscaling aspect-crop + clean downscale of `sample` to `(target_w, target_h)`.
+    Returns True if modified, False if already within 2px of target.
+    """
+    w = int(sample.meta["width"])
+    h = int(sample.meta["height"])
+    tw = min(int(target_w), w)
+    th = min(int(target_h), h)
+    if tw < 64 or th < 64:
+        return False
+    if abs(w - tw) <= 2 and abs(h - th) <= 2:
+        return False
+
+    with Image.open(io.BytesIO(sample.raw_bytes)) as im:
+        rgb = im.convert("RGB")
+    rw, rh = rgb.size
+    tw = min(tw, rw)
+    th = min(th, rh)
+    if tw < 64 or th < 64 or (abs(rw - tw) <= 2 and abs(rh - th) <= 2):
+        return False
+
+    target_ar = float(tw) / float(th)
+    cur_ar = float(rw) / float(rh)
+    if cur_ar > target_ar:
+        cw = max(tw, min(rw, int(round(rh * target_ar))))
+        ch = rh
+    else:
+        cw = rw
+        ch = max(th, min(rh, int(round(rw / target_ar))))
+    if cw < rw or ch < rh:
+        x0 = rng.randint(0, max(0, rw - cw))
+        y0 = rng.randint(0, max(0, rh - ch))
+        rgb = rgb.crop((x0, y0, x0 + cw, y0 + ch))
+
+    if rgb.size != (tw, th):
+        if hasattr(Image, "Resampling"):
+            filters = (Image.Resampling.LANCZOS, Image.Resampling.BICUBIC, Image.Resampling.BILINEAR)
+        else:
+            filters = (Image.LANCZOS, Image.BICUBIC, Image.BILINEAR)
+        rgb = rgb.resize((tw, th), resample=rng.choice(filters))
+
+    raw_bytes, ext = encode_image_bytes(rgb, codec=codec, quality=quality)
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    sample.raw_bytes = raw_bytes
+    sample.ext = ext
+    sample.meta["codec"] = codec
+    sample.meta["width"] = int(tw)
+    sample.meta["height"] = int(th)
+    sample.meta["sha256"] = sha
+    sample.meta["dhash64"] = f"{compute_dhash64(rgb):016x}"
+    sample.meta["phash64"] = f"{compute_phash64(rgb):016x}"
+    sample.meta["geometry_harmonized"] = True
+    return True
+
+
+def harmonize_geometry_parity(
+    samples: list[PreparedSample],
+    *,
+    seed: int = 20261231,
+) -> tuple[list[PreparedSample], dict[str, Any]]:
+    """
+    Matches the joint `(megapixels, aspect_ratio)` distribution between Real (`label=0`) and
+    AI (`label=1`) via strictly non-upscaling quantile-paired crop/downscale (ZERO upscaling!)
+    so container/resolution shortcuts cannot separate Real vs AI (`shortcut_audit` AUC <= 0.58).
+    Physical prints (`is_print=True`) are preserved untouched to keep authentic street framing.
+    """
+    rng = random.Random(seed ^ 0x51A7F00D)
+    real_nonprint = [s for s in samples if int(s.meta["label"]) == 0 and not bool(s.meta.get("is_print", False))]
+    ai_nonprint = [s for s in samples if int(s.meta["label"]) == 1 and not bool(s.meta.get("is_print", False))]
+    prints = [s for s in samples if bool(s.meta.get("is_print", False))]
+
+    if not real_nonprint or not ai_nonprint:
+        return samples, {"applied": False, "reason": "single_class"}
+
+    # Sort each class into 4 area quartiles, then by aspect ratio inside each quartile
+    def _strat_sort(pool: list[PreparedSample]) -> list[PreparedSample]:
+        by_area = sorted(pool, key=lambda s: int(s.meta["width"]) * int(s.meta["height"]))
+        n = len(by_area)
+        out: list[PreparedSample] = []
+        n_bins = 4 if n >= 16 else 1
+        for b in range(n_bins):
+            lo = (b * n) // n_bins
+            hi = ((b + 1) * n) // n_bins
+            chunk = by_area[lo:hi]
+            chunk.sort(key=lambda s: float(s.meta["width"]) / max(1.0, float(s.meta["height"])))
+            out.extend(chunk)
+        return out
+
+    # Balance class pools for clean 1-to-1 quantile matching (preserve real/AI prints untouched,
+    # and use prints' dimensions to pair against excess opposite-class non-print samples!)
+    rng.shuffle(real_nonprint)
+    rng.shuffle(ai_nonprint)
+    real_prints = [s for s in prints if int(s.meta["label"]) == 0]
+    ai_prints = [s for s in prints if int(s.meta["label"]) == 1]
+
+    m = min(len(real_nonprint), len(ai_nonprint))
+    real_paired = _strat_sort(real_nonprint[:m])
+    ai_paired = _strat_sort(ai_nonprint[:m])
+    real_rem = real_nonprint[m:]
+    ai_rem = ai_nonprint[m:]
+
+    modified_real = 0
+    modified_ai = 0
+
+    for r_s, a_s in zip(real_paired, ai_paired):
+        w1, h1 = int(r_s.meta["width"]), int(r_s.meta["height"])
+        w2, h2 = int(a_s.meta["width"]), int(a_s.meta["height"])
+        ar_star = math.sqrt((float(w1) / max(1.0, float(h1))) * (float(w2) / max(1.0, float(h2))))
+
+        def _max_rect(w: int, h: int, ar: float) -> tuple[int, int]:
+            if float(w) / max(1.0, float(h)) > ar:
+                return max(64, min(w, int(round(h * ar)))), h
+            return w, max(64, min(h, int(round(w / max(1e-6, ar)))))
+
+        cw1, ch1 = _max_rect(w1, h1, ar_star)
+        cw2, ch2 = _max_rect(w2, h2, ar_star)
+        tw = max(64, (min(cw1, cw2, w1, w2) // 2) * 2)
+        th = max(64, (min(ch1, ch2, h1, h2) // 2) * 2)
+
+        codec, quality = _sample_class_agnostic_codec(rng)
+        if _crop_and_downscale_sample(r_s, tw, th, codec=codec, quality=quality, rng=rng):
+            modified_real += 1
+        if _crop_and_downscale_sample(a_s, tw, th, codec=codec, quality=quality, rng=rng):
+            modified_ai += 1
+
+    # Pair any surplus non-print samples against opposite-class prints (adjusting ONLY the non-print sample)
+    kept_extra: list[PreparedSample] = []
+    for rp, a_s in zip(real_prints, ai_rem):
+        tw, th = int(rp.meta["width"]), int(rp.meta["height"])
+        codec, quality = _sample_class_agnostic_codec(rng)
+        if _crop_and_downscale_sample(a_s, tw, th, codec=codec, quality=quality, rng=rng):
+            modified_ai += 1
+        kept_extra.append(a_s)
+    for ap, r_s in zip(ai_prints, real_rem):
+        tw, th = int(ap.meta["width"]), int(ap.meta["height"])
+        codec, quality = _sample_class_agnostic_codec(rng)
+        if _crop_and_downscale_sample(r_s, tw, th, codec=codec, quality=quality, rng=rng):
+            modified_real += 1
+        kept_extra.append(r_s)
+
+    # Keep prints + balanced matched pairs (guarantees ~50/50 Real/AI & zero resolution shortcut!)
+    kept = prints + real_paired + ai_paired + kept_extra
+    dropped_excess = len(samples) - len(kept)
+    rng.shuffle(kept)
+    stats = {
+        "applied": True,
+        "paired_count_per_class": m,
+        "prints_preserved": len(prints),
+        "print_counterpaired": len(kept_extra),
+        "dropped_class_excess": dropped_excess,
+        "modified_real": modified_real,
+        "modified_ai": modified_ai,
+        "total_kept": len(kept),
+    }
+    return kept, stats
+
+
 def _allocate_splits(
     samples: list[PreparedSample],
     *,
@@ -1412,21 +1621,48 @@ def _allocate_splits(
     for sg in CAL_SUBGROUPS:
         rng.shuffle(by_subgroup[sg])
 
-    # Target ~50% Real (split across the 5 real subgroups) and ~50% AI (`diverse_ai`) in cal_locked
-    cal_quotas: dict[str, int] = {}
-    ai_cal_q = cal_target // 2
+    # Target ~50% Real (split across the 5 real subgroups) and ~50% AI (`diverse_ai`) in cal_locked & val_select
     real_sgs = [sg for sg in CAL_SUBGROUPS if sg != "diverse_ai"]
-    per_real_q = max(1, (cal_target - ai_cal_q) // len(real_sgs))
-    for sg in real_sgs:
-        cal_quotas[sg] = per_real_q
-    cal_quotas["diverse_ai"] = ai_cal_q
-
-    val_quotas: dict[str, int] = {}
+    ai_cal_q = cal_target // 2
+    real_cal_total = cal_target - ai_cal_q
     ai_val_q = val_target // 2
-    per_real_vq = max(1, (val_target - ai_val_q) // len(real_sgs))
-    for sg in real_sgs:
-        val_quotas[sg] = per_real_vq
-    val_quotas["diverse_ai"] = ai_val_q
+    real_val_total = val_target - ai_val_q
+
+    def _allocate_real_quotas(target_total: int, avail: dict[str, int]) -> dict[str, int]:
+        quotas = {sg: 0 for sg in real_sgs}
+        rem = int(target_total)
+        active = [sg for sg in real_sgs if avail.get(sg, 0) > 0]
+        while rem > 0 and active:
+            share = max(1, rem // len(active))
+            next_active: list[str] = []
+            progressed = False
+            for sg in active:
+                cap_left = avail[sg] - quotas[sg]
+                take = min(share, cap_left, rem)
+                if take > 0:
+                    quotas[sg] += take
+                    rem -= take
+                    progressed = True
+                if avail[sg] - quotas[sg] > 0:
+                    next_active.append(sg)
+            if not progressed:
+                break
+            active = next_active
+        return quotas
+
+    max_hold_by_sg: dict[str, int] = {}
+    for sg in CAL_SUBGROUPS:
+        n = len(by_subgroup[sg])
+        # Never drain >40% of a scarce subgroup (like real photographed prints) into cal+val
+        max_hold_by_sg[sg] = max(2, int(round(n * 0.40))) if n >= 6 else (n // 3)
+
+    cal_cap_real = {sg: max_hold_by_sg[sg] // 2 if max_hold_by_sg[sg] >= 2 else 0 for sg in real_sgs}
+    cal_quotas = _allocate_real_quotas(real_cal_total, cal_cap_real)
+    cal_quotas["diverse_ai"] = min(ai_cal_q, max_hold_by_sg["diverse_ai"] // 2 if max_hold_by_sg["diverse_ai"] >= 2 else 0)
+
+    val_cap_real = {sg: max(0, max_hold_by_sg[sg] - cal_quotas[sg]) for sg in real_sgs}
+    val_quotas = _allocate_real_quotas(real_val_total, val_cap_real)
+    val_quotas["diverse_ai"] = min(ai_val_q, max(0, max_hold_by_sg["diverse_ai"] - cal_quotas["diverse_ai"]))
 
     cal_samples: list[PreparedSample] = []
     val_samples: list[PreparedSample] = []
@@ -1435,10 +1671,8 @@ def _allocate_splits(
     for sg in CAL_SUBGROUPS:
         pool = by_subgroup[sg]
         n = len(pool)
-        # Never drain >40% of a scarce subgroup (like real photographed prints) into cal+val
-        max_hold = max(2, int(round(n * 0.40))) if n >= 6 else (n // 3)
-        n_cal = min(cal_quotas[sg], max_hold // 2 if max_hold >= 2 else 0, n)
-        n_val = min(val_quotas[sg], max(0, max_hold - n_cal), n - n_cal)
+        n_cal = min(cal_quotas[sg], n)
+        n_val = min(val_quotas[sg], n - n_cal)
         cal_samples.extend(pool[:n_cal])
         val_samples.extend(pool[n_cal : n_cal + n_val])
         train_samples.extend(pool[n_cal + n_val :])
@@ -1456,6 +1690,7 @@ def build_v13_store(
     holdout_hashes_path: Path | None,
     shard_size: int = 2000,
     max_side: int = 1024,
+    recon_max_side: int = 768,
     max_hamming: int = 6,
     val_target: int = 3600,
     cal_target: int = 2000,
@@ -1463,6 +1698,7 @@ def build_v13_store(
     vae_models: list[str] | None = None,
     skip_vae: bool = False,
     codec_parity: bool = True,
+    geometry_parity: bool = True,
     preserve_original_bytes: bool = False,
     seed: int = 20261231,
     max_per_source_override: int | None = None,
@@ -1477,15 +1713,17 @@ def build_v13_store(
       1. Validates all source licenses.
       2. Loads holdout hash bank (`hamming <= 6`).
       3. Ingests & deduplicates all samples.
-      4. Splits cleanly into `shards_train`, `shards_val_select`, `shards_cal_locked`.
-      5. Generates adjacent codec+DDA-aligned multi-VAE reconstruction pairs in `shards_recon_pairs`.
-      6. Writes `manifests/v13_manifest.json` & `manifests/split_sha256.json`.
-      7. Runs automatic shortcut audit across `shards_train` & `shards_recon_pairs`.
-      8. Optionally uploads to `gs://hafbot-runner_cloudbuild/slop-v13/`.
+      4. Optionally harmonizes Real vs AI `(megapixels, aspect_ratio)` geometry parity (never upscaling).
+      5. Splits cleanly into `shards_train`, `shards_val_select`, `shards_cal_locked`.
+      6. Generates adjacent codec+DDA-aligned multi-VAE reconstruction pairs in `shards_recon_pairs`.
+      7. Writes `manifests/v13_manifest.json` & `manifests/split_sha256.json`.
+      8. Runs automatic shortcut audit across `shards_train` & `shards_recon_pairs`.
+      9. Optionally uploads to `gs://hafbot-runner_cloudbuild/slop-v13/`.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
+    t_build_start = time.time()
 
     # 1. License gate check
     for spec in sources:
@@ -1502,6 +1740,10 @@ def build_v13_store(
             "total_images": hdata.get("total_images", 0),
             "index_sha256": hdata.get("index_sha256", ""),
         }
+        print(
+            f"[Phase1] Loaded holdout hash bank: {holdout_meta['total_images']} images (max_hamming={max_hamming})",
+            flush=True,
+        )
 
     # 3. Ingest all sources with strict dedup
     accepted: list[PreparedSample] = []
@@ -1517,6 +1759,7 @@ def build_v13_store(
                 accepted.append(s)
 
     for s_idx, spec in enumerate(sources):
+        t_src = time.time()
         cap = max_per_source_override if max_per_source_override is not None else spec.max_samples_default
         st = {"license": spec.license, "subgroup": spec.subgroup, "label": spec.label, "accepted": 0, "rejected": 0}
         if spec.kind in ("train_pack_v8", "local_dir"):
@@ -1570,9 +1813,29 @@ def build_v13_store(
             accepted.append(PreparedSample(sample_id=sid, raw_bytes=raw_bytes, ext=ext, meta=meta, pil_rgb=None))
             st["accepted"] += 1
         source_stats[spec.name] = st
+        n_real_now = sum(1 for x in accepted if int(x.meta["label"]) == 0)
+        n_ai_now = len(accepted) - n_real_now
+        print(
+            f"[Ingest {s_idx + 1:2d}/{len(sources)}] {spec.name:30s} "
+            f"+{st['accepted']:5d} (rej={st['rejected']:4d}) in {time.time() - t_src:5.1f}s | "
+            f"total={len(accepted)} (real={n_real_now}, ai={n_ai_now})",
+            flush=True,
+        )
+
+    # 3b. Strictly non-upscaling geometry & aspect-ratio parity harmonization
+    geom_stats: dict[str, Any] = {"applied": False}
+    if geometry_parity and not preserve_original_bytes:
+        t_geom = time.time()
+        print(f"[Phase1] Running non-upscaling geometry parity on {len(accepted)} samples...", flush=True)
+        accepted, geom_stats = harmonize_geometry_parity(accepted, seed=seed)
+        print(f"[Phase1] Geometry parity done in {time.time() - t_geom:.1f}s: {geom_stats}", flush=True)
 
     # 4. Split cleanly into train / val_select / cal_locked
     train_s, val_s, cal_s = _allocate_splits(accepted, val_target=val_target, cal_target=cal_target, seed=seed)
+    print(
+        f"[Phase1] Writing shards: train={len(train_s)}, val_select={len(val_s)}, cal_locked={len(cal_s)}",
+        flush=True,
+    )
 
     train_writer = WebDatasetShardWriter(out_dir / "shards_train", "train", shard_size=shard_size)
     for s in train_s:
@@ -1606,18 +1869,31 @@ def build_v13_store(
             vae_info["loaded_models"] = [repo for _, _, repo in reconstructor.loaded]
             vae_info["skipped_models"] = reconstructor.skipped
 
+        t_vae = time.time()
+        resample_down = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
         for idx, base in enumerate(candidates):
-            with Image.open(io.BytesIO(base.raw_bytes)) as im:
-                base_rgb = im.convert("RGB")
-            if synthetic_recon_fn is not None:
-                rec_pil, vae_tag = synthetic_recon_fn(base_rgb, idx)
-            elif reconstructor is not None and reconstructor.loaded:
-                res = reconstructor.reconstruct(base_rgb, idx)
-                if res is None:
-                    continue
-                rec_pil, vae_tag = res
-            else:
-                break
+            try:
+                with Image.open(io.BytesIO(base.raw_bytes)) as im:
+                    base_rgb = im.convert("RGB")
+                if recon_max_side > 0 and max(base_rgb.size) > int(recon_max_side):
+                    bw, bh = base_rgb.size
+                    sc = float(recon_max_side) / float(max(bw, bh))
+                    base_rgb = base_rgb.resize(
+                        (max(64, int(round(bw * sc))), max(64, int(round(bh * sc)))),
+                        resample=resample_down,
+                    )
+                if synthetic_recon_fn is not None:
+                    rec_pil, vae_tag = synthetic_recon_fn(base_rgb, idx)
+                elif reconstructor is not None and reconstructor.loaded:
+                    res = reconstructor.reconstruct(base_rgb, idx)
+                    if res is None:
+                        continue
+                    rec_pil, vae_tag = res
+                else:
+                    break
+            except Exception as exc:
+                print(f"[VAE] Skipping pair idx={idx}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                continue
 
             # Identical codec + quantization table + DDA color/freq alignment -> ZERO format shortcut!
             pair_codec = "jpeg_420" if rng.random() < 0.72 else ("jpeg_444" if rng.random() < 0.88 else "webp")
@@ -1687,9 +1963,18 @@ def build_v13_store(
             )
             recon_writer.write_pair(s_real, s_rec)
             vae_info["pairs_written"] += 1
+            if vae_info["pairs_written"] % 250 == 0 or vae_info["pairs_written"] == len(candidates):
+                dt_v = max(1e-3, time.time() - t_vae)
+                rate = vae_info["pairs_written"] / dt_v
+                eta = (len(candidates) - vae_info["pairs_written"]) / max(1e-3, rate)
+                print(
+                    f"[VAE] {vae_info['pairs_written']}/{len(candidates)} pairs ({rate:.2f} pairs/s, ETA {eta/60:.1f}m)",
+                    flush=True,
+                )
     recon_summary = recon_writer.close()
 
     # 6. Automatic Shortcut Audit on train & recon_pairs
+    print(f"[Phase1] Running automatic shortcut audit (elapsed {(time.time() - t_build_start)/60:.1f}m)...", flush=True)
     train_tars = sorted((out_dir / "shards_train").glob("*.tar"))
     recon_tars = sorted((out_dir / "shards_recon_pairs").glob("*.tar"))
     audit_train = audit_shards_for_shortcuts(train_tars, auc_threshold=shortcut_auc_threshold, seed=seed)
@@ -1697,6 +1982,11 @@ def build_v13_store(
         audit_shards_for_shortcuts(recon_tars, auc_threshold=shortcut_auc_threshold, seed=seed)
         if recon_tars
         else {"status": "skipped", "num_samples": 0}
+    )
+    print(
+        f"[Phase1] Shortcut audit: train_oof_auc={audit_train.get('oof_auc')} ({audit_train.get('status')}), "
+        f"recon_oof_auc={audit_recon.get('oof_auc')} ({audit_recon.get('status')})",
+        flush=True,
     )
 
     # 7. Write immutable manifests (`manifests/v13_manifest.json` + `manifests/split_sha256.json`)
@@ -1739,17 +2029,20 @@ def build_v13_store(
         "config": {
             "shard_size": int(shard_size),
             "max_side": int(max_side),
+            "recon_max_side": int(recon_max_side),
             "max_hamming": int(max_hamming),
             "val_target": int(val_target),
             "cal_target": int(cal_target),
             "recon_pair_count": int(recon_pair_count),
             "codec_parity": bool(codec_parity),
+            "geometry_parity": bool(geometry_parity),
             "preserve_original_bytes": bool(preserve_original_bytes),
             "seed": int(seed),
             "cal_subgroups": list(CAL_SUBGROUPS),
         },
         "holdout_dedup": holdout_meta,
         "dedup_stats": deduper.stats,
+        "geometry_parity": geom_stats,
         "vae_reconstruction": vae_info,
         "splits": {
             "shards_train": train_summary,
@@ -2022,6 +2315,7 @@ def main() -> int:
     parser.add_argument("--extra-ai-dir", action="append", default=[], help="Extra permissive local AI image dir")
     parser.add_argument("--shard-size", type=int, default=2000)
     parser.add_argument("--max-side", type=int, default=1024)
+    parser.add_argument("--recon-max-side", type=int, default=768)
     parser.add_argument("--max-hamming", type=int, default=6)
     parser.add_argument("--val-target", type=int, default=3600)
     parser.add_argument("--cal-target", type=int, default=2000)
@@ -2034,6 +2328,7 @@ def main() -> int:
     )
     parser.add_argument("--skip-vae", action="store_true", help="Skip multi-VAE reconstruction pair generation")
     parser.add_argument("--no-codec-parity", action="store_true", help="Disable codec-parity re-encoding")
+    parser.add_argument("--no-geometry-parity", action="store_true", help="Disable non-upscaling geometry parity")
     parser.add_argument("--preserve-original-bytes", action="store_true", help="Keep original bytes when <= max-side")
     parser.add_argument("--max-per-source", type=int, default=None, help="Override per-source cap (useful for dry runs)")
     parser.add_argument("--seed", type=int, default=20261231)
@@ -2107,6 +2402,7 @@ def main() -> int:
         holdout_hashes_path=Path(args.holdout_hashes) if args.holdout_hashes else None,
         shard_size=args.shard_size,
         max_side=args.max_side,
+        recon_max_side=args.recon_max_side,
         max_hamming=args.max_hamming,
         val_target=args.val_target,
         cal_target=args.cal_target,
@@ -2114,6 +2410,7 @@ def main() -> int:
         vae_models=vae_list,
         skip_vae=args.skip_vae,
         codec_parity=not args.no_codec_parity,
+        geometry_parity=not args.no_geometry_parity,
         preserve_original_bytes=args.preserve_original_bytes,
         seed=args.seed,
         max_per_source_override=args.max_per_source,
