@@ -802,6 +802,18 @@ class PreparedSample:
     ext: str
     meta: dict[str, Any]
     pil_rgb: Any = None  # Kept transiently only when generating multi-VAE recon pairs
+    blob_path: Path | None = None
+    blob_offset: int = 0
+    blob_size: int = 0
+
+    def get_bytes(self) -> bytes:
+        if self.raw_bytes:
+            return self.raw_bytes
+        if self.blob_path is not None and self.blob_size > 0:
+            with self.blob_path.open("rb") as f:
+                f.seek(self.blob_offset)
+                return f.read(self.blob_size)
+        return b""
 
 
 def _detect_codec_from_bytes(raw: bytes) -> tuple[str, str]:
@@ -1165,24 +1177,30 @@ def _iter_hf_dataset_images(spec: SourceSpec, max_samples: int, seed: int) -> It
         )
         return
 
-    # Cast Image columns to decode=False so corrupt images skip cleanly and shuffle stays tiny in RAM
-    feats = getattr(ds, "features", None)
-    if feats is not None:
-        for col in spec.image_columns:
-            if col not in feats:
-                continue
-            ft = feats[col]
-            try:
-                if isinstance(ft, HfImage):
-                    ds = ds.cast_column(col, HfImage(decode=False))
-                elif isinstance(ft, HfSequence) and isinstance(getattr(ft, "feature", None), HfImage):
-                    ds = ds.cast_column(col, HfSequence(HfImage(decode=False)))
-            except Exception:
-                pass
+    # Disable PIL decoding inside `datasets` so corrupt images skip cleanly and shuffle stays tiny in RAM
+    if hasattr(ds, "decode"):
+        try:
+            ds = ds.decode(False)
+        except Exception:
+            pass
+    else:
+        feats = getattr(ds, "features", None)
+        if feats is not None:
+            for col in spec.image_columns:
+                if col not in feats:
+                    continue
+                ft = feats[col]
+                try:
+                    if isinstance(ft, HfImage):
+                        ds = ds.cast_column(col, HfImage(decode=False))
+                    elif isinstance(ft, HfSequence) and isinstance(getattr(ft, "feature", None), HfImage):
+                        ds = ds.cast_column(col, HfSequence(HfImage(decode=False)))
+                except Exception:
+                    pass
 
     try:
         # Keep streaming shuffle buffer bounded so high-res datasets start yielding promptly
-        ds = ds.shuffle(seed=seed, buffer_size=min(128, max(16, max_samples // 16)))
+        ds = ds.shuffle(seed=seed, buffer_size=min(64, max(16, max_samples // 32)))
     except Exception:
         pass
 
@@ -1455,6 +1473,7 @@ def _crop_and_downscale_sample(
     codec: str,
     quality: int,
     rng: random.Random,
+    stage_writer: tuple[Any, Path, Any] | None = None,
 ) -> bool:
     """
     Strictly non-upscaling aspect-crop + clean downscale of `sample` to `(target_w, target_h)`.
@@ -1469,7 +1488,7 @@ def _crop_and_downscale_sample(
     if abs(w - tw) <= 2 and abs(h - th) <= 2:
         return False
 
-    with Image.open(io.BytesIO(sample.raw_bytes)) as im:
+    with Image.open(io.BytesIO(sample.get_bytes())) as im:
         rgb = im.convert("RGB")
     rw, rh = rgb.size
     tw = min(tw, rw)
@@ -1499,7 +1518,20 @@ def _crop_and_downscale_sample(
 
     raw_bytes, ext = encode_image_bytes(rgb, codec=codec, quality=quality)
     sha = hashlib.sha256(raw_bytes).hexdigest()
-    sample.raw_bytes = raw_bytes
+    if stage_writer is not None:
+        fh, path_obj, lock = stage_writer
+        with lock:
+            off = fh.tell()
+            fh.write(raw_bytes)
+        sample.raw_bytes = b""
+        sample.blob_path = path_obj
+        sample.blob_offset = off
+        sample.blob_size = len(raw_bytes)
+    else:
+        sample.raw_bytes = raw_bytes
+        sample.blob_path = None
+        sample.blob_offset = 0
+        sample.blob_size = 0
     sample.ext = ext
     sample.meta["codec"] = codec
     sample.meta["width"] = int(tw)
@@ -1515,6 +1547,7 @@ def harmonize_geometry_parity(
     samples: list[PreparedSample],
     *,
     seed: int = 20261231,
+    stage_dir: Path | None = None,
 ) -> tuple[list[PreparedSample], dict[str, Any]]:
     """
     Matches the joint `(megapixels, aspect_ratio)` distribution between Real (`label=0`) and
@@ -1594,28 +1627,49 @@ def harmonize_geometry_parity(
         kept_extra.append(r_s)
 
     from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    patch_fh = None
+    stage_writer: tuple[Any, Path, Any] | None = None
+    if stage_dir is not None:
+        patch_path = Path(stage_dir) / "geom_patched.bin"
+        patch_fh = patch_path.open("wb")
+        stage_writer = (patch_fh, patch_path, threading.Lock())
 
     def _run_crop_item(item: tuple[PreparedSample, int, int, str, int, int, int]) -> tuple[int, bool]:
         s_obj, tw, th, codec, quality, sub_seed, lbl_tag = item
-        changed = _crop_and_downscale_sample(s_obj, tw, th, codec=codec, quality=quality, rng=random.Random(sub_seed))
+        changed = _crop_and_downscale_sample(
+            s_obj,
+            tw,
+            th,
+            codec=codec,
+            quality=quality,
+            rng=random.Random(sub_seed),
+            stage_writer=stage_writer,
+        )
         return lbl_tag, changed
 
-    if len(work_items) > 32:
-        with ThreadPoolExecutor(max_workers=min(8, max(2, (os.cpu_count() or 4)))) as ex:
-            for lbl_tag, changed in ex.map(_run_crop_item, work_items):
+    try:
+        if len(work_items) > 32:
+            with ThreadPoolExecutor(max_workers=min(8, max(2, (os.cpu_count() or 4)))) as ex:
+                for lbl_tag, changed in ex.map(_run_crop_item, work_items):
+                    if changed:
+                        if lbl_tag == 0:
+                            modified_real += 1
+                        else:
+                            modified_ai += 1
+        else:
+            for item in work_items:
+                lbl_tag, changed = _run_crop_item(item)
                 if changed:
                     if lbl_tag == 0:
                         modified_real += 1
                     else:
                         modified_ai += 1
-    else:
-        for item in work_items:
-            lbl_tag, changed = _run_crop_item(item)
-            if changed:
-                if lbl_tag == 0:
-                    modified_real += 1
-                else:
-                    modified_ai += 1
+    finally:
+        if patch_fh is not None:
+            patch_fh.flush()
+            patch_fh.close()
 
     # Keep prints + balanced matched pairs (guarantees ~50/50 Real/AI & zero resolution shortcut!)
     kept = prints + real_paired + ai_paired + kept_extra
@@ -1796,6 +1850,24 @@ def build_v13_store(
                 accepted.append(s)
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    import ctypes
+    import gc
+
+    stage_dir = out_dir / "_stage_tmp"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    def _release_mem() -> None:
+        gc.collect()
+        try:
+            import pyarrow as pa
+
+            pa.default_memory_pool().release_unused()
+        except Exception:
+            pass
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
     def _ingest_one_source(s_idx: int, spec: SourceSpec) -> tuple[int, SourceSpec, list[tuple[PreparedSample, int, int]], int, float]:
         t_src = time.time()
@@ -1808,240 +1880,266 @@ def build_v13_store(
         else:
             raise ValueError(f"Unknown source kind: {spec.kind!r}")
 
+        blob_path = stage_dir / f"src_{s_idx:03d}_{spec.name[:24]}.bin"
         local_items: list[tuple[PreparedSample, int, int]] = []
         prep_rejected = 0
-        for img_obj, hint_id, resolved_label in iterator:
-            try:
-                raw_bytes, ext, codec, orig_codec, w, h, pil_rgb = prepare_image_bytes(
-                    img_obj,
-                    max_side=max_side,
-                    codec_parity=codec_parity,
-                    preserve_original_bytes=preserve_original_bytes,
-                    subgroup=spec.subgroup,
-                    rng=src_rng,
+        with blob_path.open("wb") as bf:
+            for img_obj, hint_id, resolved_label in iterator:
+                try:
+                    raw_bytes, ext, codec, orig_codec, w, h, pil_rgb = prepare_image_bytes(
+                        img_obj,
+                        max_side=max_side,
+                        codec_parity=codec_parity,
+                        preserve_original_bytes=preserve_original_bytes,
+                        subgroup=spec.subgroup,
+                        rng=src_rng,
+                    )
+                except Exception:
+                    prep_rejected += 1
+                    continue
+                if min(w, h) < 64:
+                    prep_rejected += 1
+                    continue
+                sha = hashlib.sha256(raw_bytes).hexdigest()
+                dh = compute_dhash64(pil_rgb)
+                ph = compute_phash64(pil_rgb)
+                sid = f"{spec.name[:18]}_{sha[:12]}"
+                meta = {
+                    "id": sid,
+                    "label": int(resolved_label),
+                    "subgroup": spec.subgroup,
+                    "is_print": bool(spec.is_print),
+                    "is_real_print": bool(spec.is_print and int(resolved_label) == 0),
+                    "source": spec.name,
+                    "license": spec.license,
+                    "codec": codec,
+                    "orig_codec": orig_codec,
+                    "width": int(w),
+                    "height": int(h),
+                    "sha256": sha,
+                    "dhash64": f"{dh:016x}",
+                    "phash64": f"{ph:016x}",
+                    "pair_id": None,
+                }
+                off = bf.tell()
+                bf.write(raw_bytes)
+                local_items.append(
+                    (
+                        PreparedSample(
+                            sample_id=sid,
+                            raw_bytes=b"",
+                            ext=ext,
+                            meta=meta,
+                            pil_rgb=None,
+                            blob_path=blob_path,
+                            blob_offset=off,
+                            blob_size=len(raw_bytes),
+                        ),
+                        dh,
+                        ph,
+                    )
                 )
-            except Exception:
-                prep_rejected += 1
-                continue
-            if min(w, h) < 64:
-                prep_rejected += 1
-                continue
-            sha = hashlib.sha256(raw_bytes).hexdigest()
-            dh = compute_dhash64(pil_rgb)
-            ph = compute_phash64(pil_rgb)
-            sid = f"{spec.name[:18]}_{sha[:12]}"
-            meta = {
-                "id": sid,
-                "label": int(resolved_label),
-                "subgroup": spec.subgroup,
-                "is_print": bool(spec.is_print),
-                "is_real_print": bool(spec.is_print and int(resolved_label) == 0),
-                "source": spec.name,
-                "license": spec.license,
-                "codec": codec,
-                "orig_codec": orig_codec,
-                "width": int(w),
-                "height": int(h),
-                "sha256": sha,
-                "dhash64": f"{dh:016x}",
-                "phash64": f"{ph:016x}",
-                "pair_id": None,
-            }
-            local_items.append((PreparedSample(sample_id=sid, raw_bytes=raw_bytes, ext=ext, meta=meta, pil_rgb=None), dh, ph))
+        _release_mem()
         return s_idx, spec, local_items, prep_rejected, time.time() - t_src
 
-    # Stream & prepare sources concurrently (6 workers), then deduplicate deterministically in registry order
-    source_results: dict[int, tuple[SourceSpec, list[tuple[PreparedSample, int, int]], int, float]] = {}
-    if len(sources) > 1:
-        max_w = min(6, len(sources))
-        print(f"[Phase1] Streaming & preparing {len(sources)} sources with {max_w} parallel workers...", flush=True)
-        with ThreadPoolExecutor(max_workers=max_w) as ex:
-            futs = [ex.submit(_ingest_one_source, s_idx, spec) for s_idx, spec in enumerate(sources)]
-            done_cnt = 0
-            for fut in as_completed(futs):
-                s_idx, spec, local_items, prep_rej, dt_s = fut.result()
+    try:
+        # Stream & prepare sources concurrently (4 workers -> disk-staged blobs -> low peak RAM),
+        # then deduplicate deterministically in registry order
+        source_results: dict[int, tuple[SourceSpec, list[tuple[PreparedSample, int, int]], int, float]] = {}
+        if len(sources) > 1:
+            max_w = min(4, len(sources))
+            print(f"[Phase1] Streaming & disk-staging {len(sources)} sources with {max_w} parallel workers...", flush=True)
+            with ThreadPoolExecutor(max_workers=max_w) as ex:
+                futs = [ex.submit(_ingest_one_source, s_idx, spec) for s_idx, spec in enumerate(sources)]
+                done_cnt = 0
+                for fut in as_completed(futs):
+                    s_idx, spec, local_items, prep_rej, dt_s = fut.result()
+                    source_results[s_idx] = (spec, local_items, prep_rej, dt_s)
+                    done_cnt += 1
+                    print(
+                        f"[Fetch {done_cnt:2d}/{len(sources)}] {spec.name:30s} fetched={len(local_items):5d} "
+                        f"(prep_rej={prep_rej:4d}) in {dt_s:5.1f}s",
+                        flush=True,
+                    )
+        else:
+            for s_idx, spec in enumerate(sources):
+                _, _, local_items, prep_rej, dt_s = _ingest_one_source(s_idx, spec)
                 source_results[s_idx] = (spec, local_items, prep_rej, dt_s)
-                done_cnt += 1
-                print(
-                    f"[Fetch {done_cnt:2d}/{len(sources)}] {spec.name:30s} fetched={len(local_items):5d} "
-                    f"(prep_rej={prep_rej:4d}) in {dt_s:5.1f}s",
-                    flush=True,
-                )
-    else:
-        for s_idx, spec in enumerate(sources):
-            _, _, local_items, prep_rej, dt_s = _ingest_one_source(s_idx, spec)
-            source_results[s_idx] = (spec, local_items, prep_rej, dt_s)
 
-    for s_idx in range(len(sources)):
-        spec, local_items, prep_rej, dt_s = source_results[s_idx]
-        st = {"license": spec.license, "subgroup": spec.subgroup, "label": spec.label, "accepted": 0, "rejected": prep_rej}
-        for sample, dh, ph in local_items:
-            ok, _reason = deduper.check_and_add(sample.meta["sha256"], dh, ph)
-            if not ok:
-                st["rejected"] += 1
-                continue
-            accepted.append(sample)
-            st["accepted"] += 1
-        source_stats[spec.name] = st
-        n_real_now = sum(1 for x in accepted if int(x.meta["label"]) == 0)
-        n_ai_now = len(accepted) - n_real_now
+        for s_idx in range(len(sources)):
+            spec, local_items, prep_rej, dt_s = source_results[s_idx]
+            st = {"license": spec.license, "subgroup": spec.subgroup, "label": spec.label, "accepted": 0, "rejected": prep_rej}
+            for sample, dh, ph in local_items:
+                ok, _reason = deduper.check_and_add(sample.meta["sha256"], dh, ph)
+                if not ok:
+                    st["rejected"] += 1
+                    continue
+                accepted.append(sample)
+                st["accepted"] += 1
+            source_stats[spec.name] = st
+            n_real_now = sum(1 for x in accepted if int(x.meta["label"]) == 0)
+            n_ai_now = len(accepted) - n_real_now
+            print(
+                f"[Dedup {s_idx + 1:2d}/{len(sources)}] {spec.name:30s} "
+                f"+{st['accepted']:5d} (rej={st['rejected']:4d}) | "
+                f"total={len(accepted)} (real={n_real_now}, ai={n_ai_now})",
+                flush=True,
+            )
+        source_results.clear()
+        _release_mem()
+
+        # 3b. Strictly non-upscaling geometry & aspect-ratio parity harmonization
+        geom_stats: dict[str, Any] = {"applied": False}
+        if geometry_parity and not preserve_original_bytes:
+            t_geom = time.time()
+            print(f"[Phase1] Running non-upscaling geometry parity on {len(accepted)} samples...", flush=True)
+            accepted, geom_stats = harmonize_geometry_parity(accepted, seed=seed, stage_dir=stage_dir)
+            print(f"[Phase1] Geometry parity done in {time.time() - t_geom:.1f}s: {geom_stats}", flush=True)
+
+        # 4. Split cleanly into train / val_select / cal_locked
+        train_s, val_s, cal_s = _allocate_splits(accepted, val_target=val_target, cal_target=cal_target, seed=seed)
         print(
-            f"[Dedup {s_idx + 1:2d}/{len(sources)}] {spec.name:30s} "
-            f"+{st['accepted']:5d} (rej={st['rejected']:4d}) | "
-            f"total={len(accepted)} (real={n_real_now}, ai={n_ai_now})",
+            f"[Phase1] Writing shards: train={len(train_s)}, val_select={len(val_s)}, cal_locked={len(cal_s)}",
             flush=True,
         )
 
-    # 3b. Strictly non-upscaling geometry & aspect-ratio parity harmonization
-    geom_stats: dict[str, Any] = {"applied": False}
-    if geometry_parity and not preserve_original_bytes:
-        t_geom = time.time()
-        print(f"[Phase1] Running non-upscaling geometry parity on {len(accepted)} samples...", flush=True)
-        accepted, geom_stats = harmonize_geometry_parity(accepted, seed=seed)
-        print(f"[Phase1] Geometry parity done in {time.time() - t_geom:.1f}s: {geom_stats}", flush=True)
+        train_writer = WebDatasetShardWriter(out_dir / "shards_train", "train", shard_size=shard_size)
+        for s in train_s:
+            s.meta["split"] = "train"
+            train_writer.write_sample(s.sample_id, s.get_bytes(), s.ext, s.meta)
+        train_summary = train_writer.close()
 
-    # 4. Split cleanly into train / val_select / cal_locked
-    train_s, val_s, cal_s = _allocate_splits(accepted, val_target=val_target, cal_target=cal_target, seed=seed)
-    print(
-        f"[Phase1] Writing shards: train={len(train_s)}, val_select={len(val_s)}, cal_locked={len(cal_s)}",
-        flush=True,
-    )
+        val_writer = WebDatasetShardWriter(out_dir / "shards_val_select", "val_select", shard_size=shard_size)
+        for s in val_s:
+            s.meta["split"] = "val_select"
+            val_writer.write_sample(s.sample_id, s.get_bytes(), s.ext, s.meta)
+        val_summary = val_writer.close()
 
-    train_writer = WebDatasetShardWriter(out_dir / "shards_train", "train", shard_size=shard_size)
-    for s in train_s:
-        s.meta["split"] = "train"
-        train_writer.write_sample(s.sample_id, s.raw_bytes, s.ext, s.meta)
-    train_summary = train_writer.close()
+        cal_writer = WebDatasetShardWriter(out_dir / "shards_cal_locked", "cal_locked", shard_size=shard_size)
+        for s in cal_s:
+            s.meta["split"] = "cal_locked"
+            cal_writer.write_sample(s.sample_id, s.get_bytes(), s.ext, s.meta)
+        cal_summary = cal_writer.close()
 
-    val_writer = WebDatasetShardWriter(out_dir / "shards_val_select", "val_select", shard_size=shard_size)
-    for s in val_s:
-        s.meta["split"] = "val_select"
-        val_writer.write_sample(s.sample_id, s.raw_bytes, s.ext, s.meta)
-    val_summary = val_writer.close()
+        # 5. Multi-VAE Reconstruction Pairs (`shards_recon_pairs/`) built ONLY from train real non-print images!
+        recon_writer = WebDatasetShardWriter(out_dir / "shards_recon_pairs", "recon_pairs", shard_size=shard_size)
+        vae_info: dict[str, Any] = {"skipped": bool(skip_vae), "loaded_models": [], "skipped_models": [], "pairs_written": 0}
+        if not skip_vae and recon_pair_count > 0:
+            real_train_pool = [s for s in train_s if int(s.meta["label"]) == 0 and not bool(s.meta["is_print"])]
+            rng.shuffle(real_train_pool)
+            candidates = real_train_pool[: min(recon_pair_count, len(real_train_pool))]
 
-    cal_writer = WebDatasetShardWriter(out_dir / "shards_cal_locked", "cal_locked", shard_size=shard_size)
-    for s in cal_s:
-        s.meta["split"] = "cal_locked"
-        cal_writer.write_sample(s.sample_id, s.raw_bytes, s.ext, s.meta)
-    cal_summary = cal_writer.close()
+            reconstructor = None
+            if synthetic_recon_fn is None:
+                reconstructor = MultiVaeReconstructor(list(vae_models or DEFAULT_VAE_MODELS))
+                vae_info["loaded_models"] = [repo for _, _, repo in reconstructor.loaded]
+                vae_info["skipped_models"] = reconstructor.skipped
 
-    # 5. Multi-VAE Reconstruction Pairs (`shards_recon_pairs/`) built ONLY from train real non-print images!
-    recon_writer = WebDatasetShardWriter(out_dir / "shards_recon_pairs", "recon_pairs", shard_size=shard_size)
-    vae_info: dict[str, Any] = {"skipped": bool(skip_vae), "loaded_models": [], "skipped_models": [], "pairs_written": 0}
-    if not skip_vae and recon_pair_count > 0:
-        real_train_pool = [s for s in train_s if int(s.meta["label"]) == 0 and not bool(s.meta["is_print"])]
-        rng.shuffle(real_train_pool)
-        candidates = real_train_pool[: min(recon_pair_count, len(real_train_pool))]
+            t_vae = time.time()
+            resample_down = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+            for idx, base in enumerate(candidates):
+                try:
+                    with Image.open(io.BytesIO(base.get_bytes())) as im:
+                        base_rgb = im.convert("RGB")
+                    if recon_max_side > 0 and max(base_rgb.size) > int(recon_max_side):
+                        bw, bh = base_rgb.size
+                        sc = float(recon_max_side) / float(max(bw, bh))
+                        base_rgb = base_rgb.resize(
+                            (max(64, int(round(bw * sc))), max(64, int(round(bh * sc)))),
+                            resample=resample_down,
+                        )
+                    if synthetic_recon_fn is not None:
+                        rec_pil, vae_tag = synthetic_recon_fn(base_rgb, idx)
+                    elif reconstructor is not None and reconstructor.loaded:
+                        res = reconstructor.reconstruct(base_rgb, idx)
+                        if res is None:
+                            continue
+                        rec_pil, vae_tag = res
+                    else:
+                        break
+                except Exception as exc:
+                    print(f"[VAE] Skipping pair idx={idx}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                    continue
 
-        reconstructor = None
-        if synthetic_recon_fn is None:
-            reconstructor = MultiVaeReconstructor(list(vae_models or DEFAULT_VAE_MODELS))
-            vae_info["loaded_models"] = [repo for _, _, repo in reconstructor.loaded]
-            vae_info["skipped_models"] = reconstructor.skipped
-
-        t_vae = time.time()
-        resample_down = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
-        for idx, base in enumerate(candidates):
-            try:
-                with Image.open(io.BytesIO(base.raw_bytes)) as im:
-                    base_rgb = im.convert("RGB")
-                if recon_max_side > 0 and max(base_rgb.size) > int(recon_max_side):
-                    bw, bh = base_rgb.size
-                    sc = float(recon_max_side) / float(max(bw, bh))
-                    base_rgb = base_rgb.resize(
-                        (max(64, int(round(bw * sc))), max(64, int(round(bh * sc)))),
-                        resample=resample_down,
-                    )
-                if synthetic_recon_fn is not None:
-                    rec_pil, vae_tag = synthetic_recon_fn(base_rgb, idx)
-                elif reconstructor is not None and reconstructor.loaded:
-                    res = reconstructor.reconstruct(base_rgb, idx)
-                    if res is None:
-                        continue
-                    rec_pil, vae_tag = res
-                else:
-                    break
-            except Exception as exc:
-                print(f"[VAE] Skipping pair idx={idx}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-                continue
-
-            # Identical codec + quantization table + DDA color/freq alignment -> ZERO format shortcut!
-            pair_codec = "jpeg_420" if rng.random() < 0.72 else ("jpeg_444" if rng.random() < 0.88 else "webp")
-            pair_q = rng.randint(68, 94)
-            aligned = align_recon_pair_codec_and_freq(
-                base_rgb,
-                rec_pil,
-                codec=pair_codec,
-                quality=pair_q,
-                color_align_strength=0.60,
-                freq_align_strength=0.35,
-                pixel_mix_alpha=0.0,
-            )
-            pair_id = f"pair_{idx:06d}_{base.meta['sha256'][:10]}"
-            sha_x = hashlib.sha256(aligned["real_bytes"]).hexdigest()
-            sha_r = hashlib.sha256(aligned["recon_bytes"]).hexdigest()
-
-            s_real = PreparedSample(
-                sample_id=f"{pair_id}_real",
-                raw_bytes=aligned["real_bytes"],
-                ext=aligned["ext"],
-                meta={
-                    "id": f"{pair_id}_real",
-                    "label": 0,
-                    "subgroup": base.meta["subgroup"],
-                    "is_print": False,
-                    "is_real_print": False,
-                    "source": base.meta["source"],
-                    "license": base.meta["license"],
-                    "codec": pair_codec,
-                    "quality": pair_q,
-                    "width": aligned["width"],
-                    "height": aligned["height"],
-                    "sha256": sha_x,
-                    "dhash64": base.meta["dhash64"],
-                    "phash64": base.meta["phash64"],
-                    "pair_id": pair_id,
-                    "pair_role": "real",
-                    "vae_model": vae_tag,
-                    "split": "recon_pairs",
-                },
-            )
-            s_rec = PreparedSample(
-                sample_id=f"{pair_id}_recon",
-                raw_bytes=aligned["recon_bytes"],
-                ext=aligned["ext"],
-                meta={
-                    "id": f"{pair_id}_recon",
-                    "label": 1,
-                    "subgroup": "diverse_ai",
-                    "is_print": False,
-                    "is_real_print": False,
-                    "source": vae_tag,
-                    "license": "Apache-2.0",
-                    "codec": pair_codec,
-                    "quality": pair_q,
-                    "width": aligned["width"],
-                    "height": aligned["height"],
-                    "sha256": sha_r,
-                    "dhash64": f"{compute_dhash64(Image.fromarray(aligned['recon_rgb'])):016x}",
-                    "phash64": f"{compute_phash64(Image.fromarray(aligned['recon_rgb'])):016x}",
-                    "pair_id": pair_id,
-                    "pair_role": "vae_recon",
-                    "vae_model": vae_tag,
-                    "split": "recon_pairs",
-                },
-            )
-            recon_writer.write_pair(s_real, s_rec)
-            vae_info["pairs_written"] += 1
-            if vae_info["pairs_written"] % 250 == 0 or vae_info["pairs_written"] == len(candidates):
-                dt_v = max(1e-3, time.time() - t_vae)
-                rate = vae_info["pairs_written"] / dt_v
-                eta = (len(candidates) - vae_info["pairs_written"]) / max(1e-3, rate)
-                print(
-                    f"[VAE] {vae_info['pairs_written']}/{len(candidates)} pairs ({rate:.2f} pairs/s, ETA {eta/60:.1f}m)",
-                    flush=True,
+                # Identical codec + quantization table + DDA color/freq alignment -> ZERO format shortcut!
+                pair_codec = "jpeg_420" if rng.random() < 0.72 else ("jpeg_444" if rng.random() < 0.88 else "webp")
+                pair_q = rng.randint(68, 94)
+                aligned = align_recon_pair_codec_and_freq(
+                    base_rgb,
+                    rec_pil,
+                    codec=pair_codec,
+                    quality=pair_q,
+                    color_align_strength=0.60,
+                    freq_align_strength=0.35,
+                    pixel_mix_alpha=0.0,
                 )
-    recon_summary = recon_writer.close()
+                pair_id = f"pair_{idx:06d}_{base.meta['sha256'][:10]}"
+                sha_x = hashlib.sha256(aligned["real_bytes"]).hexdigest()
+                sha_r = hashlib.sha256(aligned["recon_bytes"]).hexdigest()
+
+                s_real = PreparedSample(
+                    sample_id=f"{pair_id}_real",
+                    raw_bytes=aligned["real_bytes"],
+                    ext=aligned["ext"],
+                    meta={
+                        "id": f"{pair_id}_real",
+                        "label": 0,
+                        "subgroup": base.meta["subgroup"],
+                        "is_print": False,
+                        "is_real_print": False,
+                        "source": base.meta["source"],
+                        "license": base.meta["license"],
+                        "codec": pair_codec,
+                        "quality": pair_q,
+                        "width": aligned["width"],
+                        "height": aligned["height"],
+                        "sha256": sha_x,
+                        "dhash64": base.meta["dhash64"],
+                        "phash64": base.meta["phash64"],
+                        "pair_id": pair_id,
+                        "pair_role": "real",
+                        "vae_model": vae_tag,
+                        "split": "recon_pairs",
+                    },
+                )
+                s_rec = PreparedSample(
+                    sample_id=f"{pair_id}_recon",
+                    raw_bytes=aligned["recon_bytes"],
+                    ext=aligned["ext"],
+                    meta={
+                        "id": f"{pair_id}_recon",
+                        "label": 1,
+                        "subgroup": "diverse_ai",
+                        "is_print": False,
+                        "is_real_print": False,
+                        "source": vae_tag,
+                        "license": "Apache-2.0",
+                        "codec": pair_codec,
+                        "quality": pair_q,
+                        "width": aligned["width"],
+                        "height": aligned["height"],
+                        "sha256": sha_r,
+                        "dhash64": f"{compute_dhash64(Image.fromarray(aligned['recon_rgb'])):016x}",
+                        "phash64": f"{compute_phash64(Image.fromarray(aligned['recon_rgb'])):016x}",
+                        "pair_id": pair_id,
+                        "pair_role": "vae_recon",
+                        "vae_model": vae_tag,
+                        "split": "recon_pairs",
+                    },
+                )
+                recon_writer.write_pair(s_real, s_rec)
+                vae_info["pairs_written"] += 1
+                if vae_info["pairs_written"] % 250 == 0 or vae_info["pairs_written"] == len(candidates):
+                    dt_v = max(1e-3, time.time() - t_vae)
+                    rate = vae_info["pairs_written"] / dt_v
+                    eta = (len(candidates) - vae_info["pairs_written"]) / max(1e-3, rate)
+                    print(
+                        f"[VAE] {vae_info['pairs_written']}/{len(candidates)} pairs ({rate:.2f} pairs/s, ETA {eta/60:.1f}m)",
+                        flush=True,
+                    )
+        recon_summary = recon_writer.close()
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
     # 6. Automatic Shortcut Audit on train & recon_pairs
     print(f"[Phase1] Running automatic shortcut audit (elapsed {(time.time() - t_build_start)/60:.1f}m)...", flush=True)
