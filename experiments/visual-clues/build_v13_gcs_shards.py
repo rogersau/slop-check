@@ -1774,6 +1774,108 @@ def _allocate_splits(
     return train_samples, val_samples, cal_samples
 
 
+def _stage_single_source_to_cache(
+    *,
+    s_idx: int,
+    spec: SourceSpec,
+    cache_dir: Path,
+    max_side: int,
+    codec_parity: bool,
+    preserve_original_bytes: bool,
+    max_per_source_override: int | None,
+    seed: int,
+) -> dict[str, Any]:
+    """Stages a single source into `cache_dir` (`.bin` + `.jsonl` + `.done.json`) so each worker exits cleanly and releases 100% of PyArrow/jemalloc RAM."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"{s_idx:03d}_{spec.name}"
+    done_path = cache_dir / f"{stem}.done.json"
+    blob_path = cache_dir / f"{stem}.bin"
+    meta_path = cache_dir / f"{stem}.jsonl"
+
+    if done_path.exists() and blob_path.exists() and meta_path.exists():
+        return json.loads(done_path.read_text(encoding="utf-8"))
+
+    t_src = time.time()
+    src_rng = random.Random(seed + s_idx * 9973)
+    cap = max_per_source_override if max_per_source_override is not None else spec.max_samples_default
+    if spec.kind in ("train_pack_v8", "local_dir"):
+        iterator = ((b, hint, spec.label) for b, hint in _iter_local_dir_images(Path(spec.repo_or_path), cap, seed + s_idx))
+    elif spec.kind == "hf_dataset":
+        iterator = _iter_hf_dataset_images(spec, cap, seed + s_idx)
+    else:
+        raise ValueError(f"Unknown source kind: {spec.kind!r}")
+
+    fetched = 0
+    prep_rejected = 0
+    tmp_blob = cache_dir / f"{stem}.bin.tmp"
+    tmp_meta = cache_dir / f"{stem}.jsonl.tmp"
+    with tmp_blob.open("wb") as bf, tmp_meta.open("w", encoding="utf-8") as mf:
+        for img_obj, hint_id, resolved_label in iterator:
+            try:
+                raw_bytes, ext, codec, orig_codec, w, h, pil_rgb = prepare_image_bytes(
+                    img_obj,
+                    max_side=max_side,
+                    codec_parity=codec_parity,
+                    preserve_original_bytes=preserve_original_bytes,
+                    subgroup=spec.subgroup,
+                    rng=src_rng,
+                )
+            except Exception:
+                prep_rejected += 1
+                continue
+            if min(w, h) < 64:
+                prep_rejected += 1
+                continue
+            sha = hashlib.sha256(raw_bytes).hexdigest()
+            dh = compute_dhash64(pil_rgb)
+            ph = compute_phash64(pil_rgb)
+            sid = f"{spec.name[:18]}_{sha[:12]}"
+            meta = {
+                "id": sid,
+                "label": int(resolved_label),
+                "subgroup": spec.subgroup,
+                "is_print": bool(spec.is_print),
+                "is_real_print": bool(spec.is_print and int(resolved_label) == 0),
+                "source": spec.name,
+                "license": spec.license,
+                "codec": codec,
+                "orig_codec": orig_codec,
+                "width": int(w),
+                "height": int(h),
+                "sha256": sha,
+                "dhash64": f"{dh:016x}",
+                "phash64": f"{ph:016x}",
+                "pair_id": None,
+            }
+            off = bf.tell()
+            bf.write(raw_bytes)
+            rec = {
+                "sample_id": sid,
+                "ext": ext,
+                "offset": off,
+                "size": len(raw_bytes),
+                "dhash64_int": dh,
+                "phash64_int": ph,
+                "meta": meta,
+            }
+            mf.write(json.dumps(rec) + "\n")
+            fetched += 1
+
+    tmp_blob.replace(blob_path)
+    tmp_meta.replace(meta_path)
+    summary = {
+        "s_idx": s_idx,
+        "name": spec.name,
+        "fetched": fetched,
+        "prep_rejected": prep_rejected,
+        "elapsed_s": round(time.time() - t_src, 2),
+        "blob_path": str(blob_path),
+        "meta_path": str(meta_path),
+    }
+    done_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
 def build_v13_store(
     *,
     out_dir: Path,
@@ -1798,6 +1900,10 @@ def build_v13_store(
     upload_gcs: bool = False,
     extra_samples: list[PreparedSample] | None = None,
     synthetic_recon_fn: Any = None,
+    source_cache_dir: Path | None = None,
+    train_pack_v8_dir: str | None = None,
+    extra_real_dirs: list[str] | None = None,
+    extra_ai_dirs: list[str] | None = None,
 ) -> dict[str, Any]:
     """
     Executes the full Phase 1 build:
@@ -1943,10 +2049,109 @@ def build_v13_store(
         return s_idx, spec, local_items, prep_rejected, time.time() - t_src
 
     try:
-        # Stream & prepare sources concurrently (4 workers -> disk-staged blobs -> low peak RAM),
-        # then deduplicate deterministically in registry order
         source_results: dict[int, tuple[SourceSpec, list[tuple[PreparedSample, int, int]], int, float]] = {}
-        if len(sources) > 1:
+        if source_cache_dir is not None and len(sources) > 0:
+            # Isolated subprocess per source (max 3 concurrent) -> 0 PyArrow/jemalloc RAM leak + resumable NVMe cache!
+            cache_dir = Path(source_cache_dir)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            script_path = str(Path(__file__).resolve())
+
+            def _run_source_subprocess(s_idx: int, spec: SourceSpec) -> tuple[int, dict[str, Any]]:
+                stem = f"{s_idx:03d}_{spec.name}"
+                done_p = cache_dir / f"{stem}.done.json"
+                if done_p.exists():
+                    return s_idx, json.loads(done_p.read_text(encoding="utf-8"))
+                cmd = [
+                    sys.executable,
+                    "-u",
+                    script_path,
+                    "--stage-source-idx",
+                    str(s_idx),
+                    "--source-cache-dir",
+                    str(cache_dir),
+                    "--max-side",
+                    str(max_side),
+                    "--seed",
+                    str(seed),
+                ]
+                if train_pack_v8_dir:
+                    cmd += ["--train-pack-v8", str(train_pack_v8_dir)]
+                for rd in extra_real_dirs or []:
+                    cmd += ["--extra-real-dir", rd]
+                for ad in extra_ai_dirs or []:
+                    cmd += ["--extra-ai-dir", ad]
+                if not codec_parity:
+                    cmd.append("--no-codec-parity")
+                if preserve_original_bytes:
+                    cmd.append("--preserve-original-bytes")
+                if max_per_source_override is not None:
+                    cmd += ["--max-per-source", str(max_per_source_override)]
+                t0_sub = time.time()
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+                    if proc.returncode != 0:
+                        print(
+                            f"[Subproc WARN] source {s_idx} ({spec.name}) rc={proc.returncode}: "
+                            f"{(proc.stderr or proc.stdout)[-300:]}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                except subprocess.TimeoutExpired:
+                    print(f"[Subproc WARN] source {s_idx} ({spec.name}) timed out after 900s", file=sys.stderr, flush=True)
+                if done_p.exists():
+                    return s_idx, json.loads(done_p.read_text(encoding="utf-8"))
+                return s_idx, {
+                    "s_idx": s_idx,
+                    "name": spec.name,
+                    "fetched": 0,
+                    "prep_rejected": 0,
+                    "elapsed_s": round(time.time() - t0_sub, 2),
+                }
+
+            max_w = min(3, len(sources))
+            print(
+                f"[Phase1] Staging {len(sources)} sources in isolated subprocesses ({max_w} concurrent) -> {cache_dir}",
+                flush=True,
+            )
+            summaries: dict[int, dict[str, Any]] = {}
+            with ThreadPoolExecutor(max_workers=max_w) as ex:
+                futs = [ex.submit(_run_source_subprocess, s_idx, spec) for s_idx, spec in enumerate(sources)]
+                done_cnt = 0
+                for fut in as_completed(futs):
+                    s_idx, summ = fut.result()
+                    summaries[s_idx] = summ
+                    done_cnt += 1
+                    print(
+                        f"[Stage {done_cnt:2d}/{len(sources)}] {summ['name']:30s} fetched={summ.get('fetched', 0):5d} "
+                        f"(prep_rej={summ.get('prep_rejected', 0):4d}) in {summ.get('elapsed_s', 0.0):5.1f}s",
+                        flush=True,
+                    )
+
+            for s_idx, spec in enumerate(sources):
+                summ = summaries.get(s_idx, {})
+                local_items: list[tuple[PreparedSample, int, int]] = []
+                bpath_s = summ.get("blob_path")
+                mpath_s = summ.get("meta_path")
+                if bpath_s and mpath_s and Path(bpath_s).exists() and Path(mpath_s).exists():
+                    bpath = Path(bpath_s)
+                    with Path(mpath_s).open("r", encoding="utf-8") as mf:
+                        for line in mf:
+                            if not line.strip():
+                                continue
+                            rec = json.loads(line)
+                            ps = PreparedSample(
+                                sample_id=rec["sample_id"],
+                                raw_bytes=b"",
+                                ext=rec["ext"],
+                                meta=rec["meta"],
+                                pil_rgb=None,
+                                blob_path=bpath,
+                                blob_offset=int(rec["offset"]),
+                                blob_size=int(rec["size"]),
+                            )
+                            local_items.append((ps, int(rec["dhash64_int"]), int(rec["phash64_int"])))
+                source_results[s_idx] = (spec, local_items, int(summ.get("prep_rejected", 0)), float(summ.get("elapsed_s", 0.0)))
+        elif len(sources) > 1:
             max_w = min(4, len(sources))
             print(f"[Phase1] Streaming & disk-staging {len(sources)} sources with {max_w} parallel workers...", flush=True)
             with ThreadPoolExecutor(max_workers=max_w) as ex:
@@ -2499,6 +2704,13 @@ def main() -> int:
     parser.add_argument("--no-geometry-parity", action="store_true", help="Disable non-upscaling geometry parity")
     parser.add_argument("--preserve-original-bytes", action="store_true", help="Keep original bytes when <= max-side")
     parser.add_argument("--max-per-source", type=int, default=None, help="Override per-source cap (useful for dry runs)")
+    parser.add_argument(
+        "--source-cache-dir",
+        type=str,
+        default=None,
+        help="Resumable NVMe cache dir; runs each source in an isolated subprocess (zero PyArrow RAM leak!)",
+    )
+    parser.add_argument("--stage-source-idx", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--seed", type=int, default=20261231)
 
     args = parser.parse_args()
@@ -2563,6 +2775,23 @@ def main() -> int:
             )
         )
 
+    if args.stage_source_idx is not None:
+        if not args.source_cache_dir:
+            raise ValueError("--stage-source-idx requires --source-cache-dir")
+        s_idx = int(args.stage_source_idx)
+        summ = _stage_single_source_to_cache(
+            s_idx=s_idx,
+            spec=sources[s_idx],
+            cache_dir=Path(args.source_cache_dir),
+            max_side=args.max_side,
+            codec_parity=not args.no_codec_parity,
+            preserve_original_bytes=args.preserve_original_bytes,
+            max_per_source_override=args.max_per_source,
+            seed=args.seed,
+        )
+        print(json.dumps(summ))
+        return 0
+
     vae_list = [x.strip() for x in args.vae_models.split(",") if x.strip()]
     manifest = build_v13_store(
         out_dir=Path(args.out_dir),
@@ -2585,6 +2814,10 @@ def main() -> int:
         shortcut_auc_threshold=args.shortcut_auc_threshold,
         gcs_prefix=args.gcs_prefix,
         upload_gcs=args.upload_gcs,
+        source_cache_dir=Path(args.source_cache_dir) if args.source_cache_dir else None,
+        train_pack_v8_dir=args.train_pack_v8,
+        extra_real_dirs=args.extra_real_dir,
+        extra_ai_dirs=args.extra_ai_dir,
     )
     print(
         json.dumps(
