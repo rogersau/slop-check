@@ -483,14 +483,13 @@ pub fn rgb_to_nchw_f32_with_norm(
     .Ok(move tensor)
 }
 
-/// Aspect-preserving bicubic letterbox into a square `target_size x target_size` RGB canvas
-/// (preserves 100% of wide/portrait edges & outpainting without center-crop loss).
-pub fn letterbox_rgba_to_rgb_bicubic(
-    rgba: [u8],
+/// Computes the exact non-padded `(pad_left, pad_top, rw, rh)` pixel rectangle inside a
+/// `target_size x target_size` letterboxed canvas for an image of size `src_width x src_height`.
+pub fn compute_letterbox_valid_rect(
     src_width: u32,
     src_height: u32,
     target_size: u32,
-) -> Result<Vec<u8>, str> {
+) -> Result<(u32, u32, u32, u32), str> {
     if src_width == 0u32 || src_height == 0u32 || target_size == 0u32 {
         return .Err("Letterbox dimensions must be positive.")
     }
@@ -503,6 +502,60 @@ pub fn letterbox_rgba_to_rgb_bicubic(
         let cw = if nw < 1u64 { 1u64 } else if nw > target_size.to_u64() { target_size.to_u64() } else { nw }
         (cw.to_u32(), target_size)
     }
+    let pad_left = (target_size - rw) / 2u32
+    let pad_top = (target_size - rh) / 2u32
+    .Ok((pad_left, pad_top, rw, rh))
+}
+
+/// Converts an exact `width x height` RGBA8 image directly to normalized NCHW `f32`
+/// with ZERO resampling (preserves true 1:1 native pixel/Bayer/VAE forensic traces).
+pub fn rgba_exact_to_nchw_f32_with_norm(
+    rgba: [u8],
+    width: u32,
+    height: u32,
+    mean_r: f64,
+    mean_g: f64,
+    mean_b: f64,
+    std_r: f64,
+    std_g: f64,
+    std_b: f64,
+) -> Result<Vec<f32>, str> {
+    let plane = width.to_u64() * height.to_u64()
+    if plane == 0u64 || rgba.len() != plane * 4u64 {
+        return .Err("Exact native RGBA buffer size mismatch.")
+    }
+    let inv_r = 1.0 / std_r
+    let inv_g = 1.0 / std_g
+    let inv_b = 1.0 / std_b
+    let scale = 1.0 / 255.0
+    let tensor: Vec<f32> = Vec.with_capacity(plane * 3u64)
+    let i1 = 0u64
+    while i1 < plane {
+        tensor.push(((rgba[i1 * 4u64].to_f64() * scale - mean_r) * inv_r).to_f32())
+        i1 = i1 + 1u64
+    }
+    let i2 = 0u64
+    while i2 < plane {
+        tensor.push(((rgba[i2 * 4u64 + 1u64].to_f64() * scale - mean_g) * inv_g).to_f32())
+        i2 = i2 + 1u64
+    }
+    let i3 = 0u64
+    while i3 < plane {
+        tensor.push(((rgba[i3 * 4u64 + 2u64].to_f64() * scale - mean_b) * inv_b).to_f32())
+        i3 = i3 + 1u64
+    }
+    .Ok(move tensor)
+}
+
+/// Aspect-preserving bicubic letterbox into a square `target_size x target_size` RGB canvas
+/// (preserves 100% of wide/portrait edges & outpainting without center-crop loss).
+pub fn letterbox_rgba_to_rgb_bicubic(
+    rgba: [u8],
+    src_width: u32,
+    src_height: u32,
+    target_size: u32,
+) -> Result<Vec<u8>, str> {
+    let (pad_left_u, pad_top_u, rw, rh) = compute_letterbox_valid_rect(src_width, src_height, target_size)?
     let resized = resample_rgba_to_rgb_bicubic(rgba, src_width, src_height, rw, rh)?
     if rw == target_size && rh == target_size {
         return .Ok(move resized)
@@ -511,8 +564,8 @@ pub fn letterbox_rgba_to_rgb_bicubic(
     // so fixed SRM/chroma filters never see an artificial sharp black bar.
     let ts = target_size.to_u64()
     let out: Vec<u8> = std.Vec.zeroed_u8(ts * ts * 3u64)
-    let pad_left = ((target_size - rw) / 2u32).to_i64()
-    let pad_top = ((target_size - rh) / 2u32).to_i64()
+    let pad_left = pad_left_u.to_i64()
+    let pad_top = pad_top_u.to_i64()
     let rw_i = rw.to_i64()
     let rh_i = rh.to_i64()
     let rw_u = rw.to_u64()

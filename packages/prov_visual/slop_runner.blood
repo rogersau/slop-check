@@ -245,18 +245,42 @@ priv fn build_dense_grid_hotspot(
     grid: SlopSpatialGrid,
     img_w: u32,
     img_h: u32,
+    input_size: u32,
+    valid_rect: (u32, u32, u32, u32),
 ) -> Result<SlopHotspotResult, str> {
-    let rows = grid.rows
-    let cols = grid.cols
-    let total = rows.to_u64() * cols.to_u64()
-    if total == 0u64 || grid.scores.len() != total {
+    let full_rows = grid.rows
+    let full_cols = grid.cols
+    let total_full = full_rows.to_u64() * full_cols.to_u64()
+    if total_full == 0u64 || grid.scores.len() != total_full {
         return .Err("Invalid dense spatial grid dimensions.")
     }
+    let (vr_x, vr_y, vr_w, vr_h) = valid_rect
+    let is_letterbox = vr_w > 0u32 && vr_h > 0u32 && (vr_w < input_size || vr_h < input_size)
+    let r0 = 0u32
+    let r1 = full_rows
+    let c0 = 0u32
+    let c1 = full_cols
+    if is_letterbox && input_size > 0u32 {
+        let rr0 = std.f64.floor((vr_y.to_f64() / input_size.to_f64()) * full_rows.to_f64()).to_u32()
+        let rr1 = std.f64.ceil(((vr_y + vr_h).to_f64() / input_size.to_f64()) * full_rows.to_f64()).to_u32()
+        let cc0 = std.f64.floor((vr_x.to_f64() / input_size.to_f64()) * full_cols.to_f64()).to_u32()
+        let cc1 = std.f64.ceil(((vr_x + vr_w).to_f64() / input_size.to_f64()) * full_cols.to_f64()).to_u32()
+        if rr1 > rr0 && rr1 <= full_rows && cc1 > cc0 && cc1 <= full_cols {
+            r0 = rr0
+            r1 = rr1
+            c0 = cc0
+            c1 = cc1
+        }
+    }
+    let rows = r1 - r0
+    let cols = c1 - c0
+    let total = rows.to_u64() * cols.to_u64()
     let tiles: Vec<HotspotTileScore> = Vec.with_capacity(total)
     let r = 0u32
     while r < rows {
         let c = 0u32
         while c < cols {
+            let src_idx = ((r0 + r).to_u64() * full_cols.to_u64() + (c0 + c).to_u64())
             let idx = (r.to_u64() * cols.to_u64() + c.to_u64()).to_u32()
             let nx = c.to_f64() / cols.to_f64()
             let ny = r.to_f64() / rows.to_f64()
@@ -279,14 +303,14 @@ priv fn build_dense_grid_hotspot(
                 center_y: ny + nh * 0.5
                 rect: NormalizedCropRect { x: nx, y: ny, width: nw, height: nh }
             }
-            let raw_lg: Option<f64> = if idx.to_u64() < grid.raw_logits.len() {
-                .Some(grid.raw_logits[idx.to_u64()])
+            let raw_lg: Option<f64> = if src_idx < grid.raw_logits.len() {
+                .Some(grid.raw_logits[src_idx])
             } else {
                 .None
             }
             tiles.push(HotspotTileScore {
                 tile: move tile
-                score: grid.scores[idx.to_u64()]
+                score: grid.scores[src_idx]
                 raw_logit: raw_lg
             })
             c = c + 1u32
@@ -373,6 +397,61 @@ priv fn active_regime_calibration(
     }
 }
 
+priv fn valid_rect_for_slop_model(
+    img_w: u32,
+    img_h: u32,
+    model: view SlopModel,
+) -> Result<(u32, u32, u32, u32), str> {
+    let sz = model.header.input_size
+    match model.meta_v2 {
+        .Some(meta) => if meta.preprocess.resize_mode == "letterbox" {
+            compute_letterbox_valid_rect(img_w, img_h, sz)
+        } else {
+            .Ok((0u32, 0u32, sz, sz))
+        }
+        .None => .Ok((0u32, 0u32, sz, sz))
+    }
+}
+
+priv fn preprocess_native_patch_1to1(
+    patch_img: view image.Image,
+    model: view SlopModel,
+) -> Result<Vec<f32>, str> {
+    let sz = model.header.input_size
+    if patch_img.w == sz && patch_img.h == sz {
+        match model.meta_v2 {
+            .Some(meta) => {
+                let p = meta.preprocess
+                return rgba_exact_to_nchw_f32_with_norm(
+                    patch_img.pixels.view_of(),
+                    sz,
+                    sz,
+                    p.mean_r,
+                    p.mean_g,
+                    p.mean_b,
+                    p.std_r,
+                    p.std_g,
+                    p.std_b,
+                )
+            }
+            .None => {
+                return rgba_exact_to_nchw_f32_with_norm(
+                    patch_img.pixels.view_of(),
+                    sz,
+                    sz,
+                    IMAGENET_MEAN_R,
+                    IMAGENET_MEAN_G,
+                    IMAGENET_MEAN_B,
+                    IMAGENET_STD_R,
+                    IMAGENET_STD_G,
+                    IMAGENET_STD_B,
+                )
+            }
+        }
+    }
+    preprocess_for_slop_model_with_meta(patch_img, model)
+}
+
 priv fn preprocess_for_slop_model_with_meta(
     img: view image.Image,
     model: view SlopModel,
@@ -408,7 +487,68 @@ pub fn run_slop_visual_clue(
     spec.intercept = calib_intercept
 
     let nchw = preprocess_for_slop_model_with_meta(img, model)?
-    let global_out = run_slop_inference(model, nchw.view_of())?
+    let global_rect = valid_rect_for_slop_model(img.w, img.h, model)?
+    let global_out = if hdr.arch_id == SLOP_ARCH_DUAL_FORENSIC {
+        // Dual-stream native 1:1 forensic patch runs automatically on Standard scans when
+        // min(w, h) >= 256, and is explicitly disabled (alpha = 0) on PrintedPoster scans
+        // where 1:1 pixels are smartphone camera noise rather than generator pixels.
+        let nat_sz = 256u32
+        let min_edge = if img.w < img.h { img.w } else { img.h }
+        let want_native = match scan_mode {
+            .Standard => min_edge >= nat_sz
+            .PrintedPoster => false
+        }
+        if want_native {
+            let patches = extract_native_detail_patches(img, nat_sz, 1u32)?
+            let (nx, ny) = if !patches.is_empty() {
+                (patches[0u64].x, patches[0u64].y)
+            } else {
+                ((img.w - nat_sz) / 2u32, (img.h - nat_sz) / 2u32)
+            }
+            let nat_img = slice_rgba_exact(img, nx.to_i64(), ny.to_i64(), nat_sz, nat_sz)?
+            let (mr, mg, mb, sr, sg, sb) = match model.meta_v2 {
+                .Some(meta) => (
+                    meta.preprocess.mean_r,
+                    meta.preprocess.mean_g,
+                    meta.preprocess.mean_b,
+                    meta.preprocess.std_r,
+                    meta.preprocess.std_g,
+                    meta.preprocess.std_b,
+                )
+                .None => (
+                    IMAGENET_MEAN_R,
+                    IMAGENET_MEAN_G,
+                    IMAGENET_MEAN_B,
+                    IMAGENET_STD_R,
+                    IMAGENET_STD_G,
+                    IMAGENET_STD_B,
+                )
+            }
+            let nat_nchw = rgba_exact_to_nchw_f32_with_norm(
+                nat_img.pixels.view_of(),
+                nat_sz,
+                nat_sz,
+                mr,
+                mg,
+                mb,
+                sr,
+                sg,
+                sb,
+            )?
+            run_slop_dual_forensic(
+                model,
+                nchw.view_of(),
+                global_rect,
+                .Some(nat_nchw.view_of()),
+                nat_sz,
+                min_edge,
+            )?
+        } else {
+            run_slop_dual_forensic(model, nchw.view_of(), global_rect, .None, nat_sz, min_edge)?
+        }
+    } else {
+        run_slop_inference_with_rect(model, nchw.view_of(), global_rect)?
+    }
     let global_cal = calibrate_output_for_regime(global_out.raw_logit, calib_slope, calib_intercept)?
 
     let final_score = global_cal
@@ -419,16 +559,18 @@ pub fn run_slop_visual_clue(
     if use_multicrop {
         match scan_mode {
             .Standard => {
+                // Slice exact 1:1 native patches at the model's native input_size (zero bicubic resampling!)
+                let native_sz = if hdr.input_size >= 128u32 { hdr.input_size } else { DEFAULT_NATIVE_PATCH_SIZE }
                 let patches = extract_native_detail_patches(
                     img,
-                    DEFAULT_NATIVE_PATCH_SIZE,
+                    native_sz,
                     DEFAULT_MAX_NATIVE_PATCHES,
                 )?
                 if !patches.is_empty() {
                     let samples: Vec<MultiViewScoreSample> = Vec.with_capacity(patches.len())
                     for p in patches {
                         let sub_img = slice_rgba_exact(img, p.x.to_i64(), p.y.to_i64(), p.width, p.height)?
-                        let sub_nchw = preprocess_for_slop_model_with_meta(sub_img, model)?
+                        let sub_nchw = preprocess_native_patch_1to1(sub_img, model)?
                         let sub_out = run_slop_inference(model, sub_nchw.view_of())?
                         let sub_cal = calibrate_output_for_regime(sub_out.raw_logit, calib_slope, calib_intercept)?
                         samples.push(MultiViewScoreSample {
@@ -486,7 +628,7 @@ pub fn run_slop_visual_clue(
 
     let hotspot_opt: Option<SlopHotspotResult> = if want_hotspots {
         match global_out.spatial_grid {
-            .Some(dense_grid) => .Some(build_dense_grid_hotspot(dense_grid, img.w, img.h)?)
+            .Some(dense_grid) => .Some(build_dense_grid_hotspot(dense_grid, img.w, img.h, hdr.input_size, global_rect)?)
             .None => {
                 let grid = build_hotspot_grid_3x3(img.w, img.h)?
                 let scored_tiles: Vec<HotspotTileScore> = Vec.with_capacity(grid.len())

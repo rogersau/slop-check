@@ -303,6 +303,205 @@ priv fn linear_q8_rows(
     .Ok(())
 }
 
+/// Computes `out[m, n] = dot(x[m], W[n]) + bias[n]` for per-64-weight-group INT4 (`Q4_G64`)
+/// weights using the exact same 64-element block-quantized activations + 4x4 register-tiled
+/// `std.simd.i8x16.sdot` kernel as `linear_q8_rows`.
+priv fn linear_q4_g64_rows(
+    x: [f32],
+    rows: u64,
+    in_dim: u64,
+    w: view SlopQ4Tensor,
+    bias: [f32],
+    mut out: [f32],
+    mut scratch: SlopQ8Scratch,
+) -> Result<(), str> {
+    let out_dim = w.rows.to_u64()
+    if w.cols.to_u64() != in_dim || bias.len() != out_dim {
+        return .Err("Q4_G64 linear dimension mismatch.")
+    }
+    let n_groups = w.n_groups.to_u64()
+    let packed_row = (in_dim + 1u64) / 2u64
+    if scratch.q0.len() < in_dim || scratch.bs0.len() < n_groups {
+        return .Err("Q4 scratch workspace is smaller than input dimension.")
+    }
+    let w_packed = w.packed.view_of()
+    let w_scales = w.scales.view_of()
+    let zero_acc = std.simd.i32x4.splat(0i32)
+    let w_blk: Vec<i8> = vec_zeroed_i8(64u64)
+
+    let m = 0u64
+    while m + 4u64 <= rows {
+        let _b0 = quantize_row_i8_blocks(x, m * in_dim, in_dim, mut scratch.q0, mut scratch.bs0)
+        let _b1 = quantize_row_i8_blocks(x, (m + 1u64) * in_dim, in_dim, mut scratch.q1, mut scratch.bs1)
+        let _b2 = quantize_row_i8_blocks(x, (m + 2u64) * in_dim, in_dim, mut scratch.q2, mut scratch.bs2)
+        let _b3 = quantize_row_i8_blocks(x, (m + 3u64) * in_dim, in_dim, mut scratch.q3, mut scratch.bs3)
+        let q0v = scratch.q0.view_of()
+        let q1v = scratch.q1.view_of()
+        let q2v = scratch.q2.view_of()
+        let q3v = scratch.q3.view_of()
+        let bs0 = scratch.bs0.view_of()
+        let bs1 = scratch.bs1.view_of()
+        let bs2 = scratch.bs2.view_of()
+        let bs3 = scratch.bs3.view_of()
+        let o0 = m * out_dim
+        let o1 = (m + 1u64) * out_dim
+        let o2 = (m + 2u64) * out_dim
+        let o3 = (m + 3u64) * out_dim
+
+        let n = 0u64
+        while n < out_dim {
+            let wp_base = n * packed_row
+            let ws_base = n * n_groups
+            let bv = bias[n]
+            let sum0 = 0.0f32
+            let sum1 = 0.0f32
+            let sum2 = 0.0f32
+            let sum3 = 0.0f32
+
+            let blk = 0u64
+            let pos = 0u64
+            while pos + 64u64 <= in_dim {
+                let p_off = wp_base + (pos / 2u64)
+                let j = 0u64
+                while j < 32u64 {
+                    let b = w_packed[p_off + j]
+                    w_blk[j * 2u64] = ((b & 0x0Fu8).to_i32() - 8i32).to_i8()
+                    w_blk[j * 2u64 + 1u64] = ((b >> 4u8).to_i32() - 8i32).to_i8()
+                    j = j + 1u64
+                }
+                let wbv = w_blk.view_of()
+                let wv0 = std.simd.i8x16.load_slice(wbv, 0u64)
+                let wv1 = std.simd.i8x16.load_slice(wbv, 16u64)
+                let wv2 = std.simd.i8x16.load_slice(wbv, 32u64)
+                let wv3 = std.simd.i8x16.load_slice(wbv, 48u64)
+                let ws = w_scales[ws_base + blk]
+
+                let a0 = std.simd.i8x16.sdot(zero_acc, std.simd.i8x16.load_slice(q0v, pos), wv0)
+                a0 = std.simd.i8x16.sdot(a0, std.simd.i8x16.load_slice(q0v, pos + 16u64), wv1)
+                a0 = std.simd.i8x16.sdot(a0, std.simd.i8x16.load_slice(q0v, pos + 32u64), wv2)
+                a0 = std.simd.i8x16.sdot(a0, std.simd.i8x16.load_slice(q0v, pos + 48u64), wv3)
+                sum0 = sum0 + std.simd.i32x4.reduce_add(a0).to_f32() * (bs0[blk] * ws)
+
+                let a1 = std.simd.i8x16.sdot(zero_acc, std.simd.i8x16.load_slice(q1v, pos), wv0)
+                a1 = std.simd.i8x16.sdot(a1, std.simd.i8x16.load_slice(q1v, pos + 16u64), wv1)
+                a1 = std.simd.i8x16.sdot(a1, std.simd.i8x16.load_slice(q1v, pos + 32u64), wv2)
+                a1 = std.simd.i8x16.sdot(a1, std.simd.i8x16.load_slice(q1v, pos + 48u64), wv3)
+                sum1 = sum1 + std.simd.i32x4.reduce_add(a1).to_f32() * (bs1[blk] * ws)
+
+                let a2 = std.simd.i8x16.sdot(zero_acc, std.simd.i8x16.load_slice(q2v, pos), wv0)
+                a2 = std.simd.i8x16.sdot(a2, std.simd.i8x16.load_slice(q2v, pos + 16u64), wv1)
+                a2 = std.simd.i8x16.sdot(a2, std.simd.i8x16.load_slice(q2v, pos + 32u64), wv2)
+                a2 = std.simd.i8x16.sdot(a2, std.simd.i8x16.load_slice(q2v, pos + 48u64), wv3)
+                sum2 = sum2 + std.simd.i32x4.reduce_add(a2).to_f32() * (bs2[blk] * ws)
+
+                let a3 = std.simd.i8x16.sdot(zero_acc, std.simd.i8x16.load_slice(q3v, pos), wv0)
+                a3 = std.simd.i8x16.sdot(a3, std.simd.i8x16.load_slice(q3v, pos + 16u64), wv1)
+                a3 = std.simd.i8x16.sdot(a3, std.simd.i8x16.load_slice(q3v, pos + 32u64), wv2)
+                a3 = std.simd.i8x16.sdot(a3, std.simd.i8x16.load_slice(q3v, pos + 48u64), wv3)
+                sum3 = sum3 + std.simd.i32x4.reduce_add(a3).to_f32() * (bs3[blk] * ws)
+
+                pos = pos + 64u64
+                blk = blk + 1u64
+            }
+            if pos < in_dim {
+                let ws = w_scales[ws_base + blk]
+                let s0 = 0i32
+                let s1 = 0i32
+                let s2 = 0i32
+                let s3 = 0i32
+                let k = pos
+                while k < in_dim {
+                    let b = w_packed[wp_base + (k / 2u64)]
+                    let nib = if (k & 1u64) == 0u64 { (b & 0x0Fu8).to_i32() } else { (b >> 4u8).to_i32() }
+                    let wki = nib - 8i32
+                    s0 = s0 + q0v[k].to_i32() * wki
+                    s1 = s1 + q1v[k].to_i32() * wki
+                    s2 = s2 + q2v[k].to_i32() * wki
+                    s3 = s3 + q3v[k].to_i32() * wki
+                    k = k + 1u64
+                }
+                sum0 = sum0 + s0.to_f32() * (bs0[blk] * ws)
+                sum1 = sum1 + s1.to_f32() * (bs1[blk] * ws)
+                sum2 = sum2 + s2.to_f32() * (bs2[blk] * ws)
+                sum3 = sum3 + s3.to_f32() * (bs3[blk] * ws)
+            }
+
+            out[o0 + n] = sum0 + bv
+            out[o1 + n] = sum1 + bv
+            out[o2 + n] = sum2 + bv
+            out[o3 + n] = sum3 + bv
+            n = n + 1u64
+        }
+        m = m + 4u64
+    }
+
+    while m < rows {
+        let _b0 = quantize_row_i8_blocks(x, m * in_dim, in_dim, mut scratch.q0, mut scratch.bs0)
+        let q0v = scratch.q0.view_of()
+        let bs0 = scratch.bs0.view_of()
+        let out_off = m * out_dim
+        let n = 0u64
+        while n < out_dim {
+            let wp_base = n * packed_row
+            let ws_base = n * n_groups
+            let sum = 0.0f32
+            let blk = 0u64
+            let pos = 0u64
+            while pos + 64u64 <= in_dim {
+                let p_off = wp_base + (pos / 2u64)
+                let j = 0u64
+                while j < 32u64 {
+                    let b = w_packed[p_off + j]
+                    w_blk[j * 2u64] = ((b & 0x0Fu8).to_i32() - 8i32).to_i8()
+                    w_blk[j * 2u64 + 1u64] = ((b >> 4u8).to_i32() - 8i32).to_i8()
+                    j = j + 1u64
+                }
+                let wbv = w_blk.view_of()
+                let a = std.simd.i8x16.sdot(zero_acc, std.simd.i8x16.load_slice(q0v, pos), std.simd.i8x16.load_slice(wbv, 0u64))
+                a = std.simd.i8x16.sdot(a, std.simd.i8x16.load_slice(q0v, pos + 16u64), std.simd.i8x16.load_slice(wbv, 16u64))
+                a = std.simd.i8x16.sdot(a, std.simd.i8x16.load_slice(q0v, pos + 32u64), std.simd.i8x16.load_slice(wbv, 32u64))
+                a = std.simd.i8x16.sdot(a, std.simd.i8x16.load_slice(q0v, pos + 48u64), std.simd.i8x16.load_slice(wbv, 48u64))
+                sum = sum + std.simd.i32x4.reduce_add(a).to_f32() * (bs0[blk] * w_scales[ws_base + blk])
+                pos = pos + 64u64
+                blk = blk + 1u64
+            }
+            if pos < in_dim {
+                let ws = w_scales[ws_base + blk]
+                let s = 0i32
+                let k = pos
+                while k < in_dim {
+                    let b = w_packed[wp_base + (k / 2u64)]
+                    let nib = if (k & 1u64) == 0u64 { (b & 0x0Fu8).to_i32() } else { (b >> 4u8).to_i32() }
+                    s = s + q0v[k].to_i32() * (nib - 8i32)
+                    k = k + 1u64
+                }
+                sum = sum + s.to_f32() * (bs0[blk] * ws)
+            }
+            out[out_off + n] = sum + bias[n]
+            n = n + 1u64
+        }
+        m = m + 1u64
+    }
+    .Ok(())
+}
+
+/// Unified quantized linear dispatcher supporting both `Q8_ROW` and `Q4_G64` tensors.
+priv fn linear_quant_rows(
+    x: [f32],
+    rows: u64,
+    in_dim: u64,
+    model: view SlopModel,
+    qref: SlopQuantRef,
+    bias: [f32],
+    mut out: [f32],
+    mut scratch: SlopQ8Scratch,
+) -> Result<(), str> {
+    match qref {
+        .Q8(idx) => linear_q8_rows(x, rows, in_dim, model.q8_tensors[idx], bias, mut out, mut scratch)
+        .Q4(idx) => linear_q4_g64_rows(x, rows, in_dim, model.q4_tensors[idx], bias, mut out, mut scratch)
+    }
+}
+
 /// Vectorized `f32x4` LayerNorm over `rows` rows of width `dim`: writes normalized output to `dst`.
 priv fn layer_norm_rows(
     src: [f32],
@@ -366,10 +565,39 @@ priv fn layer_norm_rows(
     }
 }
 
-/// Exact PyTorch/ONNX GELU: `0.5 * x * (1 + erf(x / sqrt(2)))`.
+/// Exact PyTorch/ONNX GELU: `0.5 * x * (1 + erf(x / sqrt(2)))` via branchless `f32x8`
+/// Abramowitz & Stegun 7.1.28 (`0.5 * (x + |x| * (1 - 1 / d^16))`, max abs err `< 9e-7`).
 priv fn gelu_exact_inplace(mut data: [f32]) {
     let n = data.len()
+    let inv_s2 = std.simd.f32x8.splat(INV_SQRT2_F32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let a1 = std.simd.f32x8.splat(0.0705230784f32)
+    let a2 = std.simd.f32x8.splat(0.0422820123f32)
+    let a3 = std.simd.f32x8.splat(0.0092705272f32)
+    let a4 = std.simd.f32x8.splat(0.0001520143f32)
+    let a5 = std.simd.f32x8.splat(0.0002765672f32)
+    let a6 = std.simd.f32x8.splat(0.0000430638f32)
     let i = 0u64
+    while i + 8u64 <= n {
+        let x = std.simd.f32x8.load_slice(data, i)
+        let ax = std.simd.f32x8.abs(x)
+        let t = std.simd.f32x8.mul(ax, inv_s2)
+        let d = std.simd.f32x8.fma(t, a6, a5)
+        d = std.simd.f32x8.fma(t, d, a4)
+        d = std.simd.f32x8.fma(t, d, a3)
+        d = std.simd.f32x8.fma(t, d, a2)
+        d = std.simd.f32x8.fma(t, d, a1)
+        d = std.simd.f32x8.fma(t, d, one)
+        let d2 = std.simd.f32x8.mul(d, d)
+        let d4 = std.simd.f32x8.mul(d2, d2)
+        let d8 = std.simd.f32x8.mul(d4, d4)
+        let d16 = std.simd.f32x8.mul(d8, d8)
+        let erf_abs = std.simd.f32x8.sub(one, std.simd.f32x8.div(one, d16))
+        let out = std.simd.f32x8.mul(half, std.simd.f32x8.fma(ax, erf_abs, x))
+        std.simd.f32x8.store_slice(out, mut data, i)
+        i = i + 8u64
+    }
     while i < n {
         let x = data[i]
         data[i] = 0.5f32 * x * (1.0f32 + std.f32.erf(x * INV_SQRT2_F32))
@@ -738,11 +966,47 @@ pub fn compute_srm3_channels_nchw(
 // Architecture 1: `SLOP_ARCH_VIT_CLS` (ViT-Small/16 @ 384, etc.)
 // -------------------------------------------------------------------------
 
-/// Runs pure-Blood SIMD inference on a `SLOP_ARCH_VIT_CLS` model.
-pub fn run_slop_vit_cls(
+priv struct SlopGlobalFeatures {
+    pub feat: Vec<f32>
+    pub raw_logit: f64
+    pub calibrated_score: f64
+    pub spatial_grid: Option<SlopSpatialGrid>
+}
+
+/// `dst[r, c] += src[r, c] * scale[c]` for ViT LayerScale residuals (`ls1`/`ls2`).
+priv fn add_scaled_rows_inplace(mut dst: [f32], src: [f32], scale: [f32], rows: u64, dim: u64) {
+    let r = 0u64
+    while r < rows {
+        let base = r * dim
+        let c = 0u64
+        while c + 8u64 <= dim {
+            let dv = std.simd.f32x8.load_slice(dst, base + c)
+            let sv = std.simd.f32x8.load_slice(src, base + c)
+            let gv = std.simd.f32x8.load_slice(scale, c)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(sv, gv, dv), mut dst, base + c)
+            c = c + 8u64
+        }
+        while c < dim {
+            dst[base + c] = dst[base + c] + src[base + c] * scale[c]
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+}
+
+/// Core pure-Blood SIMD ViT execution supporting:
+///   - Standard ViT-CLS (`SLOP_ARCH_VIT_CLS` v1/v2)
+///   - Register tokens (`SLOP_FLAG_VIT_REGISTERS`, e.g. DINOv2-reg4)
+///   - Per-channel LayerScale (`SLOP_FLAG_VIT_LAYERSCALE`, `b{i}.ls1`/`b{i}.ls2`)
+///   - CLS-less mean-pool (`SLOP_FLAG_VIT_MEAN_POOL`, e.g. SigLIP-2)
+///   - Automatic CLS + valid-patch-mean concat head when `head.w.len() == 2 * dim`
+///   - Single-pass spatial dense heatmap (`SLOP_FLAG_DENSE_HEAD`) over `grid x grid` patch tokens
+///   - Seamless `Q8_ROW` and `Q4_G64` quantized transformer blocks
+priv fn run_slop_vit_core(
     model: view SlopModel,
     nchw: [f32],
-) -> Result<SlopInferenceOutput, str> {
+    valid_rect: (u32, u32, u32, u32),
+) -> Result<SlopGlobalFeatures, str> {
     let hdr = model.header
     let img_sz = hdr.input_size.to_u64()
     let in_ch = hdr.input_channels.to_u64()
@@ -751,13 +1015,30 @@ pub fn run_slop_vit_cls(
     let depth = hdr.depth.to_u64()
     let heads = hdr.num_heads.to_u64()
     let mlp_dim = hdr.mlp_dim.to_u64()
+    let has_reg = (hdr.flags & SLOP_FLAG_VIT_REGISTERS) != 0u32
+    let has_ls = (hdr.flags & SLOP_FLAG_VIT_LAYERSCALE) != 0u32
+    let mean_pool_only = (hdr.flags & SLOP_FLAG_VIT_MEAN_POOL) != 0u32
+    let has_dense = (hdr.flags & SLOP_FLAG_DENSE_HEAD) != 0u32
 
     if patch == 0u64 || img_sz % patch != 0u64 || heads == 0u64 || dim % heads != 0u64 {
         return .Err("Invalid ViT architecture parameters in SLOP header.")
     }
     let grid = img_sz / patch
     let num_patches = grid * grid
-    let seq_len = num_patches + 1u64
+    let has_cls = !mean_pool_only
+    let n_cls = if has_cls { 1u64 } else { 0u64 }
+    let num_reg = if has_reg {
+        let reg_i = slop_find_f32(model, "reg_tokens")?
+        let rlen = model.f32_tensors[reg_i].data.len()
+        if rlen == 0u64 || rlen % dim != 0u64 {
+            return .Err("SLOP ViT reg_tokens length must be a positive multiple of embed_dim.")
+        }
+        rlen / dim
+    } else {
+        0u64
+    }
+    let patch_tok_start = n_cls + num_reg
+    let seq_len = patch_tok_start + num_patches
     let head_dim = dim / heads
     let expected_nchw = in_ch * img_sz * img_sz
     if nchw.len() != expected_nchw {
@@ -765,7 +1046,6 @@ pub fn run_slop_vit_cls(
     }
 
     // Required top-level tensors
-    let cls_idx = slop_find_f32(model, "cls_token")?
     let pos_idx = slop_find_f32(model, "pos_embed")?
     let pe_w_idx = slop_find_f32(model, "patch_embed.w")?
     let pe_b_idx = slop_find_f32(model, "patch_embed.b")?
@@ -774,7 +1054,6 @@ pub fn run_slop_vit_cls(
     let head_w_idx = slop_find_f32(model, "head.w")?
     let head_b_idx = slop_find_f32(model, "head.b")?
 
-    let cls_tok = model.f32_tensors[cls_idx].data.view_of()
     let pos_emb = model.f32_tensors[pos_idx].data.view_of()
     let pe_w = model.f32_tensors[pe_w_idx].data.view_of()
     let pe_b = model.f32_tensors[pe_b_idx].data.view_of()
@@ -784,25 +1063,41 @@ pub fn run_slop_vit_cls(
     let head_b = model.f32_tensors[head_b_idx].data.view_of()
 
     let patch_in_dim = in_ch * patch * patch
-    if cls_tok.len() != dim
-        || pos_emb.len() != seq_len * dim
+    let expected_pos_len = (n_cls + num_patches) * dim
+    let head_is_concat = has_cls && head_w.len() == 2u64 * dim
+    if pos_emb.len() != expected_pos_len
         || pe_w.len() != dim * patch_in_dim
         || pe_b.len() != dim
         || norm_w.len() != dim
         || norm_b.len() != dim
-        || head_w.len() != dim
+        || (!head_is_concat && head_w.len() != dim)
         || head_b.len() != 1u64
     {
         return .Err("SLOP ViT top-level tensor shapes do not match header.")
     }
 
-    // 1. Patch embedding: extract `[num_patches, patch_in_dim]` and project to `[seq_len, dim]`
+    // 1. Token assembly: [CLS (optional), reg_0..reg_K-1 (optional), patch_0..patch_N-1]
     let x: Vec<f32> = vec_zeroed_f32(seq_len * dim)
-    // Token 0 = cls_token + pos_embed[0]
-    let d = 0u64
-    while d < dim {
-        x[d] = cls_tok[d] + pos_emb[d]
-        d = d + 1u64
+    if has_cls {
+        let cls_idx = slop_find_f32(model, "cls_token")?
+        let cls_tok = model.f32_tensors[cls_idx].data.view_of()
+        if cls_tok.len() != dim {
+            return .Err("SLOP ViT cls_token length mismatch.")
+        }
+        let d = 0u64
+        while d < dim {
+            x[d] = cls_tok[d] + pos_emb[d]
+            d = d + 1u64
+        }
+    }
+    if num_reg > 0u64 {
+        let reg_idx = slop_find_f32(model, "reg_tokens")?
+        let reg_toks = model.f32_tensors[reg_idx].data.view_of()
+        let ri = 0u64
+        while ri < num_reg * dim {
+            x[n_cls * dim + ri] = reg_toks[ri]
+            ri = ri + 1u64
+        }
     }
 
     let patch_buf: Vec<f32> = vec_zeroed_f32(patch_in_dim)
@@ -811,7 +1106,9 @@ pub fn run_slop_vit_cls(
     while py < grid {
         let px = 0u64
         while px < grid {
-            let tok = 1u64 + py * grid + px
+            let p_linear = py * grid + px
+            let tok = patch_tok_start + p_linear
+            let pos_base = (n_cls + p_linear) * dim
             let p_idx = 0u64
             let c = 0u64
             while c < in_ch {
@@ -833,7 +1130,7 @@ pub fn run_slop_vit_cls(
             let oc = 0u64
             while oc < dim {
                 let val = dot_f32(patch_buf.view_of(), 0u64, pe_w, oc * patch_in_dim, patch_in_dim)
-                x[out_base + oc] = val + pe_b[oc] + pos_emb[out_base + oc]
+                x[out_base + oc] = val + pe_b[oc] + pos_emb[pos_base + oc]
                 oc = oc + 1u64
             }
             px = px + 1u64
@@ -861,18 +1158,17 @@ pub fn run_slop_vit_cls(
     while blk < depth {
         let n1_w_i = slop_find_f32(model, "b$blk.n1.w")?
         let n1_b_i = slop_find_f32(model, "b$blk.n1.b")?
-        let qkv_w_i = slop_find_q8(model, "b$blk.qkv.w")?
+        let qkv_w_r = slop_find_quant(model, "b$blk.qkv.w")?
         let qkv_b_i = slop_find_f32(model, "b$blk.qkv.b")?
-        let proj_w_i = slop_find_q8(model, "b$blk.proj.w")?
+        let proj_w_r = slop_find_quant(model, "b$blk.proj.w")?
         let proj_b_i = slop_find_f32(model, "b$blk.proj.b")?
         let n2_w_i = slop_find_f32(model, "b$blk.n2.w")?
         let n2_b_i = slop_find_f32(model, "b$blk.n2.b")?
-        let fc1_w_i = slop_find_q8(model, "b$blk.fc1.w")?
+        let fc1_w_r = slop_find_quant(model, "b$blk.fc1.w")?
         let fc1_b_i = slop_find_f32(model, "b$blk.fc1.b")?
-        let fc2_w_i = slop_find_q8(model, "b$blk.fc2.w")?
+        let fc2_w_r = slop_find_quant(model, "b$blk.fc2.w")?
         let fc2_b_i = slop_find_f32(model, "b$blk.fc2.b")?
 
-        // Norm1 + QKV projection
         layer_norm_rows(
             x.view_of(),
             seq_len,
@@ -882,17 +1178,17 @@ pub fn run_slop_vit_cls(
             hdr.norm_eps,
             mut x_norm,
         )
-        linear_q8_rows(
+        linear_quant_rows(
             x_norm.view_of(),
             seq_len,
             dim,
-            model.q8_tensors[qkv_w_i],
+            model,
+            qkv_w_r,
             model.f32_tensors[qkv_b_i].data.view_of(),
             mut qkv,
             mut q8_scratch,
         )?
 
-        // Multi-head self-attention (contiguous per-head Q, K, V layout for fast SIMD)
         let h_idx = 0u64
         while h_idx < heads {
             let h_off = h_idx * head_dim
@@ -950,19 +1246,23 @@ pub fn run_slop_vit_cls(
             h_idx = h_idx + 1u64
         }
 
-        // Output projection + residual add
-        linear_q8_rows(
+        linear_quant_rows(
             attn_out.view_of(),
             seq_len,
             dim,
-            model.q8_tensors[proj_w_i],
+            model,
+            proj_w_r,
             model.f32_tensors[proj_b_i].data.view_of(),
             mut proj_out,
             mut q8_scratch,
         )?
-        add_inplace_f32(mut x, proj_out.view_of())
+        if has_ls {
+            let ls1_i = slop_find_f32(model, "b$blk.ls1")?
+            add_scaled_rows_inplace(mut x, proj_out.view_of(), model.f32_tensors[ls1_i].data.view_of(), seq_len, dim)
+        } else {
+            add_inplace_f32(mut x, proj_out.view_of())
+        }
 
-        // Norm2 + MLP (fc1 -> exact GELU -> fc2) + residual add
         layer_norm_rows(
             x.view_of(),
             seq_len,
@@ -972,41 +1272,244 @@ pub fn run_slop_vit_cls(
             hdr.norm_eps,
             mut x_norm,
         )
-        linear_q8_rows(
+        linear_quant_rows(
             x_norm.view_of(),
             seq_len,
             dim,
-            model.q8_tensors[fc1_w_i],
+            model,
+            fc1_w_r,
             model.f32_tensors[fc1_b_i].data.view_of(),
             mut mlp_hid,
             mut q8_scratch,
         )?
         gelu_exact_inplace(mut mlp_hid)
-        linear_q8_rows(
+        linear_quant_rows(
             mlp_hid.view_of(),
             seq_len,
             mlp_dim,
-            model.q8_tensors[fc2_w_i],
+            model,
+            fc2_w_r,
             model.f32_tensors[fc2_b_i].data.view_of(),
             mut proj_out,
             mut q8_scratch,
         )?
-        add_inplace_f32(mut x, proj_out.view_of())
+        if has_ls {
+            let ls2_i = slop_find_f32(model, "b$blk.ls2")?
+            add_scaled_rows_inplace(mut x, proj_out.view_of(), model.f32_tensors[ls2_i].data.view_of(), seq_len, dim)
+        } else {
+            add_inplace_f32(mut x, proj_out.view_of())
+        }
 
         blk = blk + 1u64
     }
 
-    // 3. Final LayerNorm on CLS token (row 0) + linear classifier head
-    let cls_out: Vec<f32> = vec_zeroed_f32(dim)
-    layer_norm_rows(x.view_of()[0u64..dim], 1u64, dim, norm_w, norm_b, hdr.norm_eps, mut cls_out)
-    let raw_f32 = dot_f32(cls_out.view_of(), 0u64, head_w, 0u64, dim) + head_b[0u64]
+    // 3. Final LayerNorm on all tokens -> global pooled feature (CLS, valid-patch mean, or concat)
+    layer_norm_rows(x.view_of(), seq_len, dim, norm_w, norm_b, hdr.norm_eps, mut x_norm)
+
+    let (glob_slope, glob_intercept): (f64, f64) = match model.meta_v2 {
+        .Some(m) => match m.calib_digital {
+            .Some(cd) => (cd.slope, cd.intercept)
+            .None => (hdr.calib_slope, hdr.calib_intercept)
+        }
+        .None => (hdr.calib_slope, hdr.calib_intercept)
+    }
+    let (dense_slope, dense_intercept): (f64, f64) = match model.meta_v2 {
+        .Some(m) => match m.calib_dense {
+            .Some(cn) => (cn.slope, cn.intercept)
+            .None => (glob_slope, glob_intercept)
+        }
+        .None => (glob_slope, glob_intercept)
+    }
+
+    // Compute mask-aware valid patch mean when needed (mean_pool_only or CLS+patch concat)
+    let feat: Vec<f32> = if mean_pool_only || head_is_concat {
+        let p_mean: Vec<f32> = vec_zeroed_f32(dim)
+        let xn_v = x_norm.view_of()
+        let (vr_x, vr_y, vr_w, vr_h) = valid_rect
+        let is_subrect = vr_w > 0u32 && vr_h > 0u32 && (vr_w < hdr.input_size || vr_h < hdr.input_size)
+        let valid_n = 0u64
+        if is_subrect {
+            let vx0 = vr_x.to_f64()
+            let vx1 = (vr_x + vr_w).to_f64()
+            let vy0 = vr_y.to_f64()
+            let vy1 = (vr_y + vr_h).to_f64()
+            let pf = patch.to_f64()
+            let gy = 0u64
+            while gy < grid {
+                let cy = (gy.to_f64() + 0.5) * pf
+                if cy >= vy0 && cy <= vy1 {
+                    let gx = 0u64
+                    while gx < grid {
+                        let cx = (gx.to_f64() + 0.5) * pf
+                        if cx >= vx0 && cx <= vx1 {
+                            let base = (patch_tok_start + gy * grid + gx) * dim
+                            let c = 0u64
+                            while c + 8u64 <= dim {
+                                let acc = std.simd.f32x8.load_slice(p_mean.view_of(), c)
+                                let v = std.simd.f32x8.load_slice(xn_v, base + c)
+                                std.simd.f32x8.store_slice(std.simd.f32x8.add(acc, v), mut p_mean, c)
+                                c = c + 8u64
+                            }
+                            while c < dim {
+                                p_mean[c] = p_mean[c] + xn_v[base + c]
+                                c = c + 1u64
+                            }
+                            valid_n = valid_n + 1u64
+                        }
+                        gx = gx + 1u64
+                    }
+                }
+                gy = gy + 1u64
+            }
+        }
+        if valid_n == 0u64 {
+            let pi = 0u64
+            while pi < num_patches {
+                let base = (patch_tok_start + pi) * dim
+                let c = 0u64
+                while c + 8u64 <= dim {
+                    let acc = std.simd.f32x8.load_slice(p_mean.view_of(), c)
+                    let v = std.simd.f32x8.load_slice(xn_v, base + c)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.add(acc, v), mut p_mean, c)
+                    c = c + 8u64
+                }
+                while c < dim {
+                    p_mean[c] = p_mean[c] + xn_v[base + c]
+                    c = c + 1u64
+                }
+                pi = pi + 1u64
+            }
+            valid_n = num_patches
+        }
+        let inv_v = 1.0f32 / valid_n.to_f32()
+        let c = 0u64
+        while c < dim {
+            p_mean[c] = p_mean[c] * inv_v
+            c = c + 1u64
+        }
+        if head_is_concat {
+            let cat: Vec<f32> = Vec.with_capacity(2u64 * dim)
+            let i = 0u64
+            while i < dim {
+                cat.push(xn_v[i])
+                i = i + 1u64
+            }
+            i = 0u64
+            while i < dim {
+                cat.push(p_mean[i])
+                i = i + 1u64
+            }
+            move cat
+        } else {
+            move p_mean
+        }
+    } else {
+        let cls_f: Vec<f32> = Vec.with_capacity(dim)
+        let xn_v = x_norm.view_of()
+        let i = 0u64
+        while i < dim {
+            cls_f.push(xn_v[i])
+            i = i + 1u64
+        }
+        move cls_f
+    }
+
+    let raw_f32 = dot_f32(feat.view_of(), 0u64, head_w, 0u64, feat.len()) + head_b[0u64]
     let raw_logit = raw_f32.to_f64()
-    let cal_score = calibrated_from_header(raw_logit, hdr)?
-    .Ok(SlopInferenceOutput {
+    let cal_score = calibrated_from_slope_intercept(raw_logit, glob_slope, glob_intercept)?
+
+    // 4. Optional single-pass ViT patch-token dense heatmap (`grid x grid`)
+    let spatial_grid: Option<SlopSpatialGrid> = if has_dense {
+        let patch_start_off = patch_tok_start * dim
+        let patch_view = x_norm.view_of()[patch_start_off..(patch_start_off + num_patches * dim)]
+        let dense_w_i = slop_find_f32(model, "dense.w")?
+        let dense_b_i = slop_find_f32(model, "dense.b")?
+        let dense_w = model.f32_tensors[dense_w_i].data.view_of()
+        let dense_b = model.f32_tensors[dense_b_i].data.view_of()
+        let patch_feats: Vec<f32> = if slop_has_f32(model, "dense.dw.w") {
+            let dw_w_i = slop_find_f32(model, "dense.dw.w")?
+            let dw_b_i = slop_find_f32(model, "dense.dw.b")?
+            let dn_w_i = slop_find_f32(model, "dense.n.w")?
+            let dn_b_i = slop_find_f32(model, "dense.n.b")?
+            let dw_out: Vec<f32> = vec_zeroed_f32(num_patches * dim)
+            dwconv_nhwc(
+                patch_view,
+                grid,
+                grid,
+                dim,
+                model.f32_tensors[dw_w_i].data.view_of(),
+                model.f32_tensors[dw_b_i].data.view_of(),
+                3u64,
+                mut dw_out,
+            )
+            let dn_out: Vec<f32> = vec_zeroed_f32(num_patches * dim)
+            layer_norm_rows(
+                dw_out.view_of(),
+                num_patches,
+                dim,
+                model.f32_tensors[dn_w_i].data.view_of(),
+                model.f32_tensors[dn_b_i].data.view_of(),
+                hdr.norm_eps,
+                mut dn_out,
+            )
+            gelu_exact_inplace(mut dn_out)
+            move dn_out
+        } else {
+            let cp: Vec<f32> = Vec.with_capacity(num_patches * dim)
+            for v in patch_view {
+                cp.push(v)
+            }
+            move cp
+        }
+        let raw_logits: Vec<f64> = Vec.with_capacity(num_patches)
+        let grid_scores: Vec<f64> = Vec.with_capacity(num_patches)
+        let pfv = patch_feats.view_of()
+        let pi = 0u64
+        while pi < num_patches {
+            let lg = (dot_f32(pfv, pi * dim, dense_w, 0u64, dim) + dense_b[0u64]).to_f64()
+            raw_logits.push(lg)
+            grid_scores.push(calibrated_from_slope_intercept(lg, dense_slope, dense_intercept)?)
+            pi = pi + 1u64
+        }
+        .Some(SlopSpatialGrid {
+            rows: grid.to_u32()
+            cols: grid.to_u32()
+            scores: move grid_scores
+            raw_logits: move raw_logits
+        })
+    } else {
+        .None
+    }
+
+    .Ok(SlopGlobalFeatures {
+        feat: move feat
         raw_logit
         calibrated_score: cal_score
-        spatial_grid: .None
+        spatial_grid: move spatial_grid
     })
+}
+
+/// Runs pure-Blood SIMD inference on a `SLOP_ARCH_VIT_CLS` model with explicit valid rect.
+pub fn run_slop_vit_cls_with_rect(
+    model: view SlopModel,
+    nchw: [f32],
+    valid_rect: (u32, u32, u32, u32),
+) -> Result<SlopInferenceOutput, str> {
+    let core = run_slop_vit_core(model, nchw, valid_rect)?
+    .Ok(SlopInferenceOutput {
+        raw_logit: core.raw_logit
+        calibrated_score: core.calibrated_score
+        spatial_grid: move core.spatial_grid
+    })
+}
+
+/// Runs pure-Blood SIMD inference on a `SLOP_ARCH_VIT_CLS` model.
+pub fn run_slop_vit_cls(
+    model: view SlopModel,
+    nchw: [f32],
+) -> Result<SlopInferenceOutput, str> {
+    let sz = model.header.input_size
+    run_slop_vit_cls_with_rect(model, nchw, (0u32, 0u32, sz, sz))
 }
 
 // -------------------------------------------------------------------------
@@ -1283,12 +1786,13 @@ priv fn dwconv_nhwc(
     }
 }
 
-/// Runs pure-Blood SIMD inference on a `SLOP_ARCH_CONVNEXT_DENSE` model, emitting both
-/// the global logit and (when `SLOP_FLAG_DENSE_HEAD` is set) the single-pass spatial heatmap.
-pub fn run_slop_convnext_dense(
+/// Core pure-Blood SIMD ConvNeXt-Dense execution returning pooled features, global logit,
+/// and optional single-pass dense spatial heatmap (supports both `Q8_ROW` and `Q4_G64`).
+priv fn run_slop_convnext_core(
     model: view SlopModel,
     nchw_in: [f32],
-) -> Result<SlopInferenceOutput, str> {
+    valid_rect: (u32, u32, u32, u32),
+) -> Result<SlopGlobalFeatures, str> {
     let hdr = model.header
     let img_sz = hdr.input_size.to_u64()
     let stride = hdr.stem_stride.to_u64()
@@ -1470,9 +1974,9 @@ pub fn run_slop_convnext_dense(
             let dw_b_i = slop_find_f32(model, "$pfx.dw.b")?
             let n_w_i = slop_find_f32(model, "$pfx.n.w")?
             let n_b_i = slop_find_f32(model, "$pfx.n.b")?
-            let pw1_w_i = slop_find_q8(model, "$pfx.pw1.w")?
+            let pw1_w_r = slop_find_quant(model, "$pfx.pw1.w")?
             let pw1_b_i = slop_find_f32(model, "$pfx.pw1.b")?
-            let pw2_w_i = slop_find_q8(model, "$pfx.pw2.w")?
+            let pw2_w_r = slop_find_quant(model, "$pfx.pw2.w")?
             let pw2_b_i = slop_find_f32(model, "$pfx.pw2.b")?
             let gam_i = slop_find_f32(model, "$pfx.gamma")?
 
@@ -1495,11 +1999,12 @@ pub fn run_slop_convnext_dense(
                 hdr.norm_eps,
                 mut ln_buf,
             )
-            linear_q8_rows(
+            linear_quant_rows(
                 ln_buf.view_of(),
                 hw,
                 cur_c,
-                model.q8_tensors[pw1_w_i],
+                model,
+                pw1_w_r,
                 model.f32_tensors[pw1_b_i].data.view_of(),
                 mut pw1_buf,
                 mut q8_scratch,
@@ -1517,11 +2022,12 @@ pub fn run_slop_convnext_dense(
                     hdr.norm_eps,
                 )
             }
-            linear_q8_rows(
+            linear_quant_rows(
                 pw1_buf.view_of(),
                 hw,
                 hid_c,
-                model.q8_tensors[pw2_w_i],
+                model,
+                pw2_w_r,
                 model.f32_tensors[pw2_b_i].data.view_of(),
                 mut pw2_buf,
                 mut q8_scratch,
@@ -1562,27 +2068,68 @@ pub fn run_slop_convnext_dense(
     }
 
     // Final spatial grid `[cur_h, cur_w, cur_c]`:
-    //   1. Global average pool -> final LayerNorm -> global linear head
+    //   1. Mask-aware global average pool (excludes letterbox padding cells) -> LayerNorm -> head
     let hw_final = cur_h * cur_w
     let pooled: Vec<f32> = vec_zeroed_f32(cur_c)
-    let inv_hw = 1.0f32 / hw_final.to_f32()
     let xv_final = x.view_of()
-    let p = 0u64
-    while p < hw_final {
-        let base = p * cur_c
-        let c = 0u64
-        while c + 8u64 <= cur_c {
-            let acc = std.simd.f32x8.load_slice(pooled.view_of(), c)
-            let v = std.simd.f32x8.load_slice(xv_final, base + c)
-            std.simd.f32x8.store_slice(std.simd.f32x8.add(acc, v), mut pooled, c)
-            c = c + 8u64
+    let (vr_x, vr_y, vr_w, vr_h) = valid_rect
+    let is_subrect = vr_w > 0u32 && vr_h > 0u32 && (vr_w < hdr.input_size || vr_h < hdr.input_size)
+    let count_valid = 0u64
+    if is_subrect {
+        let vx0 = vr_x.to_f64()
+        let vx1 = (vr_x + vr_w).to_f64()
+        let vy0 = vr_y.to_f64()
+        let vy1 = (vr_y + vr_h).to_f64()
+        let stride_y = img_sz.to_f64() / cur_h.to_f64()
+        let stride_x = img_sz.to_f64() / cur_w.to_f64()
+        let gy = 0u64
+        while gy < cur_h {
+            let cy = (gy.to_f64() + 0.5) * stride_y
+            if cy >= vy0 && cy <= vy1 {
+                let gx = 0u64
+                while gx < cur_w {
+                    let cx = (gx.to_f64() + 0.5) * stride_x
+                    if cx >= vx0 && cx <= vx1 {
+                        let base = (gy * cur_w + gx) * cur_c
+                        let c = 0u64
+                        while c + 8u64 <= cur_c {
+                            let acc = std.simd.f32x8.load_slice(pooled.view_of(), c)
+                            let v = std.simd.f32x8.load_slice(xv_final, base + c)
+                            std.simd.f32x8.store_slice(std.simd.f32x8.add(acc, v), mut pooled, c)
+                            c = c + 8u64
+                        }
+                        while c < cur_c {
+                            pooled[c] = pooled[c] + xv_final[base + c]
+                            c = c + 1u64
+                        }
+                        count_valid = count_valid + 1u64
+                    }
+                    gx = gx + 1u64
+                }
+            }
+            gy = gy + 1u64
         }
-        while c < cur_c {
-            pooled[c] = pooled[c] + xv_final[base + c]
-            c = c + 1u64
-        }
-        p = p + 1u64
     }
+    if count_valid == 0u64 {
+        let p = 0u64
+        while p < hw_final {
+            let base = p * cur_c
+            let c = 0u64
+            while c + 8u64 <= cur_c {
+                let acc = std.simd.f32x8.load_slice(pooled.view_of(), c)
+                let v = std.simd.f32x8.load_slice(xv_final, base + c)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(acc, v), mut pooled, c)
+                c = c + 8u64
+            }
+            while c < cur_c {
+                pooled[c] = pooled[c] + xv_final[base + c]
+                c = c + 1u64
+            }
+            p = p + 1u64
+        }
+        count_valid = hw_final
+    }
+    let inv_hw = 1.0f32 / count_valid.to_f32()
     let inv_hw_v = std.simd.f32x8.splat(inv_hw)
     let c = 0u64
     while c + 8u64 <= cur_c {
@@ -1748,11 +2295,430 @@ pub fn run_slop_convnext_dense(
         .None
     }
 
-    .Ok(SlopInferenceOutput {
+    .Ok(SlopGlobalFeatures {
+        feat: move pooled_norm
         raw_logit
         calibrated_score: cal_score
         spatial_grid: move spatial_grid
     })
+}
+
+/// Runs pure-Blood SIMD inference on a `SLOP_ARCH_CONVNEXT_DENSE` model with explicit valid rect.
+pub fn run_slop_convnext_dense_with_rect(
+    model: view SlopModel,
+    nchw_in: [f32],
+    valid_rect: (u32, u32, u32, u32),
+) -> Result<SlopInferenceOutput, str> {
+    let core = run_slop_convnext_core(model, nchw_in, valid_rect)?
+    .Ok(SlopInferenceOutput {
+        raw_logit: core.raw_logit
+        calibrated_score: core.calibrated_score
+        spatial_grid: move core.spatial_grid
+    })
+}
+
+/// Backward-compatible full-canvas wrapper for `run_slop_convnext_dense_with_rect`.
+pub fn run_slop_convnext_dense(
+    model: view SlopModel,
+    nchw_in: [f32],
+) -> Result<SlopInferenceOutput, str> {
+    let sz = model.header.input_size
+    run_slop_convnext_dense_with_rect(model, nchw_in, (0u32, 0u32, sz, sz))
+}
+
+// -------------------------------------------------------------------------
+// Architecture 3: `SLOP_ARCH_DUAL_FORENSIC` (Global Semantic + 1:1 Native Micro-CNN)
+// -------------------------------------------------------------------------
+
+/// Same-padded `3x3` stride-1 convolution `NCHW -> NHWC` preserving 1:1 Bayer CFA / VAE grid.
+priv fn conv3x3_stride1_nchw_to_nhwc(
+    nchw: [f32],
+    in_ch: u64,
+    h: u64,
+    w: u64,
+    weight: [f32], // [out_ch, in_ch, 3, 3]
+    bias: [f32],   // [out_ch]
+    out_ch: u64,
+) -> Vec<f32> {
+    let out: Vec<f32> = vec_zeroed_f32(h * w * out_ch)
+    let plane = h * w
+    let patch_dim = in_ch * 9u64
+    let patch_buf: Vec<f32> = vec_zeroed_f32(patch_dim)
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let p = 0u64
+            let c = 0u64
+            while c < in_ch {
+                let cb = c * plane
+                let ky = 0u64
+                while ky < 3u64 {
+                    let sy_i = y.to_i64() + ky.to_i64() - 1i64
+                    let sy = if sy_i < 0i64 { 0u64 } else if sy_i >= h.to_i64() { h - 1u64 } else { sy_i.to_u64() }
+                    let row_b = cb + sy * w
+                    let kx = 0u64
+                    while kx < 3u64 {
+                        let sx_i = x.to_i64() + kx.to_i64() - 1i64
+                        let sx = if sx_i < 0i64 { 0u64 } else if sx_i >= w.to_i64() { w - 1u64 } else { sx_i.to_u64() }
+                        patch_buf[p] = nchw[row_b + sx]
+                        p = p + 1u64
+                        kx = kx + 1u64
+                    }
+                    ky = ky + 1u64
+                }
+                c = c + 1u64
+            }
+            let out_base = (y * w + x) * out_ch
+            let oc = 0u64
+            while oc < out_ch {
+                out[out_base + oc] = dot_f32(patch_buf.view_of(), 0u64, weight, oc * patch_dim, patch_dim) + bias[oc]
+                oc = oc + 1u64
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    move out
+}
+
+/// Runs the dedicated `1:1` un-resampled native-pixel Micro-Forensic CNN (`nat.*` tensors):
+///   `Forensic-8` (`[8, H, W]`) -> `3x3 stride-1` stem (`8 -> C0`) -> 4 stride-2 stages (`2x` blocks
+///   each, `3x3` dwconv, `2x` MLP expansion, Q8/Q4) -> GAP -> LayerNorm -> `z_native`.
+priv fn run_native_micro_cnn(
+    model: view SlopModel,
+    native_rgb_nchw: [f32],
+    nat_sz: u64,
+) -> Result<Vec<f32>, str> {
+    let hdr = model.header
+    let plane = nat_sz * nat_sz
+    if native_rgb_nchw.len() != 3u64 * plane {
+        return .Err("Native 1:1 patch NCHW size mismatch.")
+    }
+    let (mean_r, mean_g, mean_b, std_r, std_g, std_b): (f32, f32, f32, f32, f32, f32) = match model.meta_v2 {
+        .Some(meta) => (
+            meta.preprocess.mean_r.to_f32(),
+            meta.preprocess.mean_g.to_f32(),
+            meta.preprocess.mean_b.to_f32(),
+            meta.preprocess.std_r.to_f32(),
+            meta.preprocess.std_g.to_f32(),
+            meta.preprocess.std_b.to_f32(),
+        )
+        .None => (
+            IMAGENET_MEAN_R.to_f32(),
+            IMAGENET_MEAN_G.to_f32(),
+            IMAGENET_MEAN_B.to_f32(),
+            IMAGENET_STD_R.to_f32(),
+            IMAGENET_STD_G.to_f32(),
+            IMAGENET_STD_B.to_f32(),
+        )
+    }
+    let f8 = compute_forensic8_channels_nchw(
+        native_rgb_nchw,
+        nat_sz.to_u32(),
+        nat_sz.to_u32(),
+        mean_r,
+        mean_g,
+        mean_b,
+        std_r,
+        std_g,
+        std_b,
+    )?
+    let stem_w_i = slop_find_f32(model, "nat.stem.w")?
+    let stem_b_i = slop_find_f32(model, "nat.stem.b")?
+    let stem_nw_i = slop_find_f32(model, "nat.stem.n.w")?
+    let stem_nb_i = slop_find_f32(model, "nat.stem.n.b")?
+    let c0 = model.f32_tensors[stem_b_i].data.len()
+    if c0 == 0u64 {
+        return .Err("Invalid nat.stem.b channel count.")
+    }
+    let x = conv3x3_stride1_nchw_to_nhwc(
+        f8.view_of(),
+        8u64,
+        nat_sz,
+        nat_sz,
+        model.f32_tensors[stem_w_i].data.view_of(),
+        model.f32_tensors[stem_b_i].data.view_of(),
+        c0,
+    )
+    let cur_h = nat_sz
+    let cur_w = nat_sz
+    let cur_c = c0
+    let stem_ln: Vec<f32> = vec_zeroed_f32(cur_h * cur_w * cur_c)
+    layer_norm_rows(
+        x.view_of(),
+        cur_h * cur_w,
+        cur_c,
+        model.f32_tensors[stem_nw_i].data.view_of(),
+        model.f32_tensors[stem_nb_i].data.view_of(),
+        hdr.norm_eps,
+        mut stem_ln,
+    )
+    gelu_exact_inplace(mut stem_ln)
+    x = move stem_ln
+
+    let max_c = c0 * 8u64
+    let q_scratch = new_q8_scratch(max_c * 2u64)
+
+    let s = 0u64
+    while s < 4u64 {
+        // Stride-2 downsample into stage s: channels `c0 -> 2*c0 -> 4*c0 -> 8*c0` (or `nat.ds{s}.b.len()`)
+        let dn_w_i = slop_find_f32(model, "nat.ds$s.n.w")?
+        let dn_b_i = slop_find_f32(model, "nat.ds$s.n.b")?
+        let dw_i = slop_find_f32(model, "nat.ds$s.w")?
+        let db_i = slop_find_f32(model, "nat.ds$s.b")?
+        let next_c = model.f32_tensors[db_i].data.len()
+        let normed: Vec<f32> = vec_zeroed_f32(cur_h * cur_w * cur_c)
+        layer_norm_rows(
+            x.view_of(),
+            cur_h * cur_w,
+            cur_c,
+            model.f32_tensors[dn_w_i].data.view_of(),
+            model.f32_tensors[dn_b_i].data.view_of(),
+            hdr.norm_eps,
+            mut normed,
+        )
+        x = conv2d_strided_nhwc(
+            normed.view_of(),
+            cur_h,
+            cur_w,
+            cur_c,
+            model.f32_tensors[dw_i].data.view_of(),
+            model.f32_tensors[db_i].data.view_of(),
+            next_c,
+            2u64,
+            2u64,
+        )
+        cur_h = cur_h / 2u64
+        cur_w = cur_w / 2u64
+        cur_c = next_c
+
+        let hw = cur_h * cur_w
+        let b = 0u64
+        while slop_has_f32(model, "nat.s$s.b$b.dw.w") {
+            let pfx = "nat.s$s.b$b"
+            let dw_w_i = slop_find_f32(model, "$pfx.dw.w")?
+            let dw_b_i = slop_find_f32(model, "$pfx.dw.b")?
+            let n_w_i = slop_find_f32(model, "$pfx.n.w")?
+            let n_b_i = slop_find_f32(model, "$pfx.n.b")?
+            let pw1_w_r = slop_find_quant(model, "$pfx.pw1.w")?
+            let pw1_b_i = slop_find_f32(model, "$pfx.pw1.b")?
+            let pw2_w_r = slop_find_quant(model, "$pfx.pw2.w")?
+            let pw2_b_i = slop_find_f32(model, "$pfx.pw2.b")?
+            let gam_i = slop_find_f32(model, "$pfx.gamma")?
+            let hid_c = model.f32_tensors[pw1_b_i].data.len()
+
+            let dw_buf: Vec<f32> = vec_zeroed_f32(hw * cur_c)
+            let ln_buf: Vec<f32> = vec_zeroed_f32(hw * cur_c)
+            let pw1_buf: Vec<f32> = vec_zeroed_f32(hw * hid_c)
+            let pw2_buf: Vec<f32> = vec_zeroed_f32(hw * cur_c)
+
+            dwconv_nhwc(
+                x.view_of(),
+                cur_h,
+                cur_w,
+                cur_c,
+                model.f32_tensors[dw_w_i].data.view_of(),
+                model.f32_tensors[dw_b_i].data.view_of(),
+                3u64,
+                mut dw_buf,
+            )
+            layer_norm_rows(
+                dw_buf.view_of(),
+                hw,
+                cur_c,
+                model.f32_tensors[n_w_i].data.view_of(),
+                model.f32_tensors[n_b_i].data.view_of(),
+                hdr.norm_eps,
+                mut ln_buf,
+            )
+            linear_quant_rows(
+                ln_buf.view_of(),
+                hw,
+                cur_c,
+                model,
+                pw1_w_r,
+                model.f32_tensors[pw1_b_i].data.view_of(),
+                mut pw1_buf,
+                mut q_scratch,
+            )?
+            gelu_exact_inplace(mut pw1_buf)
+            linear_quant_rows(
+                pw1_buf.view_of(),
+                hw,
+                hid_c,
+                model,
+                pw2_w_r,
+                model.f32_tensors[pw2_b_i].data.view_of(),
+                mut pw2_buf,
+                mut q_scratch,
+            )?
+            add_scaled_rows_inplace(mut x, pw2_buf.view_of(), model.f32_tensors[gam_i].data.view_of(), hw, cur_c)
+            b = b + 1u64
+        }
+        s = s + 1u64
+    }
+
+    // GAP + final LayerNorm -> z_native
+    let hw_f = cur_h * cur_w
+    let pooled: Vec<f32> = vec_zeroed_f32(cur_c)
+    let xv = x.view_of()
+    let p = 0u64
+    while p < hw_f {
+        let base = p * cur_c
+        let c = 0u64
+        while c < cur_c {
+            pooled[c] = pooled[c] + xv[base + c]
+            c = c + 1u64
+        }
+        p = p + 1u64
+    }
+    let inv = 1.0f32 / hw_f.to_f32()
+    let c = 0u64
+    while c < cur_c {
+        pooled[c] = pooled[c] * inv
+        c = c + 1u64
+    }
+    let nw_i = slop_find_f32(model, "nat.norm.w")?
+    let nb_i = slop_find_f32(model, "nat.norm.b")?
+    let z_nat: Vec<f32> = vec_zeroed_f32(cur_c)
+    layer_norm_rows(
+        pooled.view_of(),
+        1u64,
+        cur_c,
+        model.f32_tensors[nw_i].data.view_of(),
+        model.f32_tensors[nb_i].data.view_of(),
+        hdr.norm_eps,
+        mut z_nat,
+    )
+    .Ok(move z_nat)
+}
+
+/// Runs pure-Blood SIMD inference on a `SLOP_ARCH_DUAL_FORENSIC` model combining a global
+/// semantic backbone (ViT or ConvNeXt) with an un-resampled 1:1 native-pixel micro-forensic CNN
+/// via scale-aware gated fusion (`alpha = 0` when `native_rgb_opt` is `.None`, e.g. PrintedPoster).
+pub fn run_slop_dual_forensic(
+    model: view SlopModel,
+    global_nchw: [f32],
+    valid_rect: (u32, u32, u32, u32),
+    native_rgb_opt: Option<[f32]>,
+    nat_sz: u32,
+    orig_min_edge: u32,
+) -> Result<SlopInferenceOutput, str> {
+    let hdr = model.header
+    let use_vit_global = (hdr.flags & SLOP_FLAG_DUAL_VIT_GLOBAL) != 0u32
+    let g = if use_vit_global {
+        run_slop_vit_core(model, global_nchw, valid_rect)?
+    } else {
+        run_slop_convnext_core(model, global_nchw, valid_rect)?
+    }
+
+    let (glob_slope, glob_intercept): (f64, f64) = match model.meta_v2 {
+        .Some(m) => match m.calib_digital {
+            .Some(cd) => (cd.slope, cd.intercept)
+            .None => (hdr.calib_slope, hdr.calib_intercept)
+        }
+        .None => (hdr.calib_slope, hdr.calib_intercept)
+    }
+
+    let final_logit = match native_rgb_opt {
+        .None => g.raw_logit
+        .Some(nat_nchw) => {
+            let z_nat = run_native_micro_cnn(model, nat_nchw, nat_sz.to_u64())?
+            let zg_dim = g.feat.len()
+            let zn_dim = z_nat.len()
+            // scale_meta = [clamp(log2(orig_min_edge / nat_sz) / 3.0, 0, 1), 1.0]
+            let ratio = if nat_sz > 0u32 && orig_min_edge > nat_sz {
+                orig_min_edge.to_f64() / nat_sz.to_f64()
+            } else {
+                1.0
+            }
+            let log2_r = std.f64.ln(ratio) / std.f64.ln(2.0)
+            let s0 = std.f64.max(0.0, std.f64.min(1.0, log2_r / 3.0)).to_f32()
+
+            let g_in: Vec<f32> = Vec.with_capacity(zg_dim + zn_dim + 2u64)
+            for v in g.feat.view_of() { g_in.push(v) }
+            for v in z_nat.view_of() { g_in.push(v) }
+            g_in.push(s0)
+            g_in.push(1.0f32)
+
+            let g1_w_i = slop_find_f32(model, "fuse.g1.w")?
+            let g1_b_i = slop_find_f32(model, "fuse.g1.b")?
+            let g2_w_i = slop_find_f32(model, "fuse.g2.w")?
+            let g2_b_i = slop_find_f32(model, "fuse.g2.b")?
+            let g_hid = model.f32_tensors[g1_b_i].data.len()
+            let g1_out: Vec<f32> = vec_zeroed_f32(g_hid)
+            linear_f32_rows(
+                g_in.view_of(),
+                1u64,
+                g_in.len(),
+                model.f32_tensors[g1_w_i].data.view_of(),
+                model.f32_tensors[g1_b_i].data.view_of(),
+                g_hid,
+                mut g1_out,
+            )
+            gelu_exact_inplace(mut g1_out)
+            let g_logit = (dot_f32(g1_out.view_of(), 0u64, model.f32_tensors[g2_w_i].data.view_of(), 0u64, g_hid)
+                + model.f32_tensors[g2_b_i].data[0u64]).to_f64()
+            let alpha = sigmoid(g_logit)?
+            let alpha_f = alpha.to_f32()
+
+            let nh_w_i = slop_find_f32(model, "fuse.nh.w")?
+            let nh_b_i = slop_find_f32(model, "fuse.nh.b")?
+            let nat_logit = (dot_f32(z_nat.view_of(), 0u64, model.f32_tensors[nh_w_i].data.view_of(), 0u64, zn_dim)
+                + model.f32_tensors[nh_b_i].data[0u64]).to_f64()
+
+            let j_in: Vec<f32> = Vec.with_capacity(zg_dim + zn_dim)
+            for v in g.feat.view_of() { j_in.push(v) }
+            for v in z_nat.view_of() { j_in.push(v * alpha_f) }
+
+            let j1_w_i = slop_find_f32(model, "fuse.j1.w")?
+            let j1_b_i = slop_find_f32(model, "fuse.j1.b")?
+            let j2_w_i = slop_find_f32(model, "fuse.j2.w")?
+            let j2_b_i = slop_find_f32(model, "fuse.j2.b")?
+            let j_hid = model.f32_tensors[j1_b_i].data.len()
+            let j1_out: Vec<f32> = vec_zeroed_f32(j_hid)
+            linear_f32_rows(
+                j_in.view_of(),
+                1u64,
+                j_in.len(),
+                model.f32_tensors[j1_w_i].data.view_of(),
+                model.f32_tensors[j1_b_i].data.view_of(),
+                j_hid,
+                mut j1_out,
+            )
+            gelu_exact_inplace(mut j1_out)
+            let joint_logit = (dot_f32(j1_out.view_of(), 0u64, model.f32_tensors[j2_w_i].data.view_of(), 0u64, j_hid)
+                + model.f32_tensors[j2_b_i].data[0u64]).to_f64()
+
+            g.raw_logit + alpha * nat_logit + joint_logit
+        }
+    }
+    let cal_score = calibrated_from_slope_intercept(final_logit, glob_slope, glob_intercept)?
+    .Ok(SlopInferenceOutput {
+        raw_logit: final_logit
+        calibrated_score: cal_score
+        spatial_grid: move g.spatial_grid
+    })
+}
+
+/// Unified pure-Blood SIMD inference dispatcher with explicit valid canvas rectangle.
+pub fn run_slop_inference_with_rect(
+    model: view SlopModel,
+    nchw: [f32],
+    valid_rect: (u32, u32, u32, u32),
+) -> Result<SlopInferenceOutput, str> {
+    if model.header.arch_id == SLOP_ARCH_VIT_CLS {
+        run_slop_vit_cls_with_rect(model, nchw, valid_rect)
+    } else if model.header.arch_id == SLOP_ARCH_CONVNEXT_DENSE {
+        run_slop_convnext_dense_with_rect(model, nchw, valid_rect)
+    } else if model.header.arch_id == SLOP_ARCH_DUAL_FORENSIC {
+        // Single-tensor probe/direct path: feeds `nchw` to both global and native streams.
+        let sz = model.header.input_size
+        run_slop_dual_forensic(model, nchw, valid_rect, .Some(nchw), sz, sz * 2u32)
+    } else {
+        .Err("Unsupported SLOP architecture id: ${model.header.arch_id}.")
+    }
 }
 
 /// Unified pure-Blood SIMD inference dispatcher for any valid `SLOP` v1/v2 model.
@@ -1760,13 +2726,8 @@ pub fn run_slop_inference(
     model: view SlopModel,
     nchw: [f32],
 ) -> Result<SlopInferenceOutput, str> {
-    if model.header.arch_id == SLOP_ARCH_VIT_CLS {
-        run_slop_vit_cls(model, nchw)
-    } else if model.header.arch_id == SLOP_ARCH_CONVNEXT_DENSE {
-        run_slop_convnext_dense(model, nchw)
-    } else {
-        .Err("Unsupported SLOP architecture id: ${model.header.arch_id}.")
-    }
+    let sz = model.header.input_size
+    run_slop_inference_with_rect(model, nchw, (0u32, 0u32, sz, sz))
 }
 
 /// Generates a deterministic 3-channel NCHW probe tensor from `seed` (LCG bit-identical

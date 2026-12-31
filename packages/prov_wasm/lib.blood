@@ -2031,7 +2031,7 @@ priv fn decode_visual_image(bytes: [u8]) -> Result<image.Image, str> {
         return .Err("input image is empty")
     }
     let caps = image.Caps {
-        max_pixels: prov_types.PREVIEW_PIXEL_LIMIT
+        max_pixels: prov_types.MAX_PIXELS
         max_chunks: 4096u64
     }
     let probed = image.probe(bytes, caps)
@@ -2045,11 +2045,17 @@ priv fn decode_visual_image(bytes: [u8]) -> Result<image.Image, str> {
         return .Err("image dimensions exceed visual inference safety bounds")
     }
     let pixels = hdr.w.to_u64() * hdr.h.to_u64()
-    if pixels > prov_types.PREVIEW_PIXEL_LIMIT || pixels > prov_types.MAX_PIXELS {
+    if pixels > prov_types.MAX_PIXELS {
         return .Err("image exceeds visual inference pixel limits")
     }
     try {
-        let decoded = image.decode(bytes, caps)?
+        let raw_decoded = image.decode(bytes, caps)?
+        let exif_orient = prov_forensics.read_exif_orientation(bytes)
+        let decoded = if exif_orient >= 2u32 && exif_orient <= 8u32 {
+            prov_forensics.apply_exif_orientation(raw_decoded, exif_orient)
+        } else {
+            move raw_decoded
+        }
         .Ok(move decoded)
     } catch {
         err => {

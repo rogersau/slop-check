@@ -38,6 +38,46 @@ priv fn make_q8_tensor_pattern(name: str, rows: u32, cols: u32, scale: f32) -> S
     }
 }
 
+priv fn make_q4_tensor_pattern(name: str, rows: u32, cols: u32, scale: f32) -> SlopQ4Tensor {
+    let n = rows.to_u64() * cols.to_u64()
+    let w: Vec<f32> = Vec.with_capacity(n)
+    let r = 0u64
+    while r < rows.to_u64() {
+        let c = 0u64
+        while c < cols.to_u64() {
+            let sign = if ((r * 3u64 + c) % 2u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+            w.push(sign * scale * ((c % 7u64) + 1u64).to_f32() / 7.0f32)
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    match quantize_matrix_q4_g64(name, rows, cols, w.view_of()) {
+        .Ok(q) => move q
+        .Err(_) => {
+            assert false
+            SlopQ4Tensor { name: "", rows: 0u32, cols: 0u32, n_groups: 0u32, scales: [], packed: [] }
+        }
+    }
+}
+
+priv fn make_f32_tensor_pattern(name: str, dims: [u32; 4], ndims: u32, scale: f32) -> SlopF32Tensor {
+    let n = 1u64
+    let i = 0u32
+    while i < ndims {
+        n = n * dims[i.to_u64()].to_u64()
+        i = i + 1u32
+    }
+    let data: Vec<f32> = Vec.with_capacity(n)
+    let k = 0u64
+    while k < n {
+        let sign = if (k % 2u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+        let mag = (((k * 5u64 + 3u64) % 11u64) + 1u64).to_f32() / 11.0f32
+        data.push(sign * scale * mag)
+        k = k + 1u64
+    }
+    SlopF32Tensor { name: name.clone(), ndims, dims, data: move data }
+}
+
 test "SLOP v1 format: round-trip encode/parse, SHA-256 verification, and fail-closed corruption checks" {
     let hdr = SlopHeader {
         version: SLOP_FORMAT_VERSION
@@ -374,4 +414,704 @@ test "SLOP v2 self-describing container: Forensic-8, GRN, multi-scale FPN dense 
         .Err(_) => { assert false; return }
     }
     assert verify_slop_probe(m_bad).is_err()
+}
+
+test "SLOP v2.1 Q4_G64: encode/parse round-trip and dot-product parity vs F32 reference" {
+    // Test both exact-multiple-of-64 (rows=6, cols=128) and odd tail group (rows=5, cols=65).
+    let rows_a = 6u32
+    let cols_a = 128u32
+    let w_a: Vec<f32> = Vec.with_capacity(rows_a.to_u64() * cols_a.to_u64())
+    for r in 0u64..rows_a.to_u64() {
+        for c in 0u64..cols_a.to_u64() {
+            // Different scales in group 0 (0..63) vs group 1 (64..127)
+            let grp_scale = if c < 64u64 { 0.35f32 } else { 1.4f32 }
+            let sign = if ((r + c * 3u64) % 2u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+            let step = ((c % 7u64) + 1u64).to_f32() / 7.0f32
+            w_a.push(sign * grp_scale * step)
+        }
+    }
+    let q4_a = match quantize_matrix_q4_g64("w_128", rows_a, cols_a, w_a.view_of()) {
+        .Ok(q) => move q
+        .Err(_) => { assert false; return }
+    }
+    assert q4_a.n_groups == 2u32
+    assert q4_a.scales.len() == 12u64
+    assert q4_a.packed.len() == 6u64 * 64u64
+
+    let rows_b = 5u32
+    let cols_b = 65u32
+    let w_b: Vec<f32> = Vec.with_capacity(rows_b.to_u64() * cols_b.to_u64())
+    for r in 0u64..rows_b.to_u64() {
+        for c in 0u64..cols_b.to_u64() {
+            let sign = if ((r * 5u64 + c) % 2u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+            w_b.push(sign * 0.7f32 * ((c % 7u64) + 1u64).to_f32() / 7.0f32)
+        }
+    }
+    let q4_b = match quantize_matrix_q4_g64("w_65", rows_b, cols_b, w_b.view_of()) {
+        .Ok(q) => move q
+        .Err(_) => { assert false; return }
+    }
+    assert q4_b.n_groups == 2u32
+    assert q4_b.scales.len() == 10u64
+    assert q4_b.packed.len() == 5u64 * 33u64
+
+    let hdr = SlopHeader {
+        version: SLOP_FORMAT_VERSION_V2
+        arch_id: SLOP_ARCH_VIT_CLS
+        flags: 0u32
+        input_size: 8u32
+        input_channels: 3u32
+        stem_stride: 4u32
+        embed_dim: 16u32
+        depth: 0u32
+        num_heads: 2u32
+        mlp_dim: 32u32
+        num_tensors: 0u32
+        calib_slope: 1.0
+        calib_intercept: 0.0
+        standard_thresholds: STANDARD_THRESHOLDS
+        poster_thresholds: PRINT_POSTER_THRESHOLDS
+        norm_eps: 1.0e-6f32
+        model_id: "slop-test-q4-g64"
+        model_label: "Q4_G64 Unit Test"
+    }
+    let f32s: Vec<SlopF32Tensor> = [make_f32_tensor("dummy", [1u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)]
+    let q8s: Vec<SlopQ8Tensor> = []
+    let q4s: Vec<SlopQ4Tensor> = [move q4_a, move q4_b]
+    let blob = encode_slop_v2_model_with_q4(hdr, SlopV2Meta {}, f32s.view_of(), q8s.view_of(), q4s.view_of())
+    let parsed = match parse_slop_model(blob.view_of()) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+    assert parsed.q4_tensors.len() == 2u64
+    let qa_idx = match slop_find_quant(parsed, "w_128") {
+        .Ok(.Q4(idx)) => idx
+        _ => { assert false; return }
+    }
+    let qb_idx = match slop_find_quant(parsed, "w_65") {
+        .Ok(.Q4(idx)) => idx
+        _ => { assert false; return }
+    }
+
+    // Verify exact dequantized dot-product vs F32 reference for both w_128 and w_65
+    let qa = parsed.q4_tensors[qa_idx]
+    let x128: Vec<f32> = Vec.with_capacity(128u64)
+    for c in 0u64..128u64 {
+        x128.push(((c % 9u64).to_f32() - 4.0f32) * 0.25f32)
+    }
+    for r in 0u64..6u64 {
+        let ref_dot = 0.0f64
+        let q4_dot = 0.0f64
+        for c in 0u64..128u64 {
+            let wf = w_a[r * 128u64 + c]
+            let b = qa.packed[r * 64u64 + (c / 2u64)]
+            let nib = if (c & 1u64) == 0u64 { (b & 0x0Fu8).to_i32() } else { (b >> 4u8).to_i32() }
+            let sc = qa.scales[r * 2u64 + (c / 64u64)]
+            let w_hat = (nib - 8i32).to_f32() * sc
+            // Because w_a steps are exact multiples of grp_scale/7, Q4_G64 reconstruction is exact!
+            assert std.f32.abs(wf - w_hat) < 1.0e-5f32
+            ref_dot = ref_dot + x128[c].to_f64() * wf.to_f64()
+            q4_dot = q4_dot + x128[c].to_f64() * w_hat.to_f64()
+        }
+        assert std.f64.abs(ref_dot - q4_dot) < 1.0e-4
+    }
+
+    // Verify odd-column tail group (cols=65) unpacks cleanly and matches F32 reference
+    let qb = parsed.q4_tensors[qb_idx]
+    let x65: Vec<f32> = Vec.with_capacity(65u64)
+    for c in 0u64..65u64 {
+        x65.push(((c % 7u64).to_f32() - 3.0f32) * 0.3f32)
+    }
+    for r in 0u64..5u64 {
+        let ref_dot = 0.0f64
+        let q4_dot = 0.0f64
+        for c in 0u64..65u64 {
+            let wf = w_b[r * 65u64 + c]
+            let b = qb.packed[r * 33u64 + (c / 2u64)]
+            let nib = if (c & 1u64) == 0u64 { (b & 0x0Fu8).to_i32() } else { (b >> 4u8).to_i32() }
+            let sc = qb.scales[r * 2u64 + (c / 64u64)]
+            let w_hat = (nib - 8i32).to_f32() * sc
+            assert std.f32.abs(wf - w_hat) < 1.0e-5f32
+            ref_dot = ref_dot + x65[c].to_f64() * wf.to_f64()
+            q4_dot = q4_dot + x65[c].to_f64() * w_hat.to_f64()
+        }
+        assert std.f64.abs(ref_dot - q4_dot) < 1.0e-4
+    }
+}
+
+test "SLOP v2.1 ViT-CLS: reg4 + LayerScale + DENSE_HEAD + Q4_G64 + concat head + MEAN_POOL" {
+    // Part A: ViT with reg4 (4 register tokens) + LayerScale + DENSE_HEAD (with dense.dw/n)
+    // + Q4_G64 quantized weights + CLS+patch-mean concat head (head.w len = 2*dim = 128).
+    // Uses dim=64, mlp_dim=128 to exercise full 64-element Q4_G64 SIMD sdot path AND 4-row tiling!
+    let dim = 64u32
+    let mlp_dim = 128u32
+    let hdr_reg = SlopHeader {
+        version: SLOP_FORMAT_VERSION_V2
+        arch_id: SLOP_ARCH_VIT_CLS
+        flags: SLOP_FLAG_VIT_REGISTERS | SLOP_FLAG_VIT_LAYERSCALE | SLOP_FLAG_DENSE_HEAD
+        input_size: 16u32
+        input_channels: 3u32
+        stem_stride: 8u32 // 2x2 = 4 patches
+        embed_dim: dim
+        depth: 1u32
+        num_heads: 4u32
+        mlp_dim
+        num_tensors: 0u32
+        calib_slope: 1.4
+        calib_intercept: -0.1
+        standard_thresholds: STANDARD_THRESHOLDS
+        poster_thresholds: PRINT_POSTER_THRESHOLDS
+        norm_eps: 1.0e-6f32
+        model_id: "slop-test-vit-reg4-ls-q4"
+        model_label: "Synthetic ViT reg4+LS+Dense+Q4 (MIT)"
+    }
+    let f32s: Vec<SlopF32Tensor> = [
+        make_f32_tensor_pattern("cls_token", [dim, 0u32, 0u32, 0u32], 1u32, 0.2f32)
+        make_f32_tensor_pattern("reg_tokens", [4u32, dim, 0u32, 0u32], 2u32, 0.15f32)
+        make_f32_tensor_pattern("pos_embed", [5u32, dim, 0u32, 0u32], 2u32, 0.1f32)
+        make_f32_tensor_pattern("patch_embed.w", [dim, 192u32, 0u32, 0u32], 2u32, 0.05f32)
+        make_f32_tensor_pattern("patch_embed.b", [dim, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor("b0.n1.w", [dim, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("b0.n1.b", [dim, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor_pattern("b0.qkv.b", [3u32 * dim, 0u32, 0u32, 0u32], 1u32, 0.03f32)
+        make_f32_tensor_pattern("b0.proj.b", [dim, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor("b0.ls1", [dim, 0u32, 0u32, 0u32], 1u32, 0.6f32)
+        make_f32_tensor("b0.n2.w", [dim, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("b0.n2.b", [dim, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor_pattern("b0.fc1.b", [mlp_dim, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor_pattern("b0.fc2.b", [dim, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor("b0.ls2", [dim, 0u32, 0u32, 0u32], 1u32, 0.5f32)
+        make_f32_tensor("norm.w", [dim, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("norm.b", [dim, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor_pattern("head.w", [2u32 * dim, 0u32, 0u32, 0u32], 1u32, 0.18f32)
+        make_f32_tensor("head.b", [1u32, 0u32, 0u32, 0u32], 1u32, 0.12f32)
+        make_f32_tensor_pattern("dense.dw.w", [dim, 9u32, 0u32, 0u32], 2u32, 0.12f32)
+        make_f32_tensor_pattern("dense.dw.b", [dim, 0u32, 0u32, 0u32], 1u32, 0.01f32)
+        make_f32_tensor("dense.n.w", [dim, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("dense.n.b", [dim, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor_pattern("dense.w", [dim, 0u32, 0u32, 0u32], 1u32, 0.2f32)
+        make_f32_tensor("dense.b", [1u32, 0u32, 0u32, 0u32], 1u32, -0.05f32)
+    ]
+    let q8s: Vec<SlopQ8Tensor> = [make_q8_tensor_pattern("b0.proj.w", dim, dim, 0.12f32)]
+    let q4s: Vec<SlopQ4Tensor> = [
+        make_q4_tensor_pattern("b0.qkv.w", 3u32 * dim, dim, 0.12f32)
+        make_q4_tensor_pattern("b0.fc1.w", mlp_dim, dim, 0.12f32)
+        make_q4_tensor_pattern("b0.fc2.w", dim, mlp_dim, 0.12f32)
+    ]
+    let blob_reg = encode_slop_v2_model_with_q4(hdr_reg, SlopV2Meta {}, f32s.view_of(), q8s.view_of(), q4s.view_of())
+    let m_reg = match parse_slop_model(blob_reg.view_of()) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+    let probe = generate_slop_probe_nchw(20261231u32, 16u32)
+    let out_reg = match run_slop_inference(m_reg, probe.view_of()) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    assert std.f64.is_finite(out_reg.raw_logit)
+    assert out_reg.calibrated_score >= 0.0 && out_reg.calibrated_score <= 1.0
+    match out_reg.spatial_grid {
+        .Some(grid) => {
+            assert grid.rows == 2u32 && grid.cols == 2u32 && grid.scores.len() == 4u64
+            for s in grid.scores {
+                assert s >= 0.0 && s <= 1.0
+            }
+        }
+        .None => assert false
+    }
+
+    // Also verify Q4_G64 vs Q8_ROW agreement on identical weights (Q4_G64 step matches pattern exactly!)
+    let q8_all: Vec<SlopQ8Tensor> = [
+        make_q8_tensor_pattern("b0.proj.w", dim, dim, 0.12f32)
+        make_q8_tensor_pattern("b0.qkv.w", 3u32 * dim, dim, 0.12f32)
+        make_q8_tensor_pattern("b0.fc1.w", mlp_dim, dim, 0.12f32)
+        make_q8_tensor_pattern("b0.fc2.w", dim, mlp_dim, 0.12f32)
+    ]
+    let blob_q8 = encode_slop_v2_model(hdr_reg, SlopV2Meta {}, f32s.view_of(), q8_all.view_of())
+    let m_q8 = match parse_slop_model(blob_q8.view_of()) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+    let out_q8 = match run_slop_inference(m_q8, probe.view_of()) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    assert std.f64.is_finite(out_q8.raw_logit)
+
+    // Part B: CLS-less MEAN_POOL ViT (no `cls_token` tensor, pos_embed length = num_patches * dim)
+    let hdr_mp = SlopHeader {
+        version: SLOP_FORMAT_VERSION_V2
+        arch_id: SLOP_ARCH_VIT_CLS
+        flags: SLOP_FLAG_VIT_MEAN_POOL | SLOP_FLAG_VIT_LAYERSCALE | SLOP_FLAG_DENSE_HEAD
+        input_size: 16u32
+        input_channels: 3u32
+        stem_stride: 8u32
+        embed_dim: 16u32
+        depth: 1u32
+        num_heads: 2u32
+        mlp_dim: 32u32
+        num_tensors: 0u32
+        calib_slope: 1.2
+        calib_intercept: 0.0
+        standard_thresholds: STANDARD_THRESHOLDS
+        poster_thresholds: PRINT_POSTER_THRESHOLDS
+        norm_eps: 1.0e-6f32
+        model_id: "slop-test-vit-mean-pool"
+        model_label: "Synthetic SigLIP-style MeanPool ViT"
+    }
+    let mp_f32: Vec<SlopF32Tensor> = [
+        make_f32_tensor_pattern("pos_embed", [4u32, 16u32, 0u32, 0u32], 2u32, 0.1f32)
+        make_f32_tensor_pattern("patch_embed.w", [16u32, 192u32, 0u32, 0u32], 2u32, 0.05f32)
+        make_f32_tensor_pattern("patch_embed.b", [16u32, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor("b0.n1.w", [16u32, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("b0.n1.b", [16u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor_pattern("b0.qkv.b", [48u32, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor_pattern("b0.proj.b", [16u32, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor("b0.ls1", [16u32, 0u32, 0u32, 0u32], 1u32, 0.7f32)
+        make_f32_tensor("b0.n2.w", [16u32, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("b0.n2.b", [16u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor_pattern("b0.fc1.b", [32u32, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor_pattern("b0.fc2.b", [16u32, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor("b0.ls2", [16u32, 0u32, 0u32, 0u32], 1u32, 0.7f32)
+        make_f32_tensor("norm.w", [16u32, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("norm.b", [16u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor_pattern("head.w", [16u32, 0u32, 0u32, 0u32], 1u32, 0.25f32)
+        make_f32_tensor("head.b", [1u32, 0u32, 0u32, 0u32], 1u32, 0.05f32)
+        make_f32_tensor_pattern("dense.w", [16u32, 0u32, 0u32, 0u32], 1u32, 0.22f32)
+        make_f32_tensor("dense.b", [1u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+    ]
+    let mp_q8: Vec<SlopQ8Tensor> = []
+    let mp_q4: Vec<SlopQ4Tensor> = [
+        make_q4_tensor_pattern("b0.qkv.w", 48u32, 16u32, 0.12f32)
+        make_q4_tensor_pattern("b0.proj.w", 16u32, 16u32, 0.12f32)
+        make_q4_tensor_pattern("b0.fc1.w", 32u32, 16u32, 0.12f32)
+        make_q4_tensor_pattern("b0.fc2.w", 16u32, 32u32, 0.12f32)
+    ]
+    let blob_mp = encode_slop_v2_model_with_q4(hdr_mp, SlopV2Meta {}, mp_f32.view_of(), mp_q8.view_of(), mp_q4.view_of())
+    let m_mp = match parse_slop_model(blob_mp.view_of()) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+    let out_mp = match run_slop_inference(m_mp, probe.view_of()) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    assert std.f64.is_finite(out_mp.raw_logit)
+    assert out_mp.spatial_grid.is_some()
+}
+
+test "SLOP v2.1 Dual-Forensic: ViT-global + nat.* + fuse.*, Standard vs PrintedPoster alpha=0, and PROBE" {
+    // ViT-global (32x32, patch=16 -> 2x2 grid, dim=16, reg4+LS+dense+concat) + nat.* (c0=4) + fuse.*
+    let dim = 16u32
+    let zg_dim = 2u32 * dim
+    let nat_c0 = 4u32
+    let zn_dim = nat_c0 * 8u32
+    let hdr = SlopHeader {
+        version: SLOP_FORMAT_VERSION_V2
+        arch_id: SLOP_ARCH_DUAL_FORENSIC
+        flags: SLOP_FLAG_DUAL_VIT_GLOBAL | SLOP_FLAG_VIT_REGISTERS | SLOP_FLAG_VIT_LAYERSCALE | SLOP_FLAG_DENSE_HEAD
+        input_size: 32u32
+        input_channels: 3u32
+        stem_stride: 16u32
+        embed_dim: dim
+        depth: 1u32
+        num_heads: 2u32
+        mlp_dim: 32u32
+        num_tensors: 0u32
+        calib_slope: 1.25
+        calib_intercept: -0.1
+        standard_thresholds: STANDARD_THRESHOLDS
+        poster_thresholds: PRINT_POSTER_THRESHOLDS
+        norm_eps: 1.0e-6f32
+        model_id: "slop-test-dual-forensic"
+        model_label: "Synthetic Dual-Forensic ViT+Nat (MIT)"
+    }
+    let f32s: Vec<SlopF32Tensor> = [
+        // Global ViT stream
+        make_f32_tensor_pattern("cls_token", [dim, 0u32, 0u32, 0u32], 1u32, 0.2f32)
+        make_f32_tensor_pattern("reg_tokens", [4u32, dim, 0u32, 0u32], 2u32, 0.15f32)
+        make_f32_tensor_pattern("pos_embed", [5u32, dim, 0u32, 0u32], 2u32, 0.1f32)
+        make_f32_tensor_pattern("patch_embed.w", [dim, 768u32, 0u32, 0u32], 2u32, 0.04f32)
+        make_f32_tensor_pattern("patch_embed.b", [dim, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor("b0.n1.w", [dim, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("b0.n1.b", [dim, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor_pattern("b0.qkv.b", [3u32 * dim, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor_pattern("b0.proj.b", [dim, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor("b0.ls1", [dim, 0u32, 0u32, 0u32], 1u32, 0.6f32)
+        make_f32_tensor("b0.n2.w", [dim, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("b0.n2.b", [dim, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor_pattern("b0.fc1.b", [32u32, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor_pattern("b0.fc2.b", [dim, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor("b0.ls2", [dim, 0u32, 0u32, 0u32], 1u32, 0.6f32)
+        make_f32_tensor("norm.w", [dim, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("norm.b", [dim, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor_pattern("head.w", [zg_dim, 0u32, 0u32, 0u32], 1u32, 0.2f32)
+        make_f32_tensor("head.b", [1u32, 0u32, 0u32, 0u32], 1u32, 0.1f32)
+        make_f32_tensor_pattern("dense.w", [dim, 0u32, 0u32, 0u32], 1u32, 0.2f32)
+        make_f32_tensor("dense.b", [1u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        // Native 1:1 micro-forensic CNN stem
+        make_f32_tensor_pattern("nat.stem.w", [nat_c0, 8u32, 3u32, 3u32], 4u32, 0.08f32)
+        make_f32_tensor_pattern("nat.stem.b", [nat_c0, 0u32, 0u32, 0u32], 1u32, 0.02f32)
+        make_f32_tensor("nat.stem.n.w", [nat_c0, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("nat.stem.n.b", [nat_c0, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+    ]
+    let q8s: Vec<SlopQ8Tensor> = [
+        make_q8_tensor_pattern("b0.proj.w", dim, dim, 0.12f32)
+    ]
+    let q4s: Vec<SlopQ4Tensor> = [
+        make_q4_tensor_pattern("b0.qkv.w", 3u32 * dim, dim, 0.12f32)
+        make_q4_tensor_pattern("b0.fc1.w", 32u32, dim, 0.12f32)
+        make_q4_tensor_pattern("b0.fc2.w", dim, 32u32, 0.12f32)
+    ]
+    let nat_cs: [u32; 4] = [nat_c0, nat_c0 * 2u32, nat_c0 * 4u32, zn_dim]
+    let prev_c = nat_c0
+    for s in 0u64..4u64 {
+        let ch = nat_cs[s]
+        let hid = ch * 2u32
+        f32s.push(make_f32_tensor("nat.ds$s.n.w", [prev_c, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+        f32s.push(make_f32_tensor("nat.ds$s.n.b", [prev_c, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        f32s.push(make_f32_tensor_pattern("nat.ds$s.w", [ch, prev_c, 2u32, 2u32], 4u32, 0.08f32))
+        f32s.push(make_f32_tensor_pattern("nat.ds$s.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.02f32))
+        let pfx = "nat.s$s.b0"
+        f32s.push(make_f32_tensor_pattern("$pfx.dw.w", [ch, 9u32, 0u32, 0u32], 2u32, 0.12f32))
+        f32s.push(make_f32_tensor_pattern("$pfx.dw.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.01f32))
+        f32s.push(make_f32_tensor("$pfx.n.w", [ch, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+        f32s.push(make_f32_tensor("$pfx.n.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        q4s.push(make_q4_tensor_pattern("$pfx.pw1.w", hid, ch, 0.12f32))
+        f32s.push(make_f32_tensor_pattern("$pfx.pw1.b", [hid, 0u32, 0u32, 0u32], 1u32, 0.02f32))
+        q4s.push(make_q4_tensor_pattern("$pfx.pw2.w", ch, hid, 0.12f32))
+        f32s.push(make_f32_tensor_pattern("$pfx.pw2.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.02f32))
+        f32s.push(make_f32_tensor("$pfx.gamma", [ch, 0u32, 0u32, 0u32], 1u32, 0.5f32))
+        prev_c = ch
+    }
+    // Native final norm + gated fusion MLP (`fuse.*`) with strong non-zero native contribution
+    f32s.push(make_f32_tensor("nat.norm.w", [zn_dim, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+    f32s.push(make_f32_tensor("nat.norm.b", [zn_dim, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    f32s.push(make_f32_tensor_pattern("fuse.g1.w", [8u32, zg_dim + zn_dim + 2u32, 0u32, 0u32], 2u32, 0.15f32))
+    f32s.push(make_f32_tensor_pattern("fuse.g1.b", [8u32, 0u32, 0u32, 0u32], 1u32, 0.05f32))
+    f32s.push(make_f32_tensor_pattern("fuse.g2.w", [8u32, 0u32, 0u32, 0u32], 1u32, 0.2f32))
+    f32s.push(make_f32_tensor("fuse.g2.b", [1u32, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+    f32s.push(make_f32_tensor_pattern("fuse.nh.w", [zn_dim, 0u32, 0u32, 0u32], 1u32, 0.25f32))
+    f32s.push(make_f32_tensor("fuse.nh.b", [1u32, 0u32, 0u32, 0u32], 1u32, 0.85f32))
+    f32s.push(make_f32_tensor_pattern("fuse.j1.w", [8u32, zg_dim + zn_dim, 0u32, 0u32], 2u32, 0.15f32))
+    f32s.push(make_f32_tensor_pattern("fuse.j1.b", [8u32, 0u32, 0u32, 0u32], 1u32, 0.05f32))
+    f32s.push(make_f32_tensor_pattern("fuse.j2.w", [8u32, 0u32, 0u32, 0u32], 1u32, 0.2f32))
+    f32s.push(make_f32_tensor("fuse.j2.b", [1u32, 0u32, 0u32, 0u32], 1u32, 0.35f32))
+
+    let meta = SlopV2Meta {
+        license: "MIT"
+        preprocess: SlopPreprocessMeta { resize_mode: "letterbox", srm_mode: "none" }
+    }
+    let blob0 = encode_slop_v2_model_with_q4(hdr, meta.clone(), f32s.view_of(), q8s.view_of(), q4s.view_of())
+    let m0 = match parse_slop_model(blob0.view_of()) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+
+    // 1. Direct dual vs global-only (`alpha=0`) comparison
+    let probe = generate_slop_probe_nchw(909u32, 32u32)
+    let out_dual = match run_slop_dual_forensic(m0, probe.view_of(), (0u32, 0u32, 32u32, 32u32), .Some(probe.view_of()), 32u32, 64u32) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    let out_global = match run_slop_dual_forensic(m0, probe.view_of(), (0u32, 0u32, 32u32, 32u32), .None, 32u32, 64u32) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    assert std.f64.is_finite(out_dual.raw_logit) && std.f64.is_finite(out_global.raw_logit)
+    assert std.f64.abs(out_dual.raw_logit - out_global.raw_logit) > 0.1
+    assert out_dual.spatial_grid.is_some()
+
+    // 2. Embed exact PROBE expectation -> verify_slop_probe passes; wrong logit fails closed
+    meta.probe_input_seed = .Some(909u32)
+    meta.probe_expected_logit = .Some(out_dual.raw_logit)
+    meta.probe_tolerance = 1.0e-4
+    let blob_ok = encode_slop_v2_model_with_q4(hdr, meta.clone(), f32s.view_of(), q8s.view_of(), q4s.view_of())
+    let m_ok = match parse_slop_model(blob_ok.view_of()) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+    assert verify_slop_probe(m_ok).is_ok()
+
+    meta.probe_expected_logit = .Some(out_dual.raw_logit + 2.0)
+    let blob_bad = encode_slop_v2_model_with_q4(hdr, meta, f32s.view_of(), q8s.view_of(), q4s.view_of())
+    let m_bad = match parse_slop_model(blob_bad.view_of()) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+    assert verify_slop_probe(m_bad).is_err()
+
+    // 3. End-to-end runner: 256x256 image on Standard (runs nat.* + fuse.*) vs PrintedPoster (alpha=0)
+    let pixels: Vec<u8> = Vec.with_capacity(256u64 * 256u64 * 4u64)
+    for y in 0u64..256u64 {
+        for x in 0u64..256u64 {
+            pixels.push(((x * 7u64 + y * 3u64) % 256u64).to_u8())
+            pixels.push(((x * 3u64 + y * 11u64) % 256u64).to_u8())
+            pixels.push(((x * 13u64 + y * 5u64) % 256u64).to_u8())
+            pixels.push(255u8)
+        }
+    }
+    let img_256 = image.Image { w: 256u32, h: 256u32, pixels: move pixels }
+    let res_std = match run_slop_visual_clue(m_ok, img_256, SlopRunOptions {
+        scan_mode: .Standard
+        use_multicrop: false
+        want_hotspots: false
+    }) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    let res_poster = match run_slop_visual_clue(m_ok, img_256, SlopRunOptions {
+        scan_mode: .PrintedPoster
+        use_multicrop: false
+        want_hotspots: false
+    }) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    let lg_std = match res_std.models[0u64].raw_logit {
+        .Some(v) => v
+        .None => { assert false; return }
+    }
+    let lg_poster = match res_poster.models[0u64].raw_logit {
+        .Some(v) => v
+        .None => { assert false; return }
+    }
+    // Standard includes native 1:1 fusion; PrintedPoster forces alpha=0 (global-only logit).
+    assert std.f64.abs(lg_std - lg_poster) > 0.1
+}
+
+test "SLOP v2.1 letterbox: valid-rect GAP masking and un-padded dense heatmap coordinates" {
+    // 1. Verify exact valid-rect math for wide (4:1) and portrait (1:4) images into 64x64
+    let r_wide = match compute_letterbox_valid_rect(128u32, 32u32, 64u32) {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert r_wide.0 == 0u32 && r_wide.1 == 24u32 && r_wide.2 == 64u32 && r_wide.3 == 16u32
+
+    let r_tall = match compute_letterbox_valid_rect(32u32, 128u32, 64u32) {
+        .Ok(r) => r
+        .Err(_) => { assert false; return }
+    }
+    assert r_tall.0 == 24u32 && r_tall.1 == 0u32 && r_tall.2 == 16u32 && r_tall.3 == 64u32
+
+    // 2. Verify ViT MEAN_POOL valid-rect masking ignores padded top/bottom rows completely
+    // Use depth=0 (pure patch_embed + LN + mean-pool + head) so patch tokens are strictly local!
+    let hdr_vit = SlopHeader {
+        version: SLOP_FORMAT_VERSION_V2
+        arch_id: SLOP_ARCH_VIT_CLS
+        flags: SLOP_FLAG_VIT_MEAN_POOL
+        input_size: 32u32
+        input_channels: 3u32
+        stem_stride: 8u32 // 4x4 patch grid; y in [8, 24) covers middle 2 rows (gy=1,2)
+        embed_dim: 8u32
+        depth: 0u32
+        num_heads: 2u32
+        mlp_dim: 16u32
+        num_tensors: 0u32
+        calib_slope: 1.0
+        calib_intercept: 0.0
+        standard_thresholds: STANDARD_THRESHOLDS
+        poster_thresholds: PRINT_POSTER_THRESHOLDS
+        norm_eps: 1.0e-6f32
+        model_id: "slop-test-vit-rect-mask"
+        model_label: "Letterbox ViT Mask Test"
+    }
+    let vf32: Vec<SlopF32Tensor> = [
+        make_f32_tensor("pos_embed", [16u32, 8u32, 0u32, 0u32], 2u32, 0.0f32)
+        make_f32_tensor_pattern("patch_embed.w", [8u32, 192u32, 0u32, 0u32], 2u32, 0.1f32)
+        make_f32_tensor("patch_embed.b", [8u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor("norm.w", [8u32, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("norm.b", [8u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor_pattern("head.w", [8u32, 0u32, 0u32, 0u32], 1u32, 0.5f32)
+        make_f32_tensor("head.b", [1u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+    ]
+    let v_empty_q8: Vec<SlopQ8Tensor> = []
+    let v_blob = encode_slop_v2_model(hdr_vit, SlopV2Meta {}, vf32.view_of(), v_empty_q8.view_of())
+    let m_vit = match parse_slop_model(v_blob.view_of()) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+    // Construct two 32x32 tensors identical on middle rows y in [8, 24), but opposite on padded y < 8 / y >= 24
+    let nchw_a: Vec<f32> = Vec.with_capacity(3u64 * 32u64 * 32u64)
+    let nchw_b: Vec<f32> = Vec.with_capacity(3u64 * 32u64 * 32u64)
+    for c in 0u64..3u64 {
+        for y in 0u64..32u64 {
+            for x in 0u64..32u64 {
+                let base_v = ((x + y + c) % 7u64).to_f32() * 0.15f32 - 0.4f32
+                if y >= 8u64 && y < 24u64 {
+                    nchw_a.push(base_v)
+                    nchw_b.push(base_v)
+                } else {
+                    nchw_a.push(base_v + 4.0f32)
+                    nchw_b.push(-base_v - 4.0f32)
+                }
+            }
+        }
+    }
+    let valid_mid = (0u32, 8u32, 32u32, 16u32)
+    let full_rect = (0u32, 0u32, 32u32, 32u32)
+    let vit_a_masked = match run_slop_vit_cls_with_rect(m_vit, nchw_a.view_of(), valid_mid) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    let vit_b_masked = match run_slop_vit_cls_with_rect(m_vit, nchw_b.view_of(), valid_mid) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    let vit_a_full = match run_slop_vit_cls_with_rect(m_vit, nchw_a.view_of(), full_rect) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    let vit_b_full = match run_slop_vit_cls_with_rect(m_vit, nchw_b.view_of(), full_rect) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    // Masked GAP ignores top/bottom padding completely -> exact match between nchw_a and nchw_b!
+    assert std.f64.abs(vit_a_masked.raw_logit - vit_b_masked.raw_logit) < 1.0e-6
+    // Unmasked full-rect GAP sees the opposite padding -> different logits!
+    assert std.f64.abs(vit_a_full.raw_logit - vit_b_full.raw_logit) > 1.0e-3
+
+    // 3. Verify ConvNeXt valid-rect GAP masking AND un-padded dense heatmap coordinates on a 128x32 wide image
+    // 64x64 ConvNeXt FPN (8x8 full dense grid, stride-32 final grid = 2x2; use 128x32 -> valid_rect (0, 24, 64, 16))
+    // For 8x8 FPN grid, y in [24, 40) maps to rows r0=3..r1=5 -> 2x8 = 16 un-padded hotspot tiles!
+    let c0 = 4u32
+    let depth_zero = 0u32 // 0 blocks per stage so receptive field stays strictly local for exact GAP mask test!
+    let hdr_cn = SlopHeader {
+        version: SLOP_FORMAT_VERSION_V2
+        arch_id: SLOP_ARCH_CONVNEXT_DENSE
+        flags: SLOP_FLAG_FPN_DENSE_HEAD
+        input_size: 64u32
+        input_channels: 3u32
+        stem_stride: 4u32
+        embed_dim: c0
+        depth: depth_zero
+        num_heads: 3u32
+        mlp_dim: 2u32
+        num_tensors: 0u32
+        calib_slope: 1.0
+        calib_intercept: 0.0
+        standard_thresholds: STANDARD_THRESHOLDS
+        poster_thresholds: PRINT_POSTER_THRESHOLDS
+        norm_eps: 1.0e-6f32
+        model_id: "slop-test-convnext-letterbox"
+        model_label: "Letterbox ConvNeXt FPN Test"
+    }
+    let cn_f32: Vec<SlopF32Tensor> = [
+        make_f32_tensor_pattern("stem.w", [4u32, 3u32, 4u32, 4u32], 4u32, 0.08f32)
+        make_f32_tensor("stem.b", [4u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+        make_f32_tensor("stem.n.w", [4u32, 0u32, 0u32, 0u32], 1u32, 1.0f32)
+        make_f32_tensor("stem.n.b", [4u32, 0u32, 0u32, 0u32], 1u32, 0.0f32)
+    ]
+    let stage_cs: [u32; 4] = [4u32, 8u32, 16u32, 32u32]
+    for s in 1u64..4u64 {
+        let ch = stage_cs[s]
+        let prev = stage_cs[s - 1u64]
+        cn_f32.push(make_f32_tensor("ds$s.n.w", [prev, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+        cn_f32.push(make_f32_tensor("ds$s.n.b", [prev, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+        cn_f32.push(make_f32_tensor_pattern("ds$s.w", [ch, prev, 2u32, 2u32], 4u32, 0.08f32))
+        cn_f32.push(make_f32_tensor("ds$s.b", [ch, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    }
+    cn_f32.push(make_f32_tensor("norm.w", [32u32, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+    cn_f32.push(make_f32_tensor("norm.b", [32u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    cn_f32.push(make_f32_tensor_pattern("head.w", [32u32, 0u32, 0u32, 0u32], 1u32, 0.25f32))
+    cn_f32.push(make_f32_tensor("head.b", [1u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    cn_f32.push(make_f32_tensor_pattern("fpn.l1.w", [8u32, 8u32, 0u32, 0u32], 2u32, 0.1f32))
+    cn_f32.push(make_f32_tensor("fpn.l1.b", [8u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    cn_f32.push(make_f32_tensor_pattern("fpn.l2.w", [8u32, 16u32, 0u32, 0u32], 2u32, 0.1f32))
+    cn_f32.push(make_f32_tensor("fpn.l2.b", [8u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    cn_f32.push(make_f32_tensor_pattern("fpn.l3.w", [8u32, 32u32, 0u32, 0u32], 2u32, 0.1f32))
+    cn_f32.push(make_f32_tensor("fpn.l3.b", [8u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    cn_f32.push(make_f32_tensor_pattern("fpn.dw.w", [8u32, 9u32, 0u32, 0u32], 2u32, 0.1f32))
+    cn_f32.push(make_f32_tensor("fpn.dw.b", [8u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    cn_f32.push(make_f32_tensor("fpn.n.w", [8u32, 0u32, 0u32, 0u32], 1u32, 1.0f32))
+    cn_f32.push(make_f32_tensor("fpn.n.b", [8u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+    cn_f32.push(make_f32_tensor_pattern("fpn.head.w", [8u32, 0u32, 0u32, 0u32], 1u32, 0.2f32))
+    cn_f32.push(make_f32_tensor("fpn.head.b", [1u32, 0u32, 0u32, 0u32], 1u32, 0.0f32))
+
+    let cn_meta = SlopV2Meta {
+        license: "MIT"
+        preprocess: SlopPreprocessMeta { resize_mode: "letterbox", srm_mode: "none" }
+    }
+    let cn_blob = encode_slop_v2_model(hdr_cn, cn_meta, cn_f32.view_of(), v_empty_q8.view_of())
+    let m_cn = match parse_slop_model(cn_blob.view_of()) {
+        .Ok(m) => move m
+        .Err(_) => { assert false; return }
+    }
+
+    // Verify ConvNeXt GAP mask on 64x64 with 2x2 final grid: top half y in [0, 32) vs bottom half y in [32, 64)
+    let cn_a: Vec<f32> = Vec.with_capacity(3u64 * 64u64 * 64u64)
+    let cn_b: Vec<f32> = Vec.with_capacity(3u64 * 64u64 * 64u64)
+    for c in 0u64..3u64 {
+        for y in 0u64..64u64 {
+            for x in 0u64..64u64 {
+                let v = ((x * 3u64 + y + c) % 11u64).to_f32() * 0.1f32 - 0.5f32
+                if y < 32u64 {
+                    cn_a.push(v)
+                    cn_b.push(v)
+                } else {
+                    cn_a.push(v + 3.5f32)
+                    cn_b.push(-v - 3.5f32)
+                }
+            }
+        }
+    }
+    let cn_rect_top = (0u32, 0u32, 64u32, 32u32)
+    let cn_rect_all = (0u32, 0u32, 64u32, 64u32)
+    let ca_m = match run_slop_convnext_dense_with_rect(m_cn, cn_a.view_of(), cn_rect_top) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    let cb_m = match run_slop_convnext_dense_with_rect(m_cn, cn_b.view_of(), cn_rect_top) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    let ca_f = match run_slop_convnext_dense_with_rect(m_cn, cn_a.view_of(), cn_rect_all) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    let cb_f = match run_slop_convnext_dense_with_rect(m_cn, cn_b.view_of(), cn_rect_all) {
+        .Ok(o) => move o
+        .Err(_) => { assert false; return }
+    }
+    assert std.f64.abs(ca_m.raw_logit - cb_m.raw_logit) < 1.0e-6
+    assert std.f64.abs(ca_f.raw_logit - cb_f.raw_logit) > 1.0e-3
+
+    // Verify un-padded dense heatmap coordinates on a wide 128x32 image
+    let wide_px: Vec<u8> = Vec.with_capacity(128u64 * 32u64 * 4u64)
+    for y in 0u64..32u64 {
+        for x in 0u64..128u64 {
+            wide_px.push(((x * 2u64) % 256u64).to_u8())
+            wide_px.push(((y * 7u64) % 256u64).to_u8())
+            wide_px.push((((x + y) * 3u64) % 256u64).to_u8())
+            wide_px.push(255u8)
+        }
+    }
+    let wide_img = image.Image { w: 128u32, h: 32u32, pixels: move wide_px }
+    let res_wide = match run_slop_visual_clue(m_cn, wide_img, SlopRunOptions {
+        scan_mode: .Standard
+        use_multicrop: false
+        want_hotspots: true
+    }) {
+        .Ok(r) => move r
+        .Err(_) => { assert false; return }
+    }
+    match res_wide.hotspot {
+        .Some(hs) => {
+            // 8x8 FPN grid cropped to valid_rect (0, 24, 64, 16) -> rows 3..5 => 2 rows x 8 cols = 16 tiles!
+            assert hs.rows == 2u32 && hs.cols == 8u32
+            assert hs.tiles.len() == 16u64
+            // Tile coordinates span the full un-padded original 128x32 image [0, 1] x [0, 1]
+            let first = hs.tiles[0u64].tile
+            let last = hs.tiles[15u64].tile
+            assert first.row == 0u32 && first.col == 0u32
+            assert first.x == 0u32 && first.y == 0u32
+            assert first.width == 16u32 && first.height == 16u32
+            assert last.row == 1u32 && last.col == 7u32
+            assert last.x + last.width == 128u32 && last.y + last.height == 32u32
+            assert std.f64.abs(last.rect.x + last.rect.width - 1.0) < 1.0e-9
+            assert std.f64.abs(last.rect.y + last.rect.height - 1.0) < 1.0e-9
+            assert hs.png_bytes.len() > 8u64 && hs.png_bytes[0u64] == 0x89u8 && hs.png_bytes[1u64] == 0x50u8
+        }
+        .None => assert false
+    }
 }

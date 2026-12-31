@@ -194,11 +194,17 @@ pub fn evaluate_visual_clue(
         }
     }
 
-    let .Some(decoded) = prov_avif.decode_any_image_with_avif(bytes, prov_types.PREVIEW_PIXEL_LIMIT) else {
+    let .Some(raw_decoded) = prov_avif.decode_any_image_with_avif(bytes, prov_types.MAX_PIXELS) else {
         return unavailable_visual_clue(
             request,
             "image pixels could not be decoded within safety bounds for visual-clue inference",
         )
+    }
+    let exif_orient = prov_forensics.read_exif_orientation(bytes)
+    let decoded = if exif_orient >= 2u32 && exif_orient <= 8u32 {
+        prov_forensics.apply_exif_orientation(raw_decoded, exif_orient)
+    } else {
+        move raw_decoded
     }
 
     let scan_mode: prov_visual.VisualScanMode = if request.poster {
