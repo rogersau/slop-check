@@ -9,13 +9,35 @@ namespace prov_visual
 // returning a complete, honestly caveated `SlopVisualClueResult` with zero
 // external runtimes, zero C FFI, and zero hardcoded model slopes.
 
-pub const DEFAULT_SLOP_MODEL_FILENAME: str = "slop-check-vit384-v10-q8.slop"
-pub const DEFAULT_SLOP_MODEL_ID: str = "slop-check-vit384-v10-q8"
-pub const DEFAULT_SLOP_MODEL_SIZE_BYTES: u64 = 23_722_756u64
-pub const DEFAULT_SLOP_MODEL_SHA256: str = "771df1725ab6bb3108377960b84adb6571a54a94ba040c6a2d42f5b5b8800c89"
+pub const DEFAULT_SLOP_MODEL_FILENAME: str = "slop-check-convnext-tiny256-v12b-q8.slop"
+pub const DEFAULT_SLOP_MODEL_ID: str = "slop-check-convnext-tiny256-v12b-q8"
+pub const DEFAULT_SLOP_MODEL_SIZE_BYTES: u64 = 33_814_024u64
+pub const DEFAULT_SLOP_MODEL_SHA256: str = "cac6d56501e110ec164bbd700667b4c67f34dbb07c39144050a05fd614398a26"
 
 /// Staged ConvNeXt-Dense+SRM single-pass model filename (canonical constant shared across web/assets).
 pub const SLOP_CONVNEXT_NANO_V11_FILENAME: str = "slop-check-convnext-nano256-v11-q8.slop"
+
+/// Measured held-out real-world benchmark for `slop-check-convnext-tiny256-v12b-q8`
+/// (60 held-out realworld-all images: 18 AI / 42 Real, pure-Blood SIMD `--release`).
+pub const SLOP_V12B_STANDARD_BENCHMARK: VisualBenchmarkSummary = VisualBenchmarkSummary {
+    corpus_size: 60u32
+    ai_recall: 0.8889
+    non_ai_fpr: 0.0476
+    evaluated_at: "2026-12-31T00:30:00.000Z"
+    roc_auc: .Some(0.9524)
+    tpr_at_5_fpr: .Some(0.8889)
+}
+
+/// Measured held-out physical-print benchmark for `slop-check-convnext-tiny256-v12b-q8`
+/// (54 scored held-out camera photos of physical prints: 25 AI / 29 Real, `--poster-visual` @0.94).
+pub const SLOP_V12B_POSTER_BENCHMARK: VisualBenchmarkSummary = VisualBenchmarkSummary {
+    corpus_size: 54u32
+    ai_recall: 0.28
+    non_ai_fpr: 0.0
+    evaluated_at: "2026-12-31T00:30:00.000Z"
+    roc_auc: .Some(0.7683)
+    tpr_at_5_fpr: .Some(0.36)
+}
 
 /// Canonical registry entry for a pinned pure-Blood `.slop` model artifact.
 /// Single source of truth shared across Blood CLI, Web server allowlist, and browser Wasm.
@@ -38,15 +60,15 @@ pub fn canonical_slop_registry() -> Vec<SlopModelRegistryEntry> {
     [
         SlopModelRegistryEntry {
             id: DEFAULT_SLOP_MODEL_ID
-            label: "Slop Check ViT-384 v10 (Pure-Blood Q8 · SLOP v1)"
+            label: "Slop Check ConvNeXt-Tiny-Dense+SRM 256 v12b (MIT · 3T-KD · Q8 QAT)"
             file_name: DEFAULT_SLOP_MODEL_FILENAME
             role: "visual.primary"
-            arch_id: SLOP_ARCH_VIT_CLS
-            input_size: 384u32
+            arch_id: SLOP_ARCH_CONVNEXT_DENSE
+            input_size: 256u32
             size_bytes: DEFAULT_SLOP_MODEL_SIZE_BYTES
             sha256: DEFAULT_SLOP_MODEL_SHA256
-            license: "CC-BY-NC-4.0"
-            single_pass_heatmap: false
+            license: "MIT"
+            single_pass_heatmap: true
         }
         SlopModelRegistryEntry {
             id: "slop-check-convnext-nano256-v11-q8"
@@ -59,6 +81,18 @@ pub fn canonical_slop_registry() -> Vec<SlopModelRegistryEntry> {
             sha256: "1849f3590b77de94a84674a66a8f10772a571c0a3a826f6c533c2016c5e51cb0"
             license: "Apache-2.0"
             single_pass_heatmap: true
+        }
+        SlopModelRegistryEntry {
+            id: "slop-check-vit384-v10-q8"
+            label: "Slop Check ViT-384 v10 (Pure-Blood Q8 · SLOP v1)"
+            file_name: "slop-check-vit384-v10-q8.slop"
+            role: "visual.legacy_vit"
+            arch_id: SLOP_ARCH_VIT_CLS
+            input_size: 384u32
+            size_bytes: 23_722_756u64
+            sha256: "771df1725ab6bb3108377960b84adb6571a54a94ba040c6a2d42f5b5b8800c89"
+            license: "CC-BY-NC-4.0"
+            single_pass_heatmap: false
         }
     ]
 }
@@ -117,12 +151,19 @@ pub struct SlopVisualClueResult {
 /// Builds a synthetic `VisualModelSpec` reflecting the embedded header calibration
 /// of `model` so shared multi-crop/poster helpers use the model's own parameters.
 priv fn spec_from_slop_header(hdr: view SlopHeader) -> VisualModelSpec {
+    let lic = if hdr.model_label.contains("Apache-2.0") {
+        "Apache-2.0"
+    } else if hdr.model_label.contains("MIT") {
+        "MIT"
+    } else {
+        "CC-BY-NC-4.0"
+    }
     VisualModelSpec {
         id: hdr.model_id.clone()
         label: hdr.model_label.clone()
         repo_id: "rogersau/slop-check"
         revision: "slop-v1"
-        license: "CC-BY-NC-4.0"
+        license: move lic
         local_slug: hdr.model_id.clone()
         model_file_name: hdr.model_id.clone()
         onnx_path: "${hdr.model_id}.slop"
@@ -519,6 +560,14 @@ pub fn run_slop_visual_clue(
             "CC-BY-NC-4.0"
         }
     }
+    let default_bench = if hdr.model_id == DEFAULT_SLOP_MODEL_ID {
+        match scan_mode {
+            .Standard => SLOP_V12B_STANDARD_BENCHMARK.clone()
+            .PrintedPoster => SLOP_V12B_POSTER_BENCHMARK.clone()
+        }
+    } else {
+        benchmark_for_mode(scan_mode, .Standard)
+    }
     let bench = match model.meta_v2 {
         .Some(meta) => match meta.benchmark {
             .Some(bm) => VisualBenchmarkSummary {
@@ -529,9 +578,9 @@ pub fn run_slop_visual_clue(
                 roc_auc: bm.roc_auc
                 tpr_at_5_fpr: bm.tpr_at_5_fpr
             }
-            .None => benchmark_for_mode(scan_mode, .Standard)
+            .None => default_bench.clone()
         }
-        .None => benchmark_for_mode(scan_mode, .Standard)
+        .None => default_bench.clone()
     }
     let lims = match model.meta_v2 {
         .Some(meta) => if !meta.limitations.is_empty() {

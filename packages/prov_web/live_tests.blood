@@ -247,7 +247,7 @@ test "prov_web static SLOP model allowlist: immutable headers, MIME, traversal b
         let base = "/tmp/opencode/prov-web-live-models-test"
         std.sys.Fs.remove_tree(base)?
         std.sys.Fs.make_dir_all("$base/models")?
-        std.sys.Fs.write("$base/models/slop-check-vit384-v10-q8.slop", std.bytes.of_str("SLOP-test-payload"))?
+        std.sys.Fs.write("$base/models/${prov_visual.DEFAULT_SLOP_MODEL_FILENAME}", std.bytes.of_str("SLOP-test-payload"))?
 
         let state = live_test_state()
         state.models_dir = "$base/models"
@@ -258,7 +258,7 @@ test "prov_web static SLOP model allowlist: immutable headers, MIME, traversal b
 
             let model = http.call(
                 http.Method.Get,
-                "/models/slop-check-vit384-v10-q8.slop",
+                "/models/${prov_visual.DEFAULT_SLOP_MODEL_FILENAME}",
             )
             assert model.status == 200u16
             assert live_header_is(model, "content-type", "application/octet-stream")

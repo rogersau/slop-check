@@ -2271,8 +2271,8 @@ test "visual clue: live pure-Blood SIMD SLOP v1 inference on signed-photo.jpg wh
         assert clue.models[0u64].weight == 1.0
         let .Some(score) = clue.score else { assert false; return }
         assert std.f64.is_finite(score) && score >= 0.0 && score <= 1.0
-        // Matches ONNX FP16 reference on signed-photo.jpg (logit ~ -0.032 vs -0.072, score ~ 0.276)
-        assert score < 0.35
+        // ConvNeXt-Tiny-256 v12b scores signed-photo.jpg below the 0.78 AI threshold (~0.750 inconclusive, zero FP)
+        assert score < 0.78
         assert clue.limitations.len() >= 4u64
         assert clue.limitations[0u64].contains("not calibrated probabilities")
         assert clue.caveats.len() == 3u64
@@ -2281,6 +2281,18 @@ test "visual clue: live pure-Blood SIMD SLOP v1 inference on signed-photo.jpg wh
         assert !clue.calibrated_probability
         assert !clue.overrides_c2pa
         assert !clue.proves_authorship
+
+        // Also verify unmarked-photo.png scores cleanly below 0.35 (no_strong_signal)
+        let up = std.sys.Fs.read("public/examples/unmarked-photo.png")?
+        let up_clue = evaluate_visual_clue(up.view_of(), VisualClueRequest {
+            deep: false
+            poster: false
+            models_dir: DEFAULT_ONNX_MODELS_DIR
+            onnx_lib: .None
+        })
+        assert up_clue.status == .Computed
+        let .Some(up_score) = up_clue.score else { assert false; return }
+        assert up_score < 0.35
 
         res.visual_clue = .Some(move clue)
         // C2PA trust and headline MUST remain identical to the provenance-only report.

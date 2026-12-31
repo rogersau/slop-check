@@ -8,16 +8,16 @@
 import { h, clear, setStatus, formatBytes } from "./dom.js";
 import { icon } from "./icons.js";
 
-export const VISUAL_MODEL_CACHE_NAME = "slop-check-visual-models-v3";
+export const VISUAL_MODEL_CACHE_NAME = "slop-check-visual-models-v4";
 
 const FALLBACK_PRIMARY_MODEL = {
-  id: "slop-check-vit384-v10-q8",
-  label: "Slop Check ViT-384 v10 (Pure-Blood Q8 · SLOP v1)",
-  fileName: "slop-check-vit384-v10-q8.slop",
-  sizeBytes: 23_722_756,
-  sha256: "771df1725ab6bb3108377960b84adb6571a54a94ba040c6a2d42f5b5b8800c89",
+  id: "slop-check-convnext-tiny256-v12b-q8",
+  label: "Slop Check ConvNeXt-Tiny-Dense+SRM 256 v12b (MIT · 3T-KD · Q8 QAT)",
+  fileName: "slop-check-convnext-tiny256-v12b-q8.slop",
+  sizeBytes: 33_814_024,
+  sha256: "cac6d56501e110ec164bbd700667b4c67f34dbb07c39144050a05fd614398a26",
   revision: "slop-v1",
-  license: "CC-BY-NC-4.0",
+  license: "MIT",
 };
 
 function resolvePrimaryModelSpec(ctx) {
@@ -673,7 +673,7 @@ async function callNativeVisualCheck(ctx, item, mode, wantHotspots, scanOpts, si
     scanMode: posterMode ? "printed-poster" : "standard",
     modelLabel: vc.model_label || "",
     revision: vc.revision || "",
-    license: vc.license || "CC-BY-NC-4.0",
+    license: vc.license || FALLBACK_PRIMARY_MODEL.license,
     score: Number(vc.score || 0),
     bandKey: vc.band_key || "",
     verdictLabel: vc.verdict_label || "",
@@ -1025,16 +1025,17 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
     "Spatial Hotspot Map",
   );
 
+  const activeModelMeta = resolvePrimaryModelSpec(ctx);
+
   const caveatsList = h(
     "ul",
     { class: "visual-mandatory-caveats small" },
     h("li", {}, HONESTY_NOTE),
     h("li", {}, NEVER_OVERRIDES_C2PA_CAVEAT),
     h("li", {}, NO_STRONG_SIGNAL_CAVEAT),
-    h("li", {}, "Model weights: CC-BY-NC-4.0 (never committed to this repository; SHA-256 verified before pure-Blood SLOP inference)."),
+    h("li", {}, `Model weights: ${activeModelMeta.license} (never committed to this repository; SHA-256 verified before pure-Blood SLOP inference).`),
   );
 
-  const activeModelMeta = resolvePrimaryModelSpec(ctx);
   const modelReadyInMem = Boolean(
     ctx &&
       ctx.wasm &&
@@ -1114,7 +1115,7 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
         h(
           "p",
           { class: "small muted visual-privacy-hint" },
-          "Learned pattern indicator — NOT a calibrated probability · Never overrides C2PA · No strong signal does not prove human authorship · CC-BY-NC-4.0",
+          `Learned pattern indicator — NOT a calibrated probability · Never overrides C2PA · No strong signal does not prove human authorship · ${activeModelMeta.license}`,
         ),
       );
 
@@ -1331,7 +1332,7 @@ export function mountVisualModelPanel(container, ctx, item, options = {}) {
               " (SHA-256 verified)",
             ),
             h("dt", {}, "License"),
-            h("dd", {}, result.license || "CC-BY-NC-4.0"),
+            h("dd", {}, result.license || activeModelMeta.license),
             h("dt", {}, "Benchmark"),
             h("dd", {}, benchText),
           ),
