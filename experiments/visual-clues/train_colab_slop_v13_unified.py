@@ -1459,9 +1459,10 @@ if HAS_TORCH:
                 layer.qat_enabled = bool(enabled)
 
         def forward(self, native_rgb_nchw: torch.Tensor) -> torch.Tensor:
-            f8 = compute_forensic8_torch(native_rgb_nchw, mean=self.mean, std=self.std)
+            with torch.amp.autocast("cuda", enabled=False):
+                f8 = compute_forensic8_torch(native_rgb_nchw.float(), mean=self.mean, std=self.std)
             # Edge-replicate pad matches `slop_engine.blood::conv3x3_stride1_nchw_to_nhwc`
-            x = self.stem_conv(F.pad(f8, (1, 1, 1, 1), mode="replicate")).permute(0, 2, 3, 1)
+            x = self.stem_conv(F.pad(f8.to(native_rgb_nchw.dtype), (1, 1, 1, 1), mode="replicate")).permute(0, 2, 3, 1)
             x = F.gelu(self.stem_norm(x), approximate="none")
             for s in range(4):
                 x = self.ds_norms[s](x)
@@ -1640,11 +1641,15 @@ if HAS_TORCH:
 
             self.native_cnn: NativeMicroForensicCNN | None = None
             self.fusion: ScaleAwareGatedFusion | None = None
+            self.grad_checkpointing: bool = False
             if self.dual:
                 self.native_cnn = NativeMicroForensicCNN(
                     quant_mode=quant_mode, mean=mean, std=std, eps=1e-6
                 )
                 self.fusion = ScaleAwareGatedFusion(zg_dim=self.feat_dim, zn_dim=self.native_cnn.out_dim)
+
+        def set_grad_checkpointing(self, enabled: bool = True) -> None:
+            self.grad_checkpointing = bool(enabled)
 
         def set_qat_enabled(self, enabled: bool) -> None:
             for layer in self._qat_layers:
@@ -1686,14 +1691,20 @@ if HAS_TORCH:
             active_native_mask: torch.Tensor | None = None,
             drop_global_mask: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            x = compute_forensic8_torch(rgb_nchw, mean=self.mean, std=self.std)
-            x = self.backbone.stem(x)
+            with torch.amp.autocast("cuda", enabled=False):
+                x = compute_forensic8_torch(rgb_nchw.float(), mean=self.mean, std=self.std)
+            x = self.backbone.stem(x.to(rgb_nchw.dtype))
             s1 = s2 = None
             for s in range(4):
                 stage = self.backbone.stages[s]
                 x = stage.downsample(x)
                 for b_idx, blk in enumerate(stage.blocks):
-                    x = self._run_block(x, blk, s, b_idx)
+                    if self.grad_checkpointing and self.training:
+                        x = torch.utils.checkpoint.checkpoint(
+                            self._run_block, x, blk, s, b_idx, use_reentrant=False
+                        )
+                    else:
+                        x = self._run_block(x, blk, s, b_idx)
                 if s == 1:
                     s1 = x
                 elif s == 2:
@@ -1825,6 +1836,10 @@ if HAS_TORCH:
                     quant_mode=quant_mode, mean=mean, std=std, eps=1e-6
                 )
                 self.fusion = ScaleAwareGatedFusion(zg_dim=self.head_in_dim, zn_dim=self.native_cnn.out_dim)
+
+        def set_grad_checkpointing(self, enabled: bool = True) -> None:
+            if hasattr(self.backbone, "set_grad_checkpointing"):
+                self.backbone.set_grad_checkpointing(bool(enabled))
 
         def set_qat_enabled(self, enabled: bool) -> None:
             for layer in self._qat_layers:
@@ -2299,20 +2314,56 @@ if HAS_TORCH:
         }
 
     # -------------------------------------------------------------------------
-    # Shard / Folder / Synthetic Data Loader (integrates `v13_dataset_aug.py`)
+    # Shard / Folder / Synthetic Data Loader (O(1) tar pread + GPU aug)
     # -------------------------------------------------------------------------
 
-    def _sync_gcs_shards_if_needed(shards_dir: str, local_cache: Path, split: str) -> Path:
+    SPLIT_DIR_ALIASES: dict[str, tuple[str, ...]] = {
+        "train_v13": ("shards_train", "train_v13", "train"),
+        "train": ("shards_train", "train_v13", "train"),
+        "recon_pairs": ("shards_recon_pairs", "recon_pairs"),
+        "val_select_v13": ("shards_val_select", "val_select_v13", "val_select"),
+        "val_select": ("shards_val_select", "val_select_v13", "val_select"),
+        "cal_locked_v13": ("shards_cal_locked", "cal_locked_v13", "cal_locked"),
+        "cal_locked": ("shards_cal_locked", "cal_locked_v13", "cal_locked"),
+    }
+
+    def _resolve_split_dirs(shards_dir: str, split: str, *, include_recon_pairs: bool = False) -> list[Path]:
+        if not shards_dir:
+            return []
         if shards_dir.startswith("gs://"):
-            dst = local_cache / split
-            dst.mkdir(parents=True, exist_ok=True)
-            src = f"{shards_dir.rstrip('/')}/{split}/"
-            if not any(dst.glob("*.tar")):
-                print(f"[data] Syncing {src} -> {dst} ...")
-                subprocess.run(["gcloud", "storage", "cp", "-r", f"{src}*.tar", str(dst)], check=True)
-            return dst
-        cand = Path(shards_dir) / split
-        return cand if cand.exists() else Path(shards_dir)
+            local_cache = Path("/content/v13_ssd")
+            dirs: list[Path] = []
+            for sp in ([split, "shards_recon_pairs"] if include_recon_pairs else [split]):
+                dst = local_cache / sp
+                dst.mkdir(parents=True, exist_ok=True)
+                src = f"{shards_dir.rstrip('/')}/{sp}/"
+                if not any(dst.glob("*.tar")):
+                    print(f"[data] Syncing {src} -> {dst} ...", flush=True)
+                    subprocess.run(["gcloud", "storage", "cp", "-r", f"{src}*.tar", str(dst)], check=True)
+                dirs.append(dst)
+            return dirs
+
+        base = Path(shards_dir)
+        out_dirs: list[Path] = []
+        candidates = SPLIT_DIR_ALIASES.get(split, (split,))
+        primary = None
+        for cand_name in candidates:
+            cand = base / cand_name
+            if cand.exists() and (any(cand.glob("*.tar")) or (cand / "real").exists() or (cand / "ai").exists()):
+                primary = cand
+                break
+        if primary is None and base.exists() and (any(base.glob("*.tar")) or (base / "real").exists()):
+            primary = base
+        if primary is not None:
+            out_dirs.append(primary)
+
+        if include_recon_pairs:
+            for r_name in SPLIT_DIR_ALIASES["recon_pairs"]:
+                r_dir = base / r_name
+                if r_dir.exists() and any(r_dir.glob("*.tar")) and r_dir not in out_dirs:
+                    out_dirs.append(r_dir)
+                    break
+        return out_dirs
 
     def _pil_letterbox_with_rect(img: Any, size: int) -> tuple[np.ndarray, tuple[int, int, int, int]]:
         w, h = img.size
@@ -2322,7 +2373,7 @@ if HAS_TORCH:
         ox = (size - nw) // 2
         oy = (size - nh) // 2
         resized = img.resize((nw, nh), Image.BICUBIC)
-        canvas = Image.new("RGB", (size, size), (128, 128, 128))
+        canvas = Image.new("RGB", (size, size), (114, 114, 114))
         canvas.paste(resized, (ox, oy))
         arr = np.asarray(canvas, dtype=np.uint8).transpose(2, 0, 1).copy()
         return arr, (ox, oy, nw, nh)
@@ -2340,10 +2391,10 @@ if HAS_TORCH:
 
     class V13SampleDataset(torch.utils.data.Dataset):
         """
-        Loads samples from WebDataset `.tar` shards, image folders (`real/` & `ai/`),
-        or deterministic synthetic tensors (smoke/CI fallback).
-        Uses `v13_dataset_aug.py` (`WildCameraPrintAugmenterV4`, `extract_global_and_native_views`,
-        DDA codec-parity) automatically when present!
+        High-throughput O(1) random-access WebDataset `.tar` loader (using pre-indexed byte offsets
+        + per-worker file-handle cache; zero `tarfile.open()` per sample!).
+        Supports merging `shards_train/` + `shards_recon_pairs/` seamlessly and returns `uint8`
+        tensors for 4x lower H2D bandwidth + GPU-batched `WildCameraPrintAugmenterV4`.
         """
 
         def __init__(
@@ -2352,9 +2403,13 @@ if HAS_TORCH:
             split: str,
             *,
             img_size: int = 256,
+            native_size: int | None = None,
+            need_native: bool = True,
             mean: tuple[float, float, float] = IMAGENET_MEAN,
             std: tuple[float, float, float] = IMAGENET_STD,
             augment: bool = True,
+            include_recon_pairs: bool = False,
+            allow_synthetic: bool = False,
             synthetic_count: int = 64,
             teacher_logits_map: dict[str, tuple[float, float, float, float, float]] | None = None,
             seed: int = 20261231,
@@ -2362,59 +2417,79 @@ if HAS_TORCH:
             super().__init__()
             self.split = split
             self.img_size = int(img_size)
-            self.mean = np.array(mean, dtype=np.float32).reshape(3, 1, 1)
-            self.std = np.array(std, dtype=np.float32).reshape(3, 1, 1)
+            self.native_size = int(native_size if native_size is not None else min(self.img_size, 256))
+            self.need_native = bool(need_native)
+            self.mean = mean
+            self.std = std
             self.augment = bool(augment)
             self.teacher_logits_map = teacher_logits_map or {}
-            self.rng = np.random.default_rng(seed)
+            self.seed = int(seed)
             self.mode = "synthetic"
             self.records: list[dict[str, Any]] = []
-            self._v4_aug = None
-            if self.augment and HAS_V13_AUG and hasattr(_v13_aug, "WildCameraPrintAugmenterV4"):
-                self._v4_aug = _v13_aug.WildCameraPrintAugmenterV4(img_size=self.img_size)
+            self._fh_pid: int | None = None
+            self._fh_cache: dict[str, Any] = {}
 
-            root = _sync_gcs_shards_if_needed(shards_dir, Path("/content/v13_ssd"), split) if shards_dir else None
-            if root is not None and root.exists():
-                tars = sorted(root.glob("*.tar"))
-                if tars:
-                    self.mode = "tar"
-                    for tar_p in tars:
-                        with tarfile.open(tar_p, "r") as tf:
-                            by_key: dict[str, dict[str, Any]] = {}
-                            for mem in tf.getmembers():
-                                if not mem.isfile():
-                                    continue
-                                stem, _, ext = mem.name.rpartition(".")
-                                key = stem or mem.name
-                                rec = by_key.setdefault(key, {"tar": str(tar_p), "sample_id": Path(key).name})
-                                if ext.lower() in ("jpg", "jpeg", "png", "webp"):
-                                    rec["img_member"] = mem.name
-                                elif ext.lower() == "json":
-                                    rec["json_member"] = mem.name
-                            for rec in by_key.values():
-                                if "img_member" in rec:
-                                    self.records.append(rec)
-                else:
-                    # Folder fallback: `<root>/real/*` and `<root>/ai/*`
+            roots = _resolve_split_dirs(shards_dir, split, include_recon_pairs=include_recon_pairs)
+            all_tars: list[Path] = []
+            for r in roots:
+                all_tars.extend(sorted(r.glob("*.tar")))
+
+            if all_tars:
+                self.mode = "tar"
+                t0 = time.time()
+                for tar_p in all_tars:
+                    with tarfile.open(tar_p, "r") as tf:
+                        by_key: dict[str, dict[str, Any]] = {}
+                        for mem in tf.getmembers():
+                            if not mem.isfile():
+                                continue
+                            stem, _, ext = mem.name.rpartition(".")
+                            key = stem or mem.name
+                            rec = by_key.setdefault(key, {"tar": str(tar_p), "sample_id": Path(key).name})
+                            ext_l = ext.lower()
+                            if ext_l in ("jpg", "jpeg", "png", "webp"):
+                                rec["img_off"] = int(mem.offset_data)
+                                rec["img_sz"] = int(mem.size)
+                            elif ext_l == "json":
+                                rec["json_off"] = int(mem.offset_data)
+                                rec["json_sz"] = int(mem.size)
+                        for rec in by_key.values():
+                            if "img_off" in rec:
+                                self.records.append(rec)
+                print(
+                    f"[data] Indexed {len(self.records)} samples from {len(all_tars)} tar(s) "
+                    f"({[r.name for r in roots]}) in {time.time() - t0:.2f}s",
+                    flush=True,
+                )
+            elif roots:
+                for root in roots:
                     for label, cls_name in ((0, "real"), (1, "ai")):
                         d = root / cls_name
                         if not d.exists():
                             continue
                         for p in sorted(d.rglob("*")):
                             if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+                                is_pr = "print" in p.parent.name.lower()
                                 self.records.append(
                                     {
                                         "sample_id": p.stem,
                                         "path": str(p),
                                         "label": label,
                                         "subgroup": p.parent.name,
-                                        "is_real_print": "print" in p.parent.name.lower(),
+                                        "is_print": is_pr,
+                                        "is_real_print": is_pr and (label == 0),
                                     }
                                 )
-                    if self.records:
-                        self.mode = "folder"
+                if self.records:
+                    self.mode = "folder"
 
             if not self.records:
+                if shards_dir and not allow_synthetic:
+                    raise FileNotFoundError(
+                        f"No shards or images found for split='{split}' under '{shards_dir}' "
+                        f"(checked aliases={SPLIT_DIR_ALIASES.get(split, (split,))}). "
+                        "Pass --allow-synthetic only for synthetic CI smoke runs."
+                    )
                 self.mode = "synthetic"
                 for i in range(synthetic_count):
                     lbl = i % 2
@@ -2423,28 +2498,49 @@ if HAS_TORCH:
                         {
                             "sample_id": f"{split}_{i:05d}",
                             "label": lbl,
-                            "subgroup": "print" if is_pr else ("web" if i % 3 == 0 else "camera"),
-                            "is_real_print": is_pr,
+                            "subgroup": "real_photographed_prints" if is_pr else ("web_jpeg" if i % 3 == 0 else "clean_dslr_png"),
+                            "is_print": is_pr,
+                            "is_real_print": is_pr and (lbl == 0),
                         }
                     )
 
         def __len__(self) -> int:
             return len(self.records)
 
-        def _load_pil_and_meta(self, rec: dict[str, Any]) -> tuple[Any, int, str, bool]:
+        def _get_tar_fh(self, tar_path: str) -> Any:
+            pid = os.getpid()
+            if self._fh_pid != pid:
+                self._fh_cache = {}
+                self._fh_pid = pid
+            fh = self._fh_cache.get(tar_path)
+            if fh is None:
+                if len(self._fh_cache) >= 64:
+                    _, old_fh = self._fh_cache.popitem()
+                    try:
+                        old_fh.close()
+                    except Exception:
+                        pass
+                fh = open(tar_path, "rb")
+                self._fh_cache[tar_path] = fh
+            return fh
+
+        def _load_pil_and_meta(self, rec: dict[str, Any]) -> tuple[Any, int, str, bool, bool]:
             if self.mode == "tar":
-                with tarfile.open(rec["tar"], "r") as tf:
-                    img_b = tf.extractfile(rec["img_member"]).read()  # type: ignore[union-attr]
-                    meta: dict[str, Any] = {}
-                    if "json_member" in rec:
-                        meta = json.loads(tf.extractfile(rec["json_member"]).read().decode("utf-8"))  # type: ignore[union-attr]
+                fh = self._get_tar_fh(rec["tar"])
+                fh.seek(rec["img_off"])
+                img_b = fh.read(rec["img_sz"])
+                meta: dict[str, Any] = {}
+                if "json_off" in rec:
+                    fh.seek(rec["json_off"])
+                    meta = json.loads(fh.read(rec["json_sz"]).decode("utf-8"))
                 img = Image.open(io.BytesIO(img_b)).convert("RGB")
                 lbl = int(meta.get("label", meta.get("y", 0)))
                 sg = str(meta.get("subgroup", meta.get("source", "unknown")))
                 is_rp = bool(meta.get("is_real_print", meta.get("source_type") == "real_print"))
-                return img, lbl, sg, is_rp
+                is_pr = bool(meta.get("is_print", is_rp)) or is_rp
+                return img, lbl, sg, is_pr, is_rp
             img = Image.open(rec["path"]).convert("RGB")
-            return img, int(rec["label"]), str(rec["subgroup"]), bool(rec["is_real_print"])
+            return img, int(rec["label"]), str(rec["subgroup"]), bool(rec["is_print"]), bool(rec["is_real_print"])
 
         def __getitem__(self, idx: int) -> dict[str, Any]:
             rec = self.records[idx]
@@ -2454,27 +2550,42 @@ if HAS_TORCH:
                 lbl = int(rec["label"])
                 base = g.normal(0.55 if lbl == 1 else 0.45, 0.18, (3, self.img_size, self.img_size)).astype(np.float32)
                 g_u8 = np.clip(base * 255.0, 0, 255).astype(np.uint8)
-                n_u8 = g_u8.copy()
+                n_u8 = (
+                    np.zeros((3, self.native_size, self.native_size), dtype=np.uint8)
+                    if not self.need_native
+                    else g_u8[:, : self.native_size, : self.native_size].copy()
+                )
                 orig_min = self.img_size * 2
                 vrect = (0, 0, self.img_size, self.img_size)
                 sg = str(rec["subgroup"])
+                is_pr = bool(rec["is_print"])
                 is_rp = bool(rec["is_real_print"])
             else:
-                img, lbl, sg, is_rp = self._load_pil_and_meta(rec)
-                if self._v4_aug is not None:
-                    img = self._v4_aug(img, is_print=is_rp)
-                if HAS_V13_AUG and hasattr(_v13_aug, "extract_global_and_native_views"):
-                    g_u8, n_u8, vrect, orig_min = _v13_aug.extract_global_and_native_views(img, self.img_size)
+                img, lbl, sg, is_pr, is_rp = self._load_pil_and_meta(rec)
+                if self.augment and random.random() < 0.5:
+                    img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT if hasattr(Image, "Transpose") else Image.FLIP_LEFT_RIGHT)
+                if self.need_native:
+                    if HAS_V13_AUG and hasattr(_v13_aug, "extract_global_and_native_views"):
+                        dv = _v13_aug.extract_global_and_native_views(
+                            img,
+                            self.img_size,
+                            native_crop_size=self.native_size,
+                            is_print=is_pr,
+                            crop_strategy=("random" if self.augment else "high_detail"),
+                        )
+                        g_u8, n_u8, vrect, orig_min = dv
+                    else:
+                        g_u8, vrect = _pil_letterbox_with_rect(img, self.img_size)
+                        n_u8, orig_min = _extract_native_patch_np(img, self.native_size, np.random.default_rng())
                 else:
+                    orig_min = min(img.size[0], img.size[1])
                     g_u8, vrect = _pil_letterbox_with_rect(img, self.img_size)
-                    n_u8, orig_min = _extract_native_patch_np(img, self.img_size, self.rng)
+                    n_u8 = np.zeros((1,), dtype=np.uint8)
 
-            g_norm = ((g_u8.astype(np.float32) / 255.0) - self.mean) / self.std
-            n_norm = ((n_u8.astype(np.float32) / 255.0) - self.mean) / self.std
             ox, oy, nw, nh = vrect
-            vmask = np.zeros((1, self.img_size, self.img_size), dtype=np.float32)
-            vmask[:, oy : oy + nh, ox : ox + nw] = 1.0
-            ratio = float(orig_min) / float(self.img_size) if orig_min > self.img_size else 1.0
+            vmask = np.zeros((1, self.img_size, self.img_size), dtype=np.uint8)
+            vmask[:, oy : oy + nh, ox : ox + nw] = 1
+            ratio = float(orig_min) / float(self.native_size) if orig_min > self.native_size else 1.0
             s0 = float(np.clip(math.log(ratio) / math.log(2.0) / 3.0, 0.0, 1.0))
 
             t_vals = self.teacher_logits_map.get(sid)
@@ -2482,16 +2593,179 @@ if HAS_TORCH:
             t_arr = np.array(t_vals if t_vals is not None else (0.0, 0.0, 0.0, 0.0, 0.0), dtype=np.float32)
             return {
                 "sample_id": sid,
-                "global_rgb": torch.from_numpy(g_norm),
-                "native_rgb": torch.from_numpy(n_norm),
+                "global_u8": torch.from_numpy(np.ascontiguousarray(g_u8)),
+                "native_u8": torch.from_numpy(np.ascontiguousarray(n_u8)),
                 "valid_mask": torch.from_numpy(vmask),
                 "scale_meta": torch.tensor([s0, 1.0], dtype=torch.float32),
                 "label": torch.tensor(float(lbl), dtype=torch.float32),
                 "subgroup": sg,
+                "is_print": torch.tensor(is_pr, dtype=torch.bool),
                 "is_real_print": torch.tensor(is_rp, dtype=torch.bool),
                 "has_kd": torch.tensor(has_kd, dtype=torch.bool),
                 "t_logits": torch.from_numpy(t_arr),  # [siglip, dino, cnxt, ens, agree_margin]
             }
+
+    def _prepare_batch_tensors(
+        batch: dict[str, Any],
+        device: torch.device,
+        mean_t: torch.Tensor,
+        std_t: torch.Tensor,
+        *,
+        need_native: bool,
+        gpu_aug: Any | None = None,
+        gpu_aug_nat: Any | None = None,
+        print_prob: float = 0.28,
+        social_prob: float = 0.34,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Moves uint8 batch to GPU, optionally applies GPU-batched WildCameraPrintAugmenterV4, and normalizes."""
+        g01 = batch["global_u8"].to(device, non_blocking=True).float().mul_(1.0 / 255.0)
+        is_pr = batch["is_print"].to(device, non_blocking=True)
+        bsz = g01.shape[0]
+        is_synth_print = torch.zeros((bsz,), device=device, dtype=torch.bool)
+        mode_t = torch.zeros((bsz,), device=device, dtype=torch.int64)
+
+        if gpu_aug is not None:
+            u = torch.rand((bsz,), device=device)
+            mode_t = torch.where(
+                (u < print_prob) & (~is_pr),
+                torch.full((bsz,), 2, device=device, dtype=torch.int64),
+                torch.where(
+                    u < (print_prob + social_prob),
+                    torch.ones((bsz,), device=device, dtype=torch.int64),
+                    torch.zeros((bsz,), device=device, dtype=torch.int64),
+                ),
+            )
+            is_synth_print = mode_t == 2
+            with torch.no_grad():
+                g01 = gpu_aug(g01, mode=mode_t, is_already_print=is_pr, normalize=False)
+
+        g_rgb = (g01 - mean_t) / std_t
+
+        n_rgb: torch.Tensor | None = None
+        if need_native:
+            n01 = batch["native_u8"].to(device, non_blocking=True).float().mul_(1.0 / 255.0)
+            if gpu_aug_nat is not None:
+                # Apply social re-compression (mode=1) to native patch when global got mode=1
+                nat_mode = torch.where(mode_t == 1, torch.ones_like(mode_t), torch.zeros_like(mode_t))
+                with torch.no_grad():
+                    n01 = gpu_aug_nat(n01, mode=nat_mode, is_already_print=torch.ones_like(is_pr), normalize=False)
+            n_rgb = (n01 - mean_t) / std_t
+
+        vmask = batch["valid_mask"].to(device, non_blocking=True).float()
+        smeta = batch["scale_meta"].to(device, non_blocking=True)
+        return g_rgb, n_rgb, vmask, smeta, (is_pr | is_synth_print)
+
+    def _resolve_amp_dtype(amp_str: str, device: torch.device) -> torch.dtype | None:
+        if device.type != "cuda":
+            return None
+        s = amp_str.lower().strip()
+        if s == "fp32" or s == "none":
+            return None
+        if s == "bf16":
+            return torch.bfloat16
+        if s == "fp16":
+            return torch.float16
+        return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+    def _clone_vit_resized(src: SlopViTV13, target_img_size: int, quant_mode: str) -> SlopViTV13:
+        """Clones a trained SlopViTV13 to a new `target_img_size` with bicubic 2D `pos_embed` interpolation."""
+        dst = SlopViTV13(
+            src.backbone_name,
+            img_size=int(target_img_size),
+            pretrained=False,
+            mean_pool_only=src.mean_pool_only,
+            concat_cls_patch=src.concat_cls_patch,
+            has_dense=src.has_dense,
+            dual=src.dual,
+            quant_mode=quant_mode,
+            mean=src.mean,
+            std=src.std,
+            drop_path_rate=0.0,
+        )
+        sd = {k: v.detach().cpu().clone() for k, v in src.state_dict().items() if k != "backbone.pos_embed"}
+        missing, unexpected = dst.load_state_dict(sd, strict=False)
+        if unexpected or (missing and missing != ["backbone.pos_embed"]):
+            raise RuntimeError(f"Unexpected state_dict diff during ViT resize: missing={missing} unexpected={unexpected}")
+
+        with torch.no_grad():
+            pos = src.backbone.pos_embed.detach().cpu().float()  # [1, prefix + gh*gw, D]
+            prefix = int(pos.shape[1] - src.num_patches)
+            pos_prefix = pos[:, :prefix, :]
+            pos_grid = pos[:, prefix:, :].reshape(1, src.grid_size, src.grid_size, src.embed_dim).permute(0, 3, 1, 2)
+            pos_resized = F.interpolate(
+                pos_grid, size=(dst.grid_size, dst.grid_size), mode="bicubic", align_corners=False
+            ).permute(0, 2, 3, 1).reshape(1, dst.num_patches, dst.embed_dim)
+            new_pos = torch.cat([pos_prefix, pos_resized], dim=1) if prefix > 0 else pos_resized
+            dst.backbone.pos_embed.copy_(new_pos.to(dst.backbone.pos_embed.dtype))
+        return dst
+
+    def _compute_val_select_metrics_np(
+        logits: np.ndarray,
+        y: np.ndarray,
+        subgroups: np.ndarray,
+        is_print: np.ndarray,
+        is_real_print: np.ndarray,
+        *,
+        calib_digital: dict[str, Any] | None = None,
+        fpr_threshold: float = 0.78,
+    ) -> dict[str, Any]:
+        """Computes exact val_select_v13 Digital AUC, subgroup FPR@0.78 (raw & calibrated), and Print AUC."""
+        y_i = np.asarray(y, dtype=np.int64)
+        lg = np.asarray(logits, dtype=np.float64)
+        sg = np.asarray(subgroups)
+        pr_m = np.asarray(is_print, dtype=bool)
+        rp_m = np.asarray(is_real_print, dtype=bool)
+        dig_m = ~pr_m
+
+        raw_scores = sigmoid_np(lg)
+        cal_scores = (
+            sigmoid_np(float(calib_digital["slope"]) * lg + float(calib_digital["intercept"]))
+            if calib_digital is not None
+            else raw_scores
+        )
+
+        def _sg_fprs(scores_arr: np.ndarray, thr: float) -> dict[str, float]:
+            out: dict[str, float] = {}
+            for name in sorted(set(str(v) for v in sg)):
+                m = (sg == name) & (y_i == 0)
+                if np.any(m):
+                    out[name] = round(float(np.mean(scores_arr[m] >= thr)), 5)
+            return out
+
+        raw_fpr = _sg_fprs(raw_scores, fpr_threshold)
+        cal_fpr = _sg_fprs(cal_scores, fpr_threshold)
+
+        print_n_pos = int(np.sum(pr_m & (y_i == 1)))
+        print_n_neg = int(np.sum(pr_m & (y_i == 0)))
+        print_auc = compute_roc_auc_np(y_i[pr_m], lg[pr_m]) if (print_n_pos > 0 and print_n_neg > 0) else None
+        # Also compute real_photographed_prints (y==0) vs all AI (y==1) AUC for stable print specificity signal
+        rp_vs_ai_m = rp_m | (y_i == 1)
+        rp_vs_ai_auc = compute_roc_auc_np(y_i[rp_vs_ai_m], lg[rp_vs_ai_m]) if (np.any(rp_m) and np.any(y_i == 1)) else None
+
+        return {
+            "n_total": int(len(y_i)),
+            "overall_auc": round(float(compute_roc_auc_np(y_i, lg)), 5),
+            "overall_tpr_at_5_fpr": round(float(compute_tpr_at_fpr_np(y_i, lg, 0.05)), 5),
+            "digital_n": int(np.sum(dig_m)),
+            "digital_auc": round(float(compute_roc_auc_np(y_i[dig_m], lg[dig_m])), 5) if np.any(dig_m) else None,
+            "digital_tpr_at_5_fpr": round(float(compute_tpr_at_fpr_np(y_i[dig_m], lg[dig_m], 0.05)), 5) if np.any(dig_m) else None,
+            "art_illustration_ui_fpr_at_078_raw": raw_fpr.get("art_illustration_ui"),
+            "clean_dslr_png_fpr_at_078_raw": raw_fpr.get("clean_dslr_png"),
+            "signage_posters_fpr_at_078_raw": raw_fpr.get("signage_posters"),
+            "web_jpeg_fpr_at_078_raw": raw_fpr.get("web_jpeg"),
+            "real_photographed_prints_fpr_at_078_raw": raw_fpr.get("real_photographed_prints"),
+            "art_illustration_ui_fpr_at_078_cal": cal_fpr.get("art_illustration_ui"),
+            "clean_dslr_png_fpr_at_078_cal": cal_fpr.get("clean_dslr_png"),
+            "signage_posters_fpr_at_078_cal": cal_fpr.get("signage_posters"),
+            "web_jpeg_fpr_at_078_cal": cal_fpr.get("web_jpeg"),
+            "real_photographed_prints_fpr_at_078_cal": cal_fpr.get("real_photographed_prints"),
+            "per_subgroup_fpr_at_078_raw": raw_fpr,
+            "per_subgroup_fpr_at_078_cal": cal_fpr,
+            "real_photographed_print_auc": None if print_auc is None else round(float(print_auc), 5),
+            "real_photographed_print_n_pos": print_n_pos,
+            "real_photographed_print_n_neg": print_n_neg,
+            "real_print_vs_all_ai_auc": None if rp_vs_ai_auc is None else round(float(rp_vs_ai_auc), 5),
+        }
 
     def _load_teacher_logits_parquet(path: str | None) -> dict[str, tuple[float, float, float, float, float]]:
         if not path:
@@ -2554,60 +2828,75 @@ if HAS_TORCH:
         loader: torch.utils.data.DataLoader,
         device: torch.device,
         *,
+        amp_dtype: torch.dtype | None = None,
         collect_feats: bool = False,
+        max_batches: int | None = None,
     ) -> dict[str, Any]:
         model.eval()
+        need_native = bool(getattr(model, "dual", False))
+        mean_t = torch.tensor(model.mean, device=device, dtype=torch.float32).view(1, 3, 1, 1)
+        std_t = torch.tensor(model.std, device=device, dtype=torch.float32).view(1, 3, 1, 1)
+        use_amp = device.type == "cuda" and amp_dtype is not None
+
         logits_all: list[np.ndarray] = []
         y_all: list[np.ndarray] = []
         sg_all: list[str] = []
+        pr_all: list[np.ndarray] = []
         rp_all: list[np.ndarray] = []
+        sid_all: list[str] = []
         dense_all: list[np.ndarray] = []
         feats_all: list[np.ndarray] = []
         with torch.no_grad():
-            for batch in loader:
-                g_rgb = batch["global_rgb"].to(device)
-                n_rgb = batch["native_rgb"].to(device)
-                vmask = batch["valid_mask"].to(device)
-                smeta = batch["scale_meta"].to(device)
-                is_rp = batch["is_real_print"].to(device)
-                active_nat = ~is_rp
-                if collect_feats and isinstance(model, SlopViTV13):
-                    toks = model._forward_tokens(g_rgb)
-                    n_cls = 0 if model.mean_pool_only else 1
-                    n_reg = int(model.backbone.reg_token.shape[1]) if model.has_registers else 0
-                    pg = toks[:, n_cls + n_reg : n_cls + n_reg + model.num_patches, :]
-                    p_mean = pg.mean(dim=1)
-                    feat = torch.cat([toks[:, 0, :], p_mean], dim=-1) if model.concat_cls_patch else (p_mean if model.mean_pool_only else toks[:, 0, :])
-                    feats_all.append(feat.cpu().numpy())
-                elif collect_feats and isinstance(model, SlopConvNeXtV13):
-                    x = compute_forensic8_torch(g_rgb, mean=model.mean, std=model.std)
-                    x = model.backbone.stem(x)
-                    for s in range(4):
-                        stage = model.backbone.stages[s]
-                        x = stage.downsample(x)
-                        for b_idx, blk in enumerate(stage.blocks):
-                            x = model._run_block(x, blk, s, b_idx)
-                    feats_all.append(model.final_norm(model._masked_gap(x, vmask)).cpu().numpy())
-
-                lg, d_lg = model(
-                    g_rgb,
-                    native_rgb_nchw=n_rgb,
-                    scale_meta=smeta,
-                    valid_mask=vmask,
-                    active_native_mask=active_nat,
+            for b_idx, batch in enumerate(loader):
+                if max_batches is not None and b_idx >= max_batches:
+                    break
+                g_rgb, n_rgb, vmask, smeta, is_pr = _prepare_batch_tensors(
+                    batch, device, mean_t, std_t, need_native=need_native
                 )
+                active_nat = ~is_pr
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    if collect_feats and isinstance(model, SlopViTV13):
+                        toks = model._forward_tokens(g_rgb)
+                        n_cls = 0 if model.mean_pool_only else 1
+                        n_reg = int(model.backbone.reg_token.shape[1]) if model.has_registers else 0
+                        pg = toks[:, n_cls + n_reg : n_cls + n_reg + model.num_patches, :]
+                        p_mean = pg.mean(dim=1)
+                        feat = torch.cat([toks[:, 0, :], p_mean], dim=-1) if model.concat_cls_patch else (p_mean if model.mean_pool_only else toks[:, 0, :])
+                        feats_all.append(feat.float().cpu().numpy())
+                    elif collect_feats and isinstance(model, SlopConvNeXtV13):
+                        with torch.amp.autocast("cuda", enabled=False):
+                            x = compute_forensic8_torch(g_rgb.float(), mean=model.mean, std=model.std)
+                        x = model.backbone.stem(x.to(g_rgb.dtype))
+                        for s in range(4):
+                            stage = model.backbone.stages[s]
+                            x = stage.downsample(x)
+                            for b_i, blk in enumerate(stage.blocks):
+                                x = model._run_block(x, blk, s, b_i)
+                        feats_all.append(model.final_norm(model._masked_gap(x, vmask)).float().cpu().numpy())
+
+                    lg, d_lg = model(
+                        g_rgb,
+                        native_rgb_nchw=n_rgb,
+                        scale_meta=smeta,
+                        valid_mask=vmask,
+                        active_native_mask=active_nat,
+                    )
                 logits_all.append(lg.float().cpu().numpy())
                 y_all.append(batch["label"].numpy())
                 sg_all.extend(batch["subgroup"])
+                pr_all.append(batch["is_print"].numpy())
                 rp_all.append(batch["is_real_print"].numpy())
+                sid_all.extend(batch["sample_id"])
                 if d_lg is not None:
                     dense_all.append(d_lg.float().cpu().numpy().max(axis=(1, 2)))
         logits_np = np.concatenate(logits_all, axis=0)
         y_np = np.concatenate(y_all, axis=0)
         return {
+            "sample_ids": sid_all,
             "logits": logits_np,
             "y": y_np,
             "subgroups": np.array(sg_all),
+            "is_print": np.concatenate(pr_all, axis=0),
             "is_real_print": np.concatenate(rp_all, axis=0),
             "dense_max_logits": np.concatenate(dense_all, axis=0) if dense_all else None,
             "feats": np.concatenate(feats_all, axis=0) if feats_all else None,
@@ -2636,24 +2925,52 @@ if HAS_TORCH:
         zero = student_logits.new_zeros(())
         if mask.sum().item() < 0.5:
             return zero, zero, frac
-        ps = student_logits / temperature
-        pt = torch.sigmoid(t_ens / temperature).detach()
+        ps = student_logits.float() / temperature
+        pt = torch.sigmoid(t_ens.float() / temperature).detach()
         kd_per = F.binary_cross_entropy_with_logits(ps, pt, reduction="none") * (temperature * temperature)
         kd_loss = (kd_per * mask).sum() / mask.sum()
 
         pair_m = mask.unsqueeze(1) * mask.unsqueeze(0)
         if pair_m.sum().item() < 1.0:
             return kd_loss, zero, frac
-        ds = student_logits.unsqueeze(1) - student_logits.unsqueeze(0)
-        dt = (t_ens.unsqueeze(1) - t_ens.unsqueeze(0)).detach()
+        ds = student_logits.float().unsqueeze(1) - student_logits.float().unsqueeze(0)
+        dt = (t_ens.float().unsqueeze(1) - t_ens.float().unsqueeze(0)).detach()
         rkd_loss = (((ds - dt) ** 2) * pair_m).sum() / pair_m.sum()
         return kd_loss, rkd_loss, frac
+
+    def _make_loader(
+        ds: torch.utils.data.Dataset,
+        batch_size: int,
+        *,
+        shuffle: bool,
+        num_workers: int,
+        drop_last: bool = False,
+    ) -> torch.utils.data.DataLoader:
+        kw: dict[str, Any] = {
+            "batch_size": batch_size,
+            "shuffle": shuffle,
+            "num_workers": num_workers,
+            "pin_memory": torch.cuda.is_available(),
+            "drop_last": drop_last,
+        }
+        if num_workers > 0:
+            kw["persistent_workers"] = True
+            kw["prefetch_factor"] = 2
+        return torch.utils.data.DataLoader(ds, **kw)
 
     def run_training_stage(args: argparse.Namespace) -> None:
         random.seed(args.seed)
         np.random.seed(args.seed)
         torch.manual_seed(args.seed)
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = True
+        amp_dtype = _resolve_amp_dtype(args.amp_dtype, device)
+        use_amp = device.type == "cuda" and amp_dtype is not None
+        scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
+
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2662,9 +2979,13 @@ if HAS_TORCH:
                 raise ValueError(f"Unknown teacher '{args.model}'. Choices: {sorted(TEACHER_SPECS)}")
             spec = TEACHER_SPECS[args.model]
             quant_mode = args.quant_mode or "q4_g64"
-            img_size = int(spec["deep_print_size"] if args.export_deep_print and "deep_print_size" in spec else spec["input_size"])
-            role = "visual.deep_print" if args.export_deep_print else "visual.teacher"
-            model_id = f"slop-v13-{args.model}" + ("-deep-print" if args.export_deep_print else "")
+            # Always train teacher at full native resolution (e.g. 384 for siglip2_b16_384);
+            # --export-deep-print additionally adapts & exports the 256x256 Q4_G64 specialist!
+            img_size = int(spec["input_size"])
+            role = "visual.teacher"
+            model_id = f"slop-v13-{args.model}"
+            need_native = bool(spec.get("use_native", False))
+            qat_start = int(args.qat_start_epoch) if args.qat_start_epoch is not None else (args.epochs + 1)
         else:
             key = STUDENT_ALIASES.get(args.model.lower(), args.model)
             if key not in STUDENT_SPECS:
@@ -2674,38 +2995,104 @@ if HAS_TORCH:
             img_size = int(spec["input_size"])
             role = "visual.primary"
             model_id = f"slop-v13-{key}"
+            need_native = bool(spec.get("dual", False))
+            qat_start = max(1, int(args.qat_start_epoch if args.qat_start_epoch is not None else 9))
 
-        print(f"[v13] stage={args.stage} model={args.model} img={img_size} quant={quant_mode} device={device}")
+        grad_accum = max(1, int(args.grad_accum))
+        print(
+            f"[v13] stage={args.stage} model={args.model} img={img_size} need_native={need_native} "
+            f"quant={quant_mode} amp={amp_dtype} bs={args.batch_size}x{grad_accum} "
+            f"grad_ckpt={args.grad_checkpointing} recon_pairs={args.include_recon_pairs} "
+            f"qat_start={qat_start} device={device}",
+            flush=True,
+        )
         teacher_map = _load_teacher_logits_parquet(args.teacher_logits) if args.stage == "student" else {}
 
         train_ds = V13SampleDataset(
-            args.shards_dir, "train_v13", img_size=img_size, mean=spec["mean"], std=spec["std"],
-            augment=True, teacher_logits_map=teacher_map, seed=args.seed,
+            args.shards_dir,
+            "train_v13",
+            img_size=img_size,
+            need_native=need_native,
+            mean=spec["mean"],
+            std=spec["std"],
+            augment=True,
+            include_recon_pairs=args.include_recon_pairs,
+            allow_synthetic=args.allow_synthetic,
+            teacher_logits_map=teacher_map,
+            seed=args.seed,
         )
         sel_ds = V13SampleDataset(
-            args.shards_dir, "val_select_v13", img_size=img_size, mean=spec["mean"], std=spec["std"],
-            augment=False, seed=args.seed + 1,
+            args.shards_dir,
+            "val_select_v13",
+            img_size=img_size,
+            need_native=need_native,
+            mean=spec["mean"],
+            std=spec["std"],
+            augment=False,
+            allow_synthetic=args.allow_synthetic,
+            seed=args.seed + 1,
         )
         cal_ds = V13SampleDataset(
-            args.shards_dir, "cal_locked_v13", img_size=img_size, mean=spec["mean"], std=spec["std"],
-            augment=False, seed=args.seed + 2,
+            args.shards_dir,
+            "cal_locked_v13",
+            img_size=img_size,
+            need_native=need_native,
+            mean=spec["mean"],
+            std=spec["std"],
+            augment=False,
+            allow_synthetic=args.allow_synthetic,
+            seed=args.seed + 2,
         )
-        train_loader = torch.utils.data.DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers)
-        sel_loader = torch.utils.data.DataLoader(sel_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
-        cal_loader = torch.utils.data.DataLoader(cal_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+        train_loader = _make_loader(train_ds, args.batch_size, shuffle=True, num_workers=args.num_workers, drop_last=(len(train_ds) >= args.batch_size))
+        sel_loader = _make_loader(sel_ds, max(args.batch_size, 32), shuffle=False, num_workers=args.num_workers)
+        cal_loader = _make_loader(cal_ds, max(args.batch_size, 32), shuffle=False, num_workers=args.num_workers)
 
         raw_model = _build_model_from_spec(spec, img_size=img_size, quant_mode=quant_mode, pretrained=not args.no_pretrained).to(device)
+        if args.grad_checkpointing:
+            raw_model.set_grad_checkpointing(True)
         ema_model = copy.deepcopy(raw_model).to(device)
+        if args.grad_checkpointing:
+            ema_model.set_grad_checkpointing(False)
         for p in ema_model.parameters():
             p.requires_grad_(False)
 
-        opt = torch.optim.AdamW(raw_model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs))
+        gpu_aug = None
+        gpu_aug_nat = None
+        if HAS_V13_AUG and hasattr(_v13_aug, "WildCameraPrintAugmenterV4"):
+            gpu_aug = _v13_aug.WildCameraPrintAugmenterV4(
+                work_size=img_size, target_size=img_size, normalize_output=False
+            ).to(device)
+            if need_native:
+                nat_sz = min(img_size, 256)
+                gpu_aug_nat = _v13_aug.WildCameraPrintAugmenterV4(
+                    work_size=nat_sz, target_size=nat_sz, normalize_output=False
+                ).to(device)
 
-        qat_start = max(1, int(args.qat_start_epoch))
+        mean_t = torch.tensor(spec["mean"], device=device, dtype=torch.float32).view(1, 3, 1, 1)
+        std_t = torch.tensor(spec["std"], device=device, dtype=torch.float32).view(1, 3, 1, 1)
+
+        opt = torch.optim.AdamW(raw_model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        steps_per_epoch = max(1, math.ceil(len(train_loader) / grad_accum))
+        if args.max_steps is not None and args.max_steps > 0:
+            total_opt_steps = int(args.max_steps)
+        else:
+            total_opt_steps = max(1, steps_per_epoch * args.epochs)
+        warmup_steps = max(1, int(round(total_opt_steps * float(args.warmup_ratio))))
+
+        def _lr_lambda(step: int) -> float:
+            if step < warmup_steps:
+                return float(step + 1) / float(max(1, warmup_steps))
+            prog = float(step - warmup_steps) / float(max(1, total_opt_steps - warmup_steps))
+            prog = min(1.0, max(0.0, prog))
+            return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
+
         top3_post_qat: list[tuple[float, dict[str, torch.Tensor]]] = []
         best_pre_qat_state: dict[str, torch.Tensor] | None = None
         best_pre_qat_score = -1.0
+        global_opt_step = 0
+        ckpt_last_path = out_dir / f"{model_id}.last.pt"
 
         for epoch in range(1, args.epochs + 1):
             in_qat = epoch >= qat_start
@@ -2715,60 +3102,130 @@ if HAS_TORCH:
             raw_model.train()
             ep_loss = 0.0
             ep_kd_frac = 0.0
-            steps = 0
+            ep_imgs = 0
+            micro_steps = 0
+            t_ep = time.time()
+            opt.zero_grad(set_to_none=True)
+
             for batch in train_loader:
-                g_rgb = batch["global_rgb"].to(device)
-                n_rgb = batch["native_rgb"].to(device)
-                vmask = batch["valid_mask"].to(device)
-                smeta = batch["scale_meta"].to(device)
-                y = batch["label"].to(device)
-                is_rp = batch["is_real_print"].to(device)
-                has_kd = batch["has_kd"].to(device)
-                t_logits = batch["t_logits"].to(device)
+                g_rgb, n_rgb, vmask, smeta, is_pr_eff = _prepare_batch_tensors(
+                    batch,
+                    device,
+                    mean_t,
+                    std_t,
+                    need_native=need_native,
+                    gpu_aug=gpu_aug,
+                    gpu_aug_nat=gpu_aug_nat,
+                )
+                y = batch["label"].to(device, non_blocking=True)
+                has_kd = batch["has_kd"].to(device, non_blocking=True)
+                t_logits = batch["t_logits"].to(device, non_blocking=True)
 
                 # Modality dropout: p_drop_native=0.35, p_drop_global=0.10, forced alpha=0 on print!
                 bsz = y.shape[0]
                 drop_nat = torch.rand((bsz,), device=device) < args.p_drop_native
-                active_nat = (~is_rp) & (~drop_nat)
+                active_nat = (~is_pr_eff) & (~drop_nat)
                 drop_glob = (torch.rand((bsz,), device=device) < args.p_drop_global) & active_nat
 
-                opt.zero_grad()
-                f_lg, g_lg, d_lg = raw_model.forward_all(
-                    g_rgb,
-                    native_rgb_nchw=n_rgb,
-                    scale_meta=smeta,
-                    valid_mask=vmask,
-                    active_native_mask=active_nat,
-                    drop_global_mask=drop_glob,
-                )
-                bce_main = F.binary_cross_entropy_with_logits(f_lg, y)
-                bce_glob = F.binary_cross_entropy_with_logits(g_lg, y)
-                loss = bce_main + 0.35 * bce_glob
-                if d_lg is not None:
-                    dy = y.view(bsz, 1, 1).expand_as(d_lg)
-                    loss = loss + 0.15 * F.binary_cross_entropy_with_logits(d_lg, dy)
-                if args.stage == "student" and teacher_map:
-                    kd_l, rkd_l, kd_frac = _compute_kd_loss_torch(f_lg, y, has_kd, t_logits)
-                    loss = loss + args.kd_weight * kd_l + args.rkd_weight * rkd_l
-                    ep_kd_frac += kd_frac
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    f_lg, g_lg, d_lg = raw_model.forward_all(
+                        g_rgb,
+                        native_rgb_nchw=n_rgb,
+                        scale_meta=smeta,
+                        valid_mask=vmask,
+                        active_native_mask=active_nat,
+                        drop_global_mask=drop_glob,
+                    )
+                    bce_main = F.binary_cross_entropy_with_logits(f_lg.float(), y)
+                    bce_glob = F.binary_cross_entropy_with_logits(g_lg.float(), y)
+                    loss = bce_main + 0.35 * bce_glob
+                    if d_lg is not None:
+                        dy = y.view(bsz, 1, 1).expand_as(d_lg)
+                        loss = loss + 0.15 * F.binary_cross_entropy_with_logits(d_lg.float(), dy)
+                    if args.stage == "student" and teacher_map:
+                        kd_l, rkd_l, kd_frac = _compute_kd_loss_torch(f_lg, y, has_kd, t_logits)
+                        loss = loss + args.kd_weight * kd_l + args.rkd_weight * rkd_l
+                        ep_kd_frac += kd_frac
 
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 2.0)
-                opt.step()
-                # EMA update
+                loss_scaled = loss / float(grad_accum)
+                if scaler.is_enabled():
+                    scaler.scale(loss_scaled).backward()
+                else:
+                    loss_scaled.backward()
+
+                ep_loss += float(loss.item())
+                ep_imgs += bsz
+                micro_steps += 1
+
+                if micro_steps % grad_accum == 0:
+                    if scaler.is_enabled():
+                        scaler.unscale_(opt)
+                        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 2.0)
+                        scaler.step(opt)
+                        scaler.update()
+                    else:
+                        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 2.0)
+                        opt.step()
+                    opt.zero_grad(set_to_none=True)
+                    sched.step()
+                    global_opt_step += 1
+
+                    # EMA update (ramp decay cleanly on early steps so EMA tracks fast!)
+                    eff_decay = min(args.ema_decay, (1.0 + global_opt_step) / (10.0 + global_opt_step))
+                    with torch.no_grad():
+                        for p_e, p_r in zip(ema_model.parameters(), raw_model.parameters()):
+                            p_e.mul_(eff_decay).add_(p_r, alpha=1.0 - eff_decay)
+
+                    if global_opt_step % 100 == 0 or (args.max_steps and global_opt_step % 10 == 0):
+                        dt = max(1e-3, time.time() - t_ep)
+                        vram_gb = (torch.cuda.max_memory_allocated() / 1e9) if device.type == "cuda" else 0.0
+                        cur_lr = opt.param_groups[0]["lr"]
+                        print(
+                            f"  [ep {epoch:02d} step {global_opt_step:05d}/{total_opt_steps}] "
+                            f"loss={ep_loss/micro_steps:.4f} lr={cur_lr:.2e} "
+                            f"ips={ep_imgs/dt:.1f} img/s vram={vram_gb:.2f}GB",
+                            flush=True,
+                        )
+
+                    if args.max_steps is not None and global_opt_step >= args.max_steps:
+                        break
+
+            # Flush leftover gradient accumulation micro-batches at epoch end
+            if (micro_steps % grad_accum != 0) and not (args.max_steps is not None and global_opt_step >= args.max_steps):
+                if scaler.is_enabled():
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 2.0)
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 2.0)
+                    opt.step()
+                opt.zero_grad(set_to_none=True)
+                sched.step()
+                global_opt_step += 1
+                eff_decay = min(args.ema_decay, (1.0 + global_opt_step) / (10.0 + global_opt_step))
                 with torch.no_grad():
                     for p_e, p_r in zip(ema_model.parameters(), raw_model.parameters()):
-                        p_e.mul_(args.ema_decay).add_(p_r, alpha=1.0 - args.ema_decay)
-                ep_loss += float(loss.item())
-                steps += 1
-            sched.step()
+                        p_e.mul_(eff_decay).add_(p_r, alpha=1.0 - eff_decay)
 
             # Validate IN quantized mode when in_qat is True
-            val_m = _eval_model(ema_model, sel_loader, device)
+            val_max_b = 4 if (args.max_steps is not None and args.max_steps <= 50) else None
+            val_m = _eval_model(ema_model, sel_loader, device, amp_dtype=amp_dtype, max_batches=val_max_b)
+            val_rep = _compute_val_select_metrics_np(
+                val_m["logits"], val_m["y"], val_m["subgroups"], val_m["is_print"], val_m["is_real_print"]
+            )
             sel_score = 0.7 * val_m["tpr5"] + 0.3 * val_m["auc"]
+            dt_ep = time.time() - t_ep
+            vram_gb = (torch.cuda.max_memory_allocated() / 1e9) if device.type == "cuda" else 0.0
             print(
-                f"  epoch {epoch:02d}/{args.epochs} qat={in_qat} loss={ep_loss/max(1,steps):.4f} "
-                f"kd_frac={ep_kd_frac/max(1,steps):.3f} sel_auc={val_m['auc']:.4f} sel_tpr5={val_m['tpr5']:.4f}"
+                f"  epoch {epoch:02d}/{args.epochs} qat={in_qat} time={dt_ep:.1f}s ({ep_imgs/max(1e-3,dt_ep):.1f} img/s) "
+                f"vram={vram_gb:.2f}GB loss={ep_loss/max(1,micro_steps):.4f} "
+                f"kd_frac={ep_kd_frac/max(1,micro_steps):.3f} "
+                f"sel_auc={val_m['auc']:.4f} sel_tpr5={val_m['tpr5']:.4f} "
+                f"art_fpr78={val_rep['art_illustration_ui_fpr_at_078_raw']} "
+                f"dslr_fpr78={val_rep['clean_dslr_png_fpr_at_078_raw']} "
+                f"sign_fpr78={val_rep['signage_posters_fpr_at_078_raw']}",
+                flush=True,
             )
             snap = {k: v.detach().cpu().clone() for k, v in ema_model.state_dict().items()}
             if in_qat:
@@ -2779,6 +3236,24 @@ if HAS_TORCH:
             elif sel_score > best_pre_qat_score:
                 best_pre_qat_score = sel_score
                 best_pre_qat_state = snap
+                # Persist best checkpoint incrementally so a crash never loses progress
+                torch.save(
+                    {
+                        "model_id": model_id,
+                        "stage": args.stage,
+                        "model_key": args.model,
+                        "img_size": img_size,
+                        "quant_mode": quant_mode,
+                        "epoch": epoch,
+                        "sel_score": sel_score,
+                        "state_dict": best_pre_qat_state,
+                    },
+                    str(ckpt_last_path),
+                )
+
+            if args.max_steps is not None and global_opt_step >= args.max_steps:
+                print(f"[v13] Reached --max-steps={args.max_steps}; ending training loop early.", flush=True)
+                break
 
         if top3_post_qat:
             avg_state: dict[str, torch.Tensor] = {}
@@ -2790,18 +3265,18 @@ if HAS_TORCH:
                     avg_state[k] = t0.clone()
             ema_model.load_state_dict(avg_state)
             ema_model.set_qat_enabled(True)
-            print(f"[swa] Applied post-QAT-only Top-{len(top3_post_qat)} SWA soup.")
+            print(f"[swa] Applied post-QAT-only Top-{len(top3_post_qat)} SWA soup.", flush=True)
         elif best_pre_qat_state is not None:
             ema_model.load_state_dict(best_pre_qat_state)
 
         stay_pos_report = None
         if args.stay_positive_head:
-            sel_feats = _eval_model(ema_model, sel_loader, device, collect_feats=True)
+            sel_feats = _eval_model(ema_model, sel_loader, device, amp_dtype=amp_dtype, collect_feats=True)
             if sel_feats["feats"] is not None:
                 stay_pos_report = apply_stay_positive_head_ablation(
                     ema_model, sel_feats["feats"], sel_feats["y"], sel_feats["subgroups"]
                 )
-                print(f"[stay-positive] {stay_pos_report}")
+                print(f"[stay-positive] {stay_pos_report}", flush=True)
 
         # Save PyTorch checkpoint for cache_teachers / provenance
         ckpt_path = out_dir / f"{model_id}.pt"
@@ -2816,9 +3291,15 @@ if HAS_TORCH:
             },
             str(ckpt_path),
         )
+        if ckpt_last_path.exists():
+            try:
+                ckpt_last_path.unlink()
+            except OSError:
+                pass
 
-        # Locked calibration on `cal_locked_v13`
-        cal_m = _eval_model(ema_model, cal_loader, device)
+        # Locked calibration on `cal_locked_v13` + full `val_select_v13` report
+        eval_max_b = 4 if (args.max_steps is not None and args.max_steps <= 50) else None
+        cal_m = _eval_model(ema_model, cal_loader, device, amp_dtype=amp_dtype, max_batches=eval_max_b)
         cal_split_sha = sha256_bytes(",".join(f"{v:.4f}" for v in cal_m["y"]).encode("utf-8"))
         calib_digital, cal_diag = fit_locked_cal_v13_np(
             cal_m["logits"],
@@ -2831,7 +3312,7 @@ if HAS_TORCH:
         calib_poster = fit_locked_poster_cal_v13_np(
             cal_m["logits"],
             cal_m["y"],
-            cal_m["is_real_print"],
+            cal_m["is_print"],
             max_moderate_fpr=0.015,
             max_strong_fpr=0.005,
             split_sha256=cal_split_sha,
@@ -2851,9 +3332,18 @@ if HAS_TORCH:
             "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "split_label": "cal_locked_v13",
         }
+        val_final = _eval_model(ema_model, sel_loader, device, amp_dtype=amp_dtype, max_batches=eval_max_b)
+        val_select_report = _compute_val_select_metrics_np(
+            val_final["logits"],
+            val_final["y"],
+            val_final["subgroups"],
+            val_final["is_print"],
+            val_final["is_real_print"],
+            calib_digital=calib_digital,
+        )
 
         export_info = None
-        if args.stage == "student" or args.export_deep_print:
+        if args.stage == "student":
             slop_path = out_dir / f"{model_id}.slop"
             export_info = export_model_to_slop_v21(
                 ema_model,
@@ -2870,7 +3360,167 @@ if HAS_TORCH:
                 benchmark_meta=benchmark_meta,
                 probe_seed=PROBE_SEED_V13,
             )
-            print(f"[export] Wrote {slop_path} ({export_info['size_bytes']} B, sha256={export_info['sha256'][:12]}...)")
+            print(f"[export] Wrote {slop_path} ({export_info['size_bytes']} B, sha256={export_info['sha256'][:12]}...)", flush=True)
+        elif args.export_deep_print and isinstance(ema_model, SlopViTV13):
+            dp_size = int(spec.get("deep_print_size", 256))
+            print(
+                f"[deep-print] Adapting trained {img_size}px teacher -> {dp_size}px Q4_G64 deep_print specialist "
+                f"(qat_epochs={args.deep_print_qat_epochs})...",
+                flush=True,
+            )
+            dp_raw = _clone_vit_resized(ema_model, dp_size, quant_mode="q4_g64").to(device)
+            if args.grad_checkpointing:
+                dp_raw.set_grad_checkpointing(True)
+            dp_raw.set_qat_enabled(True)
+            dp_ema = copy.deepcopy(dp_raw).to(device)
+            dp_ema.set_grad_checkpointing(False)
+            dp_ema.set_qat_enabled(True)
+            for p in dp_ema.parameters():
+                p.requires_grad_(False)
+
+            dp_train_ds = V13SampleDataset(
+                args.shards_dir,
+                "train_v13",
+                img_size=dp_size,
+                need_native=False,
+                mean=spec["mean"],
+                std=spec["std"],
+                augment=True,
+                include_recon_pairs=args.include_recon_pairs,
+                allow_synthetic=args.allow_synthetic,
+                seed=args.seed + 101,
+            )
+            dp_cal_ds = V13SampleDataset(
+                args.shards_dir,
+                "cal_locked_v13",
+                img_size=dp_size,
+                need_native=False,
+                mean=spec["mean"],
+                std=spec["std"],
+                augment=False,
+                allow_synthetic=args.allow_synthetic,
+                seed=args.seed + 102,
+            )
+            dp_sel_ds = V13SampleDataset(
+                args.shards_dir,
+                "val_select_v13",
+                img_size=dp_size,
+                need_native=False,
+                mean=spec["mean"],
+                std=spec["std"],
+                augment=False,
+                allow_synthetic=args.allow_synthetic,
+                seed=args.seed + 103,
+            )
+            dp_bs = max(args.batch_size, 64)
+            dp_train_loader = _make_loader(dp_train_ds, dp_bs, shuffle=True, num_workers=args.num_workers, drop_last=(len(dp_train_ds) >= dp_bs))
+            dp_cal_loader = _make_loader(dp_cal_ds, dp_bs, shuffle=False, num_workers=args.num_workers)
+            dp_sel_loader = _make_loader(dp_sel_ds, dp_bs, shuffle=False, num_workers=args.num_workers)
+
+            dp_gpu_aug = (
+                _v13_aug.WildCameraPrintAugmenterV4(work_size=dp_size, target_size=dp_size, normalize_output=False).to(device)
+                if (HAS_V13_AUG and hasattr(_v13_aug, "WildCameraPrintAugmenterV4"))
+                else None
+            )
+            dp_epochs = max(0, int(args.deep_print_qat_epochs))
+            if dp_epochs > 0:
+                dp_opt = torch.optim.AdamW(dp_raw.parameters(), lr=args.lr * 0.25, weight_decay=args.weight_decay)
+                dp_total_steps = args.max_steps if (args.max_steps is not None and args.max_steps > 0) else max(1, len(dp_train_loader) * dp_epochs)
+                dp_sched = torch.optim.lr_scheduler.CosineAnnealingLR(dp_opt, T_max=max(1, dp_total_steps))
+                dp_step = 0
+                for d_ep in range(1, dp_epochs + 1):
+                    dp_raw.train()
+                    t_dp = time.time()
+                    dp_loss_sum = 0.0
+                    dp_cnt = 0
+                    for batch in dp_train_loader:
+                        g_rgb, _, vmask, smeta, _ = _prepare_batch_tensors(
+                            batch, device, mean_t, std_t, need_native=False, gpu_aug=dp_gpu_aug, print_prob=0.45, social_prob=0.30
+                        )
+                        y = batch["label"].to(device, non_blocking=True)
+                        dp_opt.zero_grad(set_to_none=True)
+                        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                            f_lg, _, d_lg = dp_raw.forward_all(g_rgb, valid_mask=vmask, scale_meta=smeta)
+                            loss = F.binary_cross_entropy_with_logits(f_lg.float(), y)
+                            if d_lg is not None:
+                                dy = y.view(y.shape[0], 1, 1).expand_as(d_lg)
+                                loss = loss + 0.15 * F.binary_cross_entropy_with_logits(d_lg.float(), dy)
+                        loss.backward()
+                        torch.nn.utils.clip_grad_norm_(dp_raw.parameters(), 2.0)
+                        dp_opt.step()
+                        dp_sched.step()
+                        dp_step += 1
+                        eff_d = min(args.ema_decay, (1.0 + dp_step) / (10.0 + dp_step))
+                        with torch.no_grad():
+                            for pe, pr in zip(dp_ema.parameters(), dp_raw.parameters()):
+                                pe.mul_(eff_d).add_(pr, alpha=1.0 - eff_d)
+                        dp_loss_sum += float(loss.item())
+                        dp_cnt += 1
+                        if args.max_steps is not None and dp_step >= args.max_steps:
+                            break
+                    print(
+                        f"  [deep-print QAT ep {d_ep}/{dp_epochs}] time={time.time()-t_dp:.1f}s "
+                        f"loss={dp_loss_sum/max(1,dp_cnt):.4f}",
+                        flush=True,
+                    )
+                    if args.max_steps is not None and dp_step >= args.max_steps:
+                        break
+
+            dp_cal_m = _eval_model(dp_ema, dp_cal_loader, device, amp_dtype=amp_dtype, max_batches=eval_max_b)
+            dp_cal_sha = sha256_bytes(",".join(f"{v:.4f}" for v in dp_cal_m["y"]).encode("utf-8"))
+            dp_calib_dig, dp_cal_diag = fit_locked_cal_v13_np(
+                dp_cal_m["logits"], dp_cal_m["y"], dp_cal_m["subgroups"],
+                max_moderate_fpr=0.015, max_strong_fpr=0.005, split_sha256=dp_cal_sha,
+            )
+            dp_calib_pos = fit_locked_poster_cal_v13_np(
+                dp_cal_m["logits"], dp_cal_m["y"], dp_cal_m["is_print"],
+                max_moderate_fpr=0.015, max_strong_fpr=0.005, split_sha256=dp_cal_sha,
+            )
+            dp_calib_den = (
+                _fallback_fit_balanced_platt_np(dp_cal_m["dense_max_logits"], dp_cal_m["y"])
+                if dp_cal_m["dense_max_logits"] is not None
+                else None
+            )
+            dp_cal_sc = sigmoid_np(dp_calib_dig["slope"] * dp_cal_m["logits"] + dp_calib_dig["intercept"])
+            dp_bench = {
+                "corpus_size": int(len(dp_cal_m["y"])),
+                "ai_recall": round(float(np.mean(dp_cal_sc[dp_cal_m["y"] == 1] >= dp_calib_dig["moderate_min"])) if np.any(dp_cal_m["y"] == 1) else 0.0, 5),
+                "non_ai_fpr": round(float(np.mean(dp_cal_sc[dp_cal_m["y"] == 0] >= dp_calib_dig["moderate_min"])) if np.any(dp_cal_m["y"] == 0) else 0.0, 5),
+                "roc_auc": round(float(dp_cal_m["auc"]), 5),
+                "tpr_at_5_fpr": round(float(dp_cal_m["tpr5"]), 5),
+                "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "split_label": "cal_locked_v13",
+            }
+            dp_sel_m = _eval_model(dp_ema, dp_sel_loader, device, amp_dtype=amp_dtype, max_batches=eval_max_b)
+            dp_val_rep = _compute_val_select_metrics_np(
+                dp_sel_m["logits"], dp_sel_m["y"], dp_sel_m["subgroups"], dp_sel_m["is_print"], dp_sel_m["is_real_print"],
+                calib_digital=dp_calib_dig,
+            )
+
+            dp_slop_path = out_dir / "slop-check-siglip2-256-v13-q4.slop"
+            export_info = export_model_to_slop_v21(
+                dp_ema,
+                dp_slop_path,
+                input_size=dp_size,
+                model_id="slop-check-siglip2-256-v13-q4",
+                model_label="SigLIP-2 256 Deep-Print Specialist v13 (Apache-2.0)",
+                license_str=str(spec["license"]),
+                role="visual.deep_print",
+                quant_mode="q4_g64",
+                calib_digital=dp_calib_dig,
+                calib_poster=dp_calib_pos,
+                calib_dense=dp_calib_den,
+                benchmark_meta=dp_bench,
+                probe_seed=PROBE_SEED_V13,
+            )
+            export_info["val_select_report"] = dp_val_rep
+            export_info["calib_digital_diagnostics"] = dp_cal_diag
+            print(
+                f"[export] Wrote {dp_slop_path} ({export_info['size_bytes']} B, "
+                f"sha256={export_info['sha256'][:12]}..., cal_auc={dp_bench['roc_auc']:.4f}, "
+                f"val_dig_auc={dp_val_rep['digital_auc']})",
+                flush=True,
+            )
 
         summary = {
             "model_id": model_id,
@@ -2879,26 +3529,38 @@ if HAS_TORCH:
             "license": spec["license"],
             "role": role,
             "quant_mode": quant_mode,
+            "img_size": img_size,
+            "train_samples": len(train_ds),
+            "include_recon_pairs": bool(args.include_recon_pairs),
             "checkpoint": str(ckpt_path),
             "calib_digital": calib_digital,
             "calib_digital_diagnostics": cal_diag,
             "calib_poster": calib_poster,
             "calib_dense": calib_dense,
             "benchmark": benchmark_meta,
+            "val_select_report": val_select_report,
             "stay_positive_ablation": stay_pos_report,
             "export": export_info,
         }
         summary_path = out_dir / f"{model_id}.summary.json"
         summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        print(f"[summary] Wrote {summary_path}")
+        print(f"[summary] Wrote {summary_path}", flush=True)
 
     def run_cache_teachers_stage(args: argparse.Namespace) -> None:
         if not HAS_PYARROW:
             raise RuntimeError("`pyarrow` is required for `--stage cache_teachers`.")
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = True
+        amp_dtype = _resolve_amp_dtype(args.amp_dtype, device)
+        use_amp = device.type == "cuda" and amp_dtype is not None
+
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         out_parquet = Path(args.teacher_logits or str(out_dir / "train_teacher_logits.parquet"))
+        val_report_path = out_dir / "teacher_ensemble_val_report.json"
 
         teacher_ckpts = {
             "siglip2_b16_384": args.ckpt_siglip,
@@ -2906,53 +3568,138 @@ if HAS_TORCH:
             "convnext_b_f8_nat": args.ckpt_cnxt,
         }
         logits_by_teacher: dict[str, dict[str, float]] = {}
+        y_by_sid: dict[str, float] = {}
         sample_ids: list[str] = []
+
+        val_logits_by_teacher: dict[str, dict[str, float]] = {}
+        val_meta_by_sid: dict[str, tuple[float, str, bool, bool]] = {}
+        cal_logits_by_teacher: dict[str, dict[str, float]] = {}
+        cal_meta_by_sid: dict[str, tuple[float, str, bool, bool]] = {}
 
         for t_key, ckpt_str in teacher_ckpts.items():
             spec = TEACHER_SPECS[t_key]
             ckpt_p = Path(ckpt_str) if ckpt_str else (out_dir / f"slop-v13-{t_key}.pt")
             if not ckpt_p.exists():
                 raise FileNotFoundError(f"Missing teacher checkpoint for {t_key}: {ckpt_p}")
-            model = _build_model_from_spec(spec, pretrained=False).to(device)
-            sd = torch.load(str(ckpt_p), map_location=device)
-            model.load_state_dict(sd["state_dict"] if "state_dict" in sd else sd)
+            sd = torch.load(str(ckpt_p), map_location="cpu", weights_only=False)
+            ckpt_img_sz = int(sd.get("img_size", spec["input_size"])) if isinstance(sd, dict) else int(spec["input_size"])
+            model = _build_model_from_spec(spec, img_size=ckpt_img_sz, pretrained=False).to(device)
+            model.load_state_dict(sd["state_dict"] if (isinstance(sd, dict) and "state_dict" in sd) else sd)
+            model.set_qat_enabled(False)
             model.eval()
-            ds = V13SampleDataset(
-                args.shards_dir, "train_v13", img_size=int(spec["input_size"]),
-                mean=spec["mean"], std=spec["std"], augment=False, seed=args.seed,
+
+            need_native = bool(spec.get("use_native", False))
+            mean_t = torch.tensor(spec["mean"], device=device, dtype=torch.float32).view(1, 3, 1, 1)
+            std_t = torch.tensor(spec["std"], device=device, dtype=torch.float32).view(1, 3, 1, 1)
+
+            # 1. Score ALL train + recon_pairs samples
+            ds_tr = V13SampleDataset(
+                args.shards_dir,
+                "train_v13",
+                img_size=ckpt_img_sz,
+                need_native=need_native,
+                mean=spec["mean"],
+                std=spec["std"],
+                augment=False,
+                include_recon_pairs=args.include_recon_pairs,
+                allow_synthetic=args.allow_synthetic,
+                seed=args.seed,
             )
-            loader = torch.utils.data.DataLoader(ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+            loader_tr = _make_loader(ds_tr, args.batch_size, shuffle=False, num_workers=args.num_workers)
             t_map: dict[str, float] = {}
+            t0 = time.time()
             with torch.no_grad():
-                for batch in loader:
-                    lg, _ = model(
-                        batch["global_rgb"].to(device),
-                        native_rgb_nchw=batch["native_rgb"].to(device),
-                        scale_meta=batch["scale_meta"].to(device),
-                        valid_mask=batch["valid_mask"].to(device),
-                        active_native_mask=(~batch["is_real_print"].to(device)),
+                for b_i, batch in enumerate(loader_tr):
+                    g_rgb, n_rgb, vmask, smeta, is_pr = _prepare_batch_tensors(
+                        batch, device, mean_t, std_t, need_native=need_native
                     )
-                    for sid, val in zip(batch["sample_id"], lg.float().cpu().numpy().tolist()):
-                        t_map[str(sid)] = float(val)
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        lg, _ = model(
+                            g_rgb,
+                            native_rgb_nchw=n_rgb,
+                            scale_meta=smeta,
+                            valid_mask=vmask,
+                            active_native_mask=(~is_pr),
+                        )
+                    for sid, val, yv in zip(
+                        batch["sample_id"], lg.float().cpu().numpy().tolist(), batch["label"].numpy().tolist()
+                    ):
+                        s = str(sid)
+                        t_map[s] = float(val)
+                        if s not in y_by_sid:
+                            y_by_sid[s] = float(yv)
+                    if (b_i + 1) % 200 == 0:
+                        print(f"  [cache_teachers:{t_key}] scored {len(t_map)}/{len(ds_tr)} in {time.time()-t0:.1f}s", flush=True)
             logits_by_teacher[t_key] = t_map
             if not sample_ids:
                 sample_ids = sorted(t_map.keys())
-            print(f"[cache_teachers] Scored {len(t_map)} samples with {t_key}")
+            print(f"[cache_teachers] Scored {len(t_map)} train+recon samples with {t_key} in {time.time()-t0:.1f}s", flush=True)
 
-        t_sig, t_din, t_cnx, t_ens, t_mar = [], [], [], [], []
+            # 2. Score val_select & cal_locked for exact per-teacher and ensemble evaluation
+            for split_name, dst_logits, dst_meta in (
+                ("val_select_v13", val_logits_by_teacher, val_meta_by_sid),
+                ("cal_locked_v13", cal_logits_by_teacher, cal_meta_by_sid),
+            ):
+                ds_ev = V13SampleDataset(
+                    args.shards_dir,
+                    split_name,
+                    img_size=ckpt_img_sz,
+                    need_native=need_native,
+                    mean=spec["mean"],
+                    std=spec["std"],
+                    augment=False,
+                    allow_synthetic=args.allow_synthetic,
+                    seed=args.seed + 1,
+                )
+                ld_ev = _make_loader(ds_ev, args.batch_size, shuffle=False, num_workers=args.num_workers)
+                ev_res = _eval_model(model, ld_ev, device, amp_dtype=amp_dtype)
+                m_map: dict[str, float] = {}
+                for sid, lv, yv, sgv, prv, rpv in zip(
+                    ev_res["sample_ids"],
+                    ev_res["logits"].tolist(),
+                    ev_res["y"].tolist(),
+                    ev_res["subgroups"].tolist(),
+                    ev_res["is_print"].tolist(),
+                    ev_res["is_real_print"].tolist(),
+                ):
+                    s = str(sid)
+                    m_map[s] = float(lv)
+                    if s not in dst_meta:
+                        dst_meta[s] = (float(yv), str(sgv), bool(prv), bool(rpv))
+                dst_logits[t_key] = m_map
+
+            del model
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        # Write train_teacher_logits.parquet
+        t_sig, t_din, t_cnx, t_ens, t_mar, y_tr = [], [], [], [], [], []
+        n_all_agree = 0
         for sid in sample_ids:
             s_v = logits_by_teacher["siglip2_b16_384"].get(sid, 0.0)
             d_v = logits_by_teacher["dinov2_l14_reg4_336"].get(sid, 0.0)
             c_v = logits_by_teacher["convnext_b_f8_nat"].get(sid, 0.0)
             ens = (s_v + d_v + c_v) / 3.0
-            # Agreement margin: min signed alignment across all 3 teachers
             sgn = 1.0 if ens >= 0.0 else -1.0
             agree_m = min(s_v * sgn, d_v * sgn, c_v * sgn)
+            if (s_v >= 0.0 and d_v >= 0.0 and c_v >= 0.0) or (s_v < 0.0 and d_v < 0.0 and c_v < 0.0):
+                n_all_agree += 1
             t_sig.append(s_v)
             t_din.append(d_v)
             t_cnx.append(c_v)
             t_ens.append(ens)
             t_mar.append(agree_m)
+            y_tr.append(y_by_sid.get(sid, 0.0))
+
+        kd_mask = compute_margin_gated_kd_mask_np(
+            np.array(y_tr, dtype=np.float32),
+            np.array(t_sig, dtype=np.float32),
+            np.array(t_din, dtype=np.float32),
+            np.array(t_cnx, dtype=np.float32),
+            np.array(t_ens, dtype=np.float32),
+        )
+        agree_rate = float(n_all_agree) / float(max(1, len(sample_ids)))
+        kd_keep_rate = float(np.mean(kd_mask)) if len(kd_mask) else 0.0
 
         tbl = pa.table(
             {
@@ -2966,7 +3713,65 @@ if HAS_TORCH:
         )
         out_parquet.parent.mkdir(parents=True, exist_ok=True)
         pq.write_table(tbl, str(out_parquet))
-        print(f"[cache_teachers] Wrote {len(sample_ids)} rows -> {out_parquet}")
+        print(
+            f"[cache_teachers] Wrote {len(sample_ids)} rows -> {out_parquet} "
+            f"(3-teacher sign agreement={agree_rate:.4f}, margin-gated KD keep={kd_keep_rate:.4f})",
+            flush=True,
+        )
+
+        # Evaluate each individual teacher + 3-teacher ensemble on val_select_v13 (with cal_locked calibration)
+        val_sids = sorted(val_meta_by_sid.keys())
+        val_y = np.array([val_meta_by_sid[s][0] for s in val_sids], dtype=np.float64)
+        val_sg = np.array([val_meta_by_sid[s][1] for s in val_sids])
+        val_pr = np.array([val_meta_by_sid[s][2] for s in val_sids], dtype=bool)
+        val_rp = np.array([val_meta_by_sid[s][3] for s in val_sids], dtype=bool)
+
+        cal_sids = sorted(cal_meta_by_sid.keys())
+        cal_y = np.array([cal_meta_by_sid[s][0] for s in cal_sids], dtype=np.float64)
+        cal_sg = np.array([cal_meta_by_sid[s][1] for s in cal_sids])
+
+        eval_entries: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        for t_key in ("siglip2_b16_384", "dinov2_l14_reg4_336", "convnext_b_f8_nat"):
+            eval_entries[t_key] = (
+                np.array([val_logits_by_teacher[t_key][s] for s in val_sids], dtype=np.float64),
+                np.array([cal_logits_by_teacher[t_key][s] for s in cal_sids], dtype=np.float64),
+            )
+        eval_entries["ensemble_3teacher_mean"] = (
+            (eval_entries["siglip2_b16_384"][0] + eval_entries["dinov2_l14_reg4_336"][0] + eval_entries["convnext_b_f8_nat"][0]) / 3.0,
+            (eval_entries["siglip2_b16_384"][1] + eval_entries["dinov2_l14_reg4_336"][1] + eval_entries["convnext_b_f8_nat"][1]) / 3.0,
+        )
+
+        val_reports: dict[str, Any] = {}
+        for name, (v_lg, c_lg) in eval_entries.items():
+            cal_dig, cal_diag = fit_locked_cal_v13_np(c_lg, cal_y, cal_sg, max_moderate_fpr=0.015, max_strong_fpr=0.005)
+            rep = _compute_val_select_metrics_np(v_lg, val_y, val_sg, val_pr, val_rp, calib_digital=cal_dig)
+            rep["cal_locked_calib_digital"] = cal_dig
+            rep["cal_locked_diagnostics"] = cal_diag
+            val_reports[name] = rep
+            print(
+                f"  [val_select:{name}] dig_auc={rep['digital_auc']} overall_auc={rep['overall_auc']} "
+                f"tpr@5%={rep['digital_tpr_at_5_fpr']} "
+                f"art_fpr78(raw/cal)={rep['art_illustration_ui_fpr_at_078_raw']}/{rep['art_illustration_ui_fpr_at_078_cal']} "
+                f"dslr_fpr78={rep['clean_dslr_png_fpr_at_078_raw']}/{rep['clean_dslr_png_fpr_at_078_cal']} "
+                f"sign_fpr78={rep['signage_posters_fpr_at_078_raw']}/{rep['signage_posters_fpr_at_078_cal']} "
+                f"print_auc={rep['real_photographed_print_auc']} (rp_vs_ai={rep['real_print_vs_all_ai_auc']})",
+                flush=True,
+            )
+
+        full_report = {
+            "schema": "v13.teacher_ensemble_val_report.v1",
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "train_cache_stats": {
+                "parquet_path": str(out_parquet),
+                "total_rows": len(sample_ids),
+                "include_recon_pairs": bool(args.include_recon_pairs),
+                "three_teacher_sign_agreement_rate": round(agree_rate, 5),
+                "margin_gated_kd_keep_rate": round(kd_keep_rate, 5),
+            },
+            "val_select_v13": val_reports,
+        }
+        val_report_path.write_text(json.dumps(full_report, indent=2) + "\n", encoding="utf-8")
+        print(f"[cache_teachers] Wrote validation report -> {val_report_path}", flush=True)
 
 
 # =============================================================================
@@ -3450,8 +4255,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--export-deep-print", action="store_true", help="Export siglip2_b16_384 at 256x256 as visual.deep_print Q4_G64")
     p.add_argument("--stay-positive-head", action="store_true", help="Evaluate opt-in Stay-Positive/DEAR linear head ablation")
     p.add_argument("--epochs", type=int, default=12)
-    p.add_argument("--qat-start-epoch", type=int, default=9)
+    p.add_argument("--qat-start-epoch", type=int, default=None, help="Epoch to enable QAT (defaults to epochs+1 for teachers, 9 for students)")
     p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation micro-steps per optimizer step")
+    p.add_argument("--grad-checkpointing", action="store_true", help="Enable backbone activation checkpointing to save VRAM")
+    p.add_argument("--amp-dtype", choices=("auto", "bf16", "fp16", "fp32"), default="auto")
+    p.add_argument("--warmup-ratio", type=float, default=0.05)
+    p.add_argument("--max-steps", type=int, default=None, help="Optional cap on optimizer steps (smoke tests)")
+    p.add_argument("--deep-print-qat-epochs", type=int, default=1, help="QAT adaptation epochs at 256px for --export-deep-print")
+    p.add_argument("--include-recon-pairs", action=argparse.BooleanOptionalAction, default=True, help="Merge shards_recon_pairs/ into train & cache_teachers")
+    p.add_argument("--allow-synthetic", action="store_true", help="Allow synthetic fallback if shards_dir is empty")
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--lr", type=float, default=1.5e-4)
     p.add_argument("--weight-decay", type=float, default=0.05)
