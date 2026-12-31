@@ -2365,20 +2365,35 @@ if HAS_TORCH:
                     break
         return out_dirs
 
-    def _pil_letterbox_with_rect(img: Any, size: int) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    def _pil_letterbox_with_rect(
+        img: Any, size: int, *, pad_mode: str = "edge"
+    ) -> tuple[np.ndarray, tuple[int, int, int, int]]:
         w, h = img.size
-        scale = min(float(size) / float(max(1, w)), float(size) / float(max(1, h)))
-        nw = max(1, min(size, int(round(w * scale))))
-        nh = max(1, min(size, int(round(h * scale))))
-        ox = (size - nw) // 2
-        oy = (size - nh) // 2
-        resized = img.resize((nw, nh), Image.BICUBIC)
-        canvas = Image.new("RGB", (size, size), (114, 114, 114))
-        canvas.paste(resized, (ox, oy))
-        arr = np.asarray(canvas, dtype=np.uint8).transpose(2, 0, 1).copy()
+        if w >= h:
+            nw = int(size)
+            nh = max(1, min(int(size), (h * int(size)) // max(1, w)))
+        else:
+            nw = max(1, min(int(size), (w * int(size)) // max(1, h)))
+            nh = int(size)
+        ox = (int(size) - nw) // 2
+        oy = (int(size) - nh) // 2
+        resample = Image.Resampling.BICUBIC if hasattr(Image, "Resampling") else Image.BICUBIC
+        resized_u8 = np.asarray(img.resize((nw, nh), resample), dtype=np.uint8)
+        if str(pad_mode).lower().strip() == "edge":
+            padded = np.pad(
+                resized_u8,
+                ((oy, int(size) - oy - nh), (ox, int(size) - ox - nw), (0, 0)),
+                mode="edge",
+            )
+        else:
+            padded = np.full((int(size), int(size), 3), 114, dtype=np.uint8)
+            padded[oy : oy + nh, ox : ox + nw, :] = resized_u8
+        arr = padded.transpose(2, 0, 1).copy()
         return arr, (ox, oy, nw, nh)
 
-    def _extract_native_patch_np(img: Any, size: int, rng: np.random.Generator) -> tuple[np.ndarray, int]:
+    def _extract_native_patch_np(
+        img: Any, size: int, rng: np.random.Generator, *, pad_mode: str = "edge"
+    ) -> tuple[np.ndarray, int]:
         w, h = img.size
         orig_min = min(w, h)
         if w >= size and h >= size:
@@ -2386,7 +2401,7 @@ if HAS_TORCH:
             y0 = int(rng.integers(0, h - size + 1)) if h > size else 0
             crop = img.crop((x0, y0, x0 + size, y0 + size))
             return np.asarray(crop, dtype=np.uint8).transpose(2, 0, 1).copy(), orig_min
-        arr, _ = _pil_letterbox_with_rect(img, size)
+        arr, _ = _pil_letterbox_with_rect(img, size, pad_mode=pad_mode)
         return arr, orig_min
 
     class V13SampleDataset(torch.utils.data.Dataset):
@@ -2412,6 +2427,7 @@ if HAS_TORCH:
             allow_synthetic: bool = False,
             synthetic_count: int = 64,
             teacher_logits_map: dict[str, tuple[float, float, float, float, float]] | None = None,
+            letterbox_pad: str = "edge",
             seed: int = 20261231,
         ) -> None:
             super().__init__()
@@ -2423,6 +2439,7 @@ if HAS_TORCH:
             self.std = std
             self.augment = bool(augment)
             self.teacher_logits_map = teacher_logits_map or {}
+            self.letterbox_pad = str(letterbox_pad).lower().strip()
             self.seed = int(seed)
             self.mode = "synthetic"
             self.records: list[dict[str, Any]] = []
@@ -2572,14 +2589,15 @@ if HAS_TORCH:
                             native_crop_size=self.native_size,
                             is_print=is_pr,
                             crop_strategy=("random" if self.augment else "high_detail"),
+                            pad_mode=("edge" if self.letterbox_pad == "edge" else "constant"),
                         )
                         g_u8, n_u8, vrect, orig_min = dv
                     else:
-                        g_u8, vrect = _pil_letterbox_with_rect(img, self.img_size)
-                        n_u8, orig_min = _extract_native_patch_np(img, self.native_size, np.random.default_rng())
+                        g_u8, vrect = _pil_letterbox_with_rect(img, self.img_size, pad_mode=self.letterbox_pad)
+                        n_u8, orig_min = _extract_native_patch_np(img, self.native_size, np.random.default_rng(), pad_mode=self.letterbox_pad)
                 else:
                     orig_min = min(img.size[0], img.size[1])
-                    g_u8, vrect = _pil_letterbox_with_rect(img, self.img_size)
+                    g_u8, vrect = _pil_letterbox_with_rect(img, self.img_size, pad_mode=self.letterbox_pad)
                     n_u8 = np.zeros((1,), dtype=np.uint8)
 
             ox, oy, nw, nh = vrect
@@ -3019,6 +3037,7 @@ if HAS_TORCH:
             include_recon_pairs=args.include_recon_pairs,
             allow_synthetic=args.allow_synthetic,
             teacher_logits_map=teacher_map,
+            letterbox_pad=args.letterbox_pad,
             seed=args.seed,
         )
         sel_ds = V13SampleDataset(
@@ -3030,6 +3049,7 @@ if HAS_TORCH:
             std=spec["std"],
             augment=False,
             allow_synthetic=args.allow_synthetic,
+            letterbox_pad=args.letterbox_pad,
             seed=args.seed + 1,
         )
         cal_ds = V13SampleDataset(
@@ -3041,6 +3061,7 @@ if HAS_TORCH:
             std=spec["std"],
             augment=False,
             allow_synthetic=args.allow_synthetic,
+            letterbox_pad=args.letterbox_pad,
             seed=args.seed + 2,
         )
         train_loader = _make_loader(train_ds, args.batch_size, shuffle=True, num_workers=args.num_workers, drop_last=(len(train_ds) >= args.batch_size))
@@ -3244,6 +3265,7 @@ if HAS_TORCH:
                         "model_key": args.model,
                         "img_size": img_size,
                         "quant_mode": quant_mode,
+                        "letterbox_pad": args.letterbox_pad,
                         "epoch": epoch,
                         "sel_score": sel_score,
                         "state_dict": best_pre_qat_state,
@@ -3287,6 +3309,7 @@ if HAS_TORCH:
                 "model_key": args.model,
                 "img_size": img_size,
                 "quant_mode": quant_mode,
+                "letterbox_pad": args.letterbox_pad,
                 "state_dict": ema_model.state_dict(),
             },
             str(ckpt_path),
@@ -3388,6 +3411,7 @@ if HAS_TORCH:
                 augment=True,
                 include_recon_pairs=args.include_recon_pairs,
                 allow_synthetic=args.allow_synthetic,
+                letterbox_pad=args.letterbox_pad,
                 seed=args.seed + 101,
             )
             dp_cal_ds = V13SampleDataset(
@@ -3399,6 +3423,7 @@ if HAS_TORCH:
                 std=spec["std"],
                 augment=False,
                 allow_synthetic=args.allow_synthetic,
+                letterbox_pad=args.letterbox_pad,
                 seed=args.seed + 102,
             )
             dp_sel_ds = V13SampleDataset(
@@ -3410,6 +3435,7 @@ if HAS_TORCH:
                 std=spec["std"],
                 augment=False,
                 allow_synthetic=args.allow_synthetic,
+                letterbox_pad=args.letterbox_pad,
                 seed=args.seed + 103,
             )
             dp_bs = max(args.batch_size, 64)
@@ -3583,6 +3609,9 @@ if HAS_TORCH:
                 raise FileNotFoundError(f"Missing teacher checkpoint for {t_key}: {ckpt_p}")
             sd = torch.load(str(ckpt_p), map_location="cpu", weights_only=False)
             ckpt_img_sz = int(sd.get("img_size", spec["input_size"])) if isinstance(sd, dict) else int(spec["input_size"])
+            # Legacy Teacher 1/2 checkpoints saved before letterbox_pad key used gray114; new checkpoints record "edge"
+            ckpt_lpad = str(sd.get("letterbox_pad", "gray114")) if isinstance(sd, dict) else "gray114"
+            print(f"[cache_teachers] Loading {t_key}: img={ckpt_img_sz} letterbox_pad={ckpt_lpad}", flush=True)
             model = _build_model_from_spec(spec, img_size=ckpt_img_sz, pretrained=False).to(device)
             model.load_state_dict(sd["state_dict"] if (isinstance(sd, dict) and "state_dict" in sd) else sd)
             model.set_qat_enabled(False)
@@ -3603,6 +3632,7 @@ if HAS_TORCH:
                 augment=False,
                 include_recon_pairs=args.include_recon_pairs,
                 allow_synthetic=args.allow_synthetic,
+                letterbox_pad=ckpt_lpad,
                 seed=args.seed,
             )
             loader_tr = _make_loader(ds_tr, args.batch_size, shuffle=False, num_workers=args.num_workers)
@@ -3649,6 +3679,7 @@ if HAS_TORCH:
                     std=spec["std"],
                     augment=False,
                     allow_synthetic=args.allow_synthetic,
+                    letterbox_pad=ckpt_lpad,
                     seed=args.seed + 1,
                 )
                 ld_ev = _make_loader(ds_ev, args.batch_size, shuffle=False, num_workers=args.num_workers)
@@ -4260,6 +4291,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation micro-steps per optimizer step")
     p.add_argument("--grad-checkpointing", action="store_true", help="Enable backbone activation checkpointing to save VRAM")
     p.add_argument("--amp-dtype", choices=("auto", "bf16", "fp16", "fp32"), default="auto")
+    p.add_argument("--letterbox-pad", choices=("edge", "gray114"), default="edge", help="Letterbox pad mode (default: edge, exact Blood preprocess.blood parity)")
     p.add_argument("--warmup-ratio", type=float, default=0.05)
     p.add_argument("--max-steps", type=int, default=None, help="Optional cap on optimizer steps (smoke tests)")
     p.add_argument("--deep-print-qat-epochs", type=int, default=1, help="QAT adaptation epochs at 256px for --export-deep-print")

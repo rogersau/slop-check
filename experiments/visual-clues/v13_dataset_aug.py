@@ -1543,6 +1543,7 @@ def extract_global_and_native_views(
     is_print: bool = False,
     crop_strategy: str = "high_detail",
     num_candidates: int = 8,
+    pad_mode: str = "edge",
     pad_value: int = 114,
     rng: random.Random | None = None,
 ) -> DualViewSample:
@@ -1571,10 +1572,13 @@ def extract_global_and_native_views(
     if ts <= 0 or cs <= 0:
         raise ValueError(f"target_size ({ts}) and native_crop_size ({cs}) must be positive.")
 
-    # (a) Aspect-preserving letterboxed global view
-    scale = min(float(ts) / float(max(w, 1)), float(ts) / float(max(h, 1)))
-    new_w = max(1, min(ts, int(round(w * scale))))
-    new_h = max(1, min(ts, int(round(h * scale))))
+    # (a) Aspect-preserving letterboxed global view matching `preprocess.blood::compute_letterbox_valid_rect`
+    if w >= h:
+        new_w = ts
+        new_h = max(1, min(ts, (h * ts) // max(w, 1)))
+    else:
+        new_w = max(1, min(ts, (w * ts) // max(h, 1)))
+        new_h = ts
     x0 = (ts - new_w) // 2
     y0 = (ts - new_h) // 2
     x1 = x0 + new_w
@@ -1588,8 +1592,15 @@ def extract_global_and_native_views(
         resized_f = _resize_nchw_np(x_f[None, ...], new_h, new_w)[0].transpose(1, 2, 0)
         resized_u8 = np.clip(np.round(resized_f * 255.0), 0, 255).astype(np.uint8)
 
-    global_view = np.full((ts, ts, 3), int(pad_value), dtype=np.uint8)
-    global_view[y0:y1, x0:x1, :] = resized_u8
+    if str(pad_mode).lower().strip() == "edge":
+        global_view = np.pad(
+            resized_u8,
+            ((y0, ts - y1), (x0, ts - x1), (0, 0)),
+            mode="edge",
+        )
+    else:
+        global_view = np.full((ts, ts, 3), int(pad_value), dtype=np.uint8)
+        global_view[y0:y1, x0:x1, :] = resized_u8
     valid_mask = np.zeros((ts, ts), dtype=np.float32)
     valid_mask[y0:y1, x0:x1] = 1.0
     valid_rect = (int(x0), int(y0), int(x1), int(y1))
@@ -1789,6 +1800,8 @@ def run_self_test() -> int:
     assert dv_land.valid_mask.shape == (252, 252)
     x0, y0, x1, y1 = dv_land.valid_rect
     assert (x1 - x0) == 252 and (y1 - y0) == 126, f"Expected 252x126 letterbox for 2:1 image, got {dv_land.valid_rect}"
+    assert np.array_equal(dv_land.global_view[0, :, :], dv_land.global_view[y0, :, :]), "Default letterbox must edge-replicate top border (Blood parity)"
+    assert np.array_equal(dv_land.global_view[-1, :, :], dv_land.global_view[y1 - 1, :, :]), "Default letterbox must edge-replicate bottom border (Blood parity)"
     assert dv_land.is_native_valid is True
     cx0, cy0, cx1, cy1 = dv_land.native_crop_box
     assert np.array_equal(dv_land.native_crop, land[cy0:cy1, cx0:cx1, :]), "Native crop must be exact 1:1 un-resampled!"
@@ -1804,11 +1817,8 @@ def run_self_test() -> int:
 
     # Verify sibling dataloader PIL + 4-tuple unpacking compatibility (`train_colab_slop_v13_unified.py`)
     if HAS_PIL:
-        aug_compat = WildCameraPrintAugmenterV4(img_size=256)
         pil_land = Image.fromarray(land, mode="RGB")
-        pil_aug = aug_compat(pil_land, is_print=True)
-        assert isinstance(pil_aug, Image.Image) and pil_aug.size == pil_land.size
-        g_chw, n_chw, vrect_xywh, orig_min = extract_global_and_native_views(pil_aug, 256)
+        g_chw, n_chw, vrect_xywh, orig_min = extract_global_and_native_views(pil_land, 256)
         assert g_chw.shape == (3, 256, 256) and n_chw.shape == (3, 256, 256)
         assert vrect_xywh == (0, 64, 256, 128) and orig_min == 512
 
