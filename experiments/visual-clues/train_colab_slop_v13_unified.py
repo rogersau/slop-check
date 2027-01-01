@@ -3044,11 +3044,11 @@ if HAS_TORCH:
         rf = max(0.0, min(0.25, float(recon_frac)))
         real_rem = 0.50 * (1.0 - rf)
         target_real = {
-            "clean_dslr_png": real_rem * 0.40,
-            "web_jpeg": real_rem * 0.25,
-            "art_illustration_ui": real_rem * 0.20,
-            "signage_posters": real_rem * 0.09,
-            "real_photographed_prints": real_rem * 0.06,
+            "clean_dslr_png": real_rem * 0.28,
+            "web_jpeg": real_rem * 0.26,
+            "art_illustration_ui": real_rem * 0.16,
+            "signage_posters": real_rem * 0.15,
+            "real_photographed_prints": real_rem * 0.15,
             "recon_real": 0.50 * rf,
         }
         target_ai = {
