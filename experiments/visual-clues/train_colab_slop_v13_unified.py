@@ -2431,11 +2431,15 @@ if HAS_TORCH:
             synthetic_count: int = 64,
             teacher_logits_map: dict[str, tuple[float, float, float, float, float]] | None = None,
             letterbox_pad: str = "edge",
+            extra_shards_dir: str | None = None,
+            train_aug_size: int | None = None,
+            index_meta: bool = False,
             seed: int = 20261231,
         ) -> None:
             super().__init__()
             self.split = split
             self.img_size = int(img_size)
+            self.load_size = int(train_aug_size) if (augment and train_aug_size and int(train_aug_size) > int(img_size)) else int(img_size)
             self.native_size = int(native_size if native_size is not None else min(self.img_size, 256))
             self.need_native = bool(need_native)
             self.mean = mean
@@ -2450,14 +2454,18 @@ if HAS_TORCH:
             self._fh_cache: dict[str, Any] = {}
 
             roots = _resolve_split_dirs(shards_dir, split, include_recon_pairs=include_recon_pairs)
-            all_tars: list[Path] = []
+            if extra_shards_dir:
+                roots.extend(_resolve_split_dirs(extra_shards_dir, split, include_recon_pairs=False))
+            all_tars: list[tuple[Path, bool]] = []
             for r in roots:
-                all_tars.extend(sorted(r.glob("*.tar")))
+                is_recon_dir = "recon" in r.name.lower()
+                for tp in sorted(r.glob("*.tar")):
+                    all_tars.append((tp, is_recon_dir))
 
             if all_tars:
                 self.mode = "tar"
                 t0 = time.time()
-                for tar_p in all_tars:
+                for tar_p, is_recon_dir in all_tars:
                     with tarfile.open(tar_p, "r") as tf:
                         by_key: dict[str, dict[str, Any]] = {}
                         for mem in tf.getmembers():
@@ -2465,7 +2473,10 @@ if HAS_TORCH:
                                 continue
                             stem, _, ext = mem.name.rpartition(".")
                             key = stem or mem.name
-                            rec = by_key.setdefault(key, {"tar": str(tar_p), "sample_id": Path(key).name})
+                            rec = by_key.setdefault(
+                                key,
+                                {"tar": str(tar_p), "sample_id": Path(key).name, "is_recon": is_recon_dir},
+                            )
                             ext_l = ext.lower()
                             if ext_l in ("jpg", "jpeg", "png", "webp"):
                                 rec["img_off"] = int(mem.offset_data)
@@ -2473,12 +2484,22 @@ if HAS_TORCH:
                             elif ext_l == "json":
                                 rec["json_off"] = int(mem.offset_data)
                                 rec["json_sz"] = int(mem.size)
+                                if index_meta:
+                                    fobj = tf.extractfile(mem)
+                                    if fobj is not None:
+                                        try:
+                                            jm = json.loads(fobj.read().decode("utf-8"))
+                                            rec["label"] = int(jm.get("label", jm.get("y", 0)))
+                                            rec["subgroup"] = str(jm.get("subgroup", jm.get("source", "unknown")))
+                                            rec["is_print"] = bool(jm.get("is_print", jm.get("is_real_print", False)))
+                                        except Exception:
+                                            pass
                         for rec in by_key.values():
                             if "img_off" in rec:
                                 self.records.append(rec)
                 print(
                     f"[data] Indexed {len(self.records)} samples from {len(all_tars)} tar(s) "
-                    f"({[r.name for r in roots]}) in {time.time() - t0:.2f}s",
+                    f"({[r.name for r in roots]}) load_size={self.load_size} in {time.time() - t0:.2f}s",
                     flush=True,
                 )
             elif roots:
@@ -2584,24 +2605,33 @@ if HAS_TORCH:
                 img, lbl, sg, is_pr, is_rp = self._load_pil_and_meta(rec)
                 if self.augment and random.random() < 0.5:
                     img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT if hasattr(Image, "Transpose") else Image.FLIP_LEFT_RIGHT)
+                w0, h0 = img.size
+                orig_min = min(w0, h0)
                 if self.need_native:
                     if HAS_V13_AUG and hasattr(_v13_aug, "extract_global_and_native_views"):
                         dv = _v13_aug.extract_global_and_native_views(
                             img,
-                            self.img_size,
+                            self.load_size,
                             native_crop_size=self.native_size,
                             is_print=is_pr,
                             crop_strategy=("random" if self.augment else "high_detail"),
                             pad_mode=("edge" if self.letterbox_pad == "edge" else "constant"),
                         )
-                        g_u8, n_u8, vrect, orig_min = dv
+                        g_u8, n_u8, _, orig_min = dv
                     else:
-                        g_u8, vrect = _pil_letterbox_with_rect(img, self.img_size, pad_mode=self.letterbox_pad)
+                        g_u8, _ = _pil_letterbox_with_rect(img, self.load_size, pad_mode=self.letterbox_pad)
                         n_u8, orig_min = _extract_native_patch_np(img, self.native_size, np.random.default_rng(), pad_mode=self.letterbox_pad)
                 else:
-                    orig_min = min(img.size[0], img.size[1])
-                    g_u8, vrect = _pil_letterbox_with_rect(img, self.img_size, pad_mode=self.letterbox_pad)
+                    g_u8, _ = _pil_letterbox_with_rect(img, self.load_size, pad_mode=self.letterbox_pad)
                     n_u8 = np.zeros((1,), dtype=np.uint8)
+                # Compute exact Blood-parity valid_rect at model `img_size` (even when `load_size` > `img_size` for pre-downsample print aug!)
+                if w0 >= h0:
+                    vnw = self.img_size
+                    vnh = max(1, min(self.img_size, (h0 * self.img_size) // max(1, w0)))
+                else:
+                    vnw = max(1, min(self.img_size, (w0 * self.img_size) // max(1, h0)))
+                    vnh = self.img_size
+                vrect = ((self.img_size - vnw) // 2, (self.img_size - vnh) // 2, vnw, vnh)
 
             ox, oy, nw, nh = vrect
             vmask = np.zeros((1, self.img_size, self.img_size), dtype=np.uint8)
@@ -2635,10 +2665,10 @@ if HAS_TORCH:
         need_native: bool,
         gpu_aug: Any | None = None,
         gpu_aug_nat: Any | None = None,
-        print_prob: float = 0.28,
-        social_prob: float = 0.34,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Moves uint8 batch to GPU, optionally applies GPU-batched WildCameraPrintAugmenterV4, and normalizes."""
+        print_prob: float = 0.20,
+        social_prob: float = 0.30,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Moves uint8 batch to GPU, optionally applies GPU-batched pre-downsample WildCameraPrintAugmenterV4, and normalizes."""
         g01 = batch["global_u8"].to(device, non_blocking=True).float().mul_(1.0 / 255.0)
         is_pr = batch["is_print"].to(device, non_blocking=True)
         bsz = g01.shape[0]
@@ -2646,9 +2676,12 @@ if HAS_TORCH:
         mode_t = torch.zeros((bsz,), device=device, dtype=torch.int64)
 
         if gpu_aug is not None:
+            # Digital samples: print_prob -> mode 2, social_prob -> mode 1, rest -> mode 0.
+            # Already-printed samples (`is_pr=True`): NEVER mode 2; ONLY social_prob -> mode 1 (fixed!).
             u = torch.rand((bsz,), device=device)
-            mode_t = torch.where(
-                (u < print_prob) & (~is_pr),
+            u_pr = torch.rand((bsz,), device=device)
+            mode_dig = torch.where(
+                u < print_prob,
                 torch.full((bsz,), 2, device=device, dtype=torch.int64),
                 torch.where(
                     u < (print_prob + social_prob),
@@ -2656,6 +2689,12 @@ if HAS_TORCH:
                     torch.zeros((bsz,), device=device, dtype=torch.int64),
                 ),
             )
+            mode_pr = torch.where(
+                u_pr < social_prob,
+                torch.ones((bsz,), device=device, dtype=torch.int64),
+                torch.zeros((bsz,), device=device, dtype=torch.int64),
+            )
+            mode_t = torch.where(is_pr, mode_pr, mode_dig)
             is_synth_print = mode_t == 2
             with torch.no_grad():
                 g01 = gpu_aug(g01, mode=mode_t, is_already_print=is_pr, normalize=False)
@@ -2674,7 +2713,7 @@ if HAS_TORCH:
 
         vmask = batch["valid_mask"].to(device, non_blocking=True).float()
         smeta = batch["scale_meta"].to(device, non_blocking=True)
-        return g_rgb, n_rgb, vmask, smeta, (is_pr | is_synth_print)
+        return g_rgb, n_rgb, vmask, smeta, (is_pr | is_synth_print), is_synth_print
 
     def _resolve_amp_dtype(amp_str: str, device: torch.device) -> torch.dtype | None:
         if device.type != "cuda":
@@ -2871,7 +2910,7 @@ if HAS_TORCH:
             for b_idx, batch in enumerate(loader):
                 if max_batches is not None and b_idx >= max_batches:
                     break
-                g_rgb, n_rgb, vmask, smeta, is_pr = _prepare_batch_tensors(
+                g_rgb, n_rgb, vmask, smeta, is_pr, _ = _prepare_batch_tensors(
                     batch, device, mean_t, std_t, need_native=need_native
                 )
                 active_nat = ~is_pr
@@ -2976,18 +3015,76 @@ if HAS_TORCH:
         shuffle: bool,
         num_workers: int,
         drop_last: bool = False,
+        sampler: Any | None = None,
     ) -> torch.utils.data.DataLoader:
         kw: dict[str, Any] = {
             "batch_size": batch_size,
-            "shuffle": shuffle,
+            "shuffle": (shuffle if sampler is None else False),
             "num_workers": num_workers,
             "pin_memory": torch.cuda.is_available(),
             "drop_last": drop_last,
         }
+        if sampler is not None:
+            kw["sampler"] = sampler
         if num_workers > 0:
             kw["persistent_workers"] = True
             kw["prefetch_factor"] = 2
         return torch.utils.data.DataLoader(ds, **kw)
+
+    def _build_balanced_v13b_sampler(
+        ds: V13SampleDataset, *, epoch_samples: int = 70000, recon_frac: float = 0.05
+    ) -> Any:
+        """
+        Builds Astra-audited subgroup-balanced WeightedRandomSampler:
+          - Strictly 50% Real / 50% AI per epoch
+          - Inside Real (0.50): ~38% clean_dslr_png (modern crisp photography), ~14% real prints & signage,
+            ~24% web_jpeg, ~19% art_illustration_ui, ~recon_frac recon_real
+          - Inside AI (0.50): ~(1-recon_frac) diverse_ai, ~recon_frac recon_ai
+        """
+        rf = max(0.0, min(0.25, float(recon_frac)))
+        real_rem = 0.50 * (1.0 - rf)
+        target_real = {
+            "clean_dslr_png": real_rem * 0.40,
+            "web_jpeg": real_rem * 0.25,
+            "art_illustration_ui": real_rem * 0.20,
+            "signage_posters": real_rem * 0.09,
+            "real_photographed_prints": real_rem * 0.06,
+            "recon_real": 0.50 * rf,
+        }
+        target_ai = {
+            "diverse_ai": 0.50 * (1.0 - rf),
+            "recon_ai": 0.50 * rf,
+        }
+        buckets: list[str] = []
+        counts: dict[str, int] = {}
+        for rec in ds.records:
+            lbl = int(rec.get("label", 0))
+            is_rec = bool(rec.get("is_recon", False))
+            sg = str(rec.get("subgroup", "unknown"))
+            if lbl == 1:
+                b = "recon_ai" if is_rec else "diverse_ai"
+            else:
+                if is_rec:
+                    b = "recon_real"
+                elif sg in target_real:
+                    b = sg
+                else:
+                    b = "web_jpeg"
+            buckets.append(b)
+            counts[b] = counts.get(b, 0) + 1
+
+        # Normalize present bucket masses to exact 0.50 real / 0.50 AI
+        eff_w: dict[str, float] = {}
+        for targets, cls_mass in ((target_real, 0.50), (target_ai, 0.50)):
+            present = {k: v for k, v in targets.items() if counts.get(k, 0) > 0}
+            s = sum(present.values())
+            for k, v in present.items():
+                eff_w[k] = (cls_mass * (v / max(s, 1e-9))) / float(counts[k])
+
+        weights = torch.tensor([eff_w.get(b, 0.0) for b in buckets], dtype=torch.double)
+        n_draw = max(64, int(epoch_samples))
+        print(f"[sampler:v13b] Bucket counts={counts} -> drawing {n_draw} balanced samples/epoch (recon_frac={rf:.2f})", flush=True)
+        return torch.utils.data.WeightedRandomSampler(weights, num_samples=n_draw, replacement=True)
 
     def run_training_stage(args: argparse.Namespace) -> None:
         random.seed(args.seed)
@@ -3025,7 +3122,7 @@ if HAS_TORCH:
             quant_mode = args.quant_mode or str(spec["default_quant"])
             img_size = int(spec["input_size"])
             role = "visual.primary"
-            model_id = f"slop-v13-{key}"
+            model_id = args.model_id_override or f"slop-v13-{key}"
             need_native = bool(spec.get("dual", False))
             qat_start = max(1, int(args.qat_start_epoch if args.qat_start_epoch is not None else 9))
 
@@ -3039,6 +3136,7 @@ if HAS_TORCH:
         )
         teacher_map = _load_teacher_logits_parquet(args.teacher_logits) if args.stage == "student" else {}
 
+        train_aug_sz = int(args.train_aug_size) if int(args.train_aug_size) > 0 else img_size
         train_ds = V13SampleDataset(
             args.shards_dir,
             "train_v13",
@@ -3051,6 +3149,9 @@ if HAS_TORCH:
             allow_synthetic=args.allow_synthetic,
             teacher_logits_map=teacher_map,
             letterbox_pad=args.letterbox_pad,
+            extra_shards_dir=args.extra_shards_dir,
+            train_aug_size=train_aug_sz,
+            index_meta=bool(args.balanced_sampler),
             seed=args.seed,
         )
         sel_ds = V13SampleDataset(
@@ -3063,6 +3164,7 @@ if HAS_TORCH:
             augment=False,
             allow_synthetic=args.allow_synthetic,
             letterbox_pad=args.letterbox_pad,
+            extra_shards_dir=args.extra_shards_dir,
             seed=args.seed + 1,
         )
         cal_ds = V13SampleDataset(
@@ -3075,9 +3177,22 @@ if HAS_TORCH:
             augment=False,
             allow_synthetic=args.allow_synthetic,
             letterbox_pad=args.letterbox_pad,
+            extra_shards_dir=args.extra_shards_dir,
             seed=args.seed + 2,
         )
-        train_loader = _make_loader(train_ds, args.batch_size, shuffle=True, num_workers=args.num_workers, drop_last=(len(train_ds) >= args.batch_size))
+        train_sampler = (
+            _build_balanced_v13b_sampler(train_ds, epoch_samples=args.epoch_samples, recon_frac=args.recon_pair_frac)
+            if args.balanced_sampler
+            else None
+        )
+        train_loader = _make_loader(
+            train_ds,
+            args.batch_size,
+            shuffle=(train_sampler is None),
+            num_workers=args.num_workers,
+            drop_last=(len(train_ds) >= args.batch_size),
+            sampler=train_sampler,
+        )
         sel_loader = _make_loader(sel_ds, max(args.batch_size, 32), shuffle=False, num_workers=args.num_workers)
         cal_loader = _make_loader(cal_ds, max(args.batch_size, 32), shuffle=False, num_workers=args.num_workers)
 
@@ -3101,7 +3216,7 @@ if HAS_TORCH:
         gpu_aug_nat = None
         if HAS_V13_AUG and hasattr(_v13_aug, "WildCameraPrintAugmenterV4"):
             gpu_aug = _v13_aug.WildCameraPrintAugmenterV4(
-                work_size=img_size, target_size=img_size, normalize_output=False
+                work_size=train_ds.load_size, target_size=img_size, normalize_output=False
             ).to(device)
             if need_native:
                 nat_sz = min(img_size, 256)
@@ -3163,7 +3278,7 @@ if HAS_TORCH:
             opt.zero_grad(set_to_none=True)
 
             for batch in train_loader:
-                g_rgb, n_rgb, vmask, smeta, is_pr_eff = _prepare_batch_tensors(
+                g_rgb, n_rgb, vmask, smeta, is_pr_eff, is_synth_pr = _prepare_batch_tensors(
                     batch,
                     device,
                     mean_t,
@@ -3171,6 +3286,8 @@ if HAS_TORCH:
                     need_native=need_native,
                     gpu_aug=gpu_aug,
                     gpu_aug_nat=gpu_aug_nat,
+                    print_prob=float(args.print_prob),
+                    social_prob=float(args.social_prob),
                 )
                 y = batch["label"].to(device, non_blocking=True)
                 has_kd = batch["has_kd"].to(device, non_blocking=True)
@@ -3195,12 +3312,18 @@ if HAS_TORCH:
                     bce_glob = F.binary_cross_entropy_with_logits(g_lg.float(), y)
                     loss = bce_main + 0.35 * bce_glob
                     if d_lg is not None:
+                        # Mask dense BCE to valid non-padded letterbox cells (Astra fix!)
                         dy = y.view(bsz, 1, 1).expand_as(d_lg)
-                        loss = loss + 0.15 * F.binary_cross_entropy_with_logits(d_lg.float(), dy)
+                        d_bce = F.binary_cross_entropy_with_logits(d_lg.float(), dy, reduction="none")
+                        dm = F.adaptive_avg_pool2d(vmask.float(), (d_lg.shape[1], d_lg.shape[2])).squeeze(1)
+                        dm_bin = (dm >= 0.5).float()
+                        denom = dm_bin.sum(dim=(1, 2)).clamp(min=1.0)
+                        dense_loss = ((d_bce * dm_bin).sum(dim=(1, 2)) / denom).mean()
+                        loss = loss + 0.15 * dense_loss
                     if args.stage == "student" and teacher_map:
-                        # Skip KD when global stream is dropped (native-only view learns cleanly from BCE)
+                        # Skip KD on dropped-global AND synthetic camera-print batches (clean teacher logits don't match print!)
                         kd_l, rkd_l, kd_frac = _compute_kd_loss_torch(
-                            f_lg, y, has_kd, t_logits, disable_mask=drop_glob
+                            f_lg, y, has_kd, t_logits, disable_mask=(drop_glob | is_synth_pr)
                         )
                         loss = loss + args.kd_weight * kd_l + args.rkd_weight * rkd_l
                         ep_kd_frac += kd_frac
@@ -3497,7 +3620,7 @@ if HAS_TORCH:
                     dp_loss_sum = 0.0
                     dp_cnt = 0
                     for batch in dp_train_loader:
-                        g_rgb, _, vmask, smeta, _ = _prepare_batch_tensors(
+                        g_rgb, _, vmask, smeta, _, _ = _prepare_batch_tensors(
                             batch, device, mean_t, std_t, need_native=False, gpu_aug=dp_gpu_aug, print_prob=0.45, social_prob=0.30
                         )
                         y = batch["label"].to(device, non_blocking=True)
@@ -3677,7 +3800,7 @@ if HAS_TORCH:
             t0 = time.time()
             with torch.no_grad():
                 for b_i, batch in enumerate(loader_tr):
-                    g_rgb, n_rgb, vmask, smeta, is_pr = _prepare_batch_tensors(
+                    g_rgb, n_rgb, vmask, smeta, is_pr, _ = _prepare_batch_tensors(
                         batch, device, mean_t, std_t, need_native=need_native
                     )
                     with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
@@ -4346,6 +4469,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=PROBE_SEED_V13)
     p.add_argument("--no-pretrained", action="store_true")
     p.add_argument("--export-only-ckpt", type=str, default=None, help="Load an already-trained .pt checkpoint and run locked calibration + SLOP v2.1 export only")
+    p.add_argument("--extra-shards-dir", type=str, default=None, help="Optional supplemental v13b shard store (merged into train/val/cal)")
+    p.add_argument("--train-aug-size", type=int, default=0, help="Pre-downsample input resolution for GPU WildCameraPrintAugmenterV4 (e.g. 384 -> 256)")
+    p.add_argument("--balanced-sampler", action="store_true", help="Enable Astra-audited 50/50 subgroup-balanced WeightedRandomSampler")
+    p.add_argument("--epoch-samples", type=int, default=70000, help="Samples drawn per epoch when --balanced-sampler is enabled")
+    p.add_argument("--recon-pair-frac", type=float, default=0.05, help="Target fraction of recon pairs when --balanced-sampler is enabled")
+    p.add_argument("--print-prob", type=float, default=0.20, help="Synthetic camera-print physics probability on digital images")
+    p.add_argument("--social-prob", type=float, default=0.30, help="Social re-compression probability (applied uniformly to digital & already-printed)")
+    p.add_argument("--model-id-override", type=str, default=None, help="Optional explicit model_id for exported .slop / .pt / .summary.json")
     return p
 
 
