@@ -281,13 +281,13 @@ def build_extra_shards(
             # Stratified deterministic split: 86% train, 7% val_select, 7% cal_locked
             u_sp = rng.random()
             if u_sp < 0.07:
-                w_val.add(sid, raw_b, ext, meta)
+                w_val.write_sample(sid, raw_b, ext, meta)
                 stats["splits"]["val_select"] += 1
             elif u_sp < 0.14:
-                w_cal.add(sid, raw_b, ext, meta)
+                w_cal.write_sample(sid, raw_b, ext, meta)
                 stats["splits"]["cal_locked"] += 1
             else:
-                w_tr.add(sid, raw_b, ext, meta)
+                w_tr.write_sample(sid, raw_b, ext, meta)
                 stats["splits"]["train"] += 1
             acc += 1
             if acc % 500 == 0:
@@ -332,6 +332,12 @@ def run_self_test() -> int:
         assert ok is True
         ok2, _ = d.check_and_add(hashlib.sha256(b).hexdigest(), compute_dhash64(im), compute_phash64(im))
         assert ok2 is False
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            w = WebDatasetShardWriter(Path(td), "test_extra", shard_size=10)
+            w.write_sample("s0", b, ext, {"label": 0, "subgroup": "clean_dslr_png"})
+            w.close()
+            assert list(Path(td).glob("*.tar")), "Expected written .tar shard"
     print("[v13b-extra-self-test] ALL CHECKS PASSED.")
     return 0
 
@@ -348,8 +354,17 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
     hh = Path(args.holdout_hashes) if args.holdout_hashes else None
-    build_extra_shards(Path(args.out_dir), hh, max_hamming=args.max_hamming, max_side=args.max_side, seed=args.seed)
-    return 0
+    try:
+        build_extra_shards(Path(args.out_dir), hh, max_hamming=args.max_hamming, max_side=args.max_side, seed=args.seed)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":
