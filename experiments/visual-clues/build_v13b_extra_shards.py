@@ -53,7 +53,7 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
-from build_v13_gcs_shards import PerceptualDeduper, WebDatasetShardWriter
+from build_v13_gcs_shards import PerceptualDeduper, WebDatasetShardWriter, compute_dhash64, compute_phash64
 from v13_dataset_aug import encode_image_bytes
 
 ALLOWED_LICENSES = frozenset({"CC0-1.0", "CC-BY-4.0", "MIT", "Apache-2.0", "Public Domain"})
@@ -187,7 +187,7 @@ def build_extra_shards(
 
     deduper = PerceptualDeduper(max_hamming=max_hamming)
     if holdout_hashes is not None and holdout_hashes.exists():
-        deduper.load_holdout_index(holdout_hashes)
+        deduper.load_holdout_json(holdout_hashes)
         print(f"[v13b-extra] Loaded holdout hash index ({len(deduper.holdout_sha256)} sha256) from {holdout_hashes}", flush=True)
 
     rng = random.Random(seed)
@@ -255,7 +255,10 @@ def build_extra_shards(
                 continue
 
             raw_b, ext, codec, w, h = _encode_crisp_real(rgb, rng, max_side=max_side)
-            ok, reason, hinfo = deduper.check_and_register(raw_b, rgb)
+            sha_hex = hashlib.sha256(raw_b).hexdigest()
+            dh = compute_dhash64(rgb)
+            ph = compute_phash64(rgb)
+            ok, reason = deduper.check_and_add(sha_hex, dh, ph)
             if not ok:
                 rej_dedup += 1
                 continue
@@ -273,7 +276,7 @@ def build_extra_shards(
                 "width": w,
                 "height": h,
                 "codec": codec,
-                "sha256": hinfo.get("sha256", hashlib.sha256(raw_b).hexdigest()),
+                "sha256": sha_hex,
             }
             # Stratified deterministic split: 86% train, 7% val_select, 7% cal_locked
             u_sp = rng.random()
@@ -303,7 +306,7 @@ def build_extra_shards(
     w_val.close()
     w_cal.close()
 
-    stats["dedup_summary"] = deduper.summary()
+    stats["dedup_summary"] = dict(deduper.stats)
     (out_dir / "v13b_extra_manifest.json").write_text(json.dumps(stats, indent=2) + "\n", encoding="utf-8")
     print(f"\n[v13b-extra] COMPLETE: {json.dumps(stats['splits'])} | dedup={stats['dedup_summary']}", flush=True)
     return stats
@@ -320,6 +323,15 @@ def run_self_test() -> int:
         im = Image.fromarray(np.full((320, 480, 3), 120, dtype=np.uint8), mode="RGB")
         b, ext, codec, w, h = _encode_crisp_real(im, random.Random(42))
         assert len(b) > 0 and (w, h) == (480, 320) and ext in ("png", "jpg")
+        d = PerceptualDeduper(max_hamming=6)
+        hh = Path(".cache/hillclimb-data/v13_holdout_hashes.json")
+        if hh.exists():
+            d.load_holdout_json(hh)
+            assert len(d.holdout_sha256) > 0
+        ok, _ = d.check_and_add(hashlib.sha256(b).hexdigest(), compute_dhash64(im), compute_phash64(im))
+        assert ok is True
+        ok2, _ = d.check_and_add(hashlib.sha256(b).hexdigest(), compute_dhash64(im), compute_phash64(im))
+        assert ok2 is False
     print("[v13b-extra-self-test] ALL CHECKS PASSED.")
     return 0
 
