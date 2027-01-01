@@ -5,7 +5,7 @@
 **Local-first AI image provenance and digital forensics inspector built in [Blood Lang](https://blood-lang.org/) and zero-host-import WebAssembly.**
 
 - **Live app (GCP Cloud Run):** [slop-check-blood-335260070980.us-central1.run.app](https://slop-check-blood-335260070980.us-central1.run.app) *(custom domain: `slop.maybalco.com`)*
-- **Visual AI model weights (opt-in, SHA-256 pinned):** [Maybalco/slop-check-visual-models](https://huggingface.co/Maybalco/slop-check-visual-models) (`CC-BY-NC-4.0`, never committed to git)
+- **Visual AI model weights (opt-in, SHA-256 pinned):** [Maybalco/slop-check-visual-models](https://huggingface.co/Maybalco/slop-check-visual-models) (`MIT`, never committed to git)
 - **Archived TypeScript/React codebase:** preserved on branch [`archive/original-typescript-master`](https://github.com/rogersau/slop-check/tree/archive/original-typescript-master)
 
 ---
@@ -24,7 +24,7 @@ Slop Check evaluates **JPEG, PNG, WebP, and AVIF** images (up to 10 MiB, 40 MP, 
 1. **Cryptographic C2PA Content Credentials:** Hardened RFC 5280 X.509, `sigTst`/`sigTst2` RFC 3161 timestamps, embedded ancestor verification, BMFF v1/v2, C2PA 2.x `c2pa.hash.boxes` (PNG/JPEG/WebP), and **all 10 COSE/X.509 algorithms** (`ES256`, `ES384`, `ES512`/P-521, `PS256`/`384`/`512`, `RS256`/`384`/`512`, `Ed25519`) natively in pure Blood (with audited OpenSSL 3 used natively on server/CLI when available).
 2. **Metadata, Container & Watermarks:** EXIF/XMP/IPTC/PNG-text parsing, 11 curated AI-generator metadata rules, JPEG DQT fingerprinting, SVG Container Explorer, and open/stealth watermarks (`stealth_png*`, `sd-dwtdct`).
 3. **Forensic Lab (up to 31 visual maps + histogram + loupe):** Interactive split-curtain stage (`Original` vs map) with live ELA quality slider, SRM noise, standalone 2D FFT spectrum, Sobel, luminance gradient, RGB/YCbCr channels, `Luma | R | G | B` 8-bit planes, copy-move overlay, JPEG ghost sweep, arbitrary `[low%, high%]` Level Sweep, 256-bin `Linear | Log` histogram with clipping stats, Forensic Pixel Loupe (2×–16×, RGB/Hex/YCbCr), browser-decoded AVIF RGBA forensics/scrubbing, Compare mode (side-by-side, split curtain, pixel diff, synced loupe), Screenshot Auto-Crop, and Poster Perspective Rectify (`PosterQuadNet-v1` + Hartley DLT + WOLA FFT-notch descreen).
-4. **Opt-In Visual AI Scan (`ViT-384 v10` + `SigLIP2-SRM v7` + 3×3 Hotspots):** Off by default. Streams pinned shards from Hugging Face CDN (`PROV_MODELS_BASE_URL`) directly in the browser, verifies every byte with WebCrypto SHA-256 before ONNX Runtime Web (`WebGPU` → `WASM`) runs, and never overrides C2PA provenance.
+4. **Opt-In Visual AI Scan (`SLOP` v2.1 `ConvNeXt-Tiny F8+GRN+FPN v13c` + `32×32` Single-Pass Hotspots):** Off by default. Streams a single pinned `.slop` file (`32.79 MiB`, 100% MIT) from Hugging Face CDN (`PROV_MODELS_BASE_URL`) directly in the browser, verifies exact byte length and WebCrypto SHA-256 before zero-import pure-Blood SIMD Wasm runs (zero ONNX Runtime Web), and never overrides C2PA provenance.
 
 ---
 
@@ -43,7 +43,7 @@ Slop Check evaluates **JPEG, PNG, WebP, and AVIF** images (up to 10 MiB, 40 MP, 
 
 ## Quick Start
 
-Requires **Blood `v0.0.26`** ([blood-lang.org](https://blood-lang.org/)), **Clang 16+ / LLD**, and `libssl-dev` (`libcrypto.so.3`). Optional native libraries: `libheif1` + `libheif-plugin-aomdec` (native AVIF decode) and ONNX Runtime `1.30.0` (`libonnxruntime.so.1`, opt-in native Layer 4 CLI/server fallback).
+Requires **Blood `v0.0.30`** ([blood-lang.org](https://blood-lang.org/)), **Clang 16+ / LLD**, and `libheif1` + `libheif-plugin-aomdec` (optional native AVIF decode). Zero Node/npm runtime dependencies and zero ONNX Runtime dependencies.
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
@@ -86,7 +86,7 @@ Load `extension/` unpacked from `chrome://extensions` or `edge://extensions` (De
 ```bash
 docker build -t slop-check:blood .
 docker run --rm -p 127.0.0.1:8080:8080 \
-  -e PROV_MODELS_BASE_URL=https://huggingface.co/Maybalco/slop-check-visual-models/resolve/b0b68df69502b0f7f409888003d677690a490388 \
+  -e PROV_MODELS_BASE_URL=https://huggingface.co/Maybalco/slop-check-visual-models/resolve/901cdb1fcfb8f99395403f259e0e5207e128cb87 \
   slop-check:blood
 curl -sf http://127.0.0.1:8080/health
 ```
