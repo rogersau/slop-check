@@ -2032,10 +2032,13 @@ if HAS_TORCH:
             f32_t.append(("reg_tokens", reg))
 
         pos = bb.pos_embed.detach().cpu().float().numpy()[0]
-        # Strip any register slots if a timm variant embedded them
+        # Handle timm `no_embed_class=True` (e.g. DINOv2-reg4 where pos_embed has only patch rows)
+        # and strip any register slots if a timm variant embedded them.
         expected_pos = n_cls + m.num_patches
         if pos.shape[0] != expected_pos:
-            if pos.shape[0] == n_cls + (int(bb.reg_token.shape[1]) if m.has_registers else 0) + m.num_patches:
+            if n_cls == 1 and pos.shape[0] == m.num_patches:
+                pos = np.concatenate([np.zeros((1, dim), dtype=np.float32), pos], axis=0)
+            elif pos.shape[0] == n_cls + (int(bb.reg_token.shape[1]) if m.has_registers else 0) + m.num_patches:
                 n_reg = int(bb.reg_token.shape[1])
                 pos = np.concatenate([pos[:n_cls], pos[n_cls + n_reg :]], axis=0)
             else:
@@ -3078,7 +3081,7 @@ if HAS_TORCH:
         sel_loader = _make_loader(sel_ds, max(args.batch_size, 32), shuffle=False, num_workers=args.num_workers)
         cal_loader = _make_loader(cal_ds, max(args.batch_size, 32), shuffle=False, num_workers=args.num_workers)
 
-        raw_model = _build_model_from_spec(spec, img_size=img_size, quant_mode=quant_mode, pretrained=not args.no_pretrained).to(device)
+        raw_model = _build_model_from_spec(spec, img_size=img_size, quant_mode=quant_mode, pretrained=not (args.no_pretrained or bool(args.export_only_ckpt))).to(device)
         if args.grad_checkpointing:
             raw_model.set_grad_checkpointing(True)
         ema_model = copy.deepcopy(raw_model).to(device)
@@ -3086,6 +3089,13 @@ if HAS_TORCH:
             ema_model.set_grad_checkpointing(False)
         for p in ema_model.parameters():
             p.requires_grad_(False)
+
+        if args.export_only_ckpt:
+            sd_load = torch.load(str(args.export_only_ckpt), map_location="cpu", weights_only=False)
+            ema_model.load_state_dict(sd_load["state_dict"] if (isinstance(sd_load, dict) and "state_dict" in sd_load) else sd_load)
+            ema_model.set_qat_enabled(args.stage == "student")
+            print(f"[export-only] Loaded checkpoint {args.export_only_ckpt} (qat={args.stage == 'student'}); skipping training loop.", flush=True)
+            args.epochs = 0
 
         gpu_aug = None
         gpu_aug_nat = None
@@ -4335,6 +4345,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rkd-weight", type=float, default=0.25)
     p.add_argument("--seed", type=int, default=PROBE_SEED_V13)
     p.add_argument("--no-pretrained", action="store_true")
+    p.add_argument("--export-only-ckpt", type=str, default=None, help="Load an already-trained .pt checkpoint and run locked calibration + SLOP v2.1 export only")
     return p
 
 
