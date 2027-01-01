@@ -111,17 +111,20 @@ EXTRA_SOURCES: list[dict[str, Any]] = [
 def _extract_pil(val: Any) -> Any | None:
     if not HAS_PIL or val is None:
         return None
-    if isinstance(val, Image.Image):
-        return ImageOps.exif_transpose(val).convert("RGB")
-    if isinstance(val, dict):
-        b = val.get("bytes")
-        p = val.get("path")
-        if b:
-            return ImageOps.exif_transpose(Image.open(io.BytesIO(b))).convert("RGB")
-        if p and os.path.exists(p):
-            return ImageOps.exif_transpose(Image.open(p)).convert("RGB")
-    if isinstance(val, (bytes, bytearray)):
-        return ImageOps.exif_transpose(Image.open(io.BytesIO(val))).convert("RGB")
+    try:
+        if isinstance(val, Image.Image):
+            return ImageOps.exif_transpose(val).convert("RGB")
+        if isinstance(val, dict):
+            b = val.get("bytes")
+            p = val.get("path")
+            if b:
+                return ImageOps.exif_transpose(Image.open(io.BytesIO(b))).convert("RGB")
+            if p and os.path.exists(p):
+                return ImageOps.exif_transpose(Image.open(p)).convert("RGB")
+        if isinstance(val, (bytes, bytearray)):
+            return ImageOps.exif_transpose(Image.open(io.BytesIO(val))).convert("RGB")
+    except Exception:
+        return None
     return None
 
 
