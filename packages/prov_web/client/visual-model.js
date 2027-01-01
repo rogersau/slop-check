@@ -8,15 +8,15 @@
 import { h, clear, setStatus, formatBytes } from "./dom.js";
 import { icon } from "./icons.js";
 
-export const VISUAL_MODEL_CACHE_NAME = "slop-check-visual-models-v4";
+export const VISUAL_MODEL_CACHE_NAME = "slop-check-visual-models-v5";
 
 const FALLBACK_PRIMARY_MODEL = {
-  id: "slop-check-convnext-tiny256-v12b-q8",
-  label: "Slop Check ConvNeXt-Tiny-Dense+SRM 256 v12b (MIT · 3T-KD · Q8 QAT)",
-  fileName: "slop-check-convnext-tiny256-v12b-q8.slop",
-  sizeBytes: 33_814_024,
-  sha256: "cac6d56501e110ec164bbd700667b4c67f34dbb07c39144050a05fd614398a26",
-  revision: "slop-v1",
+  id: "slop-check-convnext-tiny256-v13c-q8",
+  label: "Slop Check ConvNeXt-Tiny-F8+GRN+FPN 256 v13c (MIT · SLOP v2.1 · Q8 QAT)",
+  fileName: "slop-check-convnext-tiny256-v13c-q8.slop",
+  sizeBytes: 34_387_672,
+  sha256: "85ee96bbea6f807649386d895922f85d2f522338ca56a67a65c253894132982b",
+  revision: "slop-v2.1",
   license: "MIT",
 };
 

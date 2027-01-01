@@ -9,34 +9,34 @@ namespace prov_visual
 // returning a complete, honestly caveated `SlopVisualClueResult` with zero
 // external runtimes, zero C FFI, and zero hardcoded model slopes.
 
-pub const DEFAULT_SLOP_MODEL_FILENAME: str = "slop-check-convnext-tiny256-v12b-q8.slop"
-pub const DEFAULT_SLOP_MODEL_ID: str = "slop-check-convnext-tiny256-v12b-q8"
-pub const DEFAULT_SLOP_MODEL_SIZE_BYTES: u64 = 33_814_024u64
-pub const DEFAULT_SLOP_MODEL_SHA256: str = "cac6d56501e110ec164bbd700667b4c67f34dbb07c39144050a05fd614398a26"
+pub const DEFAULT_SLOP_MODEL_FILENAME: str = "slop-check-convnext-tiny256-v13c-q8.slop"
+pub const DEFAULT_SLOP_MODEL_ID: str = "slop-check-convnext-tiny256-v13c-q8"
+pub const DEFAULT_SLOP_MODEL_SIZE_BYTES: u64 = 34_387_672u64
+pub const DEFAULT_SLOP_MODEL_SHA256: str = "85ee96bbea6f807649386d895922f85d2f522338ca56a67a65c253894132982b"
 
 /// Staged ConvNeXt-Dense+SRM single-pass model filename (canonical constant shared across web/assets).
 pub const SLOP_CONVNEXT_NANO_V11_FILENAME: str = "slop-check-convnext-nano256-v11-q8.slop"
 
-/// Measured held-out real-world benchmark for `slop-check-convnext-tiny256-v12b-q8`
-/// (60 held-out realworld-all images: 18 AI / 42 Real, pure-Blood SIMD `--release`).
-pub const SLOP_V12B_STANDARD_BENCHMARK: VisualBenchmarkSummary = VisualBenchmarkSummary {
+/// Measured held-out real-world benchmark for `slop-check-convnext-tiny256-v13c-q8`
+/// (60 held-out realworld-all images: 18 AI / 42 Real, pure-Blood SIMD / zero-import Wasm).
+pub const SLOP_V13C_STANDARD_BENCHMARK: VisualBenchmarkSummary = VisualBenchmarkSummary {
     corpus_size: 60u32
     ai_recall: 0.8889
-    non_ai_fpr: 0.0476
-    evaluated_at: "2026-12-31T00:30:00.000Z"
-    roc_auc: .Some(0.9524)
+    non_ai_fpr: 0.0714
+    evaluated_at: "2027-01-01T16:34:00.000Z"
+    roc_auc: .Some(0.9762)
     tpr_at_5_fpr: .Some(0.8889)
 }
 
-/// Measured held-out physical-print benchmark for `slop-check-convnext-tiny256-v12b-q8`
-/// (54 scored held-out camera photos of physical prints: 25 AI / 29 Real, `--poster-visual` @0.94).
-pub const SLOP_V12B_POSTER_BENCHMARK: VisualBenchmarkSummary = VisualBenchmarkSummary {
-    corpus_size: 54u32
-    ai_recall: 0.28
-    non_ai_fpr: 0.0
-    evaluated_at: "2026-12-31T00:30:00.000Z"
-    roc_auc: .Some(0.7683)
-    tpr_at_5_fpr: .Some(0.36)
+/// Measured held-out physical-print benchmark for `slop-check-convnext-tiny256-v13c-q8`
+/// (59/59 scored held-out camera photos of physical prints: 29 AI / 30 Real, `--poster-visual`).
+pub const SLOP_V13C_POSTER_BENCHMARK: VisualBenchmarkSummary = VisualBenchmarkSummary {
+    corpus_size: 59u32
+    ai_recall: 0.2759
+    non_ai_fpr: 0.0333
+    evaluated_at: "2027-01-01T16:34:00.000Z"
+    roc_auc: .Some(0.7667)
+    tpr_at_5_fpr: .Some(0.2759)
 }
 
 /// Canonical registry entry for a pinned pure-Blood `.slop` model artifact.
@@ -60,7 +60,7 @@ pub fn canonical_slop_registry() -> Vec<SlopModelRegistryEntry> {
     [
         SlopModelRegistryEntry {
             id: DEFAULT_SLOP_MODEL_ID
-            label: "Slop Check ConvNeXt-Tiny-Dense+SRM 256 v12b (MIT · 3T-KD · Q8 QAT)"
+            label: "Slop Check ConvNeXt-Tiny-F8+GRN+FPN 256 v13c (MIT · SLOP v2.1 · Q8 QAT)"
             file_name: DEFAULT_SLOP_MODEL_FILENAME
             role: "visual.primary"
             arch_id: SLOP_ARCH_CONVNEXT_DENSE
@@ -704,8 +704,8 @@ pub fn run_slop_visual_clue(
     }
     let default_bench = if hdr.model_id == DEFAULT_SLOP_MODEL_ID {
         match scan_mode {
-            .Standard => SLOP_V12B_STANDARD_BENCHMARK.clone()
-            .PrintedPoster => SLOP_V12B_POSTER_BENCHMARK.clone()
+            .Standard => SLOP_V13C_STANDARD_BENCHMARK.clone()
+            .PrintedPoster => SLOP_V13C_POSTER_BENCHMARK.clone()
         }
     } else {
         benchmark_for_mode(scan_mode, .Standard)
