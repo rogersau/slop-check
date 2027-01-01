@@ -442,11 +442,7 @@ pub fn format_visual_clue_markdown(rep: VisualClueReport) -> str {
 }
 
 priv fn escape_html(raw: str) -> str {
-    let s1 = std.text.replace(raw, "&", "&amp;")
-    let s2 = std.text.replace(s1, "<", "&lt;")
-    let s3 = std.text.replace(s2, ">", "&gt;")
-    let s4 = std.text.replace(s3, "\"", "&quot;")
-    std.text.replace(s4, "'", "&#39;")
+    html.escape_attr(raw)
 }
 
 pub fn format_visual_clue_html_section(rep: VisualClueReport) -> str {

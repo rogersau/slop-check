@@ -819,6 +819,9 @@ pub layer ProvWebApp(move state: WebState): http.App needs {
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        if web.http.serve_runtime_prefix(req, "/app/bw/") is .Some(bw_res) {
+            return apply_runtime_security_headers(move bw_res)
+        }
         if http.unmatched_response(req) is .Some(unmatched) {
             let path_str = std.bytes.to_str(req.path()) ?? ""
             if path_str.starts_with("/api/") {

@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.28"
+  BLOOD_VERSION: "0.0.30"
 
 jobs:
   verify:
@@ -63,7 +63,7 @@ jobs:
 
       - name: Syntax-check browser client modules
         run: |
-          for file in packages/prov_web/client/*.js packages/prov_web/client/bw/*.js; do
+          for file in packages/prov_web/client/*.js; do
             node --check "${file}"
           done
 

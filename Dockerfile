@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1.7
 
 # ---------------------------------------------------------------------------
-# Stage 1: Builder (Ubuntu 24.04 + pinned Blood v0.0.28 + clang/lld)
+# Stage 1: Builder (Ubuntu 24.04 + pinned Blood v0.0.30 + clang/lld)
 # ---------------------------------------------------------------------------
 FROM ubuntu:24.04 AS builder
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG BLOOD_VERSION=0.0.28
+ARG BLOOD_VERSION=0.0.30
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \

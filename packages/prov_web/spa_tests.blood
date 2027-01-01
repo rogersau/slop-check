@@ -97,18 +97,26 @@ test "prov_web SPA: CSP constants, / and /app shells, and zero-JS /zero-js prese
 
             assert app_body.contains("data-bw-island=\"prov-chrome\"")
             assert app_body.contains("data-bw-src=\"/app/prov_ui.wasm\"")
-            assert app_body.contains("/app/bw/blood-boot.min.js")
+            let hashed_boot_url = web.runtime.boot_url("/app/bw")
+            assert app_body.contains(hashed_boot_url)
 
             let spotter_js = http.call(http.Method.Get, "/app/spotter.js")
             assert spotter_js.status == 200u16
+            let bw_boot_hashed = http.call(http.Method.Get, hashed_boot_url)
+            assert bw_boot_hashed.status == 200u16
+            assert spa_header_is(bw_boot_hashed, "cache-control", "public, max-age=31536000, immutable")
+            assert spa_header_is(bw_boot_hashed, "content-security-policy", APP_CSP)
+            assert spa_header_is(bw_boot_hashed, "x-content-type-options", "nosniff")
             let bw_boot = http.call(http.Method.Get, "/app/bw/blood-boot.min.js")
             assert bw_boot.status == 200u16
-            let bw_host = http.call(http.Method.Get, "/app/bw/blood-host.min.js")
+            let bw_host = http.call(http.Method.Get, web.runtime.host_url("/app/bw"))
             assert bw_host.status == 200u16
-            let bw_net = http.call(http.Method.Get, "/app/bw/blood-net.min.js")
+            let bw_net = http.call(http.Method.Get, web.runtime.net_url("/app/bw"))
             assert bw_net.status == 200u16
-            let bw_motion = http.call(http.Method.Get, "/app/bw/blood-motion.min.js")
+            let bw_motion = http.call(http.Method.Get, web.runtime.motion_url("/app/bw"))
             assert bw_motion.status == 200u16
+            let bw_unknown = http.call(http.Method.Get, "/app/bw/nonexistent.js")
+            assert bw_unknown.status == 404u16
             let old_theme = http.call(http.Method.Get, "/app/theme.js")
             assert old_theme.status == 404u16
             let old_dialogs = http.call(http.Method.Get, "/app/dialogs.js")

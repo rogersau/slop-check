@@ -8,7 +8,7 @@ Package {
     test_caps: []
     ffi: Ffi { symbols: ["bw_call"] }
     deps: [
-        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "35f0f90ccf02c1cb8af679c9c0a38637caad9256", path: "pkg/web" } }
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "e7fcc1947e1fb3561dd0a773ec0c8c40ffc09051", path: "pkg/web" } }
         Dep { name: "prov_ui" }
     ]
 }

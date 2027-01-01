@@ -69,9 +69,9 @@ Package {
             "pw_wasi_read_file",
             "pw_wasi_write_file",
         ]
-        common: Link {
-            c_sources: ["wasm_rt.c"]
-        }
+        links: [
+            Link { c_sources: ["wasm_rt.c"] }
+        ]
     }
     deps: [
         Dep { name: "prov_types" }

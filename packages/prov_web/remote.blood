@@ -740,31 +740,6 @@ pub fn validate_turnstile_token_format(raw: Option<str>) -> Option<str> {
     .Some(t)
 }
 
-priv fn url_form_encode_component(raw: str) -> str {
-    let b: [u8] = raw
-    let out = std.text.Builder.new()
-    let hex_digits = "0123456789ABCDEF"
-    for i in 0u64..b.len() {
-        let c = b[i]
-        let safe = (c >= 0x30u8 && c <= 0x39u8)
-            || (c >= 0x41u8 && c <= 0x5Au8)
-            || (c >= 0x61u8 && c <= 0x7Au8)
-            || c == 0x2Du8 || c == 0x2Eu8 || c == 0x5Fu8 || c == 0x7Eu8
-        if safe {
-            out.push_str(raw[i..(i + 1u64)])
-        } else if c == 0x20u8 {
-            out.push_str("+")
-        } else {
-            let hi = ((c >> 4u8) & 0x0Fu8).to_u64()
-            let lo = (c & 0x0Fu8).to_u64()
-            out.push_str("%")
-            out.push_str(hex_digits[hi..(hi + 1u64)])
-            out.push_str(hex_digits[lo..(lo + 1u64)])
-        }
-    }
-    out.finish()
-}
-
 priv fn client_timeout_ms(total_ms: u64) -> http.ClientTimeout {
     http.ClientTimeout {
         connect_ms: std.num.min<u64>(10_000u64, total_ms)
@@ -819,13 +794,16 @@ pub fn verify_turnstile_token(
         }
     }
 
-    let form_body = "secret=${url_form_encode_component(sec)}&response=${url_form_encode_component(token)}"
+    let form_params = std.url.QueryParams.new()
+    form_params.append("secret", sec)
+    form_params.append("response", token)
     if remote_ip is .Some(ip) {
         let tip = ip.trim()
         if !tip.is_empty() {
-            form_body = "$form_body&remoteip=${url_form_encode_component(tip)}"
+            form_params.append("remoteip", tip)
         }
     }
+    let form_body = form_params.to_str(.Form)
 
     let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
         let r = http.ClientRequest.post(TURNSTILE_SITEVERIFY_URL)
@@ -1558,7 +1536,10 @@ pub fn get_google_access_token(
         }
     }
 
-    let form_body = "grant_type=${url_form_encode_component("urn:ietf:params:oauth:grant-type:jwt-bearer")}&assertion=${url_form_encode_component(assertion)}"
+    let form_params = std.url.QueryParams.new()
+    form_params.append("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
+    form_params.append("assertion", assertion)
+    let form_body = form_params.to_str(.Form)
     let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
         let r = http.ClientRequest.post(GOOGLE_OAUTH_TOKEN_URL)
             .with_header("Content-Type", "application/x-www-form-urlencoded")?

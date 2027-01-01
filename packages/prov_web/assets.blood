@@ -37,10 +37,6 @@ pub const ROUTE_MODEL_SLOP_VIT_Q8: u32 = 60u32
 pub const ROUTE_MODEL_SLOP_CONVNEXT_Q8: u32 = 61u32
 pub const ROUTE_APP_ROOT: u32 = 75u32
 pub const ROUTE_SPOTTER_JS: u32 = 76u32
-pub const ROUTE_BW_BOOT_JS: u32 = 78u32
-pub const ROUTE_BW_HOST_JS: u32 = 79u32
-pub const ROUTE_BW_NET_JS: u32 = 80u32
-pub const ROUTE_BW_MOTION_JS: u32 = 81u32
 pub const ROUTE_UI_WASM: u32 = 82u32
 
 pub const APP_WASM_BUILD_HINT: str = "Interactive app Wasm is not staged on this server yet. Build it with: blood build prov_wasm --target wasm32-unknown-unknown --emit cdylib --release -o assets/wasm/prov_wasm.wasm (or set PROV_WASM_PATH)."
@@ -79,10 +75,6 @@ pub fn register_asset_routes(mut b: http.RouterBuilder) fails { http.RouteConfli
     b.add(http.Method.Get, "/", ROUTE_APP_ROOT)?
     b.add(http.Method.Get, "/app", ROUTE_APP)?
     b.add(http.Method.Get, "/app/spotter.js", ROUTE_SPOTTER_JS)?
-    b.add(http.Method.Get, "/app/bw/blood-boot.min.js", ROUTE_BW_BOOT_JS)?
-    b.add(http.Method.Get, "/app/bw/blood-host.min.js", ROUTE_BW_HOST_JS)?
-    b.add(http.Method.Get, "/app/bw/blood-net.min.js", ROUTE_BW_NET_JS)?
-    b.add(http.Method.Get, "/app/bw/blood-motion.min.js", ROUTE_BW_MOTION_JS)?
     b.add(http.Method.Get, "/app/prov_ui.wasm", ROUTE_UI_WASM)?
     b.add(http.Method.Get, "/app/app.css", ROUTE_APP_CSS)?
     b.add(http.Method.Get, "/app/app.js", ROUTE_APP_JS)?
@@ -133,18 +125,6 @@ pub fn handle_asset_route(req: http.Request, route_id: u32, state: WebState) -> 
     }
     if route_id == ROUTE_SPOTTER_JS {
         return handle_client_asset(req, state, "spotter.js")
-    }
-    if route_id == ROUTE_BW_BOOT_JS {
-        return handle_bw_runtime_asset(req, state, "blood-boot.min.js")
-    }
-    if route_id == ROUTE_BW_HOST_JS {
-        return handle_bw_runtime_asset(req, state, "blood-host.min.js")
-    }
-    if route_id == ROUTE_BW_NET_JS {
-        return handle_bw_runtime_asset(req, state, "blood-net.min.js")
-    }
-    if route_id == ROUTE_BW_MOTION_JS {
-        return handle_bw_runtime_asset(req, state, "blood-motion.min.js")
     }
     if route_id == ROUTE_UI_WASM {
         return handle_ui_wasm(req)
@@ -331,15 +311,16 @@ pub fn handle_client_asset(req: http.Request, state: WebState, raw_name: str) ->
     }
 }
 
-pub fn handle_bw_runtime_asset(req: http.Request, state: WebState, safe_name: str) -> http.Response needs { std.sys.Fs } {
-    if !web.http.is_safe_asset_name(safe_name) {
-        return asset_error(404u16, "Runtime asset not found.")
-    }
-    let full_path = std.path.join(std.path.join(state.client_dir, "bw"), safe_name)
-    match serve_asset_file(req, full_path, "text/javascript; charset=utf-8", "no-cache") {
-        .Some(res) => move res
-        .None => asset_error(404u16, "blood-web runtime asset is not available on this server.")
-    }
+/// Applies the app security headers to an embedded `web.runtime` response while preserving
+/// `web.http.serve_runtime`'s `Cache-Control`, `ETag`, `Vary`, and `X-Content-Type-Options`.
+pub fn apply_runtime_security_headers(move res: http.Response) -> http.Response {
+    res
+        .with_header("Content-Security-Policy", APP_CSP)
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), usb=()")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+        .with_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 }
 
 pub fn handle_ui_wasm(req: http.Request) -> http.Response needs { std.sys.Fs } {

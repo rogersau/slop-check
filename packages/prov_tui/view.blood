@@ -984,7 +984,7 @@ priv fn draw_tab_container(model: InspectorModel, mut v: tui.View<TuiMsg>) {
         tui.kit.TableCol { title: "Kind", width: .fixed(7u16), align: .Start, sortable: false }
         tui.kit.TableCol { title: "Description", width: .Fill, align: .Start, sortable: false }
     ]
-    let tst = tui.kit.TableState.new()
+    let tst = tui.kit.TableState {}
     tui.kit.table_header(mut v, "seg_hdr", cols, tst, 1u8)
 
     for i in 0u64..cs.segments.len() {

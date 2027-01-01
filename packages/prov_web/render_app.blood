@@ -98,7 +98,7 @@ pub fn render_app_page_bytes() -> Vec<u8> {
         }
         more: [
             web.Head.Tag.link("manifest", "/manifest.webmanifest"),
-            web.Head.Tag.script("/app/bw/blood-boot.min.js", true),
+            web.Head.Tag.script(web.runtime.boot_url("/app/bw"), true),
             web.Head.Tag.script("/app/app.js", true),
         ]
     }

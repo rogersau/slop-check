@@ -17,10 +17,13 @@ Package {
             "blood_avif_probe_dims",
             "blood_avif_decode_rgba",
         ]
-        linux: Link {
-            c_sources: ["avif_shim.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
-            libs: ["dl"]
-        }
+        links: [
+            Link {
+                target: "linux"
+                c_sources: ["avif_shim.c"]
+                c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+                libs: ["dl"]
+            }
+        ]
     }
 }
