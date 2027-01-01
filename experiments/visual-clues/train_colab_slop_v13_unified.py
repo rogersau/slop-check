@@ -2928,7 +2928,9 @@ if HAS_TORCH:
         has_kd: torch.Tensor,
         t_logits: torch.Tensor,
         *,
+        disable_mask: torch.Tensor | None = None,
         temperature: float = 2.0,
+        logit_clip: float = 6.0,
         real_misfire_thr: float = -0.25,
         min_margin: float = 0.5,
     ) -> tuple[torch.Tensor, torch.Tensor, float]:
@@ -2938,21 +2940,29 @@ if HAS_TORCH:
         real_misfire = is_real & (t_max > real_misfire_thr)
         low_margin = t_ens.abs() < min_margin
         sign_mismatch = (is_real & (t_ens > 0.0)) | ((~is_real) & (t_ens < 0.0))
-        mask = (has_kd & (~(real_misfire | low_margin | sign_mismatch))).float()
+        valid = has_kd & (~(real_misfire | low_margin | sign_mismatch))
+        if disable_mask is not None:
+            valid = valid & (~disable_mask)
+        mask = valid.float()
         frac = float(mask.mean().item())
         zero = student_logits.new_zeros(())
         if mask.sum().item() < 0.5:
             return zero, zero, frac
-        ps = student_logits.float() / temperature
-        pt = torch.sigmoid(t_ens.float() / temperature).detach()
-        kd_per = F.binary_cross_entropy_with_logits(ps, pt, reduction="none") * (temperature * temperature)
+        # Clamp clean-image teacher logits so extreme magnitudes never distort student scale
+        t_c = t_ens.float().clamp(-logit_clip, logit_clip).detach()
+        ps_log = student_logits.float() / temperature
+        pt_prob = torch.sigmoid(t_c / temperature)
+        # Properly scaled soft-target BCE (no T^2=4 explosion drowning out ground-truth BCE)
+        kd_per = F.binary_cross_entropy_with_logits(ps_log, pt_prob, reduction="none")
         kd_loss = (kd_per * mask).sum() / mask.sum()
 
         pair_m = mask.unsqueeze(1) * mask.unsqueeze(0)
         if pair_m.sum().item() < 1.0:
             return kd_loss, zero, frac
-        ds = student_logits.float().unsqueeze(1) - student_logits.float().unsqueeze(0)
-        dt = (t_ens.float().unsqueeze(1) - t_ens.float().unsqueeze(0)).detach()
+        # Scale-invariant bounded probability-space RKD (always in [0, 1], never explodes!)
+        ps_prob = torch.sigmoid(ps_log)
+        ds = ps_prob.unsqueeze(1) - ps_prob.unsqueeze(0)
+        dt = pt_prob.unsqueeze(1) - pt_prob.unsqueeze(0)
         rkd_loss = (((ds - dt) ** 2) * pair_m).sum() / pair_m.sum()
         return kd_loss, rkd_loss, frac
 
@@ -3092,7 +3102,21 @@ if HAS_TORCH:
         mean_t = torch.tensor(spec["mean"], device=device, dtype=torch.float32).view(1, 3, 1, 1)
         std_t = torch.tensor(spec["std"], device=device, dtype=torch.float32).view(1, 3, 1, 1)
 
-        opt = torch.optim.AdamW(raw_model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        bb_params = []
+        head_params = []
+        for pname, p in raw_model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if pname.startswith("backbone."):
+                bb_params.append(p)
+            else:
+                head_params.append(p)
+        param_groups = []
+        if bb_params:
+            param_groups.append({"params": bb_params, "lr": args.lr})
+        if head_params:
+            param_groups.append({"params": head_params, "lr": args.lr * float(args.head_lr_mult)})
+        opt = torch.optim.AdamW(param_groups, lr=args.lr, weight_decay=args.weight_decay)
         steps_per_epoch = max(1, math.ceil(len(train_loader) / grad_accum))
         if args.max_steps is not None and args.max_steps > 0:
             total_opt_steps = int(args.max_steps)
@@ -3164,7 +3188,10 @@ if HAS_TORCH:
                         dy = y.view(bsz, 1, 1).expand_as(d_lg)
                         loss = loss + 0.15 * F.binary_cross_entropy_with_logits(d_lg.float(), dy)
                     if args.stage == "student" and teacher_map:
-                        kd_l, rkd_l, kd_frac = _compute_kd_loss_torch(f_lg, y, has_kd, t_logits)
+                        # Skip KD when global stream is dropped (native-only view learns cleanly from BCE)
+                        kd_l, rkd_l, kd_frac = _compute_kd_loss_torch(
+                            f_lg, y, has_kd, t_logits, disable_mask=drop_glob
+                        )
                         loss = loss + args.kd_weight * kd_l + args.rkd_weight * rkd_l
                         ep_kd_frac += kd_frac
 
@@ -4299,12 +4326,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-synthetic", action="store_true", help="Allow synthetic fallback if shards_dir is empty")
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--lr", type=float, default=1.5e-4)
+    p.add_argument("--head-lr-mult", type=float, default=3.0, help="LR multiplier for fresh native_cnn/fusion/dense heads vs pretrained backbone")
     p.add_argument("--weight-decay", type=float, default=0.05)
     p.add_argument("--ema-decay", type=float, default=0.996)
     p.add_argument("--p-drop-native", type=float, default=0.35)
     p.add_argument("--p-drop-global", type=float, default=0.10)
-    p.add_argument("--kd-weight", type=float, default=0.50)
-    p.add_argument("--rkd-weight", type=float, default=0.10)
+    p.add_argument("--kd-weight", type=float, default=0.35)
+    p.add_argument("--rkd-weight", type=float, default=0.25)
     p.add_argument("--seed", type=int, default=PROBE_SEED_V13)
     p.add_argument("--no-pretrained", action="store_true")
     return p
